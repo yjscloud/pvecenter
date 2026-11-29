@@ -21,6 +21,8 @@ export const CHART_TOKENS = {
   purple: '#7d5fff',
   cyan: '#00a4ff',
   grey: '#a9aeb8',
+  /** 第二档灰：同一张图里需要区分「两类停机」时用（比 grey 深一档） */
+  greyDeep: '#6b7683',
   /** 坐标轴 / 刻度 */
   axis: '#8c8c8c',
   /** 网格线（极浅，不与数据抢视觉） */
@@ -36,6 +38,7 @@ export const CHART_COLORS = {
   purple: CHART_TOKENS.purple,
   cyan: CHART_TOKENS.cyan,
   grey: CHART_TOKENS.grey,
+  greyDeep: CHART_TOKENS.greyDeep,
   netIn: CHART_TOKENS.success,
   netOut: CHART_TOKENS.purple,
   diskRead: CHART_TOKENS.accent,

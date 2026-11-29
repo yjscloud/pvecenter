@@ -203,7 +203,9 @@ def test_acme_channel_view_masks_secrets_and_reports_status() -> None:
 
     assert view["kind"] == "acme"
     assert view["configured"] is True
-    assert view["test_disabled"] is True
+    # ACME 的「测试」是只读校验（CA 目录可达 / 账号可注册 / DNS 凭据能定位托管域，
+    # 见 certs.acme_channel_view 里的注释），不签发证书，所以按钮是开的。
+    assert view["test_disabled"] is False
     assert view["identity_key"] == "email"
     assert view["values"]["email"] == "ops@example.com"
     assert view["values"]["dnspod_secret_id"] == "id123"

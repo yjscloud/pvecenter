@@ -50,6 +50,8 @@ export interface RoleOut {
    */
   permissions?: string[];
   builtin: boolean;
+  /** 归属租户；空 = 全局角色（内置与超管创建的角色） */
+  tenant_id?: string | null;
   /** 有多少用户在使用该角色 */
   user_count?: number;
 }
@@ -77,6 +79,11 @@ export interface UserOut {
   last_login?: number;
   /** 区域管理员可管理的区域名；空 = 不按区域限制 */
   regions?: string[];
+  /**
+   * 所属租户 id。后端老版本 / 未升级的库不返回该字段，一律按内置的
+   * `default` 租户处理（与后端的兜底口径一致）。
+   */
+  tenant_id?: string;
 }
 
 export interface UserInfo {
@@ -98,6 +105,8 @@ export interface UserInfo {
   totp_setup_required?: boolean;
   /** 账号有效期（Unix 秒）；0 = 永不过期 */
   expires_at?: number;
+  /** 所属租户（后端老版本不返回，按内置 default 处理） */
+  tenant_id?: string;
   /**
    * 区域管理员可管理的区域名（来自连接的 region 标签）。
    * 空数组 = 不按区域限制（对 admin 无意义，admin 本来就是全平台视角）。
@@ -114,7 +123,7 @@ export interface UserInfo {
 export interface NodeScopeEntry {
   connection_id: string;
   node: string;
-  subject_type: '*' | 'role' | 'user';
+  subject_type: '*' | 'role' | 'user' | 'tenant' | 'group';
   subject: string;
   allowed: boolean;
 }
@@ -179,6 +188,8 @@ export interface RegistrationCode {
   note: string;
   /** 注册时写进新账号的角色（注册码也能预先指定） */
   role: string;
+  /** 新账号所属租户；历史凭证没有这一列时后端回落到 default */
+  tenant_id: string;
   /** 注册时写进新账号的资源额度；null = 不额外限制（继承角色默认） */
   quota: QuotaLimits | null;
   /** 注册后是否需要管理员审批：false = 建好即可登录 */
@@ -208,6 +219,8 @@ export interface RegistrationCodeInput {
   quota?: QuotaLimits;
   /** 注册后是否需要管理员审批；默认 true */
   requires_approval?: boolean;
+  /** 新账号所属租户；空 = 默认租户 */
+  tenant_id?: string;
 }
 
 /** 设置页的注册方式总览 */
@@ -237,6 +250,8 @@ export interface InviteLink {
   note: string;
   role: string;
   role_name: string;
+  /** 新账号所属租户；历史链接没有这一列时后端回落到 default */
+  tenant_id: string;
   requires_approval: boolean;
   /** 注册时写进新账号的资源额度；null = 不额外限制（继承角色默认） */
   quota: QuotaLimits | null;
@@ -264,6 +279,8 @@ export interface InviteLinkInput {
   ttl_days?: number;
   /** 新账号资源额度；不传 = 不额外限制（继承角色默认） */
   quota?: QuotaLimits;
+  /** 新账号所属租户；空 = 默认租户 */
+  tenant_id?: string;
 }
 
 /** 设置页的邀请链接总览 */
@@ -626,8 +643,9 @@ export interface RoleInfo {
  * ``console_user`` / ``verify_ssl`` / ``node_default`` 描述的是「面板能碰哪些
  * 集群、拿什么凭据碰」，属于管理信息 —— 非管理员请求 ``/api/connections`` 时
  * 后端**不会**返回它们（见后端 ``store.public_connection_brief``）。普通用户
- * 只拿到最小视图：``id`` / ``name``；区域、暂停 / 配好状态与 ``active`` 标记
- * 也只属于管理员视角（审计项 PVE-01）。
+ * 只拿到最小视图：``id`` / ``name`` / ``region``；暂停 / 配好状态与 ``active``
+ * 标记仍只属于管理员视角（审计项 PVE-01）。``region`` 留着是因为节点 / 存储 /
+ * 网络三页要用它分组，没有它普通用户只能看到「未分区」。
  *
  * 类型上没把这些标成可选（管理员视角的完整形状更好用），但**读取时一律按
  * 「可能没有」处理** —— 各处取用都写了 ``?? ''`` / ``find(c => c.active) ?? first``
@@ -1337,8 +1355,9 @@ export interface NodeInfo {
   connection_id?: string;
   connection_name?: string;
   status: 'online' | 'offline' | 'unknown' | string;
-  /* 监控读数只在具备 node.view 时下发；仅有建机权限的账号靠节点名与在线状态
-     选宿主机，不需要（也不该拿到）容量与负载。见 BUG-017。 */
+  /* 监控概况随节点列表下发：建机向导要靠这三条读数挑宿主机（vm.create /
+     ct.create 也能拿到）。更细的 per-core / swap 等读数仍只在 node.view
+     可访问的 /nodes/{node}/status 里。 */
   cpu?: number;
   maxcpu?: number;
   mem?: number;
@@ -1854,6 +1873,11 @@ export interface PbsPveStorage {
 export interface PbsOverview {
   /** 是否登记了直连凭据 */
   configured: boolean;
+  /**
+   * 视角：`all` = 管理员全量；`tenant` = 租户只读，容量 / 主机负载 / 任务
+   * 明细已被后端清空，只保留接入与在线状态。
+   */
+  scope?: 'all' | 'tenant';
   /** PVE 侧有没有 PBS 存储；为空即「未对接」 */
   pve_storages: PbsPveStorage[];
   connections: PbsConnectionOverview[];
@@ -1876,6 +1900,34 @@ export type VmStatus =
   | 'starting'
   | 'unknown'
   | string;
+
+/**
+ * 客户机列表的服务端查询参数（`/api/vms` 与 `/api/lxc` 共用）。
+ *
+ * 筛选/排序规则在后端 `app/guestquery.py`，两边口径必须一致；前端只负责把
+ * 界面状态翻译成这里的字段，不再自己 slice 数组。
+ */
+export interface GuestListQuery {
+  page?: number;
+  pageSize?: number;
+  /** 逗号分隔：running / stopped / paused / template */
+  status?: string;
+  tag?: string;
+  q?: string;
+  /** 归属人用户名；`unowned` = 无归属 */
+  owner?: string;
+  /** 行白名单（连接:节点/VMID），用于「只看收藏」 */
+  refs?: string[];
+  includeTemplates?: boolean;
+  sort?: string;
+  order?: 'asc' | 'desc';
+  /** 置顶顺序（连接:节点/VMID） */
+  pins?: string[];
+  withIp?: boolean;
+  connectionId?: string;
+  limit?: number;
+  type?: 'qemu' | 'lxc' | 'all';
+}
 
 export interface VmSummary {
   node: string;
@@ -1959,6 +2011,14 @@ export interface VmSummary {
    * 那种机器在按人分配的额度里**不算任何人**，而平台台数上限是算它的。
    */
   owner?: string | null;
+  /**
+   * 运维代管人用户名（P2-7 的第二个角色）；``null`` / 缺省 = 没有代管人。
+   *
+   * 代管人能看到并运维这台机器（电源、改配、快照、控制台），但**不能**转移
+   * 归属。列表只给「看得到这台机器的人」回填：管理员 / 区域 / 同租户共享看到
+   * 全部，单独代管人只会拿到自己那一行。
+   */
+  steward?: string | null;
   /**
    * 来源模板（克隆 / 重装产生的机器才有）。列表只展示 ``name``；``node`` /
    * ``vmid`` 留给排查与跳转，不显示在表格里，避免出现完整路径或多余信息。
@@ -2047,6 +2107,13 @@ export interface BulkParams {
   vmstate?: boolean;
   /** assign：目标用户名（整批同一个） */
   username?: string;
+  /**
+   * assign：写哪个角色。``owner``（默认）= 改归属；``steward`` = 只设运维代管
+   * （归属不变，代管人能运维、不能转移归属）。
+   */
+  role?: 'owner' | 'steward';
+  /** assign + role=steward：代管人用户名 */
+  steward?: string;
   /** assign：变更理由 / 工单号，只进审计 */
   reason?: string;
 }
@@ -2744,10 +2811,39 @@ export interface SnapshotQuotaLimits {
 }
 
 /** 一份完整额度（用户级与角色默认共用这一种形状） */
+export interface IpQuotaLimits {
+  /** 名下主 IP 地址数（每台机器最多一条） */
+  count: number | null;
+}
+
 export interface QuotaLimits {
   vm: GuestQuotaLimits;
   ct: GuestQuotaLimits;
   snapshot: SnapshotQuotaLimits;
+  ip: IpQuotaLimits;
+}
+
+/**
+ * 一份「增量」额度：只写还要增加多少，缺省 = 这一项不变。
+ *
+ * 与 :interface:`QuotaLimits` 的 ``null`` 语义不同：这里的 ``null`` / 缺省不是
+ * 「不限制」，而是「不申请」。已经不受限的项不能再用增量表达，后端会拒绝。
+ */
+export interface GuestQuotaDelta {
+  count?: number;
+  cores?: number;
+  memory_mb?: number;
+  disk_gb?: number;
+  max_cores?: number;
+  max_memory_mb?: number;
+  max_disk_gb?: number;
+}
+
+export interface QuotaDelta {
+  vm?: GuestQuotaDelta;
+  ct?: GuestQuotaDelta;
+  snapshot?: { count?: number; per_guest?: number };
+  ip?: { count?: number };
 }
 
 /** 某一组额度的用量（后端按字节累加，这里已换算成 MB / GB） */
@@ -2838,6 +2934,7 @@ export interface MyQuotaReport {
     vm: QuotaGroupReport;
     ct: QuotaGroupReport;
     snapshot: QuotaGroupReport;
+    ip: QuotaGroupReport;
   };
 }
 
@@ -3241,6 +3338,9 @@ export interface DashboardGuestStats {
   vm_stopped: number;
   /** 运行 / 停止以外的状态（暂停、挂起、未知），资源分布卡单独一档 */
   vm_other: number;
+  /** 容器的已停止 / 其余状态：分布卡把虚拟机与容器分开画段 */
+  ct_stopped: number;
+  ct_other: number;
   used_cores: number;
   total_cores: number;
   used_mem: number;
@@ -3693,6 +3793,8 @@ export interface AuditQuery {
   end?: string;
   /** 关键词，服务端在动作/对象/详情/用户/来源 IP 上做全量匹配 */
   search?: string;
+  /** 按租户筛选（仅管理员生效；租户管理员/普通用户传了也只看自身范围） */
+  tenant_id?: string;
 }
 
 export interface Paginated<T> {
@@ -3824,6 +3926,10 @@ export interface AssignOwnerResult {
   owner: string | null;
   /** 改派前的归属；首次指派 / 本来就无人认领时为 null */
   previous?: string | null;
+  /** 当前的运维代管人（改派归属不会动它） */
+  steward?: string | null;
+  /** 本次代管变更前的代管人（``role=steward`` 时有意义） */
+  previous_steward?: string | null;
   /** 连带清掉的快照归属标记条数（快照跟随机器） */
   snapshots_removed?: number;
   /** 跟着换收件人的活动告警条数 */
@@ -6782,4 +6888,182 @@ export interface CertWorkflowRunInput {
   site_id?: string;
   title?: string;
   note?: string;
+}
+
+/* ---------------------------------------------------------------------------
+   多租户
+   --------------------------------------------------------------------------- */
+
+export type TenantStatus = 'active' | 'disabled';
+export type TenantVisibility = 'isolated' | 'shared';
+
+export interface TenantOut {
+  id: string;
+  name: string;
+  description: string;
+  status: TenantStatus;
+  internal_visibility: TenantVisibility;
+  /** 该租户下的账号数；列表接口一并返回，省掉逐行再查 */
+  member_count: number;
+  /** 该租户下的用户组数 */
+  group_count: number;
+  created: number;
+  updated: number;
+  created_by: string;
+}
+
+/** 租户级行为开关（白名单，见 app/tenantprefs） */
+export interface TenantSettings {
+  tenant_id: string;
+  ai_enabled: boolean;
+  notify_tenant_admins: boolean;
+}
+
+/** 用量看板的一个数量维度（与额度页同名同单位，见 app/tenantusage）。 */
+export interface TenantUsageBucket {
+  guests: number;
+  vms: number;
+  cts: number;
+  cores: number;
+  memory_mb: number;
+  disk_gb: number;
+  ip: number;
+}
+
+export interface TenantUsageUser {
+  username: string;
+  role: string;
+  user_groups: string[];
+  group_names: string[];
+  usage: TenantUsageBucket;
+  limits: QuotaLimits;
+  remaining: Record<string, Record<string, number | null>>;
+}
+
+export interface TenantUsageGroup {
+  id: string;
+  name: string;
+  member_count: number;
+  usage: TenantUsageBucket;
+}
+
+/** 租户用量：总量 → 组 → 人三级（`group` 非空时 totals / users 已按组收窄）。 */
+export interface TenantUsage {
+  tenant: { id: string; name: string; status: string };
+  group: string;
+  totals: TenantUsageBucket;
+  groups: TenantUsageGroup[];
+  users: TenantUsageUser[];
+  /** 非空 = 本轮 PVE 读数不全，用量会偏小，界面必须提示 */
+  error: string;
+  generated_at: number;
+}
+
+/** 周期报表订阅（P2-5，见 app/usage_reports） */
+export interface UsageReport {
+  id: string;
+  tenant_id: string;
+  group_id: string;
+  period: 'weekly' | 'monthly';
+  recipients: string[];
+  enabled: boolean;
+  last_sent: number;
+  next_due: number;
+  updated: number;
+  updated_by: string;
+}
+
+/** 一条额度申请（P2-2） */
+export interface QuotaRequestOut {
+  id: string;
+  username: string;
+  tenant_id: string;
+  /** 租户中文名；旧后端不返回时前端回落为 tenant_id */
+  tenant_name?: string;
+  /** 审批通过后会写入的目标值（增量申请为提交时的预览，审批后为实际结果） */
+  quota: QuotaLimits;
+  /** 申请方式；旧数据 / 旧后端不返回时按绝对值处理 */
+  mode?: 'delta' | 'absolute';
+  /** 增量模式：这次要增加的额度 */
+  delta?: QuotaDelta | null;
+  /** 增量模式：提交时的生效额度，用来画「当前 → 结果」 */
+  base?: QuotaLimits | null;
+  /** 增量模式：审批时按最新额度重算后的实际结果 */
+  result?: QuotaLimits | null;
+  reason: string;
+  status: 'pending' | 'approved' | 'rejected';
+  created: number;
+  decided: number;
+  decided_by: string;
+  note: string;
+}
+
+/** 批量额度结果（逐用户） */
+export interface BulkQuotaResult {
+  applied: number;
+  results: Array<{ username: string; ok: boolean; error?: string }>;
+}
+
+/**
+ * 额度模板（P2-3）：保存下来的一份额度，批量下发时直接选它。
+ *
+ * `tenant_id` 为空串表示全局模板（只有超管能建）；租户成员看得到「全局 + 本租户」。
+ * 模板只是输入副本，删除它不会回滚已下发的用户额度。
+ */
+export interface QuotaTemplateOut {
+  id: string;
+  name: string;
+  tenant_id: string;
+  description: string;
+  quota: QuotaLimits;
+  created: number;
+  created_by: string;
+  updated: number;
+  updated_by: string;
+}
+
+export interface TenantQuotaReport {
+  tenant: string;
+  quota: QuotaLimits | null;
+  configured: boolean;
+  updated: number | null;
+  updated_by: string;
+  /** 租户额度是「用户/组没配时的兜底」，不是上限；界面文案据此写 */
+  fallback: boolean;
+}
+
+/** 租户内的用户组：用于把归属 / 授权一次发给多个人 */
+export interface UserGroupOut {
+  id: string;
+  tenant_id: string;
+  name: string;
+  description: string;
+  member_count: number;
+  created: number;
+  created_by: string;
+}
+
+/** 组成员。``added`` 是加入时间（Unix 秒），可能是 0（历史数据） */
+export interface UserGroupMember {
+  username: string;
+  tenant_id: string;
+  added: number;
+  added_by: string;
+}
+
+/**
+ * 组额度（P2-1 继承链的中间层）。
+ *
+ * ``configured=false`` 表示这一层没配过、成员继续向下继承（角色默认 → 不限）；
+ * ``quota=null`` 时**不是**「不限」，而是「这一层不生效」—— 与租户额度的语义一致。
+ */
+export interface GroupQuotaReport {
+  group_id: string;
+  tenant_id: string;
+  quota: QuotaLimits | null;
+  configured: boolean;
+  updated: number | null;
+  updated_by: string;
+  /** 组额度是继承层而不是上限（界面文案用） */
+  fallback: boolean;
 }

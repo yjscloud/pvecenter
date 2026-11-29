@@ -529,7 +529,7 @@ async def revoke_console_file(
     持 console 权限的人只要拿到链接就能掐断别人的中转。不存在 / 不是本人的一律
     404 —— 403 等于承认这枚 token 有效。
     """
-    ok = await console_files.revoke(token, security.visible_owner(user))
+    ok = await console_files.revoke(token, await security.visible_owners(user))
     if not ok:
         raise HTTPException(status_code=404, detail=i18n.t("console.fileMissing"))
     await security.audit(request, user, "console.file_revoke", target=token)
@@ -675,7 +675,7 @@ async def _proxy_console(
 
     # WebSocket 走不到 HTTP 中间件，这里按节点/VMID 自行定位主机，
     # 否则控制台会连到「当前连接」上恰好同名的另一台虚拟机。
-    conn_id = await resolve_vm_connection(node, vmid, security.visible_owner(account))
+    conn_id = await resolve_vm_connection(node, vmid, await security.visible_owners(account))
     if conn_id:
         set_request_connection(conn_id)
 

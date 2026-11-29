@@ -3,6 +3,10 @@
 面板只使用 MySQL，用例不能指向业务库，因此这里统一准备一个**独立的测试库**：
 
 * 库名默认取 ``<DB_NAME>_test``，可用环境变量 ``TEST_DB_NAME`` 覆盖；
+* 用 ``pytest -n 4`` 并行时，每个 worker 自动切到 ``<DB_NAME>_test_a`` /
+  ``_b`` … 这样的独立分片库（见 :func:`_worker_shard_letter`）—— 共用一份库会
+  因为会话级排它锁退化成串行，还会互相清表；分片库需预先建好，没有时可退回
+  单一的 ``<DB_NAME>_test``（自动串行）；
 * 连接参数复用 ``backend/.env`` 里的 ``DB_*``（测试库与业务库同实例）；
 * 账号没有建库权限时，要求测试库已由 DBA 建好，否则直接 skip（不会碰业务库）；
 * 每个用例开始前 drop 掉面板的全部表，应用启动时会按建表语句重建。
@@ -12,6 +16,8 @@ from __future__ import annotations
 import os
 import sys
 import tempfile
+import time
+import warnings
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Iterator
@@ -47,6 +53,21 @@ settings.login_captcha = False
 # 这层机制本身由 tests/test_register_email_code.py 显式打开后专门覆盖。
 settings.register_email_code = False
 
+# ------------------------------------------------------------------ 密码哈希提速
+# bcrypt 算一次约 200~250ms，而它出现在**每条用例的必经路径**上：init_db 建管理员、
+# 每张用例里的每次登录、TOTP 恢复码（一次 10 个）、改密。3000 条用例累计下来是
+# 几十分钟的纯等待。测试进程里把 cost 降到 4（≈1ms）——校验语义完全不变，
+# cost 写在哈希串里，verify 照旧认；生产不受影响（app.store 里仍是 passlib 默认 12）。
+from passlib.context import CryptContext  # noqa: E402
+
+from app import store as _store  # noqa: E402
+
+_store.pwd_context = CryptContext(
+    schemes=["bcrypt"],
+    bcrypt__rounds=int(os.environ.get("TEST_BCRYPT_ROUNDS", "4")),
+    deprecated="auto",
+)
+
 # 各模块的建表语句覆盖的表
 #
 # rate_limits / refresh_tokens 也必须清：它们保存登录失败计数与服务端会话，
@@ -54,12 +75,28 @@ settings.register_email_code = False
 TABLES = (
     "users",
     "roles",
+    # 租户与用户组：不清的话上一条用例建的租户 / 组会出现在下一条用例的列表里，
+    # 「默认租户唯一」「组内成员为空」这类断言会误判；默认租户由 init_db 重建。
+    # 表名带 panel_ 前缀（见 app.tenants），避免误删共用实例上的同名表。
+    "panel_tenants",
+    "user_groups",
+    "user_group_members",
+    # 按作用域覆盖的配置（租户 > 全局）
+    "panel_scoped_settings",
     "audit_log",
     "settings",
     "resource_owner",
+    # 运维代管（P2-7）：与归属同源，留着会让下一条用例里的账号「凭空代管」别人的机器
+    "resource_steward",
     # 按人分配的额度配置。不清的话上一条用例给某人设的额度会跟到下一条用例，
     # 「默认继承角色」「重置后回到不限」这类断言就会命中上一轮的残留。
+    # scope_quota 是现在的读取源，user_quota 只作旧表兼容，两张都要清。
+    "scope_quota",
     "user_quota",
+    # 租户用量报表订阅：不清的话上一条用例建的订阅会在下一条用例里投递
+    "usage_reports",
+    # 额度模板：不清的话上一条用例存的模板会出现在下一条用例的下拉里
+    "quota_templates",
     "password_reset",
     "alert_history",
     "alert_active",
@@ -157,6 +194,29 @@ def connect(database_name: str | None = None):
     )
 
 
+def _prepare_database(conn, name: str):
+    """确保库存在且能连上，返回 ``(是否可用, 最后一次错误)``。
+
+    ``CREATE DATABASE IF NOT EXISTS`` 失败不算致命：多数部署里测试账号没有建库
+    权限，库是 DBA 预先建好的 —— 以「能不能真的连上」为准，而不是以 DDL 有没有
+    成功为准。
+    """
+    try:
+        with conn.cursor() as cursor:
+            cursor.execute(
+                f"CREATE DATABASE IF NOT EXISTS `{name}` "
+                "CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci"
+            )
+    except pymysql.MySQLError:
+        pass
+    try:
+        probe = connect(name)
+    except pymysql.MySQLError as exc:
+        return False, exc
+    probe.close()
+    return True, None
+
+
 #: 进程启动时的库名。``mysql_test_db`` 会把 ``settings.db_name`` 改写成测试库，
 #: 之后再调 :func:`test_database_name` 拿到的就是改过的值，默认名会拼成
 #: ``<库名>_test_test`` —— 与 ``_assert_is_test_database`` 的期望永远对不上，
@@ -165,8 +225,42 @@ def connect(database_name: str | None = None):
 _BASE_DB_NAME = str(settings.db_name or "")
 
 
+#: 预置的分片库后缀。约定是把 ``<DB_NAME>_test_a`` … ``_h`` 这 8 份库建好即
+#: 可跑最多 8 个 worker；测试账号通常没有 ``CREATE DATABASE`` 权限，所以默认
+#: 直接复用这组（:func:`mysql_test_db` 里会先探测，不可用则退回单一库）。
+_SHARD_LETTERS = "abcdefgh"
+
+
+def _worker_shard_letter() -> str:
+    """xdist 并行时给每个 worker 选一份独立的分片库后缀。
+
+    ``PYTEST_XDIST_WORKER`` 形如 ``gw0`` / ``gw1``，串行运行时为空。
+
+    为什么必须按 worker 分库：:func:`mysql_test_db` 会为**整场会话**占一把按库名
+    取的排它锁（见 :func:`_exclusive_db_lock`）。所有 worker 用同一个库名时，
+    第一个 worker 拿锁后一直占到自己跑完，其余 worker 只能干等 —— 并行退化成
+    串行，而且它们仍在同一个库里互相 drop 表，会报出「Duplicate column name」
+    这种看起来像迁移写错的假故障。
+
+    worker 数超过分片数时按下标取模复用：复用的两个 worker 会撞同一把锁而
+    **串行**执行 —— 慢，但不会同时清表，结果仍然正确。
+    """
+    worker = os.environ.get("PYTEST_XDIST_WORKER", "").strip()
+    if not worker:
+        return ""
+    index = 0
+    if worker.startswith("gw"):
+        try:
+            index = max(int(worker[2:]), 0)
+        except ValueError:
+            index = 0
+    return f"_{_SHARD_LETTERS[index % len(_SHARD_LETTERS)]}"
+
+
 def test_database_name() -> str:
-    return os.environ.get("TEST_DB_NAME", "").strip() or f"{_BASE_DB_NAME}_test"
+    return os.environ.get("TEST_DB_NAME", "").strip() or (
+        f"{_BASE_DB_NAME}_test{_worker_shard_letter()}"
+    )
 
 
 def _assert_is_test_database(name: str) -> None:
@@ -208,6 +302,55 @@ def drop_all_tables() -> None:
     throttle.clear_cache()
 
 
+def existing_tables(conn) -> list[str]:
+    """测试库里现有的基础表名（排序后返回，保证清库顺序可复现）。"""
+    with conn.cursor() as cursor:
+        cursor.execute(
+            "SELECT table_name FROM information_schema.tables"
+            " WHERE table_schema = DATABASE() AND table_type = 'BASE TABLE'"
+        )
+        return sorted(str(row[0]) for row in cursor.fetchall())
+
+
+def delete_all_rows() -> None:
+    """把测试库恢复成「空表」状态：保留表结构，只删数据。
+
+    为什么不再逐表 DROP：``DROP`` 之后的 ``CREATE TABLE`` 与补列迁移要重跑一遍，
+    实测单条用例光「删表 + 重建 28~34 张表」就要 2s 上下，而库里 3000 条用例大多
+    都要清库 —— 这一项是整轮测试最大的成本。``DELETE`` 是纯行操作，空表上几乎
+    零成本（实测 28 张表 <15ms）。
+
+    ``TRUNCATE`` 看着更「干净」，但它会重建表空间（实测每张 ~110ms，28 张 3s），
+    比 DROP 还慢，所以这里用 DELETE。
+
+    语义上的差异只有一处：表结构沿用上一轮 ``init_db`` 建好的那份，而不是每次
+    现场重建。这恰好与线上「老库启动」一致 —— ``init_db`` 里补列 / 放宽列宽的
+    迁移都必须幂等，这么跑等于每轮都在验证这一点。要真·空 schema（验证建表本身）
+    的用例用 ``clean_mysql_db_full`` 或设 ``TEST_DB_FULL_RESET=1``。
+    """
+    _assert_is_test_database(settings.db_name)
+    conn = connect(settings.db_name)
+    try:
+        names = existing_tables(conn)
+        if not names:
+            return
+        with conn.cursor() as cursor:
+            # 外键在测试库里不承载业务语义，关掉才能按任意顺序清；
+            # 清完立刻打开，避免影响后续用例里对 FK 行为的断言。
+            cursor.execute("SET FOREIGN_KEY_CHECKS=0")
+            try:
+                for name in names:
+                    cursor.execute(f"DELETE FROM `{name}`")
+            finally:
+                cursor.execute("SET FOREIGN_KEY_CHECKS=1")
+    finally:
+        conn.close()
+    # 与 drop_all_tables 同理：进程内的「已知被锁」缓存必须一起丢。
+    from app import throttle
+
+    throttle.clear_cache()
+
+
 def delete_setting_sync(key: str) -> None:
     """同步删除一条 settings（测试里模拟「配置被别的进程改掉」用）。
 
@@ -237,26 +380,33 @@ def mysql_test_db():
         pytest.skip(f"连不上 MySQL {settings.db_host}:{settings.db_port}：{exc}")
 
     target = test_database_name()
-    try:
-        with conn.cursor() as cursor:
-            cursor.execute(
-                f"CREATE DATABASE IF NOT EXISTS `{target}` "
-                "CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci"
-            )
-    except pymysql.MySQLError:
-        # 没有建库权限：测试库必须已经存在，下面会验证
-        pass
-    finally:
-        conn.close()
+    ok, error = _prepare_database(conn, target)
+    if not ok:
+        shared = f"{_BASE_DB_NAME}_test"
+        if target != shared:
+            # 分片库没预置、账号又没有建库权限：退回单一测试库。此时所有 worker
+            # 抢同一把会话锁，并行退化成串行 —— 慢，但结果正确，不会互相清表。
+            if _prepare_database(conn, shared)[0]:
+                warnings.warn(
+                    f"并行分片库 {target} 不可用（{error}），退回 {shared}；"
+                    "本轮会退化为串行执行。",
+                    stacklevel=2,
+                )
+                target = shared
+                ok, error = True, None
+    conn.close()
 
-    try:
-        probe = connect(target)
-        probe.close()
-    except pymysql.MySQLError as exc:  # pragma: no cover - 环境问题
+    if not ok:  # pragma: no cover - 环境问题
         pytest.skip(
-            f"测试库 {target} 不可用（需要建库权限，或先手工创建）：{exc}"
+            f"测试库 {target} 不可用（需要建库权限，或先手工创建）：{error}\n"
+            f"并行运行时请让测试账号有建库权限，或预先建好 "
+            f"{_BASE_DB_NAME}_test_a … _h 这几份分片库。"
         )
 
+    # 固定下来：分片名是「算出来的」，如果这里不落到环境变量，
+    # _assert_is_test_database 与后续 test_database_name() 会各自算一遍，
+    # 一旦中途退回共享库，两边的期望值就对不上，清库会被误判成「在生产库上跑」。
+    os.environ["TEST_DB_NAME"] = target
     settings.db_name = target
     database._mysql_pool = None
     # 整场会话持锁：清库 / 建表 / 断言都在这把锁之内，别的 pytest 进程只能排队。
@@ -280,12 +430,45 @@ def reset_process_caches():
 
 @pytest.fixture()
 def clean_mysql_db(mysql_test_db):
-    """空库：删掉所有表，交给应用启动时重建。"""
+    """空库：清掉所有数据，交给应用启动时补建 / 补齐默认数据。
+
+    默认走「保留表结构、只清数据」的快路径（见 :func:`delete_all_rows`）。
+    需要**真·空 schema**（要验证建表 / 补列迁移本身）的用例改用
+    ``clean_mysql_db_full``，或临时设环境变量 ``TEST_DB_FULL_RESET=1``
+    全局退回原来的「删表重建」。
+    """
+    if _full_reset_requested():
+        drop_all_tables()
+    else:
+        delete_all_rows()
+    database._mysql_pool = None
+    _clear_process_caches()
+    yield
+    database._mysql_pool = None
+
+
+@pytest.fixture()
+def clean_mysql_db_full(mysql_test_db):
+    """真·空库：删表，下一次 ``init_db`` 会按当前 ``SCHEMA`` 完整重建。
+
+    只给「验证建表 / 补列迁移本身」的用例用 —— 它比快路径慢一个数量级，
+    但能让用例从 schema 不存在开始跑。
+    """
     drop_all_tables()
     database._mysql_pool = None
     _clear_process_caches()
     yield
     database._mysql_pool = None
+
+
+def _full_reset_requested() -> bool:
+    """``TEST_DB_FULL_RESET=1`` 时全局退回「删表重建」（排查 schema 相关怪现象用）。"""
+    return os.environ.get("TEST_DB_FULL_RESET", "").strip().lower() in {
+        "1",
+        "true",
+        "yes",
+        "on",
+    }
 
 
 def _clear_process_caches() -> None:
@@ -296,7 +479,7 @@ def _clear_process_caches() -> None:
     * ``guestostype``：系统类型索引（单台 6 小时），不清的话上一个用例桩出来的
       ostype 会被下一个用例命中，「列表按名称兜底」这类断言就测不出来。
     """
-    from app import guestostype, pbs, pvecache, reportcache, store
+    from app import guestostype, pbs, pvecache, reportcache, scopedsettings, store
 
     reportcache._cache.clear()
     reportcache._locks.clear()
@@ -308,3 +491,29 @@ def _clear_process_caches() -> None:
     pbs.invalidate_overview()
     # settings 读缓存在清库后必须一起丢：否则「新库」里读到的还是上一个用例的值
     store.clear_settings_cache()
+    # 按作用域覆盖的配置同理：它有自己的 5 秒 TTL 缓存，不清会让上一个用例写的
+    # 租户覆盖在下一条用例里继续生效（表现为「换了库还读到旧值」）。
+    scopedsettings.clear_scoped_cache()
+    # 全局 PVE 客户端是「按配置指纹缓存」的：``pve.get_client()`` 每隔 3 秒回读一次
+    # 库里的连接配置，指纹变了就把 ``_client`` 重建成「按库里配置建的客户端」。
+    # 而各用例的 ``api`` 夹具是**直接赋值** ``pve._client = ProxmoxClient(mock)``，
+    # 并不会更新那枚指纹 —— 上一个用例如果写过连接配置、本条用例又清空了库，
+    # 指纹必然对不上，于是本条用例的第一个请求把夹具塞进来的 mock 客户端换成了
+    # 「空配置客户端」，接口返回 428（连接未配置）。表现为同一批用例时而红时而绿，
+    # 且**与执行速度强相关**（3 秒窗口）。清库后把指纹与库对齐，夹具的赋值才作数。
+    from app import pve as _pve
+
+    try:
+        _pve._config_revision = _pve._stored_revision()
+    except Exception:  # noqa: BLE001 - 读不到库就跳过（跳过类用例不需要）
+        pass
+    _pve._revision_checked_at = time.monotonic()
+    # 熔断状态是进程级全局：上一个用例桩出来的连续超时会把它打开，下一条用例
+    # 的正常请求会被 503 快速失败（表现为「换了库还连不上」）。
+    _pve.reset_breakers()
+    # 连接池是绑在**事件循环**上的：每条用例各自一个循环（TestClient 的 portal /
+    # asyncio.run），上一个用例建好的池在新循环里一用就抛 ``Event loop is closed``
+    # （表现为接口 500，或被 pytest 记到当前用例上的 unraisable 错误）。
+    # 每个用例开头统一作废，让它按需重建。这里不 close：旧连接属于已经关闭的循环，
+    # close 同样会抛，交给 GC 处理（那条告警已在 pytest.ini 里单独放行）。
+    database._mysql_pool = None

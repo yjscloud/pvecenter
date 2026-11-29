@@ -44,6 +44,7 @@ CREATE TABLE IF NOT EXISTS registration_invites (
     id              VARCHAR(40)  NOT NULL,
     token           VARCHAR(64)  NOT NULL,
     note            VARCHAR(191) NOT NULL DEFAULT '',
+    tenant_id       VARCHAR(32)  NOT NULL DEFAULT 'default',
     role            VARCHAR(64)  NOT NULL DEFAULT 'viewer',
     requires_approval TINYINT    NOT NULL DEFAULT 1,
     max_uses        INT          NOT NULL DEFAULT 0,
@@ -72,7 +73,10 @@ async def init_table() -> None:
         await database.add_columns(
             db,
             "registration_invites",
-            (("quota", "ALTER TABLE registration_invites ADD COLUMN quota TEXT"),),
+            (
+                ("quota", "ALTER TABLE registration_invites ADD COLUMN quota TEXT"),
+                ("tenant_id", "ALTER TABLE registration_invites ADD COLUMN tenant_id VARCHAR(32) NOT NULL DEFAULT 'default'"),
+            ),
         )
         await db.commit()
 
@@ -140,6 +144,7 @@ def public_view(row: Dict[str, Any]) -> Dict[str, Any]:
         "token": str(row.get("token") or ""),
         "note": str(row.get("note") or ""),
         "role": str(row.get("role") or ""),
+        "tenant_id": str(row.get("tenant_id") or "default"),
         # 额度：None = 不额外限制（继承角色默认额度）
         "quota": _decode_quota(row.get("quota")),
         "requires_approval": bool(row.get("requires_approval")),
@@ -166,6 +171,7 @@ async def create_invite(
     max_uses: Any = DEFAULT_MAX_USES,
     ttl_days: Any = DEFAULT_TTL_DAYS,
     quota: Optional[Dict[str, Any]] = None,
+    tenant_id: str = "default",
 ) -> Dict[str, Any]:
     """新建一条邀请链接（返回里带 token，调用方拼成完整 URL）。"""
     token = secrets.token_urlsafe(32)
@@ -175,6 +181,7 @@ async def create_invite(
         "id": secrets.token_hex(8),
         "token": token,
         "note": str(note or "")[:191],
+        "tenant_id": str(tenant_id or "default").strip().lower() or "default",
         "role": str(role or "viewer")[:64],
         "requires_approval": 1 if requires_approval else 0,
         # 空 = 不额外限制（继承角色），不要写空对象：那是「显式全不限制」
@@ -189,13 +196,14 @@ async def create_invite(
     async with database.connect() as db:
         await db.execute(
             "INSERT INTO registration_invites"
-            " (id, token, note, role, requires_approval, quota, max_uses,"
-            "  used_count, expires, created, created_by, revoked)"
-            " VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+            " (id, token, note, tenant_id, role, requires_approval, quota,"
+            "  max_uses, used_count, expires, created, created_by, revoked)"
+            " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (
                 row["id"],
                 row["token"],
                 row["note"],
+                row["tenant_id"],
                 row["role"],
                 row["requires_approval"],
                 row["quota"],

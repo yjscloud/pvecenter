@@ -84,6 +84,11 @@ const QUOTA_MUTATING = [
   // 额度配置本身
   'usersApi.saveQuota',
   'rolesApi.saveQuota',
+  'tenantsApi.saveQuota',
+  // 组成员关系参与额度解析（组额度层）：加人 / 移人 / 删组都会改变生效上限
+  'userGroupsApi.addMember',
+  'userGroupsApi.removeMember',
+  'userGroupsApi.remove',
 ];
 
 /** 只有这两处出口算「作废了额度读数」。 */

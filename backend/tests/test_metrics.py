@@ -273,7 +273,9 @@ class TestSampling:
 
 # ------------------------------------------------------------------ 保留清理
 class TestRetention:
-    def test_purge_removes_only_expired_rows(self, history_db) -> None:
+    def test_purge_removes_only_expired_rows(self, history_db, monkeypatch) -> None:
+        # 关掉聚合层：这条测的是原始层的保留语义（生产里聚合未覆盖时另有闸门）
+        monkeypatch.setattr(settings, "metrics_rollup_enabled", False)
         old = NOW - 40 * DAY
         _insert_point(ts=old, scope="node", node="pve1")
         _insert_point(ts=NOW, scope="node", node="pve1")
@@ -283,6 +285,15 @@ class TestRetention:
         assert deleted == 1
         remaining = _exec("SELECT ts FROM metrics_history")
         assert [r[0] for r in remaining] == [NOW]
+
+    def test_purge_waits_until_rollup_covers_retention(
+        self, history_db, monkeypatch
+    ) -> None:
+        """升级把原始保留从 30 天改成 7 天时，聚合层没覆盖到的历史不能被删。"""
+        monkeypatch.setattr(settings, "metrics_rollup_enabled", True)
+        _insert_point(ts=NOW - 40 * DAY, scope="node", node="pve1")
+        assert _run(metrics.purge_old(now=NOW)) == 0
+        assert _exec("SELECT COUNT(*) FROM metrics_history")[0][0] == 1
 
     def test_zero_retention_means_keep_forever(self, history_db, monkeypatch) -> None:
         monkeypatch.setattr(settings, "metrics_retention_days", 0)
@@ -591,3 +602,128 @@ class TestMetricsApi:
         assert body["retention_days"] == settings.metrics_retention_days
         assert body["earliest"] == NOW
         assert body["latest"] == NOW
+
+
+# ---------------------------------------------------------------- P2-3 聚合层
+def test_rollup_folds_hour_and_is_idempotent() -> None:
+    _exec("DELETE FROM metrics_history WHERE vmid = %s", (100,))
+    _exec("DELETE FROM metrics_hourly WHERE vmid = %s", (100,))
+    hour = NOW // 3600 * 3600
+    _insert_point(
+        ts=hour - 60,
+        scope=metrics.SCOPE_GUEST,
+        vmid=100,
+        guest_type="qemu",
+        name="web-01",
+        status="running",
+        cpu=0.2,
+        mem=100,
+        maxmem=1024,
+        maxcpu=2,
+    )
+    _insert_point(
+        ts=hour - 120,
+        scope=metrics.SCOPE_GUEST,
+        vmid=100,
+        guest_type="qemu",
+        name="web-01",
+        status="stopped",
+        cpu=0.6,
+        mem=300,
+        maxmem=1024,
+        maxcpu=2,
+    )
+
+    _run(metrics.init_table())
+    _run(metrics.rollup_once(hour + 60))
+    rows = _exec(
+        "SELECT cpu_sum, samples, up_samples, maxmem FROM metrics_hourly"
+        " WHERE vmid = %s AND hour = %s",
+        (100, hour - 3600),
+    )
+    assert len(rows) == 1
+    cpu_sum, samples, up_samples, maxmem = rows[0]
+    # 加权平均用「和 + 样本数」存，两个点各一次
+    assert float(cpu_sum) == pytest.approx(0.8)
+    assert int(samples) == 2
+    assert int(up_samples) == 1
+    assert int(maxmem) == 1024
+
+    # 重跑同一小时不产生第二行
+    _run(metrics.rollup_once(hour + 60))
+    again = _exec("SELECT COUNT(*) FROM metrics_hourly WHERE vmid = %s", (100,))
+    assert int(again[0][0]) == 1
+
+
+def test_long_range_query_reads_hourly_layer() -> None:
+    _exec("DELETE FROM metrics_history WHERE vmid = %s", (101,))
+    _exec("DELETE FROM metrics_hourly WHERE vmid = %s", (101,))
+    hour = NOW // 3600 * 3600
+    _insert_point(
+        ts=hour - 60,
+        scope=metrics.SCOPE_GUEST,
+        vmid=101,
+        guest_type="qemu",
+        name="db-01",
+        status="running",
+        cpu=0.5,
+        mem=200,
+        maxmem=2048,
+        maxcpu=4,
+    )
+    _run(metrics.init_table())
+    _run(metrics.rollup_once(hour + 60))
+
+    result = _run(
+        metrics.query(
+            scope=metrics.SCOPE_GUEST,
+            start=hour - 3600,
+            end=hour,
+            step=3600,
+            vmid=101,
+        )
+    )
+    assert result["source"] == "hourly"
+    assert result["series"], result
+    point = result["series"][0]["points"][0]
+    assert point["cpu"] == pytest.approx(0.5)
+    assert point["up_ratio"] == pytest.approx(1.0)
+
+
+def test_guest_sampling_drops_to_threshold(monkeypatch) -> None:
+    """客户机超过阈值时按 vmid 分片，节点行保持全量。"""
+    _run(metrics.init_table())
+    guests = [
+        {
+            "type": "qemu",
+            "node": "pve1",
+            "vmid": vmid,
+            "name": f"vm-{vmid}",
+            "status": "running",
+        }
+        for vmid in range(1, 1201)
+    ]
+    nodes = [{"type": "node", "node": "pve1", "status": "online"}]
+
+    class FakeClient:
+        async def cluster_resources(self):
+            return nodes + guests
+
+    captured: List[Dict[str, Any]] = []
+
+    async def fake_write(points):
+        captured.extend(points)
+        return len(points)
+
+    monkeypatch.setattr(metrics, "_sampling_targets", lambda: [(None, FakeClient())])
+    monkeypatch.setattr(metrics, "_write", fake_write)
+    monkeypatch.setattr(settings, "metrics_guest_sample_threshold", 400)
+    monkeypatch.setattr(settings, "metrics_history_enabled", True)
+
+    written = _run(metrics.sample_once(NOW))
+    assert written == len(captured)
+    node_rows = [p for p in captured if p["scope"] == metrics.SCOPE_NODE]
+    guest_rows = [p for p in captured if p["scope"] == metrics.SCOPE_GUEST]
+    assert len(node_rows) == 1
+    # factor = ceil(1200 / 400) = 3，本轮约采 1/3 的客户机
+    assert 300 <= len(guest_rows) <= 400

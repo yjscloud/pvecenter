@@ -88,17 +88,23 @@ from .routers import (
     storages,
     tasks,
     templates,
+    # 多租户边界（/api/tenants/*）：租户列表、CRUD 与租户层兜底额度
+    tenants as tenants_router,
     # 个人 API Token 管理（/api/tokens/*）。实现与鉴权在 app.apitokens
     tokens as tokens_router,
     # 面板自身的更新（检查新版本 / 一键更新）：与 app.update 模块同名，取别名
     update as update_router,
     users,
+    # 租户内的用户组（/api/user-groups/*）：成员只能与组同租户
+    usergroups as usergroups_router,
     vm_meta,
     # 虚拟机导入 / 导出：OVF/OVA 导入与 VMDK/QCOW2/RAW/OVA 导出
     vmtransfer as vmtransfer_router,
     # 虚拟机重装系统：用 Cloud-Init 模板重建系统盘
     reinstall as reinstall_router,
     vms,
+    quota_requests as quota_requests_router,
+    quota_templates as quota_templates_router,
 )
 from . import aichat
 from . import aiaudit
@@ -119,6 +125,7 @@ from . import connregister
 from . import emailcodes
 from . import frp
 from . import invites
+from . import scopedsettings
 from . import ippool
 from . import metrics as metrics_history
 from . import notifications
@@ -136,6 +143,8 @@ from . import sshremote
 from . import throttle
 from . import trusteddevices
 from . import update
+# 租户用量周期报表（P2-5）：订阅表 + 到期投递作业
+from . import usage_reports
 # 账号有效期：到期前邮件提醒、到期关机并冻结（见 app/userexpiry.py）
 from . import userexpiry
 # 面板版本的唯一来源（package.json 与 CHANGELOG 跟着它走）
@@ -155,6 +164,10 @@ from . import quotaalert
 from . import quorumguard
 # 资源额度：按所有者分配的核数 / 内存 / 磁盘 / 快照额度（见 app/quota.py 下半部分）
 from . import quota
+# 额度申请与审批（P2-2）
+from . import quota_requests
+# 额度模板（P2-3）：保存一份额度并批量下发
+from . import quota_templates
 from . import database
 from . import reqmetrics
 from . import guest_created
@@ -164,6 +177,7 @@ from . import inspection
 from . import guestip
 # 巡检类阻塞调用的专用线程池，避免占满事件循环的默认 executor
 from . import taskpool
+from . import usergroups
 from .store import (
     get_connections,
     init_db,
@@ -179,7 +193,18 @@ logger = logging.getLogger("pvecenter")
 
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+    # init_db 内部已经先建好 tenants 表并落好默认租户（见 app.store.init_db）
     await init_db()
+    # 用户组（租户下的第二层授权主体）。必须排在 init_db 之后：建组要校验租户存在。
+    await usergroups.init_table()
+    # 按作用域覆盖的配置（租户 > 全局）。必须排在 init_db 之后：解析链会回落到
+    # settings 表，先建 settings 才不会在首次读取时踩空。
+    await scopedsettings.init_table()
+    await quota_requests.init_table()
+    # 额度模板：批量下发的输入副本（不参与继承链），见 app/quota_templates.py
+    await quota_templates.init_table()
+    # 租户用量周期报表：订阅配置落库，投递由下面的调度作业负责
+    await usage_reports.init_table()
     # 会话有效期可能被管理员改过（存 settings KV），启动时读进进程缓存：
     # 签发令牌是同步路径，不能在那儿查库（见 security.refresh_session_policy）
     await security.refresh_session_policy()
@@ -1182,6 +1207,8 @@ async def unhandled_error_handler(request: Request, exc: Exception) -> JSONRespo
 app.include_router(auth.router)
 # 面板配置（/api/config/*）：整组 settings.manage，路由级守卫在 routeguard.py
 app.include_router(config.router)
+app.include_router(quota_requests_router.router)
+app.include_router(quota_templates_router.router)
 # 运行时读数（/api/runtime/*）：登录即可读的脱敏视图（UI 开关 / 创建默认值 / 规格）
 app.include_router(runtime_router.router)
 app.include_router(dashboard.router)
@@ -1240,6 +1267,8 @@ app.include_router(remediation_router.router)
 app.include_router(hostaudit.router)
 app.include_router(users.router)
 app.include_router(roles.router)
+app.include_router(tenants_router.router)
+app.include_router(usergroups_router.router)
 app.include_router(audit.router)
 app.include_router(alerts.router)
 app.include_router(certs.router)
@@ -1810,6 +1839,10 @@ QUOTA_RECONCILE_FIRST_DELAY = 120
 OWNER_RECONCILE_INTERVAL = 1800
 # 首次给足延迟：启动时连接可能还没配好 / PVE 还没就绪，读失败也只会白跳一轮
 OWNER_RECONCILE_FIRST_DELAY = 300
+# 租户用量周期报表：订阅是周 / 月粒度，一小时查一次「谁到期了」足够精细；
+# 首次延迟 5 分钟，错开启动时的建表与连接初始化。
+USAGE_REPORT_INTERVAL = 3600
+USAGE_REPORT_FIRST_DELAY = 300
 
 
 def _job(
@@ -1916,6 +1949,23 @@ def _owners_summary(result: Any) -> str:
     if orphans:
         parts.append(f"{orphans} 台无人认领")
     return "，".join(parts)
+
+
+def _usage_report_summary(result: Any) -> str:
+    """租户用量报表作业的摘要：投递几份、失败几份、跳过几份（停用租户）。"""
+    if not isinstance(result, dict):
+        return ""
+    sent = int(result.get("sent") or 0)
+    failed = int(result.get("failed") or 0)
+    skipped = int(result.get("skipped") or 0)
+    parts: List[str] = []
+    if sent:
+        parts.append(f"投递 {sent} 份")
+    if failed:
+        parts.append(f"{failed} 份失败")
+    if skipped:
+        parts.append(f"跳过停用租户 {skipped} 份")
+    return "，".join(parts) if parts else "无到期报表"
 
 
 def _prune_summary(result: Any) -> str:
@@ -2271,6 +2321,18 @@ scheduler.register(
 )
 scheduler.register(
     _job(
+        "metrics_rollup",
+        "监控历史小时聚合",
+        "监控与证书",
+        "把原始采样折成小时聚合（长区间 / 月报读它），重复执行幂等",
+        metrics_history.rollup_once,
+        PURGE_INTERVAL,
+        summarize=_sample_summary,
+        first_delay=180,
+    )
+)
+scheduler.register(
+    _job(
         "certs",
         "证书状态同步与续期",
         "监控与证书",
@@ -2418,6 +2480,18 @@ scheduler.register(
         # 摘要直接复用「命中 N 项 / 无变化」那套：run_check 返回发现的新版本列表
         summarize=_count("发现新版"),
         first_delay=UPDATE_CHECK_FIRST_DELAY,
+    )
+)
+scheduler.register(
+    _job(
+        "usage_reports",
+        "租户用量周期报表",
+        "多租户",
+        "把到期的周报 / 月报订阅按租户（或组）发到收件邮箱；停用租户不生成",
+        usage_reports.run_tick,
+        USAGE_REPORT_INTERVAL,
+        summarize=_usage_report_summary,
+        first_delay=USAGE_REPORT_FIRST_DELAY,
     )
 )
 

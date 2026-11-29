@@ -3586,10 +3586,6 @@
   text-align: left;
 }
 
-.kpi-popover-wrap {
-  position: relative;
-}
-
 .kpi-popover {
   left: 0;
   right: auto;
@@ -4537,6 +4533,16 @@ body.is-col-resizing * {
    三行都固定渲染（含 0 台），少一行会让人以为这类不存在。
    --------------------------------------------------------------------------- */
 
+/* 一台机器都没有（新租户 / 还没建过虚拟机或容器）：画一个空环比一句说明更难懂 */
+.dist-empty {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex: 1 1 auto;
+  padding: 8px 0 12px;
+  min-height: 140px;
+}
+
 .dist-body {
   flex: 1 1 auto;
   /* 横向 + 允许换行：**宽度够就左右并排**（左圆环 / 右明细），不够就各占一整行
@@ -5150,6 +5156,15 @@ body.is-col-resizing * {
   min-width: 0;
 }
 
+/* 归属列：归属人一行，代管人一行（没有代管人时只有一行）。
+   两行都允许省略，128px 的列宽放不下长用户名 + 代管人。 */
+.vm-owner-cell {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+}
+
 /* 名称 + 就地改名按钮：必须自成一行横向排列。
    .vm-name-cell 是纵向布局（名称在上、徽标在下），按钮直接作为它的子元素
    会掉到第二行，看着像在修饰下面的徽标。 */
@@ -5231,28 +5246,259 @@ body.is-col-resizing * {
   color: var(--text-secondary);
 }
 
-/* 表格上方/下方的统计行 */
+/* ---------------------------------------------------------------------------
+   连体统计条（StatStrip）
+   一排指标共用一张外框，内部靠发丝线分格；数字比标签先被读到，说明文字退到
+   最末一层。窄屏折成 2 列 / 1 列时，分隔线同步翻转成横线。
+   --------------------------------------------------------------------------- */
 .stat-strip {
+  --stat-cols: 4;
+  display: grid;
+  grid-template-columns: repeat(var(--stat-cols), minmax(0, 1fr));
+  align-items: stretch;
+  /* 用 1px 网格缝当分隔线：折行时横线自动出现，不需要按列数维护 nth-child。
+     外框裁切圆角，格子本身不用再各自描边。 */
+  gap: 1px;
+  background: var(--border-muted);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  box-shadow: var(--shadow-sm);
+  overflow: hidden;
+}
+
+.stat-strip[data-cols='2'] { --stat-cols: 2; }
+.stat-strip[data-cols='3'] { --stat-cols: 3; }
+.stat-strip[data-cols='4'] { --stat-cols: 4; }
+.stat-strip[data-cols='5'] { --stat-cols: 5; }
+
+/* 嵌在已有卡片 / 面板里：外框交给宿主，只保留顶部分隔与格间细线 */
+.stat-strip--flush {
+  border: 0;
+  border-top: 1px solid var(--border-muted);
+  border-radius: 0;
+  box-shadow: none;
+  background: var(--border-muted);
+}
+
+.stat-strip--flush > .stat-cell {
+  /* 格子必须盖住外层的分隔线色，只让 1px 网格缝透出来 */
+  background: var(--bg-surface);
+  background-image: none;
+}
+
+.stat-cell {
+  position: relative;
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  min-width: 0;
+  padding: 15px 18px;
+  background: var(--bg-surface);
+  background-image: var(--grad-panel);
+}
+
+.stat-strip--flush > .stat-cell {
+  padding: 14px 16px;
+}
+
+.stat-cell-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  width: 34px;
+  height: 34px;
+  border-radius: var(--radius);
+  background: var(--bg-hover);
+  color: var(--text-secondary);
+}
+
+.stat-tone-accent .stat-cell-icon {
+  background: var(--accent-dim);
+  color: var(--accent);
+}
+
+.stat-tone-success .stat-cell-icon {
+  background: var(--success-dim);
+  color: var(--success);
+}
+
+.stat-tone-warning .stat-cell-icon {
+  background: var(--warning-dim);
+  color: var(--warning);
+}
+
+.stat-tone-danger .stat-cell-icon {
+  background: var(--danger-dim);
+  color: var(--danger);
+}
+
+.stat-cell-body {
+  min-width: 0;
+  width: 100%;
+}
+
+.stat-cell-value {
   display: flex;
   align-items: center;
-  gap: 24px;
+  gap: 6px;
   flex-wrap: wrap;
+  font-size: var(--font-size-xl);
+  font-weight: 700;
+  line-height: 1.1;
+  letter-spacing: -0.015em;
+  color: var(--text-primary);
+  font-variant-numeric: tabular-nums;
 }
 
-.stat-strip-item {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
+.stat-cell-label {
+  margin-top: 4px;
+  font-size: var(--font-size-sm);
+  font-weight: 500;
+  line-height: 1.3;
+  color: var(--text-secondary);
 }
 
-.stat-strip-label {
+.stat-cell-hint {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+  margin-top: 2px;
   font-size: var(--font-size-xs);
-  color: var(--text-muted);
+  line-height: 1.45;
+  /* 说明文字也要过 4.5:1：--text-muted 在浅色主题下只有 3.4:1 */
+  color: var(--text-secondary);
 }
 
-.stat-strip-value {
+.stat-cell-hint > .mono {
+  color: var(--text-secondary);
+}
+
+.stat-cell.is-interactive {
+  cursor: pointer;
+  transition: background-color var(--transition-fast);
+}
+
+.stat-cell.is-interactive:hover {
+  background: var(--bg-hover);
+}
+
+.stat-cell-hit {
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+  padding: 0;
+  border: 0;
+  background: none;
+  cursor: pointer;
+  border-radius: inherit;
+}
+
+.stat-cell-hit:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -3px;
+}
+
+.stat-cell .kpi-popover {
+  top: calc(100% + 8px);
+  left: 14px;
+  right: auto;
+  z-index: 61;
+}
+
+.stat-cell-spark {
+  margin-top: 6px;
+  max-width: 220px;
+  line-height: 0;
+  opacity: 0.85;
+}
+
+.stat-cell-spark svg {
+  max-width: 100%;
+}
+
+.stat-cell-progress {
+  margin-top: 7px;
+  max-width: 260px;
+  height: 3px;
+  background: var(--bg-hover);
+  border-radius: var(--radius-pill);
+  overflow: hidden;
+}
+
+.stat-cell-progress-fill {
+  height: 100%;
+  border-radius: var(--radius-pill);
+  transition: width var(--transition);
+}
+
+/* 紧凑模式：详情面板 / 弹窗内部，仍保持同一套层级，只收一号字 */
+.stat-strip--sm .stat-cell {
+  gap: 9px;
+  padding: 11px 13px;
+}
+
+.stat-strip--sm .stat-cell-icon {
+  width: 28px;
+  height: 28px;
+}
+
+.stat-strip--sm .stat-cell-value {
   font-size: var(--font-size-lg);
-  font-weight: 600;
+}
+
+.stat-strip--sm .stat-cell-label {
+  margin-top: 3px;
+  font-size: var(--font-size-xs);
+}
+
+.stat-strip--sm .stat-cell-hint {
+  -webkit-line-clamp: 1;
+  font-size: 11px;
+}
+
+@media (max-width: 1180px) {
+  .stat-strip[data-cols='4'] {
+    --stat-cols: 2;
+  }
+
+  .stat-strip[data-cols='5'] {
+    --stat-cols: 3;
+  }
+
+  /* 5 格折成 3 列时，末格横跨两列补满第二行，避免右下角留一块底色空洞 */
+  .stat-strip[data-cols='5'] > .stat-cell:last-child {
+    grid-column: span 2;
+  }
+}
+
+@media (max-width: 900px) {
+  .stat-strip[data-cols='5'] {
+    --stat-cols: 2;
+  }
+
+  .stat-strip[data-cols='5'] > .stat-cell:last-child {
+    grid-column: 1 / -1;
+  }
+}
+
+@media (max-width: 560px) {
+  .stat-strip[data-cols] {
+    --stat-cols: 1;
+  }
+
+  .stat-strip[data-cols] > .stat-cell {
+    padding: 12px 14px;
+  }
+
+  .stat-strip[data-cols] > .stat-cell:last-child {
+    grid-column: auto;
+  }
+
+  .stat-cell-hint {
+    -webkit-line-clamp: 1;
+  }
 }
 
 /* 日志查看器 */
@@ -7482,6 +7728,15 @@ body.is-col-resizing * {
    东西」（宿主机四套安全数据、审计历史、面板登录记录）都写在这里。不写的话，
    操作者只能从「隧道怎么断了 / 统计怎么变了」里事后反推。
    --------------------------------------------------------------------------- */
+.assign-role-tabs {
+  display: flex;
+  margin-bottom: 12px;
+}
+
+.assign-role-tabs .segmented-item {
+  flex: 1;
+}
+
 .assign-scope {
   display: grid;
   grid-template-columns: 1fr 1fr;
@@ -7589,30 +7844,6 @@ body.is-col-resizing * {
 
 .dash-updated.is-fresh {
   color: var(--success);
-}
-
-/* 资源分布下钻：状态行变成按钮，保留原有网格排版 */
-.dist-item-action {
-  width: 100%;
-  margin: 0 -6px;
-  padding: 4px 6px;
-  border: 0;
-  border-radius: var(--radius-sm);
-  background: transparent;
-  font: inherit;
-  color: inherit;
-  text-align: left;
-  cursor: pointer;
-  transition: background var(--transition-fast);
-}
-
-.dist-item-action:hover {
-  background: var(--bg-hover);
-}
-
-.dist-item-action:focus-visible {
-  outline: 2px solid var(--accent);
-  outline-offset: 1px;
 }
 
 /* 容量趋势图：原先高度写在 inline style 上，挪到 CSS 才能做窄屏二选一 */
@@ -10752,6 +10983,10 @@ button.cert-stat.is-failed.has-value:hover {
   margin-top: 14px;
   padding-top: 14px;
   border-top: 1px solid var(--border-muted);
+}
+
+.pbs-kpis .stat-strip {
+  border-top: 0;
 }
 
 .pbs-kpis .kpi-card {
@@ -14328,4 +14563,1892 @@ button.pbs-task-row:focus-visible {
   .ai-auth-switches {
     grid-template-columns: 1fr;
   }
+}
+
+/* ==========================================================================
+   租户页 / 用户组页（/users?tab=tenants|groups）
+   --------------------------------------------------------------------------
+   两页共用同一套外壳：一条概览带 → 列表 → 点击行打开操作弹窗。
+   命名保留 tenant- 前缀（先落在租户页），用户组页直接复用，保证两页的间距、
+   行高与弹窗行为完全一致。
+
+   颜色、字号、圆角全部走主题变量；列表始终是唯一的主内容，不会出现左右两栏
+   的空白，也不会把详情堆到页面另一头。
+   ========================================================================== */
+
+/* --- 概览带：一条卡代替四张 KPI 大卡 --- */
+.tenant-overview {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  background: var(--bg-surface);
+  background-image: var(--grad-panel);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  box-shadow: var(--shadow-sm);
+  /* 不裁切：用户页的「用户总数」会在这一条下面弹角色明细 */
+  overflow: visible;
+}
+
+.tenant-overview-item {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  min-width: 0;
+  padding: 15px 18px;
+  border-left: 1px solid var(--border-muted);
+}
+
+.tenant-overview-item:first-child {
+  border-left: 0;
+  border-radius: var(--radius-lg) 0 0 var(--radius-lg);
+}
+
+/* 可点击的第一项（用户页「用户总数」）：覆盖整格的透明按钮负责点击，
+   内容留在下面，弹出层在按钮之上。 */
+.tenant-overview-item.is-interactive {
+  position: relative;
+  cursor: pointer;
+}
+
+.tenant-overview-item.is-interactive:hover {
+  background: var(--bg-hover);
+}
+
+.tenant-overview-hit {
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+  padding: 0;
+  border: 0;
+  background: none;
+  cursor: pointer;
+  border-radius: var(--radius-sm);
+}
+
+.tenant-overview-hit:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -3px;
+}
+
+.tenant-overview .kpi-popover {
+  top: calc(100% + 8px);
+  left: 12px;
+  right: auto;
+}
+
+.tenant-overview-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  width: 34px;
+  height: 34px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-hover);
+  color: var(--text-secondary);
+}
+
+.tenant-overview-icon.is-accent {
+  background: var(--accent-dim);
+  color: var(--accent);
+}
+
+.tenant-overview-icon.is-success {
+  background: var(--success-dim);
+  color: var(--success);
+}
+
+.tenant-overview-icon.is-warning {
+  background: var(--warning-dim);
+  color: var(--warning);
+}
+
+.tenant-overview-body {
+  min-width: 0;
+}
+
+.tenant-overview-value {
+  font-size: var(--font-size-xl);
+  font-weight: 700;
+  line-height: 1.1;
+  color: var(--text-primary);
+  font-variant-numeric: tabular-nums;
+}
+
+.tenant-overview-label {
+  margin-top: 4px;
+  font-size: var(--font-size-sm);
+  font-weight: 500;
+  color: var(--text-secondary);
+}
+
+.tenant-overview-hint {
+  margin-top: 2px;
+  font-size: var(--font-size-xs);
+  line-height: 1.45;
+  color: var(--text-secondary);
+}
+
+/* --- 租户行：整行可展开，展开内容就长在这一行下面 --- */
+.tenant-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+/* 这里的工具栏下面是可展开的租户行，不再是表格：补回下边框与四角圆角，
+   否则它看起来像一个没封口的框。 */
+.tenant-card .toolbar {
+  margin-bottom: 12px;
+  border-bottom: 1px solid var(--border);
+  border-radius: var(--radius);
+}
+
+.tenant-item {
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--bg-surface);
+  overflow: hidden;
+  transition: border-color var(--transition), box-shadow var(--transition);
+}
+
+.tenant-item:hover {
+  border-color: var(--accent-border);
+}
+
+
+.tenant-item-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 12px;
+}
+
+.tenant-item-toggle {
+  display: flex;
+  flex: 1 1 auto;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  border-radius: var(--radius-sm);
+}
+
+.tenant-item-toggle:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 4px;
+}
+
+.tenant-item-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  width: 36px;
+  height: 36px;
+  border-radius: var(--radius-sm);
+  background: var(--accent-dim);
+  color: var(--accent);
+}
+
+.tenant-item-main {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+
+.tenant-item-title {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  font-size: var(--font-size-md);
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.tenant-item-sub {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  min-width: 0;
+  font-size: var(--font-size-xs);
+  color: var(--text-muted);
+}
+
+.tenant-item-desc {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.tenant-item-meta {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-shrink: 0;
+  font-size: var(--font-size-xs);
+  color: var(--text-secondary);
+}
+
+.tenant-meta-text {
+  white-space: nowrap;
+}
+
+.tenant-item-chevron {
+  flex-shrink: 0;
+  color: var(--text-muted);
+  transition: transform var(--transition);
+}
+
+.tenant-item-actions {
+  display: flex;
+  align-items: center;
+  flex-shrink: 0;
+}
+
+.tenant-item-skeleton {
+  padding: 14px 16px;
+}
+
+.tenant-state {
+  padding: 6px 0 2px;
+}
+
+/* --- 操作弹窗：标题、说明与页签 --- */
+.tenant-modal-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.tenant-modal-desc {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: var(--font-size-xs);
+  color: var(--text-muted);
+}
+
+.tenant-modal-note {
+  margin: 0 0 14px;
+  font-size: var(--font-size-sm);
+  line-height: 1.6;
+  color: var(--text-secondary);
+}
+
+.tenant-modal-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  width: 100%;
+}
+
+.tenant-modal-foot-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.tenant-detail-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  /* 额度表单很长时，页签吸在弹窗正文顶部，切「成员 / 设置」不用先滚回去。
+     负边距 + 内边距让底色铺满正文宽度，滚动内容不会从两侧缝隙露出来。 */
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  margin: -4px -20px 12px;
+  padding: 8px 20px;
+  background: var(--bg-surface);
+  border-bottom: 1px solid var(--border-muted);
+}
+
+/* 页签吸顶的详情弹窗（用户组 / 租户）：正文的上内边距交给页签自己。
+ *
+ * 吸顶元素只能在自己的包含块里移动，而这个包含块是正文的**内容盒** —— 正文留着
+ * 20px 上内边距时，页签最多只能停在内边距下面那条线上，滚动中的正文会从上方那
+ * 20px 的缝里透出来（一滚就是一道错位的字，看起来像闪烁 / 内容重叠）。
+ * 把上内边距让给页签，它的包含块就从容器最上沿开始，top: 0 才真正贴住顶部；
+ * 这个结论与浏览器把 sticky 偏移算在 padding 边还是内容边无关。
+ * 左右内边距保持不动：横向的负边距还要靠它对齐。 */
+.modal-detail-tabs .modal-body {
+  padding-top: 0;
+}
+
+.modal-detail-tabs .tenant-detail-bar {
+  /* 原来用 -4px 顶掉正文内边距，现在正文没有上内边距了，改为页签自己留白 */
+  margin-top: 0;
+  padding-top: 16px;
+}
+
+/* 备注排在页签上方时（组 / 租户的成员页），它是正文第一个元素，补回原本由
+   正文内边距提供的上留白。 */
+.modal-detail-tabs .modal-body > .tenant-modal-note:first-child {
+  padding-top: 16px;
+}
+
+.tenant-detail-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.tenant-panel-sub {
+  margin: 0 0 10px;
+  font-size: var(--font-size-xs);
+  line-height: 1.55;
+  color: var(--text-muted);
+}
+
+/* 成员再多也只在这一块内滚动；页签始终在它上方，切额度 / 设置不用先滚回去 */
+.tenant-member-scroll {
+  max-height: 380px;
+  overflow-y: auto;
+}
+
+.tenant-member-cell {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.tenant-member-avatar {
+  width: 24px;
+  height: 24px;
+  font-size: 11px;
+  box-shadow: none;
+}
+
+.tenant-list-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-top: 10px;
+  font-size: var(--font-size-xs);
+  color: var(--text-muted);
+}
+
+/* --- 额度 --- */
+.tenant-quota-meta {
+  margin: -4px 0 0;
+}
+
+/* --- 用量（P2-5） ---
+   总量 → 组 → 人三级：顶部一排 KPI，下面两张可滚动表；
+   报表订阅沿用同一套表格与字段网格，不做第二套视觉。 */
+.tenant-usage-head {
+  display: flex;
+  align-items: flex-end;
+  gap: 12px;
+  flex-wrap: wrap;
+  margin-bottom: 4px;
+}
+
+.tenant-usage-hint {
+  padding-bottom: 8px;
+}
+
+.tenant-usage-kpis {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(120px, 1fr));
+  gap: 10px;
+  margin: 10px 0 4px;
+}
+
+.tenant-usage-kpi {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 10px 12px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-muted);
+  border-radius: var(--radius-md);
+}
+
+.tenant-usage-kpi strong {
+  font-size: var(--font-size-lg);
+  font-weight: 600;
+}
+
+.tenant-usage-subtitle {
+  margin: 16px 0 8px;
+  font-size: var(--font-size-sm);
+  font-weight: 600;
+}
+
+.tenant-usage-report-form {
+  display: flex;
+  align-items: flex-end;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-top: 12px;
+  padding-top: 12px;
+  border-top: 1px dashed var(--border-muted);
+}
+
+/* --- 设置 --- */
+.tenant-settings {
+  display: flex;
+  flex-direction: column;
+}
+
+.tenant-setting {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 12px 0;
+  border-top: 1px solid var(--border-muted);
+}
+
+.tenant-setting:first-child {
+  padding-top: 0;
+  border-top: 0;
+}
+
+.tenant-setting:last-child {
+  padding-bottom: 0;
+}
+
+.tenant-setting-main {
+  min-width: 0;
+}
+
+.tenant-setting-title {
+  font-weight: 500;
+  color: var(--text-primary);
+}
+
+.tenant-setting-hint {
+  margin-top: 2px;
+  font-size: var(--font-size-xs);
+  line-height: 1.5;
+  color: var(--text-muted);
+}
+
+.tenant-setting.is-danger .tenant-setting-title {
+  color: var(--danger);
+}
+
+.tenant-settings-meta {
+  margin-top: 10px;
+}
+
+/* --- 新建 / 编辑表单 --- */
+/* ---------------------------------------------------------------------------
+   额度编辑：生效方式面板 + 资源卡片 + 行内校验 + 常驻保存栏
+   --------------------------------------------------------------------------- */
+.quota-editor {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+/* 申请额度弹窗：额度卡片 + 申请说明卡片，间隔与组设置页一致 */
+.quota-request {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+/* --- 增量申请：与「用户额度调整」共用卡片 / 网格，只把输入换成增量 --- */
+.quota-delta-mode > .badge {
+  margin-left: auto;
+}
+
+.quota-delta-plus {
+  font-size: var(--font-size-sm);
+  color: var(--text-muted);
+}
+
+.quota-delta-basis {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  margin: 0;
+  font-size: var(--font-size-xs);
+  line-height: 1.5;
+  color: var(--text-muted);
+}
+
+.quota-delta-basis svg {
+  flex: none;
+  margin-top: 1px;
+}
+
+@media (max-width: 900px) {
+  .quota-delta .quota-grid,
+  .quota-delta .quota-grid--3 {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .quota-delta .quota-card-row {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+@media (max-width: 560px) {
+  .quota-delta .quota-grid,
+  .quota-delta .quota-grid--3 {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+/* --- 生效方式：左侧解释「这一层管什么」，右侧切换 --- */
+.quota-mode {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 12px 14px;
+  border: 1px solid var(--border-muted);
+  border-radius: var(--radius-lg);
+  background: var(--bg-elevated);
+}
+
+.quota-mode-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 30px;
+  height: 30px;
+  flex: none;
+  border-radius: var(--radius);
+  border: 1px solid var(--border-muted);
+  background: var(--bg-surface);
+  color: var(--text-secondary);
+}
+
+.quota-mode.is-custom .quota-mode-icon {
+  border-color: var(--accent-border);
+  background: var(--accent-dim);
+  color: var(--accent);
+}
+
+.quota-mode-text {
+  flex: 1 1 260px;
+  min-width: 0;
+}
+
+.quota-mode-title {
+  font-size: var(--font-size-base);
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.quota-mode-desc {
+  margin: 2px 0 0;
+  font-size: var(--font-size-xs);
+  line-height: 1.5;
+  color: var(--text-muted);
+}
+
+/* 列向 flex 会把子项拉满：切换器只占内容宽度，靠右对齐 */
+.quota-mode-switch {
+  flex: none;
+  margin-left: auto;
+}
+
+/* --- 整份生效的口径 + 回到继承 --- */
+.quota-rulebar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 8px 12px;
+  border: 1px dashed var(--border);
+  border-radius: var(--radius);
+  background: var(--bg-surface);
+}
+
+.quota-rule {
+  flex: 1 1 320px;
+  margin: 0;
+  font-size: var(--font-size-xs);
+  line-height: 1.55;
+  color: var(--text-secondary);
+}
+
+/* --- 资源卡片：一类资源一张卡，头部带「已设 N 项」读数 --- */
+.quota-cards {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.quota-card {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 14px;
+  border: 1px solid var(--border-muted);
+  border-radius: var(--radius-lg);
+  background: var(--bg-surface);
+  box-shadow: var(--shadow-sm);
+  transition: border-color var(--transition-fast);
+}
+
+.quota-card:focus-within {
+  border-color: var(--accent-border);
+}
+
+.quota-card-head {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+}
+
+.quota-card-head > .badge {
+  flex: none;
+  margin-top: 3px;
+}
+
+.quota-card-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  flex: none;
+  margin-top: 1px;
+  border-radius: var(--radius);
+  background: var(--accent-dim);
+  color: var(--accent);
+}
+
+.quota-card-text {
+  flex: 1;
+  min-width: 0;
+}
+
+.quota-card-title {
+  margin: 0;
+  font-size: var(--font-size-base);
+  font-weight: 600;
+  line-height: 1.4;
+  color: var(--text-primary);
+}
+
+.quota-card-desc {
+  margin: 2px 0 0;
+  font-size: 11.5px;
+  line-height: 1.5;
+  color: var(--text-muted);
+}
+
+/* 两个字段的卡片并排：省掉右侧那一大片空白，也顺带对齐高度 */
+.quota-card-row {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+  align-items: start;
+}
+
+/* 单台上限是总量之外的第二个维度：缩进一层，避免看起来和总量平权 */
+.quota-subpanel {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px 12px;
+  border: 1px solid var(--border-muted);
+  border-radius: var(--radius);
+  background: var(--bg-elevated);
+}
+
+.quota-subpanel-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 11.5px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  color: var(--text-muted);
+}
+
+/* 标题右侧拖一条细线，把「单台上限」与上面的总量分开 */
+.quota-subpanel-head::after {
+  content: '';
+  flex: 1;
+  height: 1px;
+  background: var(--border-muted);
+}
+
+/* 嵌在浅色子面板里的输入框改用面板色，留出边界 */
+.quota-subpanel .input-wrap {
+  background: var(--bg-surface);
+}
+
+.quota-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 10px 12px;
+}
+
+.quota-grid--3 {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+
+.quota-grid--2 {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+
+/* 主 IP 只有一个字段：让它撑满整行，别在右侧留半格空白 */
+.quota-card .quota-grid--2 > .field:only-child {
+  grid-column: 1 / -1;
+}
+
+.quota-unit {
+  font-size: 11.5px;
+  color: var(--text-secondary);
+  white-space: nowrap;
+}
+
+/* 数字输入去掉浏览器的小箭头：额度是「填一个数」，不是点选计数；
+   键盘上下键仍然保留 */
+.quota-grid input[type='number'] {
+  appearance: textfield;
+}
+
+.quota-grid input[type='number']::-webkit-inner-spin-button,
+.quota-grid input[type='number']::-webkit-outer-spin-button {
+  -webkit-appearance: none;
+  margin: 0;
+}
+
+/* --- 额度区标题 --- */
+.quota-section {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.quota-section-head {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding-bottom: 10px;
+  border-bottom: 1px solid var(--border-muted);
+}
+
+.quota-section-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  flex: none;
+  margin-top: 1px;
+  border-radius: var(--radius);
+  background: var(--accent-dim);
+  color: var(--accent);
+}
+
+.quota-section-heading {
+  min-width: 0;
+}
+
+.quota-section-title {
+  margin: 0;
+  font-size: var(--font-size-md);
+  font-weight: 600;
+  line-height: 1.4;
+  color: var(--text-primary);
+}
+
+.quota-section-desc {
+  margin: 3px 0 0;
+  font-size: var(--font-size-xs);
+  line-height: 1.6;
+  color: var(--text-muted);
+}
+
+/* --- 继承态：直接说明成员实际拿到什么 --- */
+.quota-inherit {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 14px;
+  border: 1px solid var(--border-muted);
+  border-radius: var(--radius-lg);
+  background: var(--bg-elevated);
+}
+
+.quota-inherit-icon {
+  flex: none;
+  margin-top: 1px;
+  color: var(--text-secondary);
+}
+
+.quota-inherit-body {
+  min-width: 0;
+}
+
+.quota-inherit-title {
+  font-size: var(--font-size-sm);
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.quota-inherit-text {
+  margin: 3px 0 0;
+  font-size: var(--font-size-xs);
+  line-height: 1.6;
+  color: var(--text-secondary);
+}
+
+.quota-skeleton {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+/* 保存栏贴在表单底部：长表单滚到一半也能看到保存状态。
+   静止时与额度卡片同一层级（shadow-sm），有未保存修改才抬起一档，
+   让「该点了」比「没改动」更显眼。 */
+.quota-savebar {
+  position: sticky;
+  bottom: -2px;
+  z-index: 6;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  flex-wrap: wrap;
+  margin-top: 4px;
+  padding: 11px 14px;
+  border: 1px solid var(--border-muted);
+  border-radius: var(--radius-lg);
+  background: var(--bg-surface);
+  box-shadow: var(--shadow-sm);
+  transition:
+    border-color var(--transition-fast),
+    box-shadow var(--transition-fast);
+}
+
+/* 抬高一档只针对页面内的保存栏；弹窗 footer 里的 dock 版没有边框和底色，
+   不能给它加阴影，否则状态文字后面会多出一块浮起来的方块。 */
+.quota-savebar.is-dirty:not(.quota-savebar--dock) {
+  border-color: color-mix(in srgb, var(--accent) 28%, var(--border-muted));
+  box-shadow: var(--shadow-md);
+}
+
+.quota-savebar.is-dirty .quota-save-status {
+  font-weight: 500;
+  color: var(--text-primary);
+}
+
+.quota-savebar.is-invalid,
+.quota-savebar.is-error {
+  border-color: color-mix(in srgb, var(--danger) 30%, var(--border-muted));
+}
+
+.quota-save-status {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  font-size: 12.5px;
+  line-height: 1.4;
+  color: var(--text-secondary);
+}
+
+.quota-save-dot {
+  flex: none;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--text-muted);
+}
+
+.quota-savebar.is-dirty .quota-save-dot {
+  background: var(--warning);
+}
+
+.quota-savebar.is-saving .quota-save-dot {
+  background: var(--accent);
+  animation: quota-save-pulse 1s ease-in-out infinite;
+}
+
+.quota-savebar.is-saved .quota-save-dot {
+  background: var(--success);
+}
+
+/* 申请弹窗：额度填好了、可以提交（不是「已保存」，别用绿色） */
+.quota-savebar.is-ready .quota-save-dot {
+  background: var(--accent);
+}
+
+.quota-savebar.is-ready .quota-save-status {
+  color: var(--text-secondary);
+}
+
+.quota-savebar.is-error .quota-save-dot,
+.quota-savebar.is-invalid .quota-save-dot {
+  background: var(--danger);
+}
+
+.quota-savebar.is-error .quota-save-status,
+.quota-savebar.is-invalid .quota-save-status {
+  color: var(--danger);
+}
+
+.quota-savebar.is-saved .quota-save-status {
+  color: var(--success);
+}
+
+.quota-save-btn {
+  min-width: 132px;
+  /* 比通用按钮的 4px 圆一档，跟保存栏的 10px 不至于脱节 */
+  border-radius: var(--radius);
+}
+
+/* 未修改或输入不合法时按钮是禁用的：用中性底代替主色的半透明，
+   免得看起来像「能点但很淡」；保存中（.is-loading）保留主色。 */
+.quota-save-btn:disabled:not(.is-loading) {
+  opacity: 1;
+  background: var(--bg-elevated);
+  border-color: var(--border);
+  color: var(--text-muted);
+  font-weight: 500;
+}
+
+/* 组详情弹窗底部：保存状态与按钮常驻，不跟内容一起滚走 */
+.tenant-modal-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  flex-wrap: wrap;
+  width: 100%;
+}
+
+.quota-savebar--dock {
+  position: static;
+  flex: 1 1 420px;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+}
+
+@keyframes quota-save-pulse {
+  50% {
+    opacity: 0.35;
+  }
+}
+
+@media (max-width: 820px) {
+  .quota-grid,
+  .quota-grid--3 {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .quota-card-row {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+@media (max-width: 560px) {
+  .quota-savebar {
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  .quota-save-btn {
+    width: 100%;
+  }
+
+  .quota-mode {
+    align-items: flex-start;
+  }
+
+  .quota-mode-switch {
+    width: 100%;
+    margin-left: 0;
+  }
+
+  .quota-mode-switch .segmented-item {
+    flex: 1;
+  }
+
+  .quota-card {
+    padding: 12px;
+  }
+
+  /* 保存栏与「关闭」上下排满，别让关闭按钮孤零零挂在左下角 */
+  .tenant-modal-foot-actions {
+    width: 100%;
+  }
+
+  .tenant-modal-foot-actions > .btn {
+    flex: 1;
+  }
+}
+
+@media (max-width: 340px) {
+  .quota-grid,
+  .quota-grid--2,
+  .quota-grid--3 {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+/* 同一个编辑器既出现在 1080px 的组弹窗里，也出现在 640px 的用户弹窗里：
+   列数跟着**容器**宽度走，别只看视口 —— 否则窄弹窗里的四列会被挤扁。 */
+.quota-editor {
+  container-type: inline-size;
+}
+
+@container (max-width: 640px) {
+  .quota-grid,
+  .quota-grid--3 {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .quota-card-row {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  /* 三个单台上限在两列里会剩一个落单：让它撑满整行 */
+  .quota-subpanel .quota-grid--3 > .field:last-child:nth-child(odd) {
+    grid-column: 1 / -1;
+  }
+}
+
+@container (max-width: 260px) {
+  .quota-grid,
+  .quota-grid--2,
+  .quota-grid--3 {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+/* ---------------------------------------------------------------------------
+   组设置页的分块：基本信息 / 只读归属 / 危险操作
+   --------------------------------------------------------------------------- */
+.settings-card {
+  border: 1px solid var(--border-muted);
+  border-radius: var(--radius-lg);
+  background: var(--bg-surface);
+  overflow: hidden;
+}
+
+.settings-card-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 12px 14px;
+  background: var(--bg-elevated);
+  border-bottom: 1px solid var(--border-muted);
+}
+
+.settings-card-heading {
+  flex: 1 1 160px;
+  min-width: 0;
+}
+
+.settings-card-title {
+  margin: 0;
+  font-size: var(--font-size-base);
+  font-weight: 600;
+  line-height: 1.4;
+  color: var(--text-primary);
+}
+
+.settings-card-title.is-danger {
+  color: var(--danger);
+}
+
+.settings-card-desc {
+  margin: 3px 0 0;
+  font-size: var(--font-size-xs);
+  line-height: 1.55;
+  color: var(--text-muted);
+}
+
+.settings-card-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-left: auto;
+}
+
+/* 名称 / 备注有未保存的改动：只在需要时出现，免得常态下多一行噪音 */
+.settings-card-state {
+  font-size: var(--font-size-xs);
+  color: var(--warning);
+}
+
+.settings-card-body {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 14px;
+}
+
+.settings-card-body--split {
+  flex-direction: row;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  flex-wrap: wrap;
+}
+
+/* 换行后按钮仍靠右，不贴着描述文字留在左边 */
+.settings-card-body--split > .btn {
+  margin-left: auto;
+}
+
+.settings-card--danger {
+  border-color: var(--danger-dim);
+}
+
+.settings-card--danger .settings-card-body {
+  padding: 12px 14px;
+}
+
+/* 归属是只读信息：一行说完，不再单独占一块表单 */
+.settings-inline {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 10px 14px;
+  border: 1px solid var(--border-muted);
+  border-radius: var(--radius-lg);
+  background: var(--bg-elevated);
+  font-size: var(--font-size-xs);
+}
+
+.settings-inline-label {
+  color: var(--text-muted);
+}
+
+.settings-inline-value {
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.settings-inline-note {
+  flex: 1 1 100%;
+  line-height: 1.55;
+  color: var(--text-muted);
+}
+
+/* ---------------------------------------------------------------------------
+   额度审批待办（工作台 / 租户页共用）
+   --------------------------------------------------------------------------- */
+.qa-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+/* 一条申请 = 一个可扫读的规格块：身份行 → 原因 / 处理信息 → 额度明细 →（窄屏）操作。
+   分隔靠间距与 1px 边框，不再用彩色左边条（那种竖条会和状态徽章抢注意力）。 */
+.qa-item {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: start;
+  gap: 10px 18px;
+  padding: 14px 16px;
+  border: 1px solid var(--border-muted);
+  border-radius: var(--radius);
+  background: var(--bg-surface);
+}
+
+.qa-item:hover {
+  border-color: var(--border);
+}
+
+.qa-item.is-rejecting {
+  border-color: var(--danger-dim);
+}
+
+.qa-main {
+  grid-column: 1;
+  grid-row: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+
+/* 身份行：头像 + 用户名 + 租户 + 状态徽章，时间靠右。
+   徽章紧挨用户名（「谁 + 什么状态」是一组），不要甩到最右边去和操作按钮挤。 */
+.qa-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.qa-avatar {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  width: 26px;
+  height: 26px;
+  border-radius: var(--radius-pill);
+  background: var(--accent-dim);
+  color: var(--accent);
+  font-size: var(--font-size-xs);
+  font-weight: var(--font-weight-semibold);
+  line-height: 1;
+}
+
+.qa-identity {
+  display: inline-flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 2px 8px;
+  min-width: 0;
+}
+
+.qa-user {
+  overflow-wrap: anywhere;
+  color: var(--text-primary);
+  font-size: var(--font-size-md);
+  font-weight: var(--font-weight-semibold);
+}
+
+.qa-tenant {
+  max-width: 18ch;
+  overflow: hidden;
+  padding: 1px 6px;
+  border: 1px solid var(--border-muted);
+  border-radius: var(--radius-sm);
+  background: var(--bg-base);
+  color: var(--text-secondary);
+  font-size: 11px;
+  line-height: 1.6;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.qa-time {
+  margin-left: auto;
+  padding-left: 8px;
+  color: var(--text-muted);
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+/* 原因 / 审批人 + 备注：单独占一行。标题灰、正文次色，最多两行 ——
+   原来挤在身份行里，宽度一窄就被徽章压成一条几乎看不见的细字。 */
+.qa-meta {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 2px 6px;
+  min-width: 0;
+  color: var(--text-secondary);
+  font-size: var(--font-size-xs);
+  line-height: 1.5;
+}
+
+.qa-meta-label {
+  flex: none;
+  color: var(--text-muted);
+}
+
+.qa-meta-text {
+  display: -webkit-box;
+  overflow: hidden;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+}
+
+.qa-meta-sep {
+  color: var(--text-muted);
+  font-size: 11px;
+}
+
+.qa-decider {
+  flex: none;
+  color: var(--text-secondary);
+  font-size: var(--font-size-xs);
+  white-space: nowrap;
+}
+
+/* 额度明细：分组名占一列，右侧按字段对齐成四格 —— 字段名 / 申请量 / 申请前后。
+   比「分组名后面跟一长串数字」好扫：每个数字都能竖着比对，也说明了它是什么。
+   嵌在卡片里做一层略深的底，把数字区和身份区分开。 */
+.qa-spec {
+  display: flex;
+  flex-direction: column;
+  gap: 0;
+  min-width: 0;
+  padding: 10px 12px;
+  border: 1px solid var(--border-muted);
+  border-radius: var(--radius-sm);
+  background: var(--bg-base);
+  /* 判据是「这条明细多宽」而不是视口：工作台窄列与弹窗宽栏里各排各的列数 */
+  container-type: inline-size;
+}
+
+/* 分组之间用一条细线分开：两个分组的格子挤在一起时，「容器」会被看成又一个字段 */
+.qa-spec-row {
+  display: grid;
+  grid-template-columns: 76px minmax(0, 1fr);
+  gap: 4px 12px;
+  align-items: start;
+  min-width: 0;
+  padding: 7px 0;
+}
+
+.qa-spec-row:first-child {
+  padding-top: 0;
+}
+
+.qa-spec-row:last-child {
+  padding-bottom: 0;
+}
+
+.qa-spec-row + .qa-spec-row {
+  border-top: 1px solid var(--border-muted);
+}
+
+.qa-spec-group {
+  padding-top: 1px;
+  color: var(--text-secondary);
+  font-size: 11.5px;
+  line-height: 1.45;
+}
+
+/* 一条明细四格：工作台窄列里放不下，靠下面的容器查询降成两格 */
+.qa-spec-cells {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 8px 14px;
+  min-width: 0;
+}
+
+@container (max-width: 760px) {
+  .qa-spec-cells {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+.qa-spec-cell {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+}
+
+.qa-cell-head {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 2px 4px;
+  min-width: 0;
+}
+
+.qa-cell-label {
+  color: var(--text-secondary);
+  font-size: 11px;
+}
+
+.qa-cell-value {
+  color: var(--text-primary);
+  font-size: var(--font-size-md);
+  font-weight: var(--font-weight-semibold);
+  font-variant-numeric: tabular-nums;
+  line-height: 1.25;
+}
+
+.qa-cell-unit {
+  color: var(--text-muted);
+  font-size: 10.5px;
+}
+
+/* 「3 台 → 4 台」：比申请量小一号，等宽数字，跨行能竖着对齐 */
+.qa-cell-note {
+  overflow: hidden;
+  color: var(--text-muted);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.35;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.qa-spec-empty {
+  color: var(--text-secondary);
+  font-size: var(--font-size-xs);
+  line-height: 1.45;
+}
+
+.qa-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  grid-column: 2;
+  grid-row: 1;
+  padding-top: 1px;
+}
+
+/* 拒绝理由在行内展开：不另开一层弹窗，也不挤走旁边的其它申请 */
+.qa-reject {
+  grid-column: 1 / -1;
+  align-self: stretch;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-top: 10px;
+  border-top: 1px solid var(--border-muted);
+}
+
+.qa-reject-head {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.qa-reject-title {
+  color: var(--text-primary);
+  font-size: var(--font-size-xs);
+  font-weight: var(--font-weight-semibold);
+}
+
+.qa-reject-hint {
+  color: var(--text-secondary);
+  font-size: 11.5px;
+}
+
+.qa-reject-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+/* 工作台：同一个组件放进已经被描边的收件箱里，行不再各自套一层白卡片；
+   身份 / 原因 / 明细三段原样保留，只把内边距与字号压一档，两处看起来仍是同一张卡。 */
+.qa-list.is-compact {
+  gap: 0;
+}
+
+.qa-list.is-compact .qa-item {
+  gap: 8px 14px;
+  padding: 11px 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+}
+
+.qa-list.is-compact .qa-item:first-child {
+  padding-top: 2px;
+}
+
+.qa-list.is-compact .qa-item:last-child {
+  padding-bottom: 2px;
+}
+
+.qa-list.is-compact .qa-item + .qa-item {
+  border-top: 1px solid var(--border-muted);
+}
+
+.qa-list.is-compact .qa-item:hover {
+  border-color: var(--border-muted);
+}
+
+.qa-list.is-compact .qa-avatar {
+  width: 22px;
+  height: 22px;
+  font-size: 11px;
+}
+
+.qa-list.is-compact .qa-user {
+  font-size: var(--font-size-base);
+}
+
+.qa-list.is-compact .qa-spec {
+  gap: 0;
+  padding: 8px 10px;
+}
+
+.qa-list.is-compact .qa-spec-row {
+  grid-template-columns: 68px minmax(0, 1fr);
+  padding: 6px 0;
+}
+
+.qa-list.is-compact .qa-cell-value {
+  font-size: var(--font-size-base);
+}
+
+.qa-empty {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  padding: 24px 18px;
+  border: 1px dashed var(--border);
+  border-radius: var(--radius);
+  background: var(--bg-elevated);
+}
+
+.qa-empty-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  width: 32px;
+  height: 32px;
+  border-radius: var(--radius-pill);
+  background: var(--bg-hover);
+  color: var(--text-secondary);
+}
+
+.qa-empty-icon.is-success {
+  background: var(--success-dim);
+  color: var(--success);
+}
+
+.qa-empty-title {
+  color: var(--text-primary);
+  font-size: var(--font-size-base);
+  font-weight: var(--font-weight-semibold);
+}
+
+.qa-empty-desc {
+  margin: 4px 0 0;
+  color: var(--text-secondary);
+  font-size: var(--font-size-xs);
+  line-height: 1.6;
+}
+
+/* 租户页「额度审批」入口上的条数 */
+.qa-entry-count {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 16px;
+  height: 16px;
+  margin-left: 6px;
+  padding: 0 4px;
+  border-radius: var(--radius-pill);
+  background: var(--warning);
+  color: #fff;
+  font-size: 10.5px;
+  font-weight: 600;
+  line-height: 1;
+}
+
+.tenant-card-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+/* 弹窗里的分段条：与正文之间留一段呼吸，不贴着头像行 */
+.qa-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.qa-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+@media (max-width: 720px) {
+  .qa-item {
+    grid-template-columns: minmax(0, 1fr);
+    align-items: stretch;
+    gap: 10px;
+    padding: 12px;
+  }
+
+  .qa-main,
+  .qa-actions {
+    grid-column: 1;
+    grid-row: auto;
+  }
+
+  .qa-actions {
+    justify-content: flex-end;
+  }
+
+  /* 窄屏上操作按钮是拇指目标：把 28px 的小按钮抬到 34px */
+  .qa-actions .btn,
+  .qa-reject-actions .btn {
+    height: 34px;
+  }
+
+  .qa-list.is-compact .qa-item {
+    padding: 10px 0;
+  }
+
+  .qa-list.is-compact .qa-item:first-child {
+    padding-top: 2px;
+  }
+
+  .qa-list.is-compact .qa-item:last-child {
+    padding-bottom: 2px;
+  }
+}
+
+@media (max-width: 560px) {
+  .qa-head {
+    row-gap: 4px;
+  }
+
+  /* 手机上分组名单独占一行放在数字上方：76px 的标签列会把数字挤成一列四行 */
+  .qa-spec-row {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 2px;
+  }
+
+  .qa-spec-group {
+    font-weight: var(--font-weight-semibold);
+  }
+
+  .qa-list.is-compact .qa-spec-row {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .qa-actions {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+  }
+
+  .qa-reject-actions {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+  }
+
+  .qa-reject-head {
+    flex-direction: column;
+    gap: 2px;
+  }
+
+  .qa-toolbar .segmented {
+    width: 100%;
+  }
+
+  .qa-toolbar .segmented-item {
+    flex: 1;
+  }
+}
+
+.tenant-form {
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+}
+
+.tenant-form-section {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.tenant-form-title {
+  margin: 0;
+  padding-bottom: 8px;
+  border-bottom: 1px solid var(--border-muted);
+  font-size: var(--font-size-xs);
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--text-muted);
+}
+
+/* --- 加载态 --- */
+.tenant-loading {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.tenant-loading-row {
+  height: 26px;
+  border-radius: var(--radius-sm);
+}
+
+@media (max-width: 900px) {
+  /* 概览两列；租户行的统计换到第二行，避免把名称挤成一条缝 */
+  .tenant-overview {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .tenant-overview-item {
+    border-left: 0;
+  }
+
+  .tenant-overview-item:nth-child(even) {
+    border-left: 1px solid var(--border-muted);
+  }
+
+  .tenant-overview-item:nth-child(n + 3) {
+    border-top: 1px solid var(--border-muted);
+  }
+
+  .tenant-item-toggle {
+    flex-wrap: wrap;
+    row-gap: 6px;
+  }
+
+  .tenant-item-meta {
+    order: 3;
+    flex-basis: 100%;
+    padding-left: 48px;
+    flex-wrap: wrap;
+    gap: 6px 10px;
+  }
+
+}
+
+@media (max-width: 520px) {
+  .tenant-overview-item {
+    padding: 12px;
+  }
+
+  .tenant-overview-hint {
+    display: none;
+  }
+
+  .tenant-item-meta {
+    padding-left: 0;
+  }
+}
+
+@media (max-width: 767px) {
+  .tenant-detail-bar {
+    margin-left: -16px;
+    margin-right: -16px;
+    padding-left: 16px;
+    padding-right: 16px;
+  }
+}
+
+/* 批量选择账号（用户组加人 / 租户迁入） */
+.user-picker {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.user-picker-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.user-picker-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  max-height: 340px;
+  overflow-y: auto;
+  padding: 4px;
+  border: 1px solid var(--border-muted);
+  border-radius: var(--radius);
+  background: var(--bg-surface);
+}
+
+.user-picker-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  cursor: pointer;
+}
+
+.user-picker-row:hover {
+  background: var(--bg-hover);
+}
+
+.user-picker-row:has(input:checked) {
+  background: var(--accent-dim);
+}
+
+.user-picker-main {
+  display: flex;
+  flex: 1;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+
+.user-picker-text {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+}
+
+.user-picker-name {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  font-weight: 500;
+  color: var(--text-primary);
+}
+
+.user-picker-meta {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  font-size: var(--font-size-xs);
+  color: var(--text-muted);
+}
+
+.user-picker-avatar {
+  width: 26px;
+  height: 26px;
+  font-size: 12px;
+  box-shadow: none;
+}
+
+.user-picker-skeleton {
+  padding: 10px 12px;
 }

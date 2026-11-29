@@ -44,6 +44,11 @@ import { Security } from './landing/Security';
 import { Showcase } from './landing/Showcase';
 import { Start } from './landing/Start';
 import { NAV_LINKS, SITE } from './landing/content';
+/* 官网样式：随本页懒加载，进后台的账号不该为它下载 90KB 规则 */
+import '../styles/landing.css';
+import '../styles/landing-sections.css';
+import '../styles/landing-detail.css';
+import '../styles/landing-tail.css';
 import { useT } from '../i18n';
 import { scrollToSection, useReveal, useScrolled, useScrollSpy } from './landing/hooks';
 

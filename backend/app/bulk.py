@@ -26,6 +26,7 @@ from fastapi import HTTPException, Request
 
 from . import (
     frp,
+    guestguard,
     guestostype,
     i18n,
     ippool,
@@ -103,14 +104,31 @@ ACTION_LABELS: Dict[str, str] = {
     "balloon": "设置内存气球",
     "snapshot": "创建快照",
     "snapshot_restore": "还原快照",
-    "assign": "指派归属",
+    "assign": "指派归属 / 设置代管",
 }
 
 
+def assign_role(params: BulkParams) -> str:
+    """``assign`` 写的是哪个角色：``owner``（改归属）还是 ``steward``（运维代管）。
+
+    认不出来的值按 ``owner`` 处理会悄悄改归属 —— 所以 :func:`validate_action`
+    先把非法值拦掉，这里只负责归一化。
+    """
+    return str(params.role or "owner").strip().lower()
+
+
 def _audit_action(action: str, prefix: str, params: BulkParams) -> str:
-    """审计里的动作名：指派与收回分开记（与单机接口的 ``vm.assign``/``vm.unassign`` 对齐）。"""
+    """审计里的动作名：指派 / 收回 / 设代管 / 撤代管分开记。
+
+    与单机接口的 ``vm.assign``/``vm.unassign``/``vm.steward``/``vm.unsteward``
+    对齐，事后能按同一关键词把单台与批量一起捞出来。
+    """
     if action == "assign":
-        return f"{prefix}.{'assign' if (params.username or '').strip() else 'unassign'}"
+        if assign_role(params) == "steward":
+            verb = "steward" if (params.steward or "").strip() else "unsteward"
+        else:
+            verb = "assign" if (params.username or "").strip() else "unassign"
+        return f"{prefix}.{verb}"
     # 还原快照与单机接口共用 ``snapshot.rollback`` 这个名字，审计里能按同一
     # 关键词把「单台回滚」和「批量回滚」一起捞出来
     if action == "snapshot_restore":
@@ -119,13 +137,19 @@ def _audit_action(action: str, prefix: str, params: BulkParams) -> str:
 
 
 def assign_target_error(params: BulkParams) -> str:
-    """批量指派的目标用户校验；返回空串表示通过。
+    """批量指派 / 代管的目标用户校验；返回空串表示通过。
 
-    空用户名在归属语义里是**收回**（删除 ``resource_owner`` 那一行），而批量收回
-    一次会抹掉 N 台机器的归属、且没有撤销 —— 界面上的按钮已经禁用了空值，但接口
-    是公开的（脚本 / 第三方调用），服务端必须自己拦住，否则「不支持批量清除」只
-    是一句写在文档里的话。
+    * ``owner`` 模式下空用户名在归属语义里是**收回**（删除 ``resource_owner``
+      那一行），批量收回一次会抹掉 N 台机器的归属、且没有撤销；
+    * ``steward`` 模式下空代管人是**撤销代管**，同样一次影响 N 台。
+
+    界面上的按钮已经禁用了空值，但接口是公开的（脚本 / 第三方调用），服务端
+    必须自己拦住，否则「不支持批量清除」只是一句写在文档里的话。
     """
+    if assign_role(params) == "steward":
+        if (params.steward or "").strip():
+            return ""
+        return "批量设置代管必须指定用户；撤销代管请在单台操作里做"
     if (params.username or "").strip():
         return ""
     return "批量指派必须指定用户；收回归属请在单台操作里做"
@@ -178,6 +202,11 @@ def validate_action(action: str, params: BulkParams) -> None:
 
     if action == "migrate" and not (params.target_node or "").strip():
         raise HTTPException(status_code=400, detail="批量迁移需要指定目标节点")
+
+    # 认不出来的角色不能按 owner 兜底：那会在「以为只是加个代管人」的时候
+    # 把 N 台机器的归属一起改掉。
+    if action == "assign" and assign_role(params) not in ("owner", "steward"):
+        raise HTTPException(status_code=400, detail="role 只能是 owner 或 steward")
 
     if action == "snapshot":
         name = (params.name or "").strip()
@@ -233,11 +262,11 @@ async def _ensure_access(
 
     ``kind`` 是归属类别（虚拟机 ``KIND_VM`` / 容器 ``KIND_CT``），由目标类型决定。
     """
-    owner = security.visible_owner(user)
+    owner = await security.visible_owners(user)
     if owner is None:
         return
     ref = ownership.vm_ref(conn_id, node, vmid)
-    if await ownership.get_owner_for(kind, ref) != owner:
+    if not ownership.sees(owner, await ownership.get_owner_for(kind, ref)):
         noun = "容器" if kind == ownership.KIND_CT else "虚拟机"
         raise PermissionError(f"{noun} {node}/{vmid} 不属于当前用户，无权操作")
 
@@ -277,7 +306,7 @@ async def _run_one(
     audit_name = _audit_action(action, action_prefix, params)
 
     try:
-        owner = security.visible_owner(user)
+        owner = await security.visible_owners(user)
         conn_id = await _resolve(requested_connection(), node, vmid, owner)
         client = client_for_connection(conn_id)
 
@@ -473,20 +502,44 @@ async def _run_one(
             result = await rollback(node, vmid, name)
 
         elif action == "assign":
-            # 归属变更走唯一入口：连带清快照标记、搬活动告警、复核穿透规则。
-            # notify/restart 交给 run_bulk 在整批末尾统一做一次 —— 200 台如果每台
-            # 都全量失效缓存、重启一次 frpc，代价是 200 个隧道空窗（见 ownership）。
-            moved = await ownership.transfer_guest(
-                ownership.kind_for_type(gtype),
-                ownership.vm_ref(conn_id, node, vmid),
-                str(params.username or ""),
-                notify=False,
-                restart=False,
-            )
-            item["previous"] = moved.get("previous") or ""
-            item["snapshots_removed"] = int(moved.get("snapshots_removed") or 0)
-            item["active_alerts_moved"] = int(moved.get("active_alerts_moved") or 0)
-            item["frp_rules_suspended"] = int(moved.get("frp_rules_suspended") or 0)
+            kind = ownership.kind_for_type(gtype)
+            ref = ownership.vm_ref(conn_id, node, vmid)
+            if assign_role(params) == "steward":
+                # 代管只换运维的人、不动归属：与单机端点共用同一个写入入口
+                # （同租户 / 租户管理员边界都在里面）。缓存作废与审计留给批量
+                # 末尾和本函数的统一审计，否则 N 台就是 N 次冷启动 + 双份审计。
+                current = await ownership.get_owner_row(kind, ref)
+                set_result = await guestguard.set_guest_steward(
+                    user,
+                    request,
+                    kind=kind,
+                    connection=conn_id,
+                    node=node,
+                    vmid=vmid,
+                    steward=params.steward,
+                    owner_tenant=str((current or {}).get("tenant_id") or ""),
+                    action_prefix=action_prefix,
+                    reason=params.reason,
+                    notify=False,
+                    record_audit=False,
+                )
+                item["steward"] = set_result.get("steward") or ""
+                item["previous_steward"] = set_result.get("previous_steward") or ""
+            else:
+                # 归属变更走唯一入口：连带清快照标记、搬活动告警、复核穿透规则。
+                # notify/restart 交给 run_bulk 在整批末尾统一做一次 —— 200 台如果每台
+                # 都全量失效缓存、重启一次 frpc，代价是 200 个隧道空窗（见 ownership）。
+                moved = await ownership.transfer_guest(
+                    kind,
+                    ref,
+                    str(params.username or ""),
+                    notify=False,
+                    restart=False,
+                )
+                item["previous"] = moved.get("previous") or ""
+                item["snapshots_removed"] = int(moved.get("snapshots_removed") or 0)
+                item["active_alerts_moved"] = int(moved.get("active_alerts_moved") or 0)
+                item["frp_rules_suspended"] = int(moved.get("frp_rules_suspended") or 0)
 
         item["task"] = _task_of(result)
         item["ok"] = True
@@ -499,10 +552,17 @@ async def _run_one(
                 **({"snapshot": (params.name or "").strip() or None}
                    if action in ("snapshot", "snapshot_restore") else {}),
                 # 指派/收回：把「从谁到什么」和变更理由记下来
-                **({"username": (params.username or "").strip() or None,
+                **({"role": "owner",
+                    "username": (params.username or "").strip() or None,
                     "previous": item.get("previous") or None,
                     "reason": (params.reason or "").strip() or None}
-                   if action == "assign" else {}),
+                   if action == "assign" and assign_role(params) == "owner" else {}),
+                # 代管/撤销代管：记代管人与前任；归属没动，所以不写 username
+                **({"role": "steward",
+                    "steward": item.get("steward") or None,
+                    "previous_steward": item.get("previous_steward") or None,
+                    "reason": (params.reason or "").strip() or None}
+                   if action == "assign" and assign_role(params) == "steward" else {}),
             },
         )
 
@@ -562,16 +622,22 @@ async def run_bulk(
             detail=f"没有执行「{ACTION_LABELS.get(action, action)}」的权限",
         )
 
-    # 指派：与单机接口同一道门槛。vm.assign / ct.assign 在权限目录里只发给管理员 /
-    # 区域管理员，但库里可能留着「授予过普通角色」的历史角色，光靠界面挡不住。
+    # 指派 / 代管：与单机接口同一道门槛。vm.assign / ct.assign 在权限目录里只发给
+    # 管理员 / 区域管理员，但库里可能留着「授予过普通角色」的历史角色，光靠界面挡不住。
     if action == "assign":
         for perm in candidates:
             if security.has_user_permission(user, perm):
                 security.ensure_permission_role(user, perm)
-        target_user = (payload.params.username or "").strip()
         target_error = assign_target_error(payload.params)
         if target_error:
             raise HTTPException(status_code=400, detail=target_error)
+        # 代管模式校验的是 steward，归属模式才是 username（空值都是「清除」，
+        # 上面已经拦掉了批量清除）
+        target_user = str(
+            payload.params.steward
+            if assign_role(payload.params) == "steward"
+            else payload.params.username
+        ).strip()
         if not await store.get_user(target_user):
             raise HTTPException(status_code=404, detail=f"用户 {target_user} 不存在")
 

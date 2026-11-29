@@ -45,11 +45,11 @@ def _op_connection() -> str:
 
 async def _assert_vm_access(user: Dict[str, Any], node: str, vmid: int) -> None:
     """虚拟机归属校验：管理员放行，普通用户只能处置自己名下的机器。"""
-    owner = security.visible_owner(user)
+    owner = await security.visible_owners(user)
     if owner is None:
         return
     ref = ownership.vm_ref(_op_connection(), node, vmid)
-    if await ownership.get_owner(ownership.KIND_VM, ref) != owner:
+    if not ownership.sees(owner, await ownership.get_owner(ownership.KIND_VM, ref)):
         raise PermissionError(f"虚拟机 {node}/{vmid} 不属于当前用户，无权处置")
 
 

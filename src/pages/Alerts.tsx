@@ -4,7 +4,7 @@ import {
   useQuery,
   useQueryClient,
 } from "@tanstack/react-query";
-import { alertsApi, exportUrl, nodesApi, vmsApi } from "../api/endpoints";
+import { alertsApi, exportUrl, nodesApi, tenantsApi, vmsApi } from "../api/endpoints";
 import { PageShell } from "../components/Layout";
 import { Card, CardHeader } from "../components/ui/Card";
 import { Badge } from "../components/ui/Badge";
@@ -13,6 +13,7 @@ import {
   Field,
   Input,
   SearchableSelect,
+  Select,
   Switch,
   Textarea,
 } from "../components/ui/Input";
@@ -46,6 +47,7 @@ import {
   IconCopy,
 } from "../components/Icons";
 import { useToast } from "../hooks/useToast";
+import { useAuth } from "../hooks/useAuth";
 import { useRefreshInterval } from "../hooks/useRefreshInterval";
 import { useSiteInfo } from "../hooks/useSiteInfo";
 import { PagerBar, usePaged } from "../hooks/usePaged";
@@ -287,6 +289,9 @@ export function Alerts() {
      300ms 防抖：别让每个按键都打一次接口。 */
   const [searchInput, setSearchInput] = useState("");
   const [search, setSearch] = useState("");
+  /* 管理员按租户筛：服务端把规则 / 历史 / 进行中告警一起收窄到该租户成员。
+     租户管理员与普通成员传了也不生效，所以下拉只给管理员。 */
+  const [tenantId, setTenantId] = useState("");
   /* 规则搜索在本地做：规则本来就整份在内存里，不必为它再打一次接口 */
   const [ruleQueryInput, setRuleQueryInput] = useState("");
   const ruleQuery = ruleQueryInput.trim().toLowerCase();
@@ -306,10 +311,11 @@ export function Alerts() {
   /* 轮询间隔跟「设置 → 面板设置 → 数据刷新间隔」走（见 useRefreshInterval） */
   const refresh = useRefreshInterval();
   const query = useQuery({
-    /* 没搜索时用 ["alerts"]，与首页工作台共用同一份缓存（它也要 active 那份）；
-       带搜索词才另开一条 key。 */
-    queryKey: search ? ["alerts", search] : ["alerts"],
-    queryFn: () => alertsApi.get(search),
+    /* 没筛选时用 ["alerts"]，与首页工作台共用同一份缓存（它也要 active 那份）；
+       带搜索词或租户筛选才另开一条 key。 */
+    queryKey:
+      !search && !tenantId ? ["alerts"] : ["alerts", search, tenantId],
+    queryFn: () => alertsApi.get(search, tenantId),
     /* 换搜索词会换 queryKey：不给上一份数据的话，首屏概览会跟着历史搜索
        闪一次「正在读取告警数据…」—— 浏览动作不该影响告警结论。 */
     placeholderData: keepPreviousData,
@@ -324,17 +330,29 @@ export function Alerts() {
      以前界面不看这个标志，规则照常可编辑、可保存，点保存才拿到 403，而那份
      没落库的规则还留在页面上，用户以为配好了，实际一条都不存在。 */
   const canManage = !!query.data?.can_manage;
+  /* 身份之外还要对应权限：管理员带用户级权限覆盖时可能没有 tenant.view /
+     node.view，再发这两路只会换回 403（下拉里本来也拿不到候选值）。 */
+  const { hasPermission } = useAuth();
+  const canTenantFilter = hasPermission("tenant.view");
+  const canNodeFilter = hasPermission("node.view");
+  /* 租户下拉的候选值：仅管理员需要，普通用户看不到这个筛选框 */
+  const tenantsQuery = useQuery({
+    queryKey: ["tenants"],
+    queryFn: tenantsApi.list,
+    staleTime: 60_000,
+    enabled: isAdmin && canTenantFilter,
+  });
   /* 节点清单只给管理员拉：「告警对象」里的「宿主机」那一档只对管理员开放
      （普通用户的下拉里根本没有它），所以没必要替他请求一次注定用不上的列表。 */
   const nodesQuery = useQuery({
     queryKey: ["nodes"],
     queryFn: nodesApi.list,
     staleTime: 60_000,
-    enabled: isAdmin,
+    enabled: isAdmin && canNodeFilter,
   });
   /* 管理员也可能读不到 —— PVE 全掉线时就是。这时要说一句，否则「宿主机」那一档
      下面只剩一个「全部」，看起来像功能坏了。 */
-  const hostListUnavailable = isAdmin && nodesQuery.isError;
+  const hostListUnavailable = isAdmin && canNodeFilter && nodesQuery.isError;
 
   const vmsQuery = useQuery({
     queryKey: ["vms", "all"],
@@ -1002,7 +1020,7 @@ export function Alerts() {
   /* 归属作用域一变（管理员 ↔ 普通用户）就回第一页；条数不够时的越界由 hook 自己夹住 */
   /* 搜索词也进 resetKey：换关键词后必须回到第一页 —— 停在第 4 页而新结果只有
      一页时，用户看到的是「搜不到」。 */
-  const histPage = usePaged(sortedRecords, `${isAdmin}|${search}`);
+  const histPage = usePaged(sortedRecords, `${isAdmin}|${search}|${tenantId}`);
 
   /* ---- 告警规则：分页 ----
      规则表是**内联编辑**的，条数一多整页就被拉长（改一条要滚动找半天）。
@@ -1047,7 +1065,15 @@ export function Alerts() {
           <Button
             variant="secondary"
             icon={<IconDownload size={15} />}
-            onClick={() => window.open(exportUrl("alerts"), "_blank")}
+            onClick={() =>
+              window.open(
+                exportUrl(
+                  "alerts",
+                  tenantId ? { tenant_id: tenantId } : undefined,
+                ),
+                "_blank",
+              )
+            }
             title={t("alerts.exportTitle")}
           >
             {t("alerts.exportHistory")}
@@ -2441,6 +2467,25 @@ export function Alerts() {
           icon={<IconAlert size={16} />}
           actions={
             <div className="alert-hist-actions">
+              {/* 管理员按租户筛：规则 / 历史 / 进行中告警一起收窄（后端同一份
+                  overview 返回）。租户管理员与普通成员本来只看得到本租户 /
+                  自己，传 tenant_id 不生效，所以不给他们摆这个下拉。 */}
+              {isAdmin ? (
+                <Select
+                  value={tenantId}
+                  onChange={(e) => setTenantId(e.target.value)}
+                  options={[
+                    { label: t("alerts.tenantAll"), value: "" },
+                    ...(tenantsQuery.data ?? []).map((item) => ({
+                      label: item.name || item.id,
+                      value: item.id,
+                    })),
+                  ]}
+                  aria-label={t("alerts.fieldTenant")}
+                  title={t("alerts.tenantFilterHint")}
+                  style={{ maxWidth: 180 }}
+                />
+              ) : null}
               {/* 一个框同时匹配对象名称与规则名称：先想「按哪个字段查」再选下拉，
                   纯属多余 */}
               <Input

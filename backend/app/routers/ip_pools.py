@@ -11,7 +11,7 @@ from typing import Any, Dict, List
 
 from fastapi import APIRouter, Depends, Request, Response
 
-from .. import ippool, security, store
+from .. import ippool, ownership, security, store
 from ..schemas import IpPool
 
 router = APIRouter(prefix="/api", tags=["ip-pools"])
@@ -55,7 +55,7 @@ async def get_ip_pools(
     落盘的登记地址 —— 后者见 :mod:`app.ippool` 的「分配登记」一节。
     """
     pools = await ippool.load_pools()
-    scope = security.visible_owner(user)
+    scope = await security.visible_owners(user)
     if scope is not None:
         pools = [p for p in pools if ippool.visible_to(p, scope)]
     used, meta = await ippool.collect_used_meta()
@@ -119,7 +119,7 @@ async def save_ip_pools(
             item["id"] = _legacy_pool_id(item)
         submitted.append(item)
 
-    scope = security.visible_owner(user)
+    scope = await security.visible_owners(user)
     if scope is None:
         data = submitted
     else:
@@ -128,6 +128,11 @@ async def save_ip_pools(
     await store.set_setting(ippool.POOLS_KEY, json.dumps(data, ensure_ascii=False))
     await security.audit(
         request, user, "ip_pools.save", target="ip_pools",
-        detail={"count": len(data), "scope": scope or "*"},
+        # 审计 detail 里不能直接放 frozenset（不可 JSON 序列化），
+        # 用统一的指纹：None → "*"，集合 → 排序后逗号拼接。
+        detail={
+            "count": len(data),
+            "scope": ownership.scope_fingerprint(scope) or "*",
+        },
     )
     return {"pools": data}

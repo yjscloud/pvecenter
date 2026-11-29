@@ -17,10 +17,12 @@
 
 **第二层：资源额度（resource pool）**（本文件下半部分，见 :data:`LIMIT_GROUPS`）
 
-按**所有者**（username）分配的额度，维度从「台数」扩到核数 / 内存 / 磁盘 / 快照，
-并支持「单台封顶」。取值分三层，整份覆盖：
+按**主体**分配的额度，维度从「台数」扩到核数 / 内存 / 磁盘 / 快照，并支持
+「单台封顶」。取值分四层，整份覆盖（每层要么整份生效，要么继续往下继承）：
 
-    用户级额度  ──覆盖──▶  角色默认额度  ──兜底──▶  不限制
+    用户级  ──▶  用户组（多组取最宽松）  ──▶  租户  ──▶  角色默认  ──▶  不限制
+
+组的引入是为了「一群人共用一个上限」：人员变动只改成员表，不必逐人重配。
 
 两层的关系是**叠加**而不是替代：全局那一层是集群护栏，这一层是分配。
 
@@ -52,7 +54,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from fastapi import HTTPException, Request
 
-from . import database, ownership, pvecache, security, store
+from . import database, ownership, pvecache, security, store, tenants, usergroups
 from .pve import (
     ProxmoxError,
     collection_targets,
@@ -242,7 +244,9 @@ async def usage(user: Dict[str, Any], kind: str = "vm") -> Dict[str, Any]:
     else:
         refs = await owned_refs_for(username)
         personal_used = int(summarise_usage(rows, refs)[group].get("count") or 0)
-        limits, limits_source = await effective_limits(username, role)
+        limits, limits_source = await effective_limits(
+            username, role, user.get("tenant_id")
+        )
         personal_count = limits[group].get("count")
         personal_room = personal_count is None or personal_used < int(personal_count)
 
@@ -296,7 +300,8 @@ async def usage(user: Dict[str, Any], kind: str = "vm") -> Dict[str, Any]:
         "count_error": error,
         # 全局护栏单独标注，但只对能管理它的人展示数字；普通用户这里是 null
         "global": None,
-        # 额度的来源（user / role / none），便于前端解释「这个 4 台是哪来的」
+        # 额度的来源（user / group / tenant / role / none），便于前端解释
+        # 「这个 4 台是哪来的」
         "source": limits_source,
     }
 
@@ -362,14 +367,16 @@ async def enforce_for_create(
 
 
 # ==========================================================================
-# 资源额度（resource pool）：按所有者分配的多维度额度
+# 资源额度（resource pool）：按主体分配的多维度额度
 #
 # 语义（改动前请先读一遍）：
 #
-# 1. **三层、整份覆盖**：用户级 → 角色默认 → 不限制。注意是「整份覆盖」而不是
-#    逐字段合并 —— 用户级一旦配置，就整份生效，其中没填的字段表示「这一项不
-#    限制」。否则「给某个用户解除角色设的核数上限」根本没法表达：逐字段继承时
-#    ``null`` 只能解释成「继续继承」，用户只能填一个大得离谱的数字来绕过。
+# 1. **四层、整份覆盖**：用户级 → 组（多组取最宽松）→ 租户 → 角色默认 → 不限制。
+#    注意是「整份覆盖」而不是逐字段合并 —— 某一层一旦配置，就整份生效，其中没填
+#    的字段表示「这一项不限制」。否则「给某个用户解除角色设的核数上限」根本没法
+#    表达：逐字段继承时 ``null`` 只能解释成「继续继承」，用户只能填一个大得离谱
+#    的数字来绕过。多组是唯一的例外：组与组之间没有上下级，只能逐字段取最宽松
+#    （见 :func:`merge_limits`）。
 # 2. **配置存在 ≠ 字段有值**：整份配置存在 = 该用户不走继承；字段 ``null`` =
 #    这一项不限制；``0`` = 明确禁止。只有「清除配置」才是回到继承上一层。
 # 3. 本节只管**数据与读数**：存储、解析、分层取值、名下用量统计。拦截（把这些
@@ -393,6 +400,9 @@ LIMIT_GROUPS: Dict[str, Tuple[str, ...]] = {
     "vm": _GUEST_LIMIT_FIELDS,
     "ct": _GUEST_LIMIT_FIELDS,
     "snapshot": ("count", "per_guest"),
+    # 主 IP 地址数：当前只统计 guest_ip 快照里的**主地址**（一台机器一条）。
+    # 多网卡 / 多地址不在这一维度的口径内，见 docs 多租户计划。
+    "ip": ("count",),
 }
 
 #: 额度分组 → 上半部分（也是 PVE）用的 guest 类型。
@@ -411,10 +421,35 @@ KIND_GROUP: Dict[str, str] = {kind: group for group, kind in GROUP_GUEST_KIND.it
 
 #: 额度来源：给前端解释「这个数字是哪一层给的」
 SOURCE_USER = "user"
+SOURCE_GROUP = "group"
+SOURCE_TENANT = "tenant"
 SOURCE_ROLE = "role"
 SOURCE_NONE = "none"
 
+#: 额度可以挂在哪些主体上（``scope_quota.scope_type``）。
+#:
+#: ``role`` 刻意**不在**其中：角色默认额度一直存在 ``roles.quota`` 列里，那是
+#: 升级前就有的唯一写入口；搬进本表只会多出一份要同步的账。继承链里的角色这一
+#: 层仍由 :func:`get_role_limits` 读。
+SCOPE_USER = "user"
+SCOPE_GROUP = "group"
+SCOPE_TENANT = "tenant"
+SCOPE_TYPES: Tuple[str, ...] = (SCOPE_USER, SCOPE_GROUP, SCOPE_TENANT)
+
 SCHEMA = """
+CREATE TABLE IF NOT EXISTS scope_quota (
+    -- 主体类型：user / group / tenant（见 SCOPE_TYPES）
+    scope_type VARCHAR(16) NOT NULL,
+    -- 主体 id：用户名 / 组 id / 租户 id。三者各自全局唯一，不需要再加前缀列
+    scope_id   VARCHAR(64) NOT NULL,
+    quota      TEXT        NOT NULL,
+    updated    BIGINT      NOT NULL,
+    updated_by VARCHAR(64) NOT NULL DEFAULT '',
+    PRIMARY KEY (scope_type, scope_id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- 升级前唯一的额度表。新代码只写不读（读一律走 scope_quota），保留它是因为
+-- 滚动升级期间老进程、外部脚本仍可能读这张表；双写让两边始终一致。
 CREATE TABLE IF NOT EXISTS user_quota (
     username   VARCHAR(64) NOT NULL,
     quota      TEXT        NOT NULL,
@@ -426,13 +461,22 @@ CREATE TABLE IF NOT EXISTS user_quota (
 
 
 async def init_table() -> None:
-    """建用户级额度表。
+    """建额度表，并把存量 ``user_quota`` 一次性搬进 ``scope_quota``。
+
+    ``INSERT IGNORE`` 让迁移可以重复执行：已经搬过的行不会被旧值覆盖，管理员
+    升级后在 ``scope_quota`` 里改过的配置也不会被下一次启动冲掉。
 
     ``roles.quota`` 列**不**在这里补：roles 是面板核心表，补列统一收在
     :func:`app.store.init_db`（它先于本函数执行）。
     """
     async with database.connect() as db:
         await db.executescript(SCHEMA)
+        await db.execute(
+            "INSERT IGNORE INTO scope_quota"
+            " (scope_type, scope_id, quota, updated, updated_by)"
+            " SELECT ?, username, quota, updated, updated_by FROM user_quota",
+            (SCOPE_USER,),
+        )
         await db.commit()
 
 
@@ -469,6 +513,48 @@ def normalise_limits(raw: Any) -> Dict[str, Dict[str, Optional[int]]]:
     return out
 
 
+def add_delta(
+    base: Any, delta: Any
+) -> Tuple[Dict[str, Dict[str, Optional[int]]], List[Tuple[str, str]], List[Tuple[str, str]]]:
+    """把一份「增量」加到基准额度上。
+
+    返回 ``(目标额度, 生效的项, 被忽略的项)``：
+
+    * 增量为 ``None`` / ``0`` 的项不参与（这一项不变）；
+    * 基准为 ``None``（该项不限制）时忽略增量 —— 「不限制再加 2」仍然是
+      「不限制」，把它当成有限值反而会凭空收窄申请人的额度；
+    * 基准为 0 时增量从 0 起算（例如「从禁止放行到 2 台」）。
+
+    目标额度一定是一份完整的、已规范化的额度：审批通过后整份写入用户层。
+    """
+    target = normalise_limits(base)
+    applied: List[Tuple[str, str]] = []
+    ignored: List[Tuple[str, str]] = []
+    if not isinstance(delta, dict):
+        return target, applied, ignored
+    for group, fields in LIMIT_GROUPS.items():
+        section = delta.get(group)
+        if not isinstance(section, dict):
+            continue
+        for field in fields:
+            raw = section.get(field)
+            if raw is None or raw == "":
+                continue
+            try:
+                increment = int(raw)
+            except (TypeError, ValueError):
+                continue
+            if increment <= 0:
+                continue
+            current = target[group].get(field)
+            if current is None:
+                ignored.append((group, field))
+                continue
+            target[group][field] = int(current) + increment
+            applied.append((group, field))
+    return target, applied, ignored
+
+
 def provided_limits(raw: Any) -> Optional[Dict[str, Dict[str, Optional[int]]]]:
     """把请求里的额度收成「一份结构」或 ``None``。
 
@@ -499,7 +585,7 @@ def _decode_limits(text: Any) -> Dict[str, Dict[str, Optional[int]]]:
 def _configured_limits(raw: Any) -> Optional[Dict[str, Dict[str, Optional[int]]]]:
     """把库里的一格额度解析成额度；``NULL`` / 空串 = **没有这份配置**。
 
-    与「存了一份空 JSON（``{}``）」的区别是整套三层取值的地基：前者表示本层不
+    与「存了一份空 JSON（``{}``）」的区别是整套分层取值的地基：前者表示本层不
     生效、继续往下继承，后者表示本层生效且就是不限制。这两者要是混了，
     「清除配置」和「显式不限制」就再也分不开了。
     """
@@ -525,12 +611,32 @@ def _limits_result(
     }
 
 
-async def get_user_limits(username: str) -> Dict[str, Any]:
-    """读某个用户的用户级额度。"""
+def _clean_scope(scope_type: Any, scope_id: Any) -> Tuple[str, str]:
+    """把主体类型 / id 收成 ``(type, id)``；不认识的一律当「没配」。
+
+    租户 id 统一小写，与 :func:`app.tenants.normalise_id` 一致 —— 否则同一租户
+    写成 ``T1`` 与 ``t1`` 会变成两份互不相认的额度。用户名与组 id 保持原样：
+    前者大小写敏感，后者自带 ``g-`` 前缀且生成时已是小写。
+    """
+    kind = str(scope_type or "").strip().lower()
+    ident = str(scope_id or "").strip()
+    if kind not in SCOPE_TYPES or not ident:
+        return "", ""
+    if kind == SCOPE_TENANT:
+        ident = ident.lower()
+    return kind, ident
+
+
+async def get_scope_limits(scope_type: str, scope_id: str) -> Dict[str, Any]:
+    """读某个主体（用户 / 组 / 租户）自己的额度。没配过 → ``configured=False``。"""
+    kind, ident = _clean_scope(scope_type, scope_id)
+    if not ident:
+        return _limits_result()
     async with database.connect() as db:
         cursor = await db.execute(
-            "SELECT quota, updated, updated_by FROM user_quota WHERE username = ?",
-            (username,),
+            "SELECT quota, updated, updated_by FROM scope_quota"
+            " WHERE scope_type = ? AND scope_id = ?",
+            (kind, ident),
         )
         row = await cursor.fetchone()
     if row is None:
@@ -538,39 +644,125 @@ async def get_user_limits(username: str) -> Dict[str, Any]:
     return _limits_result(row["quota"], row["updated"], row["updated_by"])
 
 
+async def set_scope_limits(
+    scope_type: str, scope_id: str, limits: Optional[Dict[str, Any]], actor: str = ""
+) -> Dict[str, Any]:
+    """写 / 清除某个主体的额度。
+
+    ``limits=None`` = 删掉这一层的配置，让主体回到继承下一层 —— 与「写一份字段
+    全空的额度」（显式不限制，会盖掉下一层）**不同**。这条区分是整个继承链的
+    地基，别把两者混成一件事。
+    """
+    kind, ident = _clean_scope(scope_type, scope_id)
+    if not ident:
+        raise ValueError(f"不认识的主体：{scope_type}/{scope_id}")
+    if limits is None:
+        async with database.connect() as db:
+            await db.execute(
+                "DELETE FROM scope_quota WHERE scope_type = ? AND scope_id = ?",
+                (kind, ident),
+            )
+            if kind == SCOPE_USER:
+                # 双写旧表：清理时两边一起删，下一次启动的 INSERT IGNORE 才
+                # 不会把刚清掉的配置从 user_quota 复活
+                await db.execute(
+                    "DELETE FROM user_quota WHERE username = ?", (ident,)
+                )
+            await db.commit()
+        return await get_scope_limits(kind, ident)
+
+    payload = json.dumps(normalise_limits(limits), ensure_ascii=False)
+    now = int(time.time())
+    async with database.connect() as db:
+        await db.execute(
+            database.upsert_sql(
+                "scope_quota",
+                ["scope_type", "scope_id", "quota", "updated", "updated_by"],
+                ["scope_type", "scope_id"],
+                ["quota", "updated", "updated_by"],
+            ),
+            (kind, ident, payload, now, str(actor or "")),
+        )
+        if kind == SCOPE_USER:
+            # 新代码只读 scope_quota；旧表同步是为了滚动升级期间老进程与外部
+            # 脚本仍能读到同一份配置。只写不读，两边不会互相覆盖。
+            await db.execute(
+                database.upsert_sql(
+                    "user_quota",
+                    ["username", "quota", "updated", "updated_by"],
+                    ["username"],
+                    ["quota", "updated", "updated_by"],
+                ),
+                (ident, payload, now, str(actor or "")),
+            )
+        await db.commit()
+    return await get_scope_limits(kind, ident)
+
+
+async def all_scope_limits(
+    scope_type: str,
+) -> Dict[str, Optional[Dict[str, Dict[str, Optional[int]]]]]:
+    """某一类主体的额度一次读完，返回 ``{主体 id: 额度 或 None}``。
+
+    给额度总览与告警巡检用：逐人查库是 N 次往返，而这里只要一次。
+    """
+    kind = str(scope_type or "").strip().lower()
+    if kind not in SCOPE_TYPES:
+        return {}
+    async with database.connect() as db:
+        cursor = await db.execute(
+            "SELECT scope_id, quota FROM scope_quota WHERE scope_type = ?", (kind,)
+        )
+        rows = await cursor.fetchall()
+    return {str(row["scope_id"]): _configured_limits(row["quota"]) for row in rows}
+
+
+async def _scope_limits_map(
+    scope_type: str, ids: List[str]
+) -> Dict[str, Optional[Dict[str, Dict[str, Optional[int]]]]]:
+    """给定一批主体 id，一次读出其中**有配置**的那些。"""
+    kind = str(scope_type or "").strip().lower()
+    wanted = [str(item).strip() for item in ids if str(item or "").strip()]
+    if kind not in SCOPE_TYPES or not wanted:
+        return {}
+    marks = ", ".join("?" for _ in wanted)
+    async with database.connect() as db:
+        cursor = await db.execute(
+            f"SELECT scope_id, quota FROM scope_quota"
+            f" WHERE scope_type = ? AND scope_id IN ({marks})",
+            (kind, *wanted),
+        )
+        rows = await cursor.fetchall()
+    return {str(row["scope_id"]): _configured_limits(row["quota"]) for row in rows}
+
+
+async def get_user_limits(username: str) -> Dict[str, Any]:
+    """读某个用户的用户级额度（兼容旧名，数据在 ``scope_quota`` 里）。"""
+    return await get_scope_limits(SCOPE_USER, username)
+
+
 async def set_user_limits(
     username: str, limits: Optional[Dict[str, Any]], actor: str = ""
 ) -> Dict[str, Any]:
     """写 / 清除某个用户的额度。
 
-    ``limits=None`` = 删掉这份配置，该用户回到继承角色默认 —— 这与「写一份字段
-    全空的额度」**不同**：后者是「显式不限制」，会盖掉角色默认。
-    """
-    if limits is None:
-        async with database.connect() as db:
-            await db.execute("DELETE FROM user_quota WHERE username = ?", (username,))
-            await db.commit()
-        return await get_user_limits(username)
+    ``limits=None`` = 删掉这份配置，该用户回到继承下一层 —— 这与「写一份字段
+    全空的额度」**不同**：后者是「显式不限制」，会盖掉下一层。
 
-    payload = json.dumps(normalise_limits(limits), ensure_ascii=False)
-    async with database.connect() as db:
-        await db.execute(
-            database.upsert_sql(
-                "user_quota",
-                ["username", "quota", "updated", "updated_by"],
-                ["username"],
-                ["quota", "updated", "updated_by"],
-            ),
-            (username, payload, int(time.time()), str(actor or "")),
-        )
-        await db.commit()
-    return await get_user_limits(username)
+    **双写 ``user_quota``**：新代码只读 ``scope_quota``，但滚动升级时老进程与
+    外部脚本仍可能读旧表。同步逻辑收在 :func:`set_scope_limits`（只对 ``user``
+    这一类生效），这里只保留旧函数名，免得两处各写一份迟早漂掉。
+    """
+    return await set_scope_limits(SCOPE_USER, username, limits, actor)
 
 
 async def get_role_limits(role_id: Optional[str]) -> Dict[str, Any]:
     """读角色默认额度。角色不存在 / 该角色没配过 → ``configured=False``。"""
     if not role_id:
-        return _limits_result(False)
+        # 注意是「没有这一层」，不是 `_limits_result(False)`：后者会被
+        # `_configured_limits` 当成一份「显式不限制」的空配置，于是没有角色的人
+        # 也会被标成 source=role。
+        return _limits_result()
     async with database.connect() as db:
         cursor = await db.execute(
             "SELECT quota FROM roles WHERE id = ?", (str(role_id),)
@@ -598,33 +790,219 @@ async def set_role_limits(role_id: str, limits: Optional[Dict[str, Any]]) -> Dic
     return await get_role_limits(role_id)
 
 
-def resolve_limits(
+def merge_limits(
+    configured: List[Optional[Dict[str, Any]]],
+) -> Dict[str, Dict[str, Optional[int]]]:
+    """多组额度合成一份：**每个字段取最宽松的那一组**。
+
+    这是 :mod:`app.usergroups` 里「一人多组取最宽松」约定在额度维度的落地
+    （可见性是 OR，额度是取最大）。两条容易写错的边界：
+
+    * ``None`` = 这一项不限制，它恒胜过任何数字 —— 只要有一个组没限制，合成
+      结果就是没限制。把 ``None`` 当成「没配、跳过」会让「组 A 不限、组 B 限
+      10 核」的人被莫名其妙地限到 10 核；
+    * **只把有配置的组放进来**（调用方负责过滤 ``None``）。没配额的组不参与
+      合成，否则每个组的缺省都会变成一次「不限」投票，等于把多组规则废掉。
+    """
+    pool = [normalise_limits(item) for item in configured if item is not None]
+    merged = empty_limits()
+    if not pool:
+        return merged
+    for group, fields in LIMIT_GROUPS.items():
+        for field in fields:
+            values = [item[group][field] for item in pool]
+            if any(value is None for value in values):
+                merged[group][field] = None
+            else:
+                merged[group][field] = max(
+                    int(value) for value in values if value is not None
+                )
+    return merged
+
+
+def resolve_inherited(
     user_limits: Optional[Dict[str, Any]],
+    group_limits: Optional[List[Optional[Dict[str, Any]]]],
+    tenant_limits: Optional[Dict[str, Any]],
     role_limits: Optional[Dict[str, Any]],
 ) -> Tuple[Dict[str, Dict[str, Optional[int]]], str]:
-    """三层取值，返回 ``(生效额度, 来源)``，来源 ∈ ``user`` / ``role`` / ``none``。
+    """四层继承：用户 → 组（多组取最宽松）→ 租户 → 角色 → 不限制。
 
-    **整份覆盖**，不是逐字段合并 —— 理由见本节开头第 1 条。
+    返回 ``(生效额度, 来源)``，来源 ∈ ``user`` / ``group`` / ``tenant`` / ``role``
+    / ``none``。每层都是**整份覆盖**：这一层有配置就整份生效，其中没填的字段
+    表示「这一项不限制」；只有这一层没有配置才继续往下继承。
+
+    ``group_limits`` 只该放**有配置**的组额度 —— 没配的组不参与投票（理由见
+    :func:`merge_limits`）。
     """
     if user_limits is not None:
         return normalise_limits(user_limits), SOURCE_USER
+    pool = [item for item in (group_limits or []) if item is not None]
+    if pool:
+        return merge_limits(pool), SOURCE_GROUP
+    if tenant_limits is not None:
+        return normalise_limits(tenant_limits), SOURCE_TENANT
     if role_limits is not None:
         return normalise_limits(role_limits), SOURCE_ROLE
     return empty_limits(), SOURCE_NONE
 
 
+def resolve_limits(
+    user_limits: Optional[Dict[str, Any]],
+    role_limits: Optional[Dict[str, Any]],
+) -> Tuple[Dict[str, Dict[str, Optional[int]]], str]:
+    """旧的两层入口，保留给已有的测试与只认识「用户 / 角色」的调用方。
+
+    新代码请用 :func:`resolve_inherited` 或 :func:`effective_limits` —— 它们还
+    认识组与租户。这里刻意等价于「组、租户都没配」的四层解析，不另写一套规则。
+    """
+    return resolve_inherited(user_limits, [], None, role_limits)
+
+
+async def _tenant_of(username: str, tenant: Optional[str] = None) -> str:
+    """用户的租户 id；调用方给了就直接用（省一次查库）。"""
+    text = str(tenant or "").strip().lower()
+    if text:
+        return text
+    if not str(username or "").strip():
+        return ""
+    user = await store.get_user(username)
+    return str((user or {}).get("tenant_id") or tenants.DEFAULT_TENANT_ID)
+
+
+async def group_limits_of_user(
+    username: str, tenant: Optional[str] = None
+) -> List[Optional[Dict[str, Dict[str, Optional[int]]]]]:
+    """该用户所在各组里**已配置**的额度（没配的组不参与继承）。
+
+    ``tenant`` 目前不参与筛选：``user_group_members`` 的写入路径已经保证成员
+    与组同租户（见 :func:`app.usergroups.add_member`），再加一道过滤只会掩盖
+    数据问题。参数留着是为了与其它读取函数同形。
+    """
+    ids = await usergroups.group_ids_of_user(username)
+    if not ids:
+        return []
+    rows = await _scope_limits_map(SCOPE_GROUP, ids)
+    return [value for value in rows.values() if value is not None]
+
+
+async def group_quota_details(username: str) -> List[Dict[str, Any]]:
+    """该用户所在各组及其额度配置，给读数接口展示用。
+
+    与 :func:`group_limits_of_user` 的区别只有一个：这里带组名与「配没配」，
+    那边只要参与合成的额度。两者用同一个 :func:`_scope_limits_map` 读库，
+    不会出现「生效值来自 A、界面显示 B」的分叉。
+    """
+    groups = await usergroups.groups_of_user(username)
+    if not groups:
+        return []
+    quotas = await _scope_limits_map(SCOPE_GROUP, [str(g["id"]) for g in groups])
+    out: List[Dict[str, Any]] = []
+    for group in groups:
+        parsed = quotas.get(str(group["id"]))
+        out.append(
+            {
+                "id": str(group["id"]),
+                "name": str(group.get("name") or ""),
+                "tenant_id": str(group.get("tenant_id") or ""),
+                "configured": parsed is not None,
+                "quota": parsed,
+            }
+        )
+    return out
+
+
+async def resolve_detail(
+    username: str, role: Optional[str] = None, tenant: Optional[str] = None
+) -> Dict[str, Any]:
+    """把一条继承链上的**每一层**都读出来，供读数接口解释来源。
+
+    返回 ``limits`` / ``source`` 之外，还带上用户级行、角色行、租户行与所在组，
+    界面据此画「这一层的配置 / 这一层没配」。拦截路径不要用它 —— 那里只需要
+    最终的 ``(limits, source)``，多读组名与元数据纯属浪费。
+    """
+    user_row = await get_user_limits(username)
+    groups = await group_quota_details(username)
+    tenant_id = await _tenant_of(username, tenant)
+    tenant_row = await get_scope_limits(SCOPE_TENANT, tenant_id)
+    role_row = await get_role_limits(role)
+    limits, source = resolve_inherited(
+        user_row["quota"],
+        [item["quota"] for item in groups if item["configured"]],
+        tenant_row["quota"],
+        role_row["quota"],
+    )
+    return {
+        "limits": limits,
+        "source": source,
+        "user": user_row,
+        "role": role_row,
+        "tenant_id": tenant_id,
+        "tenant": tenant_row,
+        "groups": groups,
+    }
+
+
 async def effective_limits(
-    username: str, role: Optional[str] = None
+    username: str, role: Optional[str] = None, tenant: Optional[str] = None
 ) -> Tuple[Dict[str, Dict[str, Optional[int]]], str]:
     """某个用户最终生效的额度与来源。
 
     这是资源额度这一层对外的**唯一读口** —— 用量统计与拦截都从这里取额度，
-    免得每个调用点自己拼两层。它**不含**第一层的全局护栏：那是另一个维度
+    免得每个调用点自己拼四层。它**不含**第一层的全局护栏：那是另一个维度
     （全集群台数），由调用方另行取最严。
+
+    ``tenant`` 是可选的省查库参数：调用方手里已经有用户行时（``user["tenant_id"]``）
+    直接传进来，免得为了一个字段再查一次 ``users``。
     """
     user_row = await get_user_limits(username)
+    if user_row["configured"]:
+        # 热路径早退：用户级一配，下面三层根本不用读
+        return normalise_limits(user_row["quota"]), SOURCE_USER
+    group_pool = await group_limits_of_user(username, tenant)
+    tenant_row = await get_scope_limits(SCOPE_TENANT, await _tenant_of(username, tenant))
     role_row = await get_role_limits(role)
-    return resolve_limits(user_row["quota"], role_row["quota"])
+    return resolve_inherited(
+        None, group_pool, tenant_row["quota"], role_row["quota"]
+    )
+
+
+async def alert_recipients(username: str, tenant: Optional[str] = None) -> List[str]:
+    """额度告警除本人之外还应通知谁：**组负责人 + 租户管理员**。
+
+    额度不是只有用户自己关心：组额度 / 租户额度把人卡住时，能改配置的是组负责人
+    与租户管理员。通知他们，额度告警才闭环；否则只有用户自己被拦在门外，而能
+    动手的人一无所知。
+
+    「组负责人」暂取组的 ``created_by``（建组人）—— ``user_groups`` 目前没有独立
+    的负责人字段，创建者是最接近「这个组归谁管」的既有事实。以后组表加了 owner
+    列，只改这一处。
+
+    返回**不含本人**、去重、顺序稳定（组负责人在前，租户管理员在后）。用户不存在
+    或没有租户时返回空表 —— 附加收件人本身不该成为告警的前置条件。
+    """
+    text = str(username or "").strip()
+    if not text:
+        return []
+    out: List[str] = []
+    for group in await usergroups.groups_of_user(text):
+        owner = str(group.get("created_by") or "").strip()
+        if owner and owner != text and owner not in out:
+            out.append(owner)
+
+    tenant_id = await _tenant_of(text, tenant)
+    if tenant_id:
+        for member in await store.list_users(tenant_id=tenant_id):
+            name = str(member.get("username") or "").strip()
+            if not name or name == text or name in out:
+                continue
+            if member.get("role") != security.TENANT_ADMIN_ROLE:
+                continue
+            if not member.get("enabled", True):
+                continue
+            out.append(name)
+    return out
+
 
 
 # ==========================================================================
@@ -853,6 +1231,69 @@ def remaining_for(
     return out
 
 
+async def ip_usage_by_owner() -> Dict[str, int]:
+    """按归属人统计主地址数（一次扫 ``guest_ip`` 快照，供租户用量看板分桶）。
+
+    口径与 :func:`ip_usage_for` 完全一致：一台机器最多一条主地址；归属按
+    ``resource_owner`` 现算（含连接 / 存量 ``-`` 前缀的兜底）。拆成「按人分桶」
+    是因为看板要同时算出租户总量、组用量与每人用量 —— 逐人调一遍
+    :func:`ip_usage_for` 会把同一张表扫 N 次。
+    """
+    async with database.connect() as db:
+        cursor = await db.execute(
+            "SELECT connection_id, node, vmid FROM guest_ip WHERE ip <> ?", ("",)
+        )
+        rows = await cursor.fetchall()
+    owners = await ownership.guest_owners_map()
+    index = ownership.identity_index(owners)
+    counts: Dict[str, int] = {}
+    for row in rows:
+        cid = str(row["connection_id"] or "")
+        vmid = str(row["vmid"] or "")
+        owner = (
+            owners.get(ownership.vm_ref(cid, str(row["node"] or ""), vmid))
+            or index.get((cid, vmid))
+            or index.get(("-", vmid))
+            or ""
+        )
+        if owner:
+            counts[owner] = counts.get(owner, 0) + 1
+    return counts
+
+
+async def ip_usage_for(username: str, tenant: Optional[str] = None) -> int:
+    """统计主 IP 地址数（只认 guest_ip 快照，一台机器最多一条）。"""
+    text = str(username or "").strip()
+    tenant_id = str(tenant or "").strip().lower()
+    if not text and not tenant_id:
+        return 0
+    members = (
+        {text} if text else set(await store.usernames_in_tenant(tenant_id))
+    )
+    if tenant_id and not members:
+        return 0
+    counts = await ip_usage_by_owner()
+    return sum(int(counts.get(name) or 0) for name in members)
+
+
+async def enforce_ip_create(user: Dict[str, Any]) -> None:
+    """新建客户机前校验主 IP 额度；每台新机器按一条主地址计。"""
+    username = str(user.get("username") or "")
+    limits, _source = await effective_limits(
+        username, str(user.get("role") or ""), user.get("tenant_id")
+    )
+    limit = limits.get("ip", {}).get("count")
+    if limit is None:
+        return
+    used = await ip_usage_for(username)
+    if used + 1 > int(limit):
+        raise HTTPException(
+            status_code=403,
+            detail=f"主 IP 地址额度已用尽（{used} / {limit}）",
+            headers={"X-Error-Code": "quota_exceeded"},
+        )
+
+
 async def resource_report(user: Dict[str, Any]) -> Dict[str, Any]:
     """额度 + 用量读数。用户侧接口（``GET /api/quota/me``）与校验共用这一份。
 
@@ -861,7 +1302,8 @@ async def resource_report(user: Dict[str, Any]) -> Dict[str, Any]:
     """
     username = str(user.get("username") or "")
     role = str(user.get("role") or "")
-    limits, source = await effective_limits(username, role)
+    detail = await resolve_detail(username, role, user.get("tenant_id"))
+    limits, source = detail["limits"], detail["source"]
     rows, error = await guest_rows()
     refs = await owned_refs_for(username)
     usage = summarise_usage(rows, refs)
@@ -875,6 +1317,13 @@ async def resource_report(user: Dict[str, Any]) -> Dict[str, Any]:
             # 非空 = 统计不全（有连接没取到），调用方必须拒绝而不是当成 0
             "error": error,
         }
+    ip_count = await ip_usage_for(username)
+    groups["ip"] = {
+        "limits": limits["ip"],
+        "usage": {"count": ip_count},
+        "remaining": remaining_for(limits["ip"], {"count": ip_count}),
+        "error": None,
+    }
 
     snap_limits = limits["snapshot"]
     snap_usage: Optional[Dict[str, Any]] = None
@@ -894,10 +1343,27 @@ async def resource_report(user: Dict[str, Any]) -> Dict[str, Any]:
         "error": snap_error,
     }
 
+    tenant_row = detail["tenant"]
     return {
         "username": username,
         "role": role,
+        # ``source`` ∈ user / group / tenant / role / none，前端据此标注「这份
+        # 上限是谁给的」。下面两块是同一件事的展开：各层原始配置，供界面解释。
         "source": source,
+        "tenant": {
+            "id": detail["tenant_id"],
+            "configured": tenant_row["configured"],
+            "quota": tenant_row["quota"],
+        },
+        "user_groups": [
+            {
+                "id": item["id"],
+                "name": item["name"],
+                "configured": item["configured"],
+                "quota": item["quota"],
+            }
+            for item in detail["groups"]
+        ],
         "bypass": "*" in security.effective_permissions(user),
         "groups": groups,
     }
@@ -1174,7 +1640,7 @@ async def enforce_create(
 
     username = str(user.get("username") or "")
     role = str(user.get("role") or "")
-    limits, _source = await effective_limits(username, role)
+    limits, _source = await effective_limits(username, role, user.get("tenant_id"))
     group_limits = limits[group]
     if all(value is None for value in group_limits.values()):
         return
@@ -1308,7 +1774,7 @@ async def enforce_batch_create(
 
     username = str(user.get("username") or "")
     role = str(user.get("role") or "")
-    limits, _source = await effective_limits(username, role)
+    limits, _source = await effective_limits(username, role, user.get("tenant_id"))
     group_limits = limits[group]
     if all(value is None for value in group_limits.values()):
         return
@@ -1400,7 +1866,7 @@ async def enforce_grow(
 
     username = str(user.get("username") or "")
     role = str(user.get("role") or "")
-    limits, _source = await effective_limits(username, role)
+    limits, _source = await effective_limits(username, role, user.get("tenant_id"))
     group_limits = limits[group]
     if all(value is None for value in group_limits.values()):
         return
@@ -1609,7 +2075,7 @@ async def enforce_snapshot(
 
     username = str(user.get("username") or "")
     role = str(user.get("role") or "")
-    limits, _source = await effective_limits(username, role)
+    limits, _source = await effective_limits(username, role, user.get("tenant_id"))
     snap_limits = limits["snapshot"]
     if all(value is None for value in snap_limits.values()):
         return
@@ -1708,34 +2174,33 @@ async def enforce_snapshot(
     raise HTTPException(status_code=403, detail=problem)
 
 
-async def _users_with_snapshot_limits() -> List[Tuple[str, str]]:
-    """配了快照额度的 ``(用户名, 角色)``。只有这些人需要对账。
+async def _users_with_snapshot_limits() -> List[Tuple[str, str, str]]:
+    """配了快照额度的 ``(用户名, 角色, 租户)``。只有这些人需要对账。
 
-    额度可能来自用户级配置，也可能来自角色默认 —— 两边都要看，只看用户级会漏掉
-    「按角色发的额度」。
+    额度可能来自任意一层（用户 / 组 / 租户 / 角色），所以必须走完整的
+    :func:`effective_limits`；只看用户级会漏掉后面三层发的额度。
     """
-    targets: List[Tuple[str, str]] = []
+    targets: List[Tuple[str, str, str]] = []
     for user in await store.list_users():
         username = str(user.get("username") or "")
         if not username:
             continue
-        limits, _source = await effective_limits(username, str(user.get("role") or ""))
+        role = str(user.get("role") or "")
+        tenant = str(user.get("tenant_id") or "")
+        limits, _source = await effective_limits(username, role, tenant)
         if any(value is not None for value in limits["snapshot"].values()):
-            targets.append((username, str(user.get("role") or "")))
+            targets.append((username, role, tenant))
     return targets
 
 
 async def all_user_limits() -> Dict[str, Optional[Dict[str, Dict[str, Optional[int]]]]]:
-    """整张 ``user_quota`` 表一次读完，返回 ``{用户名: 额度 或 None}``。
+    """整张用户级额度表一次读完，返回 ``{用户名: 额度 或 None}``。
 
     只给额度总览用：那个页面要一次算出**所有人**的额度，逐个查库就是 N 次往返。
     没配过的用户不会出现在结果里（调用方 ``.get()`` 拿到 ``None``，正是
-    「继承角色默认」）。
+    「继续往下继承」）。
     """
-    async with database.connect() as db:
-        cursor = await db.execute("SELECT username, quota FROM user_quota")
-        rows = await cursor.fetchall()
-    return {str(row["username"]): _configured_limits(row["quota"]) for row in rows}
+    return await all_scope_limits(SCOPE_USER)
 
 
 async def all_role_limits() -> Dict[str, Optional[Dict[str, Dict[str, Optional[int]]]]]:
@@ -1754,8 +2219,12 @@ async def overview() -> Dict[str, Any]:
     ``cluster_resources``。这里把读数取一次、按归属分桶，代价是 O(用户数 + 机器数)。
 
     口径与用户侧那份（:func:`resource_report`）**完全共用**：同一个
-    :func:`guest_rows`、同一个 :func:`summarise_usage`、同一个 :func:`resolve_limits`。
-    管理端看到的数字和用户自己看到的必须一致，否则「谁说的对」会变成新问题。
+    :func:`guest_rows`、同一个 :func:`summarise_usage`、同一个
+    :func:`resolve_inherited`。管理端看到的数字和用户自己看到的必须一致，否则
+    「谁说的对」会变成新问题。
+
+    四层的配置都**一次读全**（用户 / 组 / 租户 / 角色），再在内存里按人合成：
+    逐人查库会退化成 O(用户数 × 4) 次往返。
 
     ``error`` 非空表示读数不全 —— 那种情况下用量会偏小，调用方**必须**把它显示
     出来，不能当成「大家都还没用」。
@@ -1763,7 +2232,10 @@ async def overview() -> Dict[str, Any]:
     rows, error = await guest_rows()
     entries = await ownership.all_refs()
     user_limits = await all_user_limits()
+    group_limits = await all_scope_limits(SCOPE_GROUP)
+    tenant_limits = await all_scope_limits(SCOPE_TENANT)
     role_limits = await all_role_limits()
+    memberships = await usergroups.all_memberships()
 
     # 归属按人分桶。快照的 ref 是挂在客户机后面的，总览只看客户机本身。
     by_user: Dict[str, Dict[str, set]] = {}
@@ -1777,6 +2249,7 @@ async def overview() -> Dict[str, Any]:
     for user in await store.list_users():
         username = str(user.get("username") or "")
         role = str(user.get("role") or "")
+        tenant = str(user.get("tenant_id") or tenants.DEFAULT_TENANT_ID)
         bucket = by_user.get(username) or {"vm": set(), "ct": set()}
         # 与 owned_refs_for 同一套：容器那组带上 vm 的 ref（见那边的说明）
         refs = {
@@ -1784,13 +2257,26 @@ async def overview() -> Dict[str, Any]:
             "ct": set(bucket["ct"]) | set(bucket["vm"]),
         }
         usage = summarise_usage(rows, refs)
-        effective, source = resolve_limits(
-            user_limits.get(username), role_limits.get(role)
+        group_ids = memberships.get(username) or []
+        pool = [
+            group_limits[gid]
+            for gid in group_ids
+            if group_limits.get(gid) is not None
+        ]
+        effective, source = resolve_inherited(
+            user_limits.get(username),
+            pool,
+            tenant_limits.get(tenant),
+            role_limits.get(role),
         )
         out.append(
             {
                 "username": username,
                 "role": role,
+                "tenant": tenant,
+                # 所在的组 id 全给出来（含没配额的）：界面要能说「他在哪些组，
+                # 但额度不是组给的」
+                "user_groups": group_ids,
                 "source": source,
                 "limits": effective,
                 "usage": usage,
@@ -1971,7 +2457,7 @@ async def reconcile_snapshots() -> Dict[str, Any]:
 
     refreshed = 0
     over: List[Dict[str, Any]] = []
-    for username, role in targets:
+    for username, role, tenant in targets:
         refs = await owned_refs_for(username)
         # 归属 ref → 读数 ref：存量数据的连接前缀可能对不上（见 owned_refs_in_rows）
         wanted = owned_refs_in_rows(rows, set(refs["vm"]) | set(refs["ct"]))
@@ -1985,7 +2471,7 @@ async def reconcile_snapshots() -> Dict[str, Any]:
             continue
         refreshed += len(counts)
 
-        limits, _source = await effective_limits(username, role)
+        limits, _source = await effective_limits(username, role, tenant)
         snap_limits = limits["snapshot"]
         total = sum(int(value) for value in counts.values())
         reasons: List[str] = []

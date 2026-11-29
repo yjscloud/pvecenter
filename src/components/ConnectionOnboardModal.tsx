@@ -27,6 +27,7 @@ import { Checkbox, Input, Select } from './ui/Input';
 import { Modal } from './ui/Modal';
 import { Notice } from './ui/EmptyState';
 import { IconCheck, IconCopy, IconInfo, IconLink, IconTerminal } from './Icons';
+import { formatDateTime, formatTimeLabel } from '../utils/format';
 import { useToast } from '../hooks/useToast';
 import { copyText } from '../utils/clipboard';
 import { useT, type TFunc } from '../i18n';
@@ -465,7 +466,7 @@ export function ConnectionOnboardModal({
               <p className="onboard-result-body">
                 {t('conn.onboardIssuedBody', {
                   minutes: issued.ttl_minutes,
-                  time: new Date(issued.expires * 1000).toLocaleTimeString(),
+                  time: formatTimeLabel(issued.expires, 86_400),
                 })}
               </p>
               {/* 面板进程比前端旧时没有 max_uses 字段：宁可不显示，也不显示
@@ -599,10 +600,10 @@ export function ConnectionOnboardModal({
             <span className="onboard-code-meta onboard-code-time fs-xs text-muted">
               {row.status === 'used'
                 ? t('conn.onboardUsedAt', {
-                    time: new Date(row.used * 1000).toLocaleString(),
+                    time: formatDateTime(row.used),
                   })
                 : t('conn.onboardExpiresAt', {
-                    time: new Date(row.expires * 1000).toLocaleString(),
+                    time: formatDateTime(row.expires),
                   })}
             </span>
             <div className="onboard-code-actions">

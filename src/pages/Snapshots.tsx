@@ -9,7 +9,7 @@ import { lxcApi, vmsApi } from '../api/endpoints';
 import { guestPath } from '../api/guests';
 import { errorMessage } from '../api/client';
 import { PageShell } from '../components/Layout';
-import { Card } from '../components/ui/Card';
+import { StatCell, StatStrip } from '../components/ui/Card';
 import { Badge } from '../components/ui/Badge';
 import { Button, IconButton } from '../components/ui/Button';
 import { Checkbox, Input, Select } from '../components/ui/Input';
@@ -25,6 +25,8 @@ import { invalidateQuota } from '../hooks/quotaCache';
 import { ConfirmDialog } from '../components/ui/ConfirmDialog';
 import {
   IconSnapshot,
+  IconMemory,
+  IconVm,
   IconRefresh,
   IconTrash,
   IconSearch,
@@ -542,20 +544,26 @@ export function Snapshots() {
       </Notice>
 
       {/* 统计卡片 */}
-      <div className="grid grid-3">
-        <Card>
-          <div className="kpi-label">{t('snapshots.kpi.total')}</div>
-          <div className="kpi-value">{stats.total}</div>
-        </Card>
-        <Card>
-          <div className="kpi-label">{t('snapshots.kpi.withState')}</div>
-          <div className="kpi-value">{stats.withState}</div>
-        </Card>
-        <Card>
-          <div className="kpi-label">{t('snapshots.kpi.vms')}</div>
-          <div className="kpi-value">{stats.vmsWithSnapshots}</div>
-        </Card>
-      </div>
+      <StatStrip columns={3}>
+        <StatCell
+          label={t('snapshots.kpi.total')}
+          value={stats.total}
+          icon={<IconSnapshot size={18} />}
+          tone="accent"
+        />
+        <StatCell
+          label={t('snapshots.kpi.withState')}
+          value={stats.withState}
+          icon={<IconMemory size={18} />}
+          tone="neutral"
+        />
+        <StatCell
+          label={t('snapshots.kpi.vms')}
+          value={stats.vmsWithSnapshots}
+          icon={<IconVm size={18} />}
+          tone="success"
+        />
+      </StatStrip>
 
       {/* 筛选 */}
       <div className="toolbar">

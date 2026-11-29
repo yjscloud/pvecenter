@@ -44,8 +44,14 @@ PATTERN = re.compile(
 
 #: 只在真正的 DDL 语句里找：Python 代码里 `text = ... or default` 这种赋值
 #: 也含 TEXT / DEFAULT 两个词，扫全文会误报。
+#:
+#: 单条 DDL 的右边界取「分号」或「空行」：``SCHEMA`` 那种带分号的语句自然断开；
+#: 写在 Python 里的 ``ALTER TABLE`` 没有分号，靠空行断开。少了这道边界，匹配会
+#: 一路吞掉后面的业务代码 —— docstring 里提一句 ``CREATE TABLE``、代码里写个
+#: ``return text or default``，就会被拼成「TEXT 列带 DEFAULT」的假阳性。
 DDL_STATEMENT = re.compile(
-    r"\b(?:CREATE\s+TABLE|ALTER\s+TABLE)\b[^;]*", re.IGNORECASE | re.DOTALL
+    r"\b(?:CREATE\s+TABLE|ALTER\s+TABLE)\b[^;]*?(?=;|\n[ \t]*\n|\Z)",
+    re.IGNORECASE | re.DOTALL,
 )
 
 

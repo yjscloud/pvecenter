@@ -330,6 +330,18 @@ def reset_session() -> None:
             _session = None
 
 
+def _send(server: smtplib.SMTP, message: EmailMessage) -> None:
+    """发送并检查被拒收的收件人。
+
+    ``send_message`` 只有**全部**收件人被拒时才抛异常；部分被拒时只是返回
+    ``{收件人: (code, msg)}``。此前直接忽略返回值，会把「服务器拒收了这个
+    收件人」记成「发送成功」—— 界面与审计都显示已发送，收件人却永远收不到。
+    """
+    refused = server.send_message(message)
+    if refused:
+        raise smtplib.SMTPRecipientsRefused(refused)
+
+
 def _deliver(cfg: Dict[str, Any], message: EmailMessage) -> None:
     """阻塞式投递，由 to_thread 调用。
 
@@ -351,7 +363,7 @@ def _deliver(cfg: Dict[str, Any], message: EmailMessage) -> None:
             session = _Session(_open(cfg), key)
             _session = session
         try:
-            session.server.send_message(message)
+            _send(session.server, message)
         except Exception as exc:  # noqa: BLE001 - 分类后决定重试还是上抛
             # 复用的会话失效（空闲被踢 / 上一封撞上限流）：重连一次再发。
             # 「对方拒收」是业务错误，重试只会把同一封失败的邮件再发一遍，
@@ -362,7 +374,7 @@ def _deliver(cfg: Dict[str, Any], message: EmailMessage) -> None:
             _session = None
             session = _Session(_open(cfg), key)
             _session = session
-            session.server.send_message(message)
+            _send(session.server, message)
         session.used = time.monotonic()
 
 
@@ -463,6 +475,22 @@ def describe_error(exc: BaseException, cfg: Dict[str, Any]) -> str:
             f"{addr} 拒绝登录（{_smtp_text(exc)}）。"
             "网易 / QQ 这类邮箱必须用「客户端授权码」而不是登录密码，"
             "并且要先在邮箱设置里开启 SMTP 服务。"
+        )
+
+    if isinstance(exc, smtplib.SMTPRecipientsRefused):
+        entries: List[str] = []
+        for name, payload in (getattr(exc, "recipients", {}) or {}).items():
+            try:
+                code, reason = payload
+            except (TypeError, ValueError):
+                code, reason = "", payload
+            if isinstance(reason, bytes):
+                reason = reason.decode("utf-8", "replace")
+            detail = f"{code} {str(reason).strip()}".strip()
+            entries.append(f"{name}（{detail}）" if detail else str(name))
+        return (
+            f"服务器拒收收件人：{'、'.join(entries) or '（未知地址）'}。"
+            "请确认该邮箱地址存在、没有拼写错误，且没有把面板的发件地址加入黑名单。"
         )
 
     if isinstance(exc, smtplib.SMTPResponseException):
@@ -668,6 +696,67 @@ def rejection_mail(username: str, reason: str, panel_url: str) -> Tuple[str, str
     return subject, "\n".join(lines), wrap_html(
         i18n.pick("注册申请未通过", "Registration declined"), lines[:-1], panel_url
     )
+
+
+def quota_decision_mail(
+    username: str,
+    approved: bool,
+    quota_lines: List[str],
+    approver: str,
+    note: str,
+    panel_url: str = "",
+) -> Tuple[str, str, str]:
+    """额度申请审批结果通知申请人。
+
+    语言：由调用方用 ``i18n.use_language(收件人语言)`` 设定 —— 收件人是申请人，
+    其语言存在 user_prefs 里，与审批人当前界面语言无关。
+
+    必须把**实际生效的额度**逐项写出来：审批通过却没生效、或通过的是另一份
+    更小的申请，是用户最难自己发现的两类问题，邮件里给出数字就能一眼核对。
+    """
+    if approved:
+        subject = i18n.pick(
+            f"[额度申请] 已通过：{username}",
+            f"[Quota request] Approved: {username}",
+        )
+        title = i18n.pick("额度申请已通过", "Quota request approved")
+        lead = i18n.pick(
+            f"账号 {username} 的额度申请已通过，新的额度已生效。",
+            f"The quota request for {username} was approved and the new quota is now in effect.",
+        )
+        quota_heading = i18n.pick("生效额度：", "Applied quota:")
+    else:
+        subject = i18n.pick(
+            f"[额度申请] 未通过：{username}",
+            f"[Quota request] Declined: {username}",
+        )
+        title = i18n.pick("额度申请未通过", "Quota request declined")
+        lead = i18n.pick(
+            f"账号 {username} 的额度申请未通过。",
+            f"The quota request for {username} was declined.",
+        )
+        quota_heading = i18n.pick("申请的额度：", "Requested quota:")
+
+    lines = [lead, "", quota_heading, *quota_lines]
+    if approver:
+        lines.append(i18n.pick(f"审批人：{approver}", f"Approver: {approver}"))
+    if note:
+        lines.append(
+            i18n.pick(f"备注：{note}", f"Note: {note}")
+            if approved
+            else i18n.pick(f"拒绝理由：{note}", f"Reason: {note}")
+        )
+    lines += [
+        "",
+        i18n.pick(
+            "可在面板的虚拟机 / 容器列表顶部查看当前额度。",
+            "You can check your current quota at the top of the VM / container list.",
+        ),
+    ]
+    body_lines = list(lines)
+    if panel_url:
+        lines.append(panel_url)
+    return subject, "\n".join(lines), wrap_html(title, body_lines, panel_url)
 
 
 def account_expiry_mail(

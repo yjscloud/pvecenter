@@ -49,6 +49,7 @@ import { useAuth } from "../hooks/useAuth";
 import { PagerBar, usePaged } from "../hooks/usePaged";
 import { useRefreshInterval } from "../hooks/useRefreshInterval";
 import { useToast } from "../hooks/useToast";
+import { UnsavedChangesDialog, useUnsavedChanges } from "../hooks/useUnsavedChanges";
 import { useT } from "../i18n";
 
 export function Frp() {
@@ -1702,6 +1703,7 @@ function RuleRow({
   /** 复制成功的短暂反馈：按钮图标换成对勾，1.5 秒后还原 */
   const [copied, setCopied] = useState(false);
   const isDirty = JSON.stringify(draft) !== JSON.stringify(rule);
+  const unsaved = useUnsavedChanges(isDirty);
 
   /* 只在服务端值真的变化时才同步草稿：列表每 8 秒轮询一次，
      不能因为拿到新对象就把用户正在输入的内容覆盖掉 */
@@ -1754,6 +1756,7 @@ function RuleRow({
   return (
     <tr>
       <td>
+        <UnsavedChangesDialog blocker={unsaved} />
         <Badge variant={rule.username === "" ? "warning" : "neutral"} size="sm">
           {rule.username || t('frp.ownerless')}
         </Badge>

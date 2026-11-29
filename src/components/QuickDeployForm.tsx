@@ -364,7 +364,9 @@ export function QuickDeployForm({
        网络出去。之前这里卡了 ipMode === 'static'，DHCP 模式下连池都不拉，
        界面上自然没有任何网段可选。 */
     enabled: open,
-    staleTime: 30_000,
+    /* 与后端快照 TTL（10s）对齐：更短拿到的是同一份快照，更长就可能预填一个
+       刚被占用的地址，见 app/ippool.py 的 SCAN_TTL_SECONDS。 */
+    staleTime: 10_000,
     retry: false,
   });
 

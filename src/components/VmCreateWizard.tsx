@@ -772,11 +772,13 @@ export function VmCreateWizard({ open, onClose, onCreated }: VmCreateWizardProps
 
   /* 存储可选列表 */
   /* ---- IP 地址池（可选）：提供未被占用的静态地址 ---- */
+  /* staleTime 与后端快照 TTL（10s）对齐，理由同容器向导：更短还是同一份快照，
+     更长则可能预填一个刚被别人占掉的地址。 */
   const poolsQuery = useQuery({
     queryKey: ['ip-pools'],
     queryFn: ipPoolsApi.get,
     enabled: open,
-    staleTime: 30_000,
+    staleTime: 10_000,
     retry: false,
   });
 

@@ -2,6 +2,7 @@
    pvecenter — EmptyState / ErrorState
    ========================================================================== */
 
+import { useState } from 'react';
 import type { ReactNode } from 'react';
 import { IconAlert, IconInfo } from '../Icons';
 import { useT } from '../../i18n';
@@ -42,6 +43,8 @@ export function EmptyState({
 export interface ErrorStateProps {
   title?: string;
   message?: string;
+  /** 「下一步能做什么」：与 message 分开渲染，避免和原始错误正文混成一段 */
+  hint?: string;
   onRetry?: () => void;
   /** 功能未实现时的友好提示 */
   notImplemented?: boolean;
@@ -57,6 +60,7 @@ export interface ErrorStateProps {
 export function ErrorState({
   title,
   message,
+  hint,
   onRetry,
   notImplemented = false,
   action,
@@ -72,6 +76,7 @@ export function ErrorState({
           {title ?? (notImplemented ? t('state.notImplemented') : t('state.loadFailed'))}
         </div>
         {message ? <div className="error-message">{message}</div> : null}
+        {hint ? <div className="error-hint fs-sm text-muted">{hint}</div> : null}
       </div>
       {onRetry || action ? (
         <div className="error-actions">
@@ -133,8 +138,16 @@ export function CollapsibleCard({
   defaultOpen?: boolean;
   icon?: ReactNode;
 }) {
+  /* open 必须自己管：只写 <details open={defaultOpen}> 时，用户点一下会折叠，
+     但父组件任何一次重渲染都会把 open 属性重新打回去，表现成「关不掉」。
+     受控后折叠与展开都与用户的点击一致。 */
+  const [open, setOpen] = useState(defaultOpen);
   return (
-    <details className="collapsible" open={defaultOpen}>
+    <details
+      className="collapsible"
+      open={open}
+      onToggle={(event) => setOpen(event.currentTarget.open)}
+    >
       <summary className="collapsible-summary">
         {icon ? <span className="collapsible-icon">{icon}</span> : null}
         <span className="collapsible-title">{title}</span>

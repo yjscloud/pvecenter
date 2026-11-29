@@ -190,10 +190,30 @@ export const guestsApi = {
     username: string | null,
     connectionId?: string,
     reason?: string,
+    role?: 'owner' | 'steward',
+    /** ``role=steward`` 时为代管人用户名，空串 = 撤销代管 */
+    steward?: string | null,
   ) =>
     isLxc(g)
-      ? lxcApi.assignOwner(g.node, g.vmid, username, connectionId, reason)
-      : vmsApi.assignOwner(g.node, g.vmid, username, connectionId, g.type, reason),
+      ? lxcApi.assignOwner(
+          g.node,
+          g.vmid,
+          username,
+          connectionId,
+          reason,
+          role,
+          steward,
+        )
+      : vmsApi.assignOwner(
+          g.node,
+          g.vmid,
+          username,
+          connectionId,
+          g.type,
+          reason,
+          role,
+          steward,
+        ),
 
   /**
    * 改名。

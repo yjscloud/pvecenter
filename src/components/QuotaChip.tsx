@@ -21,13 +21,38 @@
 
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useT } from '../i18n';
-import type { GlobalQuotaInfo, QuotaGroupReport, VmQuotaInfo } from '../api/types';
+import { useAuth } from '../hooks/useAuth';
+import { useToast } from '../hooks/useToast';
+import { quotaApi } from '../api/endpoints';
+import { errorMessage } from '../api/client';
+import { Modal } from './ui/Modal';
+import { Button } from './ui/Button';
+import { Input } from './ui/Input';
+import {
+  QuotaDeltaEditor,
+  countDeltaItems,
+  deltaFromInputs,
+  deltaSummary,
+  hasDeltaError,
+  hasLimitedDimension,
+  type QuotaDeltaInputs,
+} from './QuotaDeltaEditor';
+import type {
+  GlobalQuotaInfo,
+  MyQuotaReport,
+  QuotaGroupReport,
+  VmQuotaInfo,
+} from '../api/types';
 
 export interface QuotaChipProps {
   /** 平台台数上限的读数（``GET /vms/quota`` 或 ``/lxc/quota``）；还没读到就是 undefined */
   quota?: VmQuotaInfo | null;
   /** 我名下（按人分配）的那一层读数；没配额度就是 null */
   mine?: QuotaGroupReport | null;
+  /** 完整的当前生效额度：申请弹窗以它为基准展示「当前 / 已用」 */
+  current?: MyQuotaReport | null;
+  /** 当前列表是哪一类资源：决定申请弹窗先展开哪一组 */
+  group: 'vm' | 'ct';
   /** 计数单位（「台」/「个」） */
   unit: string;
   /** 名词（「虚拟机」/「容器」），浮层标题用 */
@@ -78,9 +103,15 @@ const DIMENSIONS: Array<{
   { field: 'disk_gb', labelKey: 'quota.fieldLabel.disk', unitKey: 'gb', scale: 1 },
 ];
 
-export function QuotaChip({ quota, mine, unit, noun }: QuotaChipProps) {
+export function QuotaChip({ quota, mine, current, group, unit, noun }: QuotaChipProps) {
   const t = useT();
   const [open, setOpen] = useState(false);
+  const { isAdmin } = useAuth();
+  const toast = useToast();
+  const [requestOpen, setRequestOpen] = useState(false);
+  const [inputs, setInputs] = useState<QuotaDeltaInputs>({});
+  const [reason, setReason] = useState('');
+  const [sending, setSending] = useState(false);
 
   /* 平台那层只对「能管理面板设置」的人展示明细（后端 scope=global 时才有
      ``global``）。普通用户拿到的是自己名下的口径，平台数字根本不下发 —— 这里
@@ -182,7 +213,50 @@ export function QuotaChip({ quota, mine, unit, noun }: QuotaChipProps) {
       ? t('guestList.quotaUnlimited')
       : t('guestList.quotaRemaining', { remaining, unit });
 
+  const delta = deltaFromInputs(inputs);
+  const deltaCount = countDeltaItems(delta);
+  const deltaInvalid = hasDeltaError(inputs);
+  const requestable = hasLimitedDimension(current ?? null);
+  const canSubmit =
+    Boolean(current) && requestable && !deltaInvalid && deltaCount > 0 && !sending;
+
+  const submitRequest = async () => {
+    if (!canSubmit) return;
+    setSending(true);
+    try {
+      await quotaApi.requestQuota({ delta, reason: reason.trim() || undefined });
+      toast.success(t('quota.requestSent'));
+      setRequestOpen(false);
+      setInputs({});
+      setReason('');
+    } catch (err) {
+      toast.error(t('quota.requestFailed'), errorMessage(err));
+    } finally {
+      setSending(false);
+    }
+  };
+
+  /* 申请弹窗底部的状态：与组额度保存栏同一套「点 + 文案 + 主按钮」，
+     让两处对「还要填什么 / 能不能提交」的反馈长得一样 */
+  const requestFootState = !current || !requestable
+    ? ''
+    : deltaInvalid
+      ? 'is-invalid'
+      : deltaCount > 0
+        ? 'is-ready'
+        : '';
+  const requestFootText = !current
+    ? t('quota.deltaNoReadings')
+    : !requestable
+      ? t('quota.requestSummaryNothing')
+      : deltaInvalid
+        ? t('quota.requestSummaryInvalid')
+        : deltaCount > 0
+          ? t('quota.requestSummaryDelta', { n: deltaCount })
+          : t('quota.requestSummaryEmpty');
+
   return (
+    <>
     <span className="quota-chip-wrap" ref={wrapRef}>
       <button
         type="button"
@@ -271,9 +345,97 @@ export function QuotaChip({ quota, mine, unit, noun }: QuotaChipProps) {
               : exhausted
                 ? t('quota.askAdmin')
                 : t('quota.byAdmin')}
+            {!isAdmin ? (
+              <div style={{ marginTop: 8 }}>
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  onClick={() => {
+                    setInputs({});
+                    setReason('');
+                    setRequestOpen(true);
+                  }}
+                >
+                  {t('quota.requestButton')}
+                </Button>
+              </div>
+            ) : null}
           </div>
         </div>
       ) : null}
     </span>
+
+      <Modal
+        open={requestOpen}
+        onClose={sending ? () => undefined : () => setRequestOpen(false)}
+        title={t('quota.requestTitle')}
+        description={t('quota.requestHint')}
+        size="xl"
+        footer={
+          <div className="tenant-modal-foot">
+            <div className={`quota-savebar quota-savebar--dock ${requestFootState}`}>
+              <div className="quota-save-status" aria-live="polite">
+                <span className="quota-save-dot" aria-hidden="true" />
+                <span title={deltaCount > 0 ? deltaSummary(delta, t) : undefined}>
+                  {requestFootText}
+                </span>
+              </div>
+            </div>
+            <div className="tenant-modal-foot-actions">
+              <Button
+                variant="secondary"
+                onClick={() => setRequestOpen(false)}
+                disabled={sending}
+              >
+                {t('common.cancel')}
+              </Button>
+              <Button
+                variant="primary"
+                className="quota-save-btn"
+                onClick={() => void submitRequest()}
+                loading={sending}
+                disabled={!canSubmit}
+              >
+                {t('quota.requestSubmit')}
+              </Button>
+            </div>
+          </div>
+        }
+      >
+        <div className="quota-request">
+          <QuotaDeltaEditor
+            current={current ?? null}
+            primary={group}
+            value={inputs}
+            onChange={setInputs}
+            disabled={sending}
+          />
+          {/* 申请原因与「基本信息」同一套卡片外观：这一段是审批人最先看的内容。
+              读不到额度或全部不限时不画 —— 那时提交按钮是禁用的，留着输入框只会
+              让人以为「写个原因就能提交」。 */}
+          {current && requestable ? (
+            <section className="settings-card">
+              <header className="settings-card-head">
+                <div className="settings-card-heading">
+                  <h4 className="settings-card-title">
+                    {t('quota.requestReasonTitle')}
+                  </h4>
+                  <p className="settings-card-desc">{t('quota.requestReasonHint')}</p>
+                </div>
+              </header>
+              <div className="settings-card-body">
+                <Input
+                  label={t('quota.requestReason')}
+                  value={reason}
+                  onChange={(e) => setReason(e.target.value)}
+                  placeholder={t('quota.requestReasonPlaceholder')}
+                  disabled={sending}
+                />
+              </div>
+            </section>
+          ) : null}
+        </div>
+      </Modal>
+    </>
   );
 }

@@ -6,6 +6,8 @@
    续期流水线每一步的结果。腾讯云密钥收进折叠卡，首屏只留巡检信息。
    ========================================================================== */
 
+/* 工作流样式只服务这几个页面：随路由懒加载，不占后台首屏 */
+import '../styles/workflow.css';
 import { Fragment, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { useSearchParams } from "react-router";
 import { useQuery, useQueryClient } from "@tanstack/react-query";

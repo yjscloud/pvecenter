@@ -54,6 +54,7 @@ import {
   IconTrash,
 } from './Icons';
 import { useToast } from '../hooks/useToast';
+import { UnsavedChangesDialog, useUnsavedChanges } from '../hooks/useUnsavedChanges';
 import { useRefreshInterval } from '../hooks/useRefreshInterval';
 import { useT } from '../i18n';
 import { ConnectionOnboardModal } from './ConnectionOnboardModal';
@@ -114,6 +115,8 @@ export function ConnectionManager({
   const [saving, setSaving] = useState(false);
   const [errors, setErrors] = useState<Record<string, string>>({});
   const [dirty, setDirty] = useState(false);
+  /* 刷新 / 关标签页保护（站内跳转见 hook 注释） */
+  const unsaved = useUnsavedChanges(dirty);
   /* 正在执行「一键修复令牌权限」的连接 id */
   const [repairingId, setRepairingId] = useState<string | null>(null);
   /* 正在切换「暂停接入」的连接 id：只锁它自己，不锁整张卡片网格 */
@@ -575,6 +578,7 @@ export function ConnectionManager({
 
   return (
     <>
+      <UnsavedChangesDialog blocker={unsaved} />
       <Card className={`conn-view-${viewMode}`}>
         <CardHeader
           title={t('conn.title')}

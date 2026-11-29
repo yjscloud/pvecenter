@@ -24,6 +24,7 @@ export const enCore: Partial<Record<MessageKey, string>> = {
   'common.done': 'Done',
   'common.back': 'Back',
   'common.copy': 'Copy',
+  'common.details': 'View details',
   'common.more': 'More',
   'common.enable': 'Enable',
   'common.disable': 'Disable',
@@ -96,6 +97,7 @@ export const enCore: Partial<Record<MessageKey, string>> = {
   /* -------------------------------------------------------------- Topbar */
   'topbar.openNav': 'Open navigation menu',
   'topbar.searchPlaceholder': 'Search…',
+
   'topbar.searchAria': 'Global search (pages and resources)',
   'topbar.searchTitle': 'Global search: pages / VMs / containers / nodes / storage / users',
   'topbar.refreshAll': 'Refresh all data',
@@ -629,6 +631,8 @@ export const enCore: Partial<Record<MessageKey, string>> = {
   'status.user.rejected': 'Rejected',
   'status.role.admin': 'Administrator',
   'status.role.operator': 'Operator',
+  'status.role.region_admin': 'Region admin',
+  'status.role.tenant_admin': 'Tenant admin',
   'status.role.viewer': 'Viewer',
   'status.net.bridge': 'Linux bridge',
   'status.net.ovsBridge': 'OVS bridge',

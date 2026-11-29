@@ -155,9 +155,47 @@ CREATE TABLE IF NOT EXISTS metrics_history (
 """
 
 
+#: 小时聚合层（P2-3）。原始点保留 7 天，长区间与月报读这张表。
+#:
+#: 为什么存「和」而不是直接存平均：跨多个小时再按任意步长聚合时，只有用
+#: ``SUM(x_sum)/SUM(samples)`` 才是样本加权的真实平均；直接平均各小时的平均值
+#: 会让样本少的小时权重过大（夜间掉线的机器会污染曲线）。
+#:
+#: 计数器类字段（netin / netout / diskread / diskwrite）取小时内最大值近似
+#: 「最后一次读数」。没有用 ``MAX(ts)`` 子查询：那要为每个对象再扫一遍，
+#: 而计数器回退（重启 / 迁移）本来就该由读侧丢弃，这里不做额外校正。
+ROLLUP_SCHEMA = """
+CREATE TABLE IF NOT EXISTS metrics_hourly (
+    hour          BIGINT       NOT NULL,
+    scope         VARCHAR(8)   NOT NULL,
+    connection_id VARCHAR(64)  NOT NULL DEFAULT '-',
+    node          VARCHAR(64)  NOT NULL DEFAULT '',
+    vmid          INT          NOT NULL DEFAULT 0,
+    guest_type    VARCHAR(8)   NOT NULL DEFAULT '',
+    name          VARCHAR(128) NOT NULL DEFAULT '',
+    status        VARCHAR(32)  NOT NULL DEFAULT '',
+    cpu_sum       DOUBLE       NOT NULL DEFAULT 0,
+    mem_sum       DOUBLE       NOT NULL DEFAULT 0,
+    disk_sum      DOUBLE       NOT NULL DEFAULT 0,
+    uptime_sum    DOUBLE       NOT NULL DEFAULT 0,
+    netin_last    BIGINT       NULL,
+    netout_last   BIGINT       NULL,
+    diskread_last BIGINT       NULL,
+    diskwrite_last BIGINT      NULL,
+    maxcpu        INT          NULL,
+    maxmem        BIGINT       NULL,
+    maxdisk       BIGINT       NULL,
+    up_samples    INT          NOT NULL DEFAULT 0,
+    samples       INT          NOT NULL DEFAULT 0,
+    PRIMARY KEY (scope, connection_id, node, vmid, hour),
+    KEY idx_hourly_hour (hour)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+"""
+
+
 async def init_table() -> None:
     async with database.connect() as db:
-        await db.executescript(SCHEMA)
+        await db.executescript(SCHEMA + ROLLUP_SCHEMA)
         await db.commit()
 
 
@@ -337,7 +375,121 @@ async def sample_once(now: Optional[float] = None) -> int:
 
     if not points:
         return 0
+
+    # 自适应降频（P2-3）：客户机数超过阈值时按 vmid 分片错峰。
+    # 节点行永远是全量 —— 节点数量少、且告警与容量预测主要看节点。
+    threshold = int(settings.metrics_guest_sample_threshold)
+    guests = [p for p in points if p.get("scope") == SCOPE_GUEST]
+    if threshold > 0 and len(guests) > threshold:
+        factor = (len(guests) + threshold - 1) // threshold
+        step = max(1, int(settings.metrics_sample_interval))
+        slot = (ts // step) % factor
+        guests = [
+            point for point in guests if int(point.get("vmid") or 0) % factor == slot
+        ]
+        points = [p for p in points if p.get("scope") != SCOPE_GUEST] + guests
+
     return await _write(points)
+
+
+# ------------------------------------------------------------------ 小时聚合
+#: 聚合粒度：一小时。与保留期配合，3000 台时聚合层约 7.2 万行/天。
+ROLLUP_HOUR = 3_600
+#: 单轮最多回补多少小时：既覆盖「面板停机一夜」，又不至于首次启动扫全表。
+_ROLLUP_LOOKBACK_HOURS = 48
+
+_ROLLUP_COLUMNS = (
+    "hour",
+    "scope",
+    "connection_id",
+    "node",
+    "vmid",
+    "guest_type",
+    "name",
+    "status",
+    "cpu_sum",
+    "mem_sum",
+    "disk_sum",
+    "uptime_sum",
+    "netin_last",
+    "netout_last",
+    "diskread_last",
+    "diskwrite_last",
+    "maxcpu",
+    "maxmem",
+    "maxdisk",
+    "up_samples",
+    "samples",
+)
+
+
+def _rollup_sql() -> str:
+    columns = ", ".join(f"`{name}`" for name in _ROLLUP_COLUMNS)
+    updates = ", ".join(
+        f"`{name}`=VALUES(`{name}`)"
+        for name in _ROLLUP_COLUMNS
+        if name not in ("scope", "connection_id", "node", "vmid", "hour")
+    )
+    return (
+        f"INSERT INTO metrics_hourly ({columns}) "
+        "SELECT FLOOR(ts / 3600) * 3600 AS hour, scope, connection_id, node, vmid,"
+        "       MAX(guest_type), MAX(name), MAX(status),"
+        "       SUM(COALESCE(cpu, 0)), SUM(COALESCE(mem, 0)),"
+        "       SUM(COALESCE(disk, 0)), SUM(COALESCE(uptime, 0)),"
+        "       MAX(netin), MAX(netout), MAX(diskread), MAX(diskwrite),"
+        "       MAX(maxcpu), MAX(maxmem), MAX(maxdisk),"
+        "       SUM(CASE WHEN status IN ('online', 'running') THEN 1 ELSE 0 END),"
+        "       COUNT(*) "
+        "FROM metrics_history WHERE ts >= ? AND ts < ? "
+        "GROUP BY scope, connection_id, node, vmid, hour "
+        f"ON DUPLICATE KEY UPDATE {updates}"
+    )
+
+
+async def rollup_once(now: Optional[float] = None) -> int:
+    """把已完成的整点小时折进 ``metrics_hourly``，返回写入/更新的行数。
+
+    可重复执行：同一小时重跑会覆盖原行（UPSERT），所以调度晚点、手动补跑、
+    以及「采样比聚合晚到几秒」都不会产生重复桶。
+    """
+    if not settings.metrics_rollup_enabled:
+        return 0
+    end = int((now if now is not None else time.time()) // ROLLUP_HOUR * ROLLUP_HOUR)
+    if end <= 0:
+        return 0
+
+    async with database.connect() as db:
+        cursor = await db.execute("SELECT MAX(hour) AS latest FROM metrics_hourly")
+        row = await cursor.fetchone()
+        latest = int(row["latest"]) if row and row["latest"] is not None else 0
+        if latest:
+            # 回补最后 6 小时：采样点可能比聚合晚到，重叠重算比留空洞便宜
+            start = min(latest - ROLLUP_HOUR, end - 6 * ROLLUP_HOUR)
+            start = max(start, end - _ROLLUP_LOOKBACK_HOURS * ROLLUP_HOUR)
+        else:
+            start = end - 24 * ROLLUP_HOUR
+        if start >= end:
+            return 0
+        cursor = await db.execute(_rollup_sql(), (start, end))
+        affected = cursor.rowcount if cursor.rowcount and cursor.rowcount > 0 else 0
+
+        # 首次启用 / 从 30 天降到 7 天时，聚合层只有最近一段。这里每轮再往历史
+        # 方向补 24 小时，直到覆盖到原始层的保留边界；清理任务在那之前不会删
+        # 原始行（见 purge_old），所以不会出现「还没聚合就先把历史删了」。
+        cursor = await db.execute("SELECT MIN(hour) AS oldest FROM metrics_hourly")
+        row = await cursor.fetchone()
+        oldest = int(row["oldest"]) if row and row["oldest"] is not None else 0
+        retention_floor = end - max(1, int(settings.metrics_retention_days)) * 86_400
+        if oldest and oldest > retention_floor:
+            back_start = oldest - 24 * ROLLUP_HOUR
+            cursor = await db.execute(_rollup_sql(), (back_start, oldest))
+            affected += cursor.rowcount if cursor.rowcount and cursor.rowcount > 0 else 0
+
+        await db.commit()
+
+    if affected:
+        logger.info("监控指标聚合：写入 %d 行（%d → %d）", affected, start, end)
+    return affected
 
 
 # ------------------------------------------------------------------ 保留策略
@@ -351,14 +503,26 @@ async def purge_old(now: Optional[float] = None) -> int:
     if not settings.metrics_history_enabled or days <= 0:
         return 0
 
-    cutoff = int((now if now is not None else time.time()) - days * 86_400)
+    stamp = now if now is not None else time.time()
+    cutoff = int(stamp - days * 86_400)
     deleted = 0
 
     async with database.connect() as db:
-        for _ in range(_PURGE_MAX_BATCHES):
+        # 安全闸门：只有聚合层已经覆盖到保留边界之后，才允许删原始行。
+        # 否则「默认 30 天改成 7 天」的升级会在第一轮清理时直接抹掉 23 天历史，
+        # 而这段时间还没进聚合层 —— 用户只是升级了一下，历史却没了。
+        raw_cutoff: Optional[int] = cutoff
+        if settings.metrics_rollup_enabled:
+            cursor = await db.execute("SELECT MIN(hour) AS oldest FROM metrics_hourly")
+            row = await cursor.fetchone()
+            oldest = int(row["oldest"]) if row and row["oldest"] is not None else 0
+            if not oldest or oldest > cutoff:
+                raw_cutoff = None
+
+        for _ in range(_PURGE_MAX_BATCHES if raw_cutoff is not None else 0):
             cursor = await db.execute(
                 "DELETE FROM metrics_history WHERE ts < ? LIMIT ?",
-                (cutoff, _PURGE_BATCH),
+                (raw_cutoff, _PURGE_BATCH),
             )
             affected = cursor.rowcount
             await db.commit()
@@ -369,9 +533,29 @@ async def purge_old(now: Optional[float] = None) -> int:
             if affected < _PURGE_BATCH:
                 break
 
+        # 聚合层按自己的保留期清理：原始行删掉之后，长区间仍然要靠它。
+        rollup_days = int(settings.metrics_rollup_retention_days)
+        if settings.metrics_rollup_enabled and rollup_days > 0:
+            rollup_cutoff = int(stamp - rollup_days * 86_400)
+            for _ in range(_PURGE_MAX_BATCHES):
+                cursor = await db.execute(
+                    "DELETE FROM metrics_hourly WHERE hour < ? LIMIT ?",
+                    (rollup_cutoff, _PURGE_BATCH),
+                )
+                affected = cursor.rowcount
+                await db.commit()
+                if affected <= 0:
+                    break
+                deleted += affected
+                if affected < _PURGE_BATCH:
+                    break
+
     if deleted:
         logger.info(
-            "清理过期监控历史 %d 行（保留 %d 天）", deleted, days
+            "清理过期监控历史 %d 行（原始保留 %d 天，聚合保留 %d 天）",
+            deleted,
+            days,
+            int(settings.metrics_rollup_retention_days),
         )
     return deleted
 
@@ -385,6 +569,17 @@ def _series_key(connection_id: str, node: str, vmid: int) -> Tuple[str, str, int
     （读数被平均、上限被取大），看起来像机器在「忽快忽慢」。
     """
     return (connection_id, node, vmid)
+
+
+async def _hourly_covered(scope: str, start: int, end: int) -> bool:
+    """区间内是否已有聚合行。一次走索引的存在性探测，比「查回来是空的」可靠。"""
+    async with database.connect() as db:
+        cursor = await db.execute(
+            "SELECT 1 FROM metrics_hourly WHERE scope = ? AND hour >= ? AND hour <= ?"
+            " LIMIT 1",
+            (scope, int(start), int(end)),
+        )
+        return await cursor.fetchone() is not None
 
 
 async def query(
@@ -416,7 +611,17 @@ async def query(
     if scope not in SCOPES:
         raise ValueError(f"未知作用域：{scope}")
 
-    where = ["scope = ?", "ts >= ?", "ts <= ?"]
+    # 步长达到 1 小时就说明是长区间回看：原始层只保留 7 天，直接读小时聚合层，
+    # 既避免扫爆原始表，也不会因为原始行被清掉而出现「越往前越空」。
+    hourly = bool(settings.metrics_rollup_enabled) and step >= ROLLUP_HOUR
+    if hourly and not await _hourly_covered(scope, start, end):
+        # 聚合层还没跑到这段区间（刚升级 / 刚开启 / 查询的是历史旧数据）：
+        # 回落到原始行。宁可多扫一点，也不能给出一张空图。
+        hourly = False
+    source = "hourly" if hourly else "raw"
+    ts_column = "hour" if hourly else "ts"
+
+    where = [f"scope = ?", f"{ts_column} >= ?", f"{ts_column} <= ?"]
     params: List[Any] = [scope, start, end]
 
     if node:
@@ -439,6 +644,7 @@ async def query(
                 "to": end,
                 "series": [],
                 "truncated": False,
+                "source": source,
             }
         # 与 resource_owner.ref 同一拼法：``<连接或 "-">:<节点>:<VMID>``。
         #
@@ -460,27 +666,49 @@ async def query(
         for cid, node_name, vmid_value in tuples:
             params.extend([cid, node_name, vmid_value])
 
-    sql = (
-        # name / guest_type 用 MAX() 包起来而不是进 GROUP BY：一旦窗口内改过名，
-        # 按 name 分组会让同一个桶裂成两行、序列里出现重复的时间点。
-        # connection_id 必须进 GROUP BY：两台 PVE 的同名节点 + 同号机器是两台机器。
-        "SELECT connection_id, node, vmid,"
-        "       MAX(name) AS name, MAX(guest_type) AS guest_type,"
-        "       FLOOR(ts / ?) * ? AS bucket,"
-        "       AVG(cpu) AS cpu, MAX(maxcpu) AS maxcpu,"
-        "       AVG(mem) AS mem, MAX(maxmem) AS maxmem,"
-        "       AVG(disk) AS disk, MAX(maxdisk) AS maxdisk,"
-        "       AVG(netin) AS netin, AVG(netout) AS netout,"
-        "       AVG(diskread) AS diskread, AVG(diskwrite) AS diskwrite,"
-        "       AVG(uptime) AS uptime,"
-        "       AVG(CASE WHEN status = ? THEN 1 ELSE 0 END) AS up_ratio,"
-        "       COUNT(*) AS samples "
-        "FROM metrics_history WHERE " + " AND ".join(where) + " "
-        "GROUP BY connection_id, node, vmid, bucket "
-        "ORDER BY connection_id, node, vmid, bucket "
-        "LIMIT ?"
-    )
-    query_params: List[Any] = [step, step, UP_STATUS[scope]]
+    if hourly:
+        # 聚合层存的是「和 + 样本数」，这里按样本加权还原平均；直接平均各小时的
+        # 平均值会让夜间掉线的小时权重过大。
+        sql = (
+            "SELECT connection_id, node, vmid,"
+            "       MAX(name) AS name, MAX(guest_type) AS guest_type,"
+            "       FLOOR(hour / ?) * ? AS bucket,"
+            "       SUM(cpu_sum) / NULLIF(SUM(samples), 0) AS cpu, MAX(maxcpu) AS maxcpu,"
+            "       SUM(mem_sum) / NULLIF(SUM(samples), 0) AS mem, MAX(maxmem) AS maxmem,"
+            "       SUM(disk_sum) / NULLIF(SUM(samples), 0) AS disk, MAX(maxdisk) AS maxdisk,"
+            "       MAX(netin_last) AS netin, MAX(netout_last) AS netout,"
+            "       MAX(diskread_last) AS diskread, MAX(diskwrite_last) AS diskwrite,"
+            "       SUM(uptime_sum) / NULLIF(SUM(samples), 0) AS uptime,"
+            "       SUM(up_samples) / NULLIF(SUM(samples), 0) AS up_ratio,"
+            "       SUM(samples) AS samples "
+            "FROM metrics_hourly WHERE " + " AND ".join(where) + " "
+            "GROUP BY connection_id, node, vmid, bucket "
+            "ORDER BY connection_id, node, vmid, bucket "
+            "LIMIT ?"
+        )
+        query_params: List[Any] = [step, step]
+    else:
+        sql = (
+            # name / guest_type 用 MAX() 包起来而不是进 GROUP BY：一旦窗口内改过名，
+            # 按 name 分组会让同一个桶裂成两行、序列里出现重复的时间点。
+            # connection_id 必须进 GROUP BY：两台 PVE 的同名节点 + 同号机器是两台机器。
+            "SELECT connection_id, node, vmid,"
+            "       MAX(name) AS name, MAX(guest_type) AS guest_type,"
+            "       FLOOR(ts / ?) * ? AS bucket,"
+            "       AVG(cpu) AS cpu, MAX(maxcpu) AS maxcpu,"
+            "       AVG(mem) AS mem, MAX(maxmem) AS maxmem,"
+            "       AVG(disk) AS disk, MAX(maxdisk) AS maxdisk,"
+            "       AVG(netin) AS netin, AVG(netout) AS netout,"
+            "       AVG(diskread) AS diskread, AVG(diskwrite) AS diskwrite,"
+            "       AVG(uptime) AS uptime,"
+            "       AVG(CASE WHEN status = ? THEN 1 ELSE 0 END) AS up_ratio,"
+            "       COUNT(*) AS samples "
+            "FROM metrics_history WHERE " + " AND ".join(where) + " "
+            "GROUP BY connection_id, node, vmid, bucket "
+            "ORDER BY connection_id, node, vmid, bucket "
+            "LIMIT ?"
+        )
+        query_params: List[Any] = [step, step, UP_STATUS[scope]]
     # WHERE 的参数在 SELECT 参数之后（占位符按出现顺序绑定）
     query_params.extend(params)
     query_params.append(_QUERY_ROW_LIMIT + 1)
@@ -547,6 +775,9 @@ async def query(
         "to": end,
         "series": ordered[:max_series],
         "truncated": truncated,
+        # raw / hourly：让调用方（与界面）知道长区间的点来自聚合层，
+        # 精度是小时级，不要把曲线上一个点当成一分钟的读数。
+        "source": source,
     }
 
 
@@ -576,6 +807,9 @@ async def coverage() -> Dict[str, Any]:
         "enabled": bool(settings.metrics_history_enabled),
         "interval": int(settings.metrics_sample_interval),
         "retention_days": int(settings.metrics_retention_days),
+        "rollup_enabled": bool(settings.metrics_rollup_enabled),
+        "rollup_retention_days": int(settings.metrics_rollup_retention_days),
+        "guest_sample_threshold": int(settings.metrics_guest_sample_threshold),
         "earliest": earliest,
         "latest": latest,
     }
@@ -591,18 +825,35 @@ async def capacity_series(start: int, step: int = 3600) -> Dict[str, Any]:
     返回 ``{"points": [(ts, used_bytes)], "total": 容量上限}``；
     ``points`` 不足两个点时由调用方回落到 PVE 的 rrddata。
     """
-    sql = (
-        "SELECT bucket, AVG(used) AS used, MAX(total) AS total FROM ("
-        "  SELECT FLOOR(ts / ?) * ? AS bucket, ts,"
-        "         SUM(disk) AS used, SUM(maxdisk) AS total"
-        "  FROM metrics_history WHERE scope = ? AND ts >= ?"
-        "  GROUP BY ts"
-        ") AS per_ts GROUP BY bucket ORDER BY bucket"
-    )
+    # 原始层只保留 7 天：更长的回看（容量预测默认看 30 天）必须走小时聚合，
+    # 否则曲线上会出现「一半有数据、一半空白」，外推出来的斜率是错的。
+    raw_floor = int(time.time()) - int(settings.metrics_retention_days) * 86_400
+    hourly = bool(settings.metrics_rollup_enabled) and int(start) < raw_floor
+    if hourly and not await _hourly_covered(SCOPE_NODE, int(start), int(time.time())):
+        hourly = False
+
     async with database.connect() as db:
-        cursor = await db.execute(
-            sql, (step, step, SCOPE_NODE, int(start))
-        )
+        if hourly:
+            sql = (
+                "SELECT bucket, AVG(used) AS used, MAX(total) AS total FROM ("
+                "  SELECT FLOOR(hour / ?) * ? AS bucket,"
+                "         SUM(disk_sum / NULLIF(samples, 0)) AS used,"
+                "         SUM(maxdisk) AS total"
+                "  FROM metrics_hourly WHERE scope = ? AND hour >= ?"
+                "  GROUP BY hour"
+                ") AS per_hour GROUP BY bucket ORDER BY bucket"
+            )
+            cursor = await db.execute(sql, (step, step, SCOPE_NODE, int(start)))
+        else:
+            sql = (
+                "SELECT bucket, AVG(used) AS used, MAX(total) AS total FROM ("
+                "  SELECT FLOOR(ts / ?) * ? AS bucket, ts,"
+                "         SUM(disk) AS used, SUM(maxdisk) AS total"
+                "  FROM metrics_history WHERE scope = ? AND ts >= ?"
+                "  GROUP BY ts"
+                ") AS per_ts GROUP BY bucket ORDER BY bucket"
+            )
+            cursor = await db.execute(sql, (step, step, SCOPE_NODE, int(start)))
         rows = await cursor.fetchall()
 
     points: List[Tuple[int, float]] = []

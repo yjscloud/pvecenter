@@ -71,6 +71,8 @@ class UserOut(BaseModel):
     expires_at: float = 0
     # 区域管理员可管理的区域名（连接的 region 标签）；空 = 不按区域限制
     regions: List[str] = Field(default_factory=list)
+    # 所属租户。存量账号与「还没建租户表」的旧库一律是 default
+    tenant_id: str = "default"
 
 
 class LoginResponse(BaseModel):
@@ -388,6 +390,12 @@ class SnapshotQuotaIn(BaseModel):
     per_guest: Optional[int] = Field(default=None, ge=0)
 
 
+class IpQuotaIn(BaseModel):
+    """主 IP 地址数额度（当前只统计每台机器的主地址）。"""
+
+    count: Optional[int] = Field(default=None, ge=0)
+
+
 class QuotaLimitsIn(BaseModel):
     """一份完整额度。用户级与角色默认共用这一种形状。
 
@@ -398,6 +406,72 @@ class QuotaLimitsIn(BaseModel):
     vm: GuestQuotaIn = Field(default_factory=GuestQuotaIn)
     ct: GuestQuotaIn = Field(default_factory=GuestQuotaIn)
     snapshot: SnapshotQuotaIn = Field(default_factory=SnapshotQuotaIn)
+    ip: IpQuotaIn = Field(default_factory=IpQuotaIn)
+
+
+class QuotaRequestIn(BaseModel):
+    """用户提交额度申请（P2-2）。
+
+    两种表达方式**二选一**：
+
+    * ``delta``（普通用户界面默认）：只写「还要增加多少」。审批通过时按申请人
+      **当时的生效额度**叠加，再整份写入用户层。``None`` / ``0`` 表示这一项不变；
+      已经不受限的项不能再用增量表达（加多少都还是不限），服务端会拒绝。
+    * ``quota``（旧接口 / 兼容路径）：直接给一份绝对值，通过后整份覆盖。保留它是
+      为了滚动升级期间的老客户端与老数据，不再作为普通用户的输入方式。
+    """
+
+    quota: Optional[QuotaLimitsIn] = None
+    delta: Optional[QuotaLimitsIn] = None
+    reason: str = Field(default="", max_length=500)
+
+    @model_validator(mode="after")
+    def _exactly_one_mode(self) -> "QuotaRequestIn":
+        if self.quota is None and self.delta is None:
+            raise ValueError("quota 与 delta 至少提供一个")
+        if self.quota is not None and self.delta is not None:
+            raise ValueError("quota 与 delta 只能提供一个")
+        return self
+
+
+class QuotaDecisionIn(BaseModel):
+    """审批额度申请：通过则立即写用户额度。"""
+
+    approve: bool
+    note: str = Field(default="", max_length=500)
+
+
+class BulkQuotaIn(BaseModel):
+    """批量设置用户级额度（P2-3）。
+
+    ``quota=None`` = 清除这些用户的额度、回到继承；传一份 = 显式覆盖。
+    逐用户回报结果，部分失败不影响其余。
+    """
+
+    usernames: List[str] = Field(min_length=1, max_length=200)
+    quota: Optional[QuotaLimitsIn] = None
+    reason: str = Field(default="", max_length=191)
+
+
+class QuotaTemplateIn(BaseModel):
+    """保存额度模板（P2-3）。
+
+    ``tenant_id`` 留空 = 全局模板（仅超管可建）；租户管理员始终落在自己租户，
+    传别家会被按「租户不存在」拒绝。``quota`` 至少要填一项：空模板没有意义，
+    且与「清除额度」在语义上会混起来。
+    """
+
+    name: str = Field(min_length=1, max_length=128)
+    quota: QuotaLimitsIn
+    description: str = Field(default="", max_length=255)
+    tenant_id: str = ""
+
+
+class QuotaTemplateApplyIn(BaseModel):
+    """把模板应用到一批用户（逐条回报，部分失败不影响其余）。"""
+
+    usernames: List[str] = Field(min_length=1, max_length=200)
+    reason: str = Field(default="", max_length=191)
 
 
 class QuotaIn(BaseModel):
@@ -408,6 +482,67 @@ class QuotaIn(BaseModel):
     """
 
     quota: Optional[QuotaLimitsIn] = None
+
+
+class TenantIn(BaseModel):
+    """新建租户。``id`` 是字符串 slug，创建后不可修改（见 app/tenants.py）。"""
+
+    id: str = ""
+    name: str = ""
+    description: str = ""
+    status: str = "active"
+    internal_visibility: str = "isolated"
+
+
+class TenantSettingsIn(BaseModel):
+    """租户级行为开关（白名单，见 app/tenantprefs）。"""
+
+    ai_enabled: Optional[bool] = None
+    notify_tenant_admins: Optional[bool] = None
+
+
+class UsageReportIn(BaseModel):
+    """租户用量周期报表订阅（见 app/usage_reports）。"""
+
+    #: 留空 = 新建；带上已有 id = 修改（周期 / 收件人 / 开关）
+    id: Optional[str] = None
+    #: 只看某个组；留空 = 整个租户
+    group_id: str = ""
+    #: weekly / monthly
+    period: str = "weekly"
+    #: 收件邮箱，逗号分隔或列表
+    recipients: Any = ""
+    enabled: bool = True
+
+
+class TenantUpdateIn(BaseModel):
+    """编辑租户。``None`` = 该字段不动；id 不提供修改。"""
+
+    name: Optional[str] = None
+    description: Optional[str] = None
+    status: Optional[str] = None
+    internal_visibility: Optional[str] = None
+
+
+class UserGroupIn(BaseModel):
+    """新建用户组。租户由服务端决定：租户管理员只能建在自己租户下。"""
+
+    name: str = ""
+    description: str = ""
+    tenant_id: str = ""
+
+
+class UserGroupUpdateIn(BaseModel):
+    """编辑用户组。只允许改名称与备注，租户不提供修改（见 app/usergroups.py）。"""
+
+    name: Optional[str] = None
+    description: Optional[str] = None
+
+
+class GroupMemberIn(BaseModel):
+    """往组里加人。用户名必须与组属于同一租户（服务层再校验一次）。"""
+
+    username: str = ""
 
 
 class MailTestIn(BaseModel):
@@ -569,12 +704,16 @@ class NodeScopeIn(BaseModel):
     """一条节点可见性授权（见 routers/node_scope.py）。
 
     ``subject_type='*'`` + ``subject='*'`` 表示「默认策略」，用来把某个节点标记
-    为受限（``allowed=False``）；``user`` / ``role`` 则是针对具体人或角色的例外。
+    为受限（``allowed=False``）；``user`` / ``group`` / ``tenant`` / ``role`` 则是
+    针对具体人、组、租户或角色的例外。
+
+    判定优先级（见 :func:`app.security.node_visibility`）：
+    user > group > tenant > role > 默认 > 无行（可见）；组为多组 OR。
     """
 
     connection_id: str = ""
     node: str = Field(min_length=1, max_length=64)
-    subject_type: str = Field(default="*", pattern=r"^(\*|role|user)$")
+    subject_type: str = Field(default="*", pattern=r"^(\*|role|user|tenant|group)$")
     subject: str = "*"
     allowed: bool = False
 
@@ -768,6 +907,15 @@ class VmOwnerIn(BaseModel):
 
     # 空字符串 / null 表示清除归属（回到无主状态）
     username: Optional[str] = None
+    # 这次写的是哪个角色：``owner``（默认，改归属）或 ``steward``（只设运维代管）。
+    #
+    # 为什么不是「同时接受两个字段」：``username`` 的空值在既有契约里就是
+    # 「清除归属」，再加一个可选的 ``steward`` 就没法区分「只想改代管」与
+    # 「顺手把归属也清了」。用一个显式的角色开关，老调用方（不带 role）行为
+    # 完全不变。
+    role: Optional[str] = None
+    # 运维代管人：可查看 / 运维这台机器，不能转移归属。仅 ``role=steward`` 时生效
+    steward: Optional[str] = None
     # 目标 PVE 连接；不传则用当前连接
     connection_id: Optional[str] = None
     # 客户机类型（qemu / lxc）。**不传按虚拟机处理** —— 这是历史上唯一会走这个
@@ -1204,6 +1352,12 @@ class BulkParams(BaseModel):
     vmstate: bool = False
     # assign：目标用户名（空 = 收回归属）
     username: Optional[str] = None
+    # assign：写哪个角色。``owner``（默认）= 改归属；``steward`` = 只设运维代管
+    # （归属不变，代管人能运维、不能转移归属）。与单机 ``VmOwnerIn`` 同一套语义，
+    # 老调用方不带这个字段时行为完全不变。
+    role: str = "owner"
+    # assign + role=steward：代管人用户名（空 = 撤销代管）
+    steward: Optional[str] = None
     # assign：变更理由 / 工单号（只进审计，不参与判定）
     reason: str = ""
 
@@ -1664,6 +1818,8 @@ class UserCreate(BaseModel):
     expires_at: float = 0
     # 区域管理员可管理的区域名（来自连接的 region 标签），可多个
     regions: Optional[List[str]] = None
+    # 所属租户；不传 = 落在默认租户
+    tenant_id: str = "default"
 
 
 class UserUpdate(BaseModel):
@@ -1683,6 +1839,10 @@ class UserUpdate(BaseModel):
     # 区域管理员可管理的区域；不传 = 不改，传空列表 = 清空
     regions: Optional[List[str]] = None
     set_regions: bool = False
+    # 所属租户。与 set_regions 同一个套路：靠 set_tenant 区分「不改」和
+    # 「改回默认租户（空串）」—— 没有这个开关，任何一次改名都会把人搬回默认租户。
+    tenant_id: Optional[str] = None
+    set_tenant: bool = False
 
 
 class RegisterRequest(BaseModel):
@@ -1755,6 +1915,8 @@ class RegistrationCodeIn(BaseModel):
     quota: Optional[QuotaLimitsIn] = None
     # 注册后是否要管理员审批：true → 账号建出来是 pending；false → 建好即可登录
     requires_approval: bool = True
+    # 新账号落到哪个租户；空 = 默认租户
+    tenant_id: str = "default"
 
 
 class InviteLinkIn(BaseModel):
@@ -1771,6 +1933,8 @@ class InviteLinkIn(BaseModel):
     ttl_days: int = 7
     # 新账号的资源额度；None / 全空 = 不额外限制，继承角色默认额度
     quota: Optional[QuotaLimitsIn] = None
+    # 新账号落到哪个租户；空 = 默认租户
+    tenant_id: str = "default"
 
 
 class ApprovalRequest(BaseModel):
@@ -1819,12 +1983,18 @@ class PasswordChange(BaseModel):
 
 
 class RoleIn(BaseModel):
-    """自定义角色：角色 = 一组权限的命名预设。"""
+    """自定义角色：角色 = 一组权限的命名预设。
+
+    ``tenant_id`` 为空 = 全局角色；非空 = 租户私有角色。
+    更新时用 ``set_tenant`` 区分「不改归属」与「清成全局」，与用户换租户同一套路。
+    """
 
     id: Optional[str] = None
     name: str = ""
     description: str = ""
     permissions: List[str] = Field(default_factory=list)
+    tenant_id: Optional[str] = None
+    set_tenant: bool = False
 
 
 # ------------------------------------------------------------- storage

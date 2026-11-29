@@ -157,6 +157,12 @@ export function taskStatusMeta(
     if (!exitstatus) return { label: t('status.task.stopped'), variant: 'neutral' };
     return taskExitMeta(exitstatus, t);
   }
+  /* PVE 的任务列表接口（/nodes/{node}/tasks）没有单独的 exitstatus，终态退出码
+     直接放在 status 里（``OK`` / ``WARNINGS: n`` / 错误文本）。这里不兜住的话，
+     状态列会原样显示 ``OK``，而 KPI 与筛选又把它当 unknown。 */
+  if (status && status !== 'running' && status !== 'unknown') {
+    return taskExitMeta(status, t);
+  }
   return resolveStatus(TASK_STATUS_KEYS, status, t);
 }
 
@@ -281,6 +287,11 @@ const ROLE_KEYS: Record<string, StatusTableEntry> = {
   // 否则同一个角色在徽标里叫一个名、在别处叫另一个名。
   operator: { key: 'status.role.operator', variant: 'info' },
   viewer: { key: 'status.role.viewer', variant: 'neutral' },
+  // 租户管理员是内置角色，但不在 PanelRole 的三个里；不登记就会把 id 直接亮出来
+  tenant_admin: { key: 'status.role.tenant_admin', variant: 'info' },
+  // 区域管理员同理：后端 BUILTIN_ROLE_NAMES 里就有它，前端漏登记会让角色列
+  // 显示 region_admin 这个内部 id，看起来像自定义角色
+  region_admin: { key: 'status.role.region_admin', variant: 'info' },
 };
 
 export function roleMeta(role: string | null | undefined, t: TFunc): StatusMeta {
@@ -575,20 +586,30 @@ const FAILURE_HINTS: Array<{ re: RegExp; key: MessageKey }> = [
  */
 export type TaskOutcome = 'running' | 'ok' | 'warning' | 'failed' | 'unknown';
 
+/** 把一段退出状态文本归类为终态结果（``OK`` / ``WARNINGS: n`` / 其它错误）。 */
+function classifyExitText(exit: string): TaskOutcome {
+  if (/^OK\b/i.test(exit)) return 'ok';
+  /* PVE 的写法是 ``WARNINGS: <n>``；个别版本会在前面加 ``TASK``。 */
+  if (/^(?:TASK\s+)?WARNINGS?\b/i.test(exit)) return 'warning';
+  return 'failed';
+}
+
 export function classifyTaskExit(
   status?: TaskStatus | null,
   exitstatus?: string | null,
 ): TaskOutcome {
   const exit = (exitstatus ?? '').trim();
-  if (exit) {
-    if (/^OK\b/i.test(exit)) return 'ok';
-    /* PVE 的写法是 ``WARNINGS: <n>``；个别版本会在前面加 ``TASK``。 */
-    if (/^(?:TASK\s+)?WARNINGS?\b/i.test(exit)) return 'warning';
-    return 'failed';
-  }
-  if (status === 'running') return 'running';
-  if (status === 'stopped') return 'ok';
-  return 'unknown';
+  if (exit) return classifyExitText(exit);
+
+  const state = (status ?? '').trim();
+  if (!state) return 'unknown';
+  if (state === 'running') return 'running';
+  if (state === 'stopped') return 'ok';
+  if (state === 'unknown') return 'unknown';
+  /* PVE 的任务列表接口把终态退出码放在 status 里（``OK`` / ``WARNINGS: n`` /
+     错误文本），没有单独的 exitstatus。不在这里兜住的话，KPI 与「成功 / 失败」
+     筛选会把所有已结束任务都算成 unknown。 */
+  return classifyExitText(state);
 }
 
 export function taskFailureHint(exit: string | undefined, t: TFunc): string | null {

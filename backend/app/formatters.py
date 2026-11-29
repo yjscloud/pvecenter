@@ -306,23 +306,47 @@ def guest_summary_rows(rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     ]
 
 
+#: 服务端分页默认每页条数。与前端「设置 → 列表每页条数」的默认值同档。
+DEFAULT_PAGE_SIZE = 50
+#: 单页上限：再大就失去分页的意义，也会让一次响应重新变成 MB 级。
+MAX_PAGE_SIZE = 500
+
+
 def paginate_rows(
     rows: List[Dict[str, Any]],
     response: Any,
     limit: Optional[int] = None,
+    page: Optional[int] = None,
+    page_size: Optional[int] = None,
 ) -> List[Dict[str, Any]]:
-    """把 ``limit`` 应用到列表结果上，并把**全量条数**写进 ``X-Total-Count``。
+    """把 ``limit`` 或 ``page/page_size`` 应用到列表结果，并回分页响应头。
 
-    为什么先给「可选 limit」而不是直接改默认值：``/api/vms`` 这类接口有第三方
-    脚本在按「拿回全部」的语义用，悄悄截断会让它们少看到机器，而且不报错。
-    所以默认仍是全量；调用方显式要 ``limit`` 时才截断，并用响应头告诉它
-    「一共多少条、你拿到了多少」—— 前端据此显示「已加载 500 / 共 3120」。
+    三种模式并存，按调用方给什么走什么：
+
+    * 都不给：全量返回（第三方脚本的既有语义）；
+    * 只给 ``limit``：返回前 N 条（旧行为，保留兼容）；
+    * 给 ``page``：按 ``page_size`` 切片，``X-Page`` / ``X-Page-Size`` 一并回。
+
+    ``X-Total-Count`` 永远是**筛选后**的总条数 —— 前端据此算页数，不能再按
+    「已加载多少」猜。
     """
     total = len(rows)
     try:
         response.headers["X-Total-Count"] = str(total)
     except Exception:  # noqa: BLE001 - 响应头写不进去不影响数据
         pass
+
+    if page is not None:
+        size = page_size or DEFAULT_PAGE_SIZE
+        size = max(1, min(int(size), MAX_PAGE_SIZE))
+        start = max(0, (max(1, int(page)) - 1) * size)
+        try:
+            response.headers["X-Page"] = str(max(1, int(page)))
+            response.headers["X-Page-Size"] = str(size)
+        except Exception:  # noqa: BLE001
+            pass
+        return rows[start : start + size]
+
     if limit is not None and limit >= 0:
         return rows[:limit]
     return rows

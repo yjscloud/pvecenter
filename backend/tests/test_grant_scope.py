@@ -37,6 +37,22 @@ def test_own_permissions_expands_wildcard() -> None:
     assert security.own_permissions(actor) == security.permission_keys()
 
 
+def test_admin_role_always_gets_full_permissions() -> None:
+    """超管是「被授予的超级管理员」：用户级覆盖不能把它裁成受限账号。
+
+    否则会出现「角色显示管理员、后端却按覆盖集一路 403」的两套权限视图；
+    普通账号的覆盖语义不受影响。
+    """
+    admin = {"username": "admin2", "role": "admin", "permissions_override": ["vm.view"]}
+    assert security.effective_permissions(admin) == ["*"]
+    assert security.has_user_permission(admin, "users.manage")
+    assert security.own_permissions(admin) == security.permission_keys()
+
+    limited = {"username": "u", "role": "operator", "permissions_override": ["vm.view"]}
+    assert security.effective_permissions(limited) == ["vm.view"]
+    assert not security.has_user_permission(limited, "vm.power")
+
+
 def test_own_permissions_ignores_unknown_keys() -> None:
     """目录外的历史键不生效，也就不该被转授。"""
     actor = {"role": "x", "permissions_override": ["users.manage", "legacy.whatever"]}

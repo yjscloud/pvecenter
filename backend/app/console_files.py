@@ -47,6 +47,7 @@ from typing import Any, Dict, Optional, Tuple
 
 from fastapi import UploadFile
 
+from . import ownership
 from .config import DATA_DIR, settings
 
 #: 中转文件目录。与数据库同盘，但单独一个子目录，方便运维整体清理。
@@ -315,7 +316,7 @@ async def revoke(token: str, username: Optional[str] = None) -> bool:
         return False
     if username is not None:
         uploader = str(found[1].get("uploader") or "")
-        if not uploader or uploader != username:
+        if not uploader or not ownership.sees(username, uploader):
             return False
     await asyncio.to_thread(_drop, token)
     return True

@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import sys
 import time
@@ -23,7 +24,7 @@ BACKEND_DIR = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(BACKEND_DIR))
 os.environ.setdefault("SECRET_KEY", "test-secret-key-for-unit-tests-only")
 
-from app import ownership, quota, vmconfig  # noqa: E402
+from app import ownership, quota, usergroups, vmconfig  # noqa: E402
 from app.pve import ProxmoxError  # noqa: E402
 from app.config import settings  # noqa: E402
 from app.schemas import QuotaLimitsIn  # noqa: E402
@@ -239,6 +240,70 @@ class TestResolveLimits:
         effective, _ = quota.resolve_limits({"vm": {"count": 0}}, None)
         assert effective["vm"]["count"] == 0
         assert effective["vm"]["cores"] is None
+
+
+# --------------------------------------------------- 四层继承：组 / 租户 / 角色
+class TestMergeGroupLimits:
+    """一人多组取最宽松：额度取最大值，``None``（不限制）恒胜过任何数字。"""
+
+    def test_max_wins_among_numbers(self) -> None:
+        merged = quota.merge_limits(
+            [{"vm": {"count": 2, "cores": 4}}, {"vm": {"count": 5, "cores": 2}}]
+        )
+        assert merged["vm"]["count"] == 5
+        assert merged["vm"]["cores"] == 4
+
+    def test_unlimited_in_any_group_wins_over_numbers(self) -> None:
+        """组 A 不限、组 B 限 10 核 → 这个人在核数上就是**不限**。
+
+        把 ``None`` 当「没配、跳过」会把他错限到 10 核，这和「取最宽松」相反。
+        """
+        merged = quota.merge_limits([{"vm": {"cores": 10}}, {"vm": {}}])
+        assert merged["vm"]["cores"] is None
+
+    def test_zero_does_not_beat_a_more_permissive_group(self) -> None:
+        """0 = 禁止，但在多组裁决里它只是「最紧」的一个值，不覆盖更宽的组。"""
+        merged = quota.merge_limits([{"vm": {"count": 0}}, {"vm": {"count": 3}}])
+        assert merged["vm"]["count"] == 3
+
+    def test_empty_pool_is_unlimited(self) -> None:
+        assert quota.merge_limits([]) == quota.empty_limits()
+
+
+class TestResolveInherited:
+    ROLE = {"vm": {"count": 9}}
+    TENANT = {"vm": {"count": 7, "cores": 32}}
+    GROUP = [{"vm": {"count": 4}}]
+    USER = {"vm": {"count": 1}}
+
+    def test_chain_order(self) -> None:
+        assert quota.resolve_inherited(self.USER, self.GROUP, self.TENANT, self.ROLE) == (
+            quota.normalise_limits(self.USER),
+            quota.SOURCE_USER,
+        )
+        effective, source = quota.resolve_inherited(
+            None, self.GROUP, self.TENANT, self.ROLE
+        )
+        assert (source, effective["vm"]["count"]) == (quota.SOURCE_GROUP, 4)
+        effective, source = quota.resolve_inherited(None, [], self.TENANT, self.ROLE)
+        assert (source, effective["vm"]["count"]) == (quota.SOURCE_TENANT, 7)
+        effective, source = quota.resolve_inherited(None, [], None, self.ROLE)
+        assert (source, effective["vm"]["count"]) == (quota.SOURCE_ROLE, 9)
+        effective, source = quota.resolve_inherited(None, [], None, None)
+        assert source == quota.SOURCE_NONE
+        assert effective == quota.empty_limits()
+
+    def test_each_layer_covers_whole(self) -> None:
+        """组层整份覆盖租户层：组里没填的 cores 不会被租户的 32 补上。"""
+        effective, source = quota.resolve_inherited(None, self.GROUP, self.TENANT, None)
+        assert source == quota.SOURCE_GROUP
+        assert effective["vm"]["count"] == 4
+        assert effective["vm"]["cores"] is None
+
+    def test_unconfigured_groups_do_not_vote(self) -> None:
+        """调用方只传有配置的组；空列表 = 这一层没配，继续往下继承。"""
+        _, source = quota.resolve_inherited(None, [], self.TENANT, None)
+        assert source == quota.SOURCE_TENANT
 
 
 # ------------------------------------------------------------ 用量汇总
@@ -703,17 +768,139 @@ def _sql(sql: str, params: tuple | None = None):
 
 @pytest.fixture()
 def owner_db(clean_mysql_db):
-    """建归属表 + 额度/角色表，不启动 app。
+    """建归属表 + 额度/角色/用户组表，不启动 app。
 
-    归属对账与额度总览都要读这三张表（resource_owner / user_quota / roles），
-    只建一张的话总览那两个用例会撞「表不存在」。
+    归属对账与额度总览都要读这几张表（resource_owner / scope_quota / roles /
+    user_groups），只建一部分的话总览与继承链用例会撞「表不存在」。
     """
     from app import store
 
     _db_run(ownership.init_table())
     _db_run(quota.init_table())
+    _db_run(usergroups.init_table())
     _db_run(store.init_db())
     yield
+
+
+class TestScopeQuotaStore:
+    """``scope_quota`` 的落库语义，以及旧 ``user_quota`` 的只读兼容。"""
+
+    def test_set_and_read_user_layer(self, owner_db) -> None:
+        _db_run(
+            quota.set_scope_limits("user", "alice", {"vm": {"count": 3}}, "admin")
+        )
+        row = _db_run(quota.get_user_limits("alice"))
+        assert row["configured"] is True
+        assert row["quota"]["vm"]["count"] == 3
+        # 双写：滚动升级期间读旧表的老进程必须看到同一份配置
+        legacy = _sql("SELECT quota FROM user_quota WHERE username = %s", ("alice",))
+        assert legacy and '"count": 3' in legacy[0][0]
+
+    def test_clear_removes_both_tables(self, owner_db) -> None:
+        _db_run(quota.set_user_limits("alice", {"vm": {"count": 3}}))
+        _db_run(quota.set_user_limits("alice", None))
+        assert _sql("SELECT scope_id FROM scope_quota WHERE scope_type = 'user'") == []
+        assert _sql("SELECT username FROM user_quota") == []
+
+    def test_legacy_rows_are_migrated_without_resurrection(self, owner_db) -> None:
+        """升级迁移只搬一次：清掉配置后，下一次启动不能把它从旧表复活。"""
+        _sql(
+            "INSERT INTO user_quota (username, quota, updated, updated_by)"
+            " VALUES (%s, %s, %s, %s)",
+            ("bob", json.dumps({"vm": {"count": 6}}), int(time.time()), "old"),
+        )
+        _db_run(quota.init_table())
+        row = _db_run(quota.get_user_limits("bob"))
+        assert row["configured"] is True
+        assert row["quota"]["vm"]["count"] == 6
+
+        _db_run(quota.set_user_limits("bob", None))
+        _db_run(quota.init_table())
+        assert _db_run(quota.get_user_limits("bob"))["configured"] is False
+
+    def test_all_scope_limits_reads_one_type(self, owner_db) -> None:
+        _db_run(quota.set_scope_limits("group", "g1", {"vm": {"count": 2}}))
+        _db_run(quota.set_scope_limits("tenant", "t1", {"vm": {"count": 9}}))
+        groups = _db_run(quota.all_scope_limits("group"))
+        assert set(groups) == {"g1"}
+        assert groups["g1"]["vm"]["count"] == 2
+        assert _db_run(quota.all_scope_limits("user")) == {}
+
+
+class TestInheritedEffectiveLimits:
+    """四层继承在真实库上的表现（组关系直接写表，绕开建租户的校验）。"""
+
+    def _group(self, gid: str, created_by: str = "") -> None:
+        _sql(
+            "INSERT INTO user_groups (id, tenant_id, name, description, created,"
+            " created_by) VALUES (%s, %s, %s, %s, %s, %s)",
+            (gid, "t1", gid, "", int(time.time()), created_by),
+        )
+
+    def _member(self, gid: str, username: str) -> None:
+        _sql(
+            "INSERT INTO user_group_members (group_id, username, tenant_id, added,"
+            " added_by) VALUES (%s, %s, %s, %s, %s)",
+            (gid, username, "t1", int(time.time()), ""),
+        )
+
+    def test_user_layer_wins_over_everything(self, owner_db) -> None:
+        _db_run(quota.set_scope_limits("user", "alice", {"vm": {"count": 1}}))
+        _db_run(quota.set_scope_limits("tenant", "t1", {"vm": {"count": 7}}))
+        self._group("g1")
+        self._member("g1", "alice")
+        _db_run(quota.set_scope_limits("group", "g1", {"vm": {"count": 4}}))
+
+        limits, source = _db_run(quota.effective_limits("alice", None, "t1"))
+        assert (source, limits["vm"]["count"]) == ("user", 1)
+
+    def test_group_beats_tenant_and_merges_permissively(self, owner_db) -> None:
+        _db_run(quota.set_scope_limits("tenant", "t1", {"vm": {"count": 7}}))
+        for gid, count in (("g1", 4), ("g2", 6)):
+            self._group(gid)
+            self._member(gid, "alice")
+            _db_run(quota.set_scope_limits("group", gid, {"vm": {"count": count}}))
+
+        limits, source = _db_run(quota.effective_limits("alice", None, "t1"))
+        assert source == "group"
+        assert limits["vm"]["count"] == 6
+
+    def test_tenant_then_role_then_unlimited(self, owner_db) -> None:
+        _sql(
+            "INSERT INTO roles (id, name, permissions, created) VALUES (%s, %s, %s, %s)",
+            ("qa-role", "qa-role", "[]", int(time.time())),
+        )
+        _db_run(quota.set_role_limits("qa-role", {"vm": {"count": 9}}))
+        _db_run(quota.set_scope_limits("tenant", "t1", {"vm": {"count": 7}}))
+
+        limits, source = _db_run(quota.effective_limits("alice", "qa-role", "t1"))
+        assert (source, limits["vm"]["count"]) == ("tenant", 7)
+
+        _db_run(quota.set_scope_limits("tenant", "t1", None))
+        limits, source = _db_run(quota.effective_limits("alice", "qa-role", "t1"))
+        assert (source, limits["vm"]["count"]) == ("role", 9)
+
+        limits, source = _db_run(quota.effective_limits("alice", None, "t1"))
+        assert source == "none"
+        assert limits["vm"]["count"] is None
+
+    def test_alert_recipients_include_group_owner_and_tenant_admin(
+        self, owner_db, monkeypatch
+    ) -> None:
+        self._group("g1", created_by="lead")
+        self._member("g1", "alice")
+
+        async def fake_users(status=None, tenant_id=None):
+            assert tenant_id == "t1"
+            return [
+                {"username": "alice", "role": "operator", "enabled": True},
+                {"username": "boss", "role": "tenant_admin", "enabled": True},
+                {"username": "off", "role": "tenant_admin", "enabled": False},
+                {"username": "lead", "role": "operator", "enabled": True},
+            ]
+
+        monkeypatch.setattr(quota.store, "list_users", fake_users)
+        assert _db_run(quota.alert_recipients("alice", "t1")) == ["lead", "boss"]
 
 
 class TestForgetGuest:
@@ -1046,6 +1233,46 @@ class TestOverview:
         (item,) = out
         assert item["source"] == "role"
         assert item["effective" if False else "limits"]["vm"]["count"] == 9
+
+    def test_reports_tenant_and_group_layers(self, owner_db, monkeypatch) -> None:
+        """总览也要标出租户与组：界面要能解释「这份上限是谁给的」。"""
+        _db_run(
+            quota.set_scope_limits(
+                "tenant", "t1", {"vm": {"count": 8, "cores": 32}}
+            )
+        )
+        _sql(
+            "INSERT INTO user_groups (id, tenant_id, name, description, created,"
+            " created_by) VALUES (%s, %s, %s, %s, %s, %s)",
+            ("g1", "t1", "ops", "", int(time.time()), "lead"),
+        )
+        _sql(
+            "INSERT INTO user_group_members (group_id, username, tenant_id, added,"
+            " added_by) VALUES (%s, %s, %s, %s, %s)",
+            ("g1", "alice", "t1", int(time.time()), ""),
+        )
+        _db_run(quota.set_scope_limits("group", "g1", {"vm": {"count": 3}}))
+
+        out = _overview(
+            monkeypatch,
+            [],
+            [
+                {
+                    "username": "alice",
+                    "role": "operator",
+                    "permissions": [],
+                    "tenant_id": "t1",
+                }
+            ],
+        )["users"]
+
+        (item,) = out
+        assert item["source"] == "group"
+        assert item["tenant"] == "t1"
+        assert item["user_groups"] == ["g1"]
+        # 组层整份覆盖租户层：组里只填了 count，cores 不继承租户的配置
+        assert item["limits"]["vm"]["count"] == 3
+        assert item["limits"]["vm"]["cores"] is None
 
     def test_no_limits_anywhere_is_unlimited(self, owner_db, monkeypatch) -> None:
         out = _overview(

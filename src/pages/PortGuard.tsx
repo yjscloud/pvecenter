@@ -19,7 +19,7 @@ import { errorMessage } from '../api/client';
 import { AskAiButton } from '../components/AskAiButton';
 import { LocalHostNotice, useLocalHost } from '../components/LocalHostNotice';
 import { PageShell } from '../components/Layout';
-import { Card, CardHeader, KpiCard } from '../components/ui/Card';
+import { Card, CardHeader, StatCell, StatStrip } from '../components/ui/Card';
 import { Badge } from '../components/ui/Badge';
 import { Button } from '../components/ui/Button';
 import { Input, SegmentedControl, Select, Switch, Textarea } from '../components/ui/Input';
@@ -441,8 +441,15 @@ export function PortGuard() {
   const localHostInfo = useLocalHost();
   const localUsable = isAdmin && localHostInfo.enabled;
   const hostParam = searchParams.get('host') ?? '';
-  const view: 'fleet' | 'host' = hostParam ? 'host' : 'fleet';
-  const hostId = hostParam || 'local';
+  /*
+    单机详情不预选任何主机（与「安全基线」同一口径）。以前没有 ?host= 就回落
+    'local'，普通用户一进详情就被替去查「面板本机」，拿回一条无权访问的报错。
+    现在「进了单机视图、还没选主机」用 ?view=host 表示，没选就什么都不查。
+  */
+  const view: 'fleet' | 'host' =
+    hostParam || searchParams.get('view') === 'host' ? 'host' : 'fleet';
+  /** 空串 = 还没选主机；所有单机请求都要求它非空 */
+  const hostId = hostParam;
   const [busy, setBusy] = useState(false);
   /* 正在单机巡检的 host_id：按钮就地转圈，不阻塞其它主机 */
   const [scanningId, setScanningId] = useState<string | null>(null);
@@ -485,7 +492,8 @@ export function PortGuard() {
   const reportQuery = useQuery({
     queryKey: ['ports', 'host', hostId],
     queryFn: () => portsApi.host(hostId),
-    enabled: view === 'host',
+    /* 没选主机就不发请求：空 id 会落到后端的「本机」兜底，等于又替用户选了一次 */
+    enabled: view === 'host' && Boolean(hostId),
     staleTime: SCAN_STALE_TIME,
     gcTime: SCAN_GC_TIME,
     retry: false,
@@ -502,7 +510,8 @@ export function PortGuard() {
   const policyQuery = useQuery({
     queryKey: ['ports', 'policy'],
     queryFn: portsApi.policy,
-    enabled: canManage && view === 'host',
+    /* 策略是按主机配的：没选主机时不读，免得替用户落到某台机器上 */
+    enabled: canManage && view === 'host' && Boolean(hostId),
     retry: false,
   });
 
@@ -532,8 +541,9 @@ export function PortGuard() {
     [hosts, t],
   );
 
-  /** 进单机详情；再点一次「总览」= 清掉 ?host= */
-  const openHost = (id: string) => setSearchParams({ host: id });
+  /** 进单机详情；不带 id = 只切到单机视图，具体主机交给用户自己选 */
+  const openHost = (id?: string) =>
+    id ? setSearchParams({ host: id }) : setSearchParams({ view: 'host' });
   const showFleet = () => setSearchParams({});
 
   /* 单机巡检：只巡检这一台，再把总览拉一遍。
@@ -616,7 +626,7 @@ export function PortGuard() {
   const dispositionsQuery = useQuery({
     queryKey: ['ports', 'dispositions', hostId],
     queryFn: () => portsApi.dispositions.list(hostId),
-    enabled: canManage && view === 'host',
+    enabled: canManage && view === 'host' && Boolean(hostId),
     staleTime: 30_000,
     retry: false,
   });
@@ -1087,7 +1097,7 @@ export function PortGuard() {
     </div>
   );
 
-  const showManagePanel = canManage && view === 'host';
+  const showManagePanel = canManage && view === 'host' && Boolean(hostId);
 
   return (
     <PageShell
@@ -1116,8 +1126,16 @@ export function PortGuard() {
             variant="ghost"
             icon={<IconRefresh size={14} />}
             loading={refreshing}
+            /* 没选主机就没什么可重巡的：refetch() 对 disabled 的查询也会真发请求，
+               那会带着空 id 去查本机 —— 与「等用户主动选」相违背 */
+            disabled={view === 'host' && !hostId}
+            title={view === 'host' && !hostId ? t('baseline.noHostAction') : undefined}
             onClick={() =>
-              view === 'fleet' ? void rescanAll() : void reportQuery.refetch()
+              view === 'fleet'
+                ? void rescanAll()
+                : hostId
+                  ? void reportQuery.refetch()
+                  : undefined
             }
           >
             {view === 'fleet' ? t('ports.rescanAll') : t('ports.rescan')}
@@ -1150,7 +1168,7 @@ export function PortGuard() {
               role="tab"
               aria-selected={view === 'host'}
               className={`segmented-item ${view === 'host' ? 'is-active' : ''}`}
-              onClick={() => openHost(hostId)}
+              onClick={() => openHost(hostParam)}
             >
               {t('baseline.hostView')}
             </button>
@@ -1160,6 +1178,8 @@ export function PortGuard() {
             <Select
               aria-label={t('baseline.selectHostAria')}
               value={hostId}
+              /* 未选中时显示占位项，而不是让下拉框停在第一台上 */
+              placeholder={t('baseline.selectHostPlaceholder')}
               onChange={(event) => openHost(event.target.value)}
               options={
                 hostOptions.length
@@ -1218,11 +1238,11 @@ export function PortGuard() {
           {/* 没有数据时也把 KPI 摆上（转骨架）：一轮巡检要几秒到几十秒，
               这段时间页面不该只剩底下那一行「正在巡检」 */}
           {!overviewQuery.isError ? (
-            <div className="grid grid-4">
-              <KpiCard
+            <StatStrip columns={4}>
+              <StatCell
                 label={t('baseline.kpi.hosts')}
                 value={overview?.totals.hosts ?? '—'}
-                icon={<IconServer size={16} />}
+                icon={<IconServer size={18} />}
                 tone="accent"
                 loading={overviewQuery.isLoading}
                 hint={
@@ -1236,10 +1256,10 @@ export function PortGuard() {
                     : undefined
                 }
               />
-              <KpiCard
+              <StatCell
                 label={t('ports.kpi.suspicious')}
                 value={overview?.totals.suspicious ?? '—'}
-                icon={<IconAlert size={16} />}
+                icon={<IconAlert size={18} />}
                 tone={overview?.totals.suspicious ? 'danger' : 'success'}
                 loading={overviewQuery.isLoading}
                 hint={
@@ -1250,23 +1270,23 @@ export function PortGuard() {
                     : undefined
                 }
               />
-              <KpiCard
+              <StatCell
                 label={t('ports.kpi.unexpected')}
                 value={overview?.totals.unexpected ?? '—'}
-                icon={<IconLock size={16} />}
+                icon={<IconLock size={18} />}
                 tone={overview?.totals.unexpected ? 'warning' : 'success'}
                 loading={overviewQuery.isLoading}
                 hint={overview ? t('ports.kpi.unexpectedHint') : undefined}
               />
-              <KpiCard
+              <StatCell
                 label={t('ports.kpi.noFirewall')}
                 value={overview?.totals.no_firewall ?? '—'}
-                icon={<IconShield size={16} />}
+                icon={<IconShield size={18} />}
                 tone={overview?.totals.no_firewall ? 'warning' : 'success'}
                 loading={overviewQuery.isLoading}
                 hint={overview ? t('ports.kpi.noFirewallHint') : undefined}
               />
-            </div>
+            </StatStrip>
           ) : null}
 
           {/* 趋势：与总览分开的一张卡，看「这几周有没有在变好」 */}
@@ -1373,6 +1393,21 @@ export function PortGuard() {
       {/* ------------------------------------------------ 单机详情 */}
       {view === 'host' ? (
         <>
+          {/* 还没选主机：说清楚现在什么都没查，别让人以为看的是某台机器 */}
+          {!hostId ? (
+            <Card collapsible={false}>
+              <EmptyState
+                title={t('baseline.noHostTitle')}
+                description={
+                  hostOptions.length || hostsQuery.isLoading
+                    ? t('ports.noHostHint')
+                    : t('baseline.noHostOptions')
+                }
+                icon={<IconServer size={26} />}
+              />
+            </Card>
+          ) : null}
+
           {reportQuery.isError ? (
             <Card collapsible={false}>
               <ErrorState

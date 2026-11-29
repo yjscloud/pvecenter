@@ -4,6 +4,8 @@
 
 > 返回 [README](../README.md)
 
+下一阶段的实施方案（规模化与体验，含工时与验收）见 [P2 实施内容](P2-规模化与体验.md)。
+
 下一步想做的：
 
 - SDN 网络。现在「网络」页管的是节点级 bridge / bond / VLAN 与 IP 地址池，PVE 8.x / 9.x 的 SDN（zone / vnet / subnet / controller / IPAM）还没有入口。它是集群级对象，一份配置作用于整个集群，所以底线是「读」永远可用、「写」必须有 diff 预览和二次确认，也不提供「一键重建 SDN」这类不可回滚的动作。

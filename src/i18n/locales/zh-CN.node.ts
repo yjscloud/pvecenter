@@ -171,6 +171,8 @@ export const zhNode = {
   'nodeDetail.kpiMemUsed': '内存已用',
   'nodeDetail.kpiNet': '网络吞吐',
   'nodeDetail.kpiDiskIo': '磁盘 I/O',
+  'nodeDetail.diskIoUnsupported':
+    'Proxmox 节点 RRD 不提供磁盘 I/O 采样；磁盘读写请到虚拟机 / 容器详情页查看。',
   'nodeDetail.read': '读 {v}',
   'nodeDetail.write': '写 {v}',
   /* ------------------------------------------------------------ 连接管理 */
@@ -429,11 +431,20 @@ export const zhNode = {
   'ippool.empty': '还没有地址池，点击右上角「添加池」新增（例如 192.168.1.0/24，范围 100–200）。',
   /* ---------------------------------------------------------------- 节点备注 */
   'nodeMeta.saved': '备注已保存',
+
+  'nodeMeta.scopeAria': '备注写入范围',
+  'nodeMeta.scopeGlobal': '全局',
+  'nodeMeta.scopeTenant': '本租户',
+  'nodes.scopeTenantPlaceholder': '租户 id',
+  'nodes.scopeGroupPlaceholder': '用户组 id',
   'nodeMeta.savedDetail': '节点 {node}',
   'nodeMeta.saveFailed': '保存失败',
   'nodeMeta.placeholderEdit': '添加备注（用途/机房/负责人…）',
   'nodeMeta.placeholderEmpty': '无备注',
   'nodeMeta.aria': '节点 {node} 的备注',
+  'nodeMeta.sourceTenant': '来源：本租户覆盖',
+  'nodeMeta.sourceGlobal': '来源：继承全局',
+  'nodeMeta.sourceHint': '当前显示的备注取自哪一层：本租户写过就用自己的，否则用全局默认',
   /* ---------------------------------------------------------- 节点子页面导航 */
   'nodeNav.labelNodes': '节点',
   'nodeNav.labelConnections': '连接配置',
@@ -679,6 +690,9 @@ export const zhNode = {
   'nodes.scopeAddException': '单独授权',
   'nodes.scopeAddHint': '被授权的用户 / 角色可以在节点页看到该节点，并在建机时选择它。',
   'nodes.scopeTypeUser': '用户',
+
+  'nodes.scopeTypeTenant': '租户',
+  'nodes.scopeTypeGroup': '用户组',
   'nodes.scopeTypeRole': '角色',
   'nodes.scopeUserPlaceholder': '用户名',
   'nodes.scopeRolePlaceholder': '角色 id',

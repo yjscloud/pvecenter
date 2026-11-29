@@ -209,10 +209,12 @@ export function Storages() {
   /* PBS 概况：只有真的存在 PBS 存储时才请求。这个接口要为每个 PBS 存储额外扫
      一遍归档目录，普通的存储页不该为它买单；没有 PBS 时连一次空请求都不发。 */
   const hasPbs = useMemo(() => storages.some(isPbs), [storages]);
+  const canViewPbs = hasPermission('pbs.view');
   const pbsQuery = useQuery({
     queryKey: ['storages', 'pbs-summary', filterConn ?? '', filterNode ?? 'all'],
     queryFn: () => storagesApi.pbsSummary(filterNode, filterConn),
-    enabled: pveReady && hasPbs,
+    /* 概览接口要 pbs.view；只有 storage.view 的账号请求它必然 403 */
+    enabled: pveReady && hasPbs && canViewPbs,
     staleTime: 30_000,
     refetchInterval: pveReady ? refresh : false,
   });

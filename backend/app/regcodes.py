@@ -79,6 +79,7 @@ CREATE TABLE IF NOT EXISTS registration_codes (
     code_hash   CHAR(64)     NOT NULL,
     kind        VARCHAR(16)  NOT NULL DEFAULT 'code',
     note        VARCHAR(191) NOT NULL DEFAULT '',
+    tenant_id   VARCHAR(32)  NOT NULL DEFAULT 'default',
     created_by  VARCHAR(64)  NOT NULL DEFAULT '',
     -- 新用户的角色与资源额度（JSON，字段见 app.quota 的 LIMIT_GROUPS）。
     -- 存量记录：role 由 DEFAULT 补成 viewer，quota 为 NULL（= 不额外限制）。
@@ -115,6 +116,7 @@ async def init_table() -> None:
                 ("role", "ALTER TABLE registration_codes ADD COLUMN role VARCHAR(64) NOT NULL DEFAULT 'viewer'"),
                 ("quota", "ALTER TABLE registration_codes ADD COLUMN quota TEXT"),
                 ("requires_approval", "ALTER TABLE registration_codes ADD COLUMN requires_approval TINYINT NOT NULL DEFAULT 1"),
+                ("tenant_id", "ALTER TABLE registration_codes ADD COLUMN tenant_id VARCHAR(32) NOT NULL DEFAULT 'default'"),
             ),
         )
         await db.commit()
@@ -221,6 +223,7 @@ def public_view(row: Dict[str, Any]) -> Dict[str, Any]:
         "note": str(row.get("note") or ""),
         # 注册时写进新账号的角色与额度（额度为 None = 不额外限制，继承角色）
         "role": str(row.get("role") or "viewer"),
+        "tenant_id": str(row.get("tenant_id") or "default"),
         "quota": _decode_quota(row.get("quota")),
         # 与邀请链接同一口径：默认要审批。老数据 / 手工插入的行没这一列时
         # 也按「要审批」处理，别让缺失字段变成一条免审批通道。
@@ -250,6 +253,7 @@ async def create_code(
     role: str = "viewer",
     quota: Optional[Dict[str, Any]] = None,
     requires_approval: bool = True,
+    tenant_id: str = "default",
 ) -> Dict[str, Any]:
     """签发一枚凭证，返回里带**明文**（只此一次）。
 
@@ -270,6 +274,7 @@ async def create_code(
         "code_hash": _hash(plain),
         "kind": normalized,
         "note": str(note or "")[:191],
+        "tenant_id": str(tenant_id or "default").strip().lower() or "default",
         "created_by": str(created_by or "")[:64],
         "role": str(role or "viewer")[:64],
         # quota=None = 不额外限制（仍按角色默认额度继承），不写空对象 ——
@@ -284,14 +289,15 @@ async def create_code(
     async with database.connect() as db:
         await db.execute(
             "INSERT INTO registration_codes"
-            " (id, code_hash, kind, note, created_by, role, quota,"
+            " (id, code_hash, kind, note, tenant_id, created_by, role, quota,"
             "  requires_approval, created, expires, max_uses, used_count)"
-            " VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+            " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (
                 row["id"],
                 row["code_hash"],
                 row["kind"],
                 row["note"],
+                row["tenant_id"],
                 row["created_by"],
                 row["role"],
                 row["quota"],

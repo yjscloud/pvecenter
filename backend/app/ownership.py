@@ -38,10 +38,10 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Any, Dict, FrozenSet, Iterable, List, Optional, Sequence, Tuple, Union
 
 
-from . import database
+from . import database, tenants
 
 logger = logging.getLogger(__name__)
 
@@ -82,8 +82,30 @@ CREATE TABLE IF NOT EXISTS resource_owner (
     ref      VARCHAR(191) NOT NULL,
     username VARCHAR(64)  NOT NULL,
     created  BIGINT       NOT NULL,
+    -- 归属租户：username 所属租户的**派生冗余**（见 app.tenants）。
+    -- 唯一写入点是本模块的 transfer_guest / transfer_host，路由层不接受外部传值；
+    -- 单对象鉴权仍以 username 为准，这一列只服务「按租户列资源」的查询。
+    -- DEFAULT 'default' 让存量记录在 ALTER 时直接落到默认租户，无需回填。
+    tenant_id VARCHAR(32) NOT NULL DEFAULT 'default',
     PRIMARY KEY (kind, ref),
-    KEY idx_owner_user (kind, username)
+    KEY idx_owner_user (kind, username),
+    KEY idx_owner_tenant (tenant_id, kind)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- 运维代管（P2-7）：业务归属之外的第二个角色。代管人**可以**
+-- 查看与运维这台机器（电源、改配、快照、控制台），但**不能**转移归属 ——
+-- 归属的写入口仍是 resource_owner，且只在改派接口里写。
+--
+-- 一个资源最多一个代管人（主键 kind+ref）：代管是「谁负责这台机器的日常运维」，
+-- 需要多人时用用户组表达，而不是在同一行上堆一串名字。
+CREATE TABLE IF NOT EXISTS resource_steward (
+    kind       VARCHAR(32)  NOT NULL,
+    ref        VARCHAR(191) NOT NULL,
+    username   VARCHAR(64)  NOT NULL,
+    created    BIGINT       NOT NULL,
+    created_by VARCHAR(64)  NOT NULL DEFAULT '',
+    PRIMARY KEY (kind, ref),
+    KEY idx_steward_user (kind, username)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 """
 
@@ -91,6 +113,20 @@ CREATE TABLE IF NOT EXISTS resource_owner (
 async def init_table() -> None:
     async with database.connect() as db:
         await db.executescript(SCHEMA)
+        # 旧库补列：tenant_id 是后加的，DEFAULT 'default' 即完成存量回填
+        # （升级那一刻所有用户都在默认租户，两边天然一致）。
+        await database.add_columns(
+            db,
+            "resource_owner",
+            (
+                (
+                    "tenant_id",
+                    "ALTER TABLE resource_owner ADD COLUMN tenant_id VARCHAR(32)"
+                    " NOT NULL DEFAULT 'default',"
+                    " ADD KEY idx_owner_tenant (tenant_id, kind)",
+                ),
+            ),
+        )
         await db.commit()
 
 
@@ -130,19 +166,46 @@ def _guest_ref_parts(ref: Any) -> Optional[Tuple[str, str, str]]:
     return parts[0], parts[1], parts[2]
 
 
+async def _tenant_of(username: str) -> str:
+    """归属者当前所属的租户。
+
+    读不到就回落默认租户：这张表是「派生冗余」，宁可多算一次默认值，也不能
+    因为一次读库异常让归属写不进去（那会留下一台无主机器）。
+    """
+    try:
+        async with database.connect() as db:
+            cursor = await db.execute(
+                "SELECT tenant_id FROM users WHERE username = ?", (username,)
+            )
+            row = await cursor.fetchone()
+            if row is not None:
+                text = str(row[0] or "").strip()
+                if text:
+                    return text
+    except Exception:  # noqa: BLE001 - 极早启动 / 单模块测试里 users 可能还没建
+        logger.debug("读取归属者租户失败，回落默认租户", exc_info=True)
+    return tenants.DEFAULT_TENANT_ID
+
+
 async def set_owner(kind: str, ref: str, username: str) -> None:
-    """记录归属（重复记录时覆盖）。"""
+    """记录归属（重复记录时覆盖）。
+
+    ``tenant_id`` 在这里由 owner 的当前租户派生 —— 调用方（含改派、批量）不需要
+    也不能自己传。用户换租户时由 ``store.update_user`` 统一刷这列，两条路径不会
+    各写一份。
+    """
     if not ref or not username:
         return
+    tenant_id = await _tenant_of(username)
     async with database.connect() as db:
         await db.execute(
             database.upsert_sql(
                 "resource_owner",
-                ["kind", "ref", "username", "created"],
+                ["kind", "ref", "username", "created", "tenant_id"],
                 ["kind", "ref"],
-                ["username"],
+                ["username", "tenant_id"],
             ),
-            (kind, ref, username, int(time.time())),
+            (kind, ref, username, int(time.time()), tenant_id),
         )
         await db.commit()
 
@@ -312,6 +375,13 @@ async def forget_guest(connection_id: str, node: str, vmid: Any) -> int:
         for kind, ref in doomed:
             await db.execute(
                 "DELETE FROM resource_owner WHERE kind = ? AND ref = ?", (kind, ref)
+            )
+        # 代管行不能留下：机器都没了，代管人却还能凭它通过单机校验
+        for prefix in prefixes:
+            await db.execute(
+                "DELETE FROM resource_steward WHERE ref = ?"
+                " OR ref LIKE ? OR ref LIKE ?",
+                (prefix, f"{prefix}/%", f"-{prefix}%"),
             )
         await db.commit()
     return len(doomed)
@@ -674,6 +744,11 @@ async def forget_user(username: str) -> int:
             "DELETE FROM resource_owner WHERE username = ?", (name,)
         )
         removed = cursor.rowcount
+        # 代管行同理：账号没了却还留着「他代管这台机器」，单机鉴权会把
+        # 一个不存在的用户名当成有效代管人写进读路径。
+        await db.execute(
+            "DELETE FROM resource_steward WHERE username = ?", (name,)
+        )
         await db.commit()
     await invalidate_caches()
     return max(0, int(removed or 0))
@@ -687,6 +762,126 @@ async def get_owner(kind: str, ref: str) -> Optional[str]:
         )
         row = await cursor.fetchone()
         return row[0] if row else None
+
+
+async def get_owner_row(kind: str, ref: str) -> Optional[Dict[str, Any]]:
+    """一条归属记录的完整行（含 ``tenant_id``）。
+
+    单对象鉴权仍然只看 :func:`get_owner`（username 才是唯一口径）；这个函数给
+    「需要知道归属租户」的调用方用 —— 租户总览、归属对账、以及换租户后的核对。
+    """
+    async with database.connect() as db:
+        cursor = await db.execute(
+            "SELECT kind, ref, username, created, tenant_id FROM resource_owner"
+            " WHERE kind = ? AND ref = ?",
+            (kind, ref),
+        )
+        row = await cursor.fetchone()
+        return dict(row) if row else None
+
+
+# --------------------------------------------------------------- 运维代管（P2-7）
+async def get_steward(kind: str, ref: str) -> Optional[str]:
+    async with database.connect() as db:
+        cursor = await db.execute(
+            "SELECT username FROM resource_steward WHERE kind = ? AND ref = ?",
+            (kind, ref),
+        )
+        row = await cursor.fetchone()
+        return str(row[0]) if row and row[0] else None
+
+
+async def get_guest_steward(
+    kind: str, connection_id: str, node: Any, vmid: Any
+) -> Optional[str]:
+    """一台客户机的代管人；认两种历史 ref 前缀（与 :func:`get_owner_for` 同理）。
+
+    容器升级前可能记在 ``vm`` 桶里，单连接时代的前缀是 ``-`` —— 少认一种就会
+    出现「这台机器代管了、但点进去 404」。
+    """
+    if vmid is None or not str(vmid):
+        return None
+    ref = vm_ref(connection_id, node, vmid)
+    found = await get_steward(kind, ref)
+    if found is None and kind == KIND_CT:
+        found = await get_steward(KIND_VM, ref)
+    if found is None:
+        found = await get_steward(kind, vm_ref("", node, vmid))
+    return found
+
+
+async def set_steward(
+    kind: str,
+    ref: str,
+    username: str,
+    *,
+    created_by: str = "",
+) -> Optional[str]:
+    """设置代管人；``username`` 为空表示撤销。返回变更前的代管人。"""
+    name = str(username or "").strip()
+    previous = await get_steward(kind, ref)
+    async with database.connect() as db:
+        if not name:
+            await db.execute(
+                "DELETE FROM resource_steward WHERE kind = ? AND ref = ?",
+                (kind, ref),
+            )
+        else:
+            await db.execute(
+                database.upsert_sql(
+                    "resource_steward",
+                    ["kind", "ref", "username", "created", "created_by"],
+                    ["kind", "ref"],
+                    ["username", "created_by"],
+                ),
+                (kind, ref, name, int(time.time()), str(created_by or "")[:64]),
+            )
+        await db.commit()
+    return previous
+
+
+async def stewards_map(kind: str) -> Dict[str, str]:
+    """某个 kind 下 ``ref → 代管人`` 的全量映射（列表过滤用，一次读全）。"""
+    async with database.connect() as db:
+        cursor = await db.execute(
+            "SELECT ref, username FROM resource_steward WHERE kind = ?", (kind,)
+        )
+        rows = await cursor.fetchall()
+    return {str(ref): str(username) for ref, username in rows if ref and username}
+
+
+async def guest_stewards_map() -> Dict[str, str]:
+    """虚拟机 + 容器的合并代管表（归档等「记录不带类型」的场景用）。"""
+    merged = await stewards_map(KIND_VM)
+    merged.update(await stewards_map(KIND_CT))
+    return merged
+
+
+async def stewarded_refs_for(username: str) -> set:
+    """某人代管中的全部 ref（两类客户机一起给）。"""
+    name = str(username or "").strip()
+    if not name:
+        return set()
+    async with database.connect() as db:
+        cursor = await db.execute(
+            "SELECT ref FROM resource_steward WHERE username = ?", (name,)
+        )
+        rows = await cursor.fetchall()
+    return {str(row[0]) for row in rows if row and row[0]}
+
+
+async def forget_stewards_for_user(username: str) -> int:
+    """删号时清掉他名下的代管行（账号没了就没人能代管）。"""
+    name = str(username or "").strip()
+    if not name:
+        return 0
+    async with database.connect() as db:
+        cursor = await db.execute(
+            "DELETE FROM resource_steward WHERE username = ?", (name,)
+        )
+        removed = cursor.rowcount
+        await db.commit()
+    return max(0, int(removed or 0))
 
 
 async def find_refs_by_vm(
@@ -896,6 +1091,32 @@ async def list_owned(kind: str, username: str) -> List[str]:
         return [row[0] for row in await cursor.fetchall()]
 
 
+async def list_owned_multi(
+    kinds: Iterable[str], usernames: Iterable[str]
+) -> List[str]:
+    """多类资源 × 多个归属人名下的全部 ref（一次查询）。
+
+    用于「同租户可见」：可见归属从一个用户名变成一个用户名集合，逐人查会变成
+    N 次往返（N = 租户成员数）。这里拼一条 ``IN`` 查完。
+
+    空集合返回空列表，**不是**「全部」——调用方必须用 ``None`` 表示不限制，
+    用空集合表示「什么都看不到」，两者语义不同（见 ``security.visible_owners``）。
+    """
+    kind_list = [str(k) for k in kinds if str(k)]
+    user_list = [str(u) for u in usernames if str(u)]
+    if not kind_list or not user_list:
+        return []
+    kind_marks = ", ".join("?" for _ in kind_list)
+    user_marks = ", ".join("?" for _ in user_list)
+    async with database.connect() as db:
+        cursor = await db.execute(
+            f"SELECT ref FROM resource_owner WHERE kind IN ({kind_marks})"
+            f" AND username IN ({user_marks})",
+            tuple(kind_list) + tuple(user_list),
+        )
+        return [row[0] for row in await cursor.fetchall()]
+
+
 async def list_owned_guests(username: str) -> List[str]:
     """某个用户名下的全部客户机 ref（虚拟机 + 容器）。
 
@@ -905,6 +1126,48 @@ async def list_owned_guests(username: str) -> List[str]:
     refs = await list_owned(KIND_VM, username)
     refs.extend(await list_owned(KIND_CT, username))
     return refs
+
+
+#: 可见归属的三种形态（多租户改造后的统一口径）：
+#:
+#: * ``None``        —— 不限制（管理员），不做逐行过滤，列表里回填归属人；
+#: * ``str``         —— 单个用户名。**只用于写入语义**（IP 池分配、克隆登记等
+#:   「以谁的名义记账」）以及老代码的兼容调用；
+#: * ``frozenset``   —— 可见用户名集合（租户 ``shared`` / 租户管理员 / 普通用户），
+#:   列表逐行过滤与对象级判定都用它。
+#:
+#: 三者混用是刻意的：读路径要集合（同租户可见），写路径必须是单值（一行归属只能
+#: 记一个人）。把写路径也改成集合，「这台机器归谁」就没有答案了。
+Scope = Union[None, str, FrozenSet[str]]
+
+
+def sees(scope: Scope, username: Any) -> bool:
+    """``username`` 是否落在 ``scope`` 允许的可见范围内。
+
+    读路径统一走它，替代散落各处的 ``owner == scope`` —— 那种写法在 scope 升级成
+    集合后会静默返回 False（集合永远不等于字符串），表现是「租户共享打开后，别人
+    的机器一台都看不见」。
+    """
+    if scope is None:
+        return True
+    name = str(username or "")
+    if isinstance(scope, str):
+        return name == scope
+    return name in scope
+
+
+def scope_fingerprint(scope: Scope) -> str:
+    """把可见范围压成缓存键片段（``None`` → 空串，表示不限制）。
+
+    只用于拼缓存 key：集合要排序后再拼，否则同一批人被写成不同 key，缓存命中率
+    归零（表现为每个请求都重新拉一遍 PVE）。注意与 ``security.scope_key``
+    区分：那个是「谁在看」的指纹（按 user 算），这个是「能看谁」的指纹。
+    """
+    if scope is None:
+        return ""
+    if isinstance(scope, str):
+        return scope
+    return ",".join(sorted(str(item) for item in scope))
 
 
 def vm_owner_from(

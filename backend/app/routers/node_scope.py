@@ -5,9 +5,10 @@
 
 * 一条 ``subject_type='*' / subject='*' / allowed=false`` 的行 = **受限节点**，
   从此对普通用户默认隐藏；
-* 再给需要的人写 ``user`` 或 ``role`` 的 ``allowed=true`` 行放开；
-* 判定优先级 用户行 > 角色行 > 默认行 > 无行（可见），见
-  :func:`app.security.node_visibility`。
+* 再给需要的人写 ``user`` / ``group`` / ``tenant`` / ``role`` 的
+  ``allowed=true`` 行放开；``node='*'`` 表示整条连接；
+* 判定优先级 user > group > tenant > role > 默认 > 无行（可见），多组 OR，
+  见 :func:`app.security.node_visibility`。
 
 管理员与区域管理员不受节点级限制（区域内节点全部可见），所以这里改的只影响
 普通用户。写操作需要 ``node.scope`` 权限并走二次确认：改错一条的后果是「某个
@@ -19,7 +20,7 @@ from typing import Any, Dict, List
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 
-from .. import security, store
+from .. import security, store, tenants, usergroups
 from ..schemas import NodeScopeIn
 
 router = APIRouter(prefix="/api", tags=["node-scope"])
@@ -42,8 +43,18 @@ async def set_node_scope(
     _step_up: Dict[str, Any] = Depends(security.require_step_up()),
 ) -> Dict[str, Any]:
     """新增 / 覆盖一条节点授权。"""
-    if payload.subject_type in ("user", "role") and not payload.subject.strip():
-        raise HTTPException(status_code=400, detail="请填写要授权的用户名或角色")
+    if payload.subject_type in ("user", "role", "tenant", "group") and not payload.subject.strip():
+        raise HTTPException(
+            status_code=400, detail="请填写要授权的用户名、角色、租户或组"
+        )
+
+    # 主体必须真实存在。写进一个不存在的租户 / 组的授权，界面上看起来「配好了」，
+    # 实际永远不会命中 —— 这类静默失效比直接报错难查得多。
+    subject = payload.subject.strip()
+    if payload.subject_type == "tenant" and not await tenants.tenant_exists(subject):
+        raise HTTPException(status_code=400, detail="租户不存在")
+    if payload.subject_type == "group" and await usergroups.get_group(subject) is None:
+        raise HTTPException(status_code=400, detail="用户组不存在")
 
     await store.save_node_scope(
         payload.connection_id,

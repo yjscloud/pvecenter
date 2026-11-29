@@ -721,8 +721,21 @@ ZH_EN: Dict[str, str] = {
     "安全基线": "Security baseline",
     "端口进程": "Ports & processes",
     "用户与角色": "Users & roles",
+    "租户": "Tenants",
     "系统设置": "Settings",
     "审计日志": "Audit log",
+    # ---- 权限目录：租户域 ----
+    "成员管理": "Manage members",
+    "额度管理": "Manage quotas",
+    "租户配置": "Tenant settings",
+    "仅对「超级管理员」与「租户管理员」生效：查看本租户的概览与成员列表":
+        "Applies to Super admin and Tenant admin only: view this tenant\u2019s overview and member list",
+    "仅对「超级管理员」与「租户管理员」生效：增删改本租户成员、审批注册、重置密码（不含其它租户）":
+        "Applies to Super admin and Tenant admin only: add, edit and remove members of this tenant, approve sign-ups and reset passwords (this tenant only)",
+    "仅对「超级管理员」与「租户管理员」生效：设置本租户成员的资源额度":
+        "Applies to Super admin and Tenant admin only: set resource quotas for members of this tenant",
+    "仅对「超级管理员」与「租户管理员」生效：写本租户级配置（节点备注等），不影响其它租户":
+        "Applies to Super admin and Tenant admin only: write tenant-level settings (node notes, etc.) without affecting other tenants",
     # ---- 权限目录：通用动作 ----
     "查看": "View",
     "创建": "Create",

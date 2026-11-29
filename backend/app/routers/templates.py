@@ -101,7 +101,7 @@ async def _bind_source_connection(user: Dict[str, Any], node: str, vmid: Any) ->
     """
     if requested_connection() or not node or vmid is None:
         return
-    conn_id = await resolve_vm_connection(node, vmid, security.visible_owner(user))
+    conn_id = await resolve_vm_connection(node, vmid, await security.visible_owners(user))
     if conn_id:
         set_request_connection(conn_id)
 
@@ -556,7 +556,7 @@ async def list_cloud_images(
     # 导入目录是所有人共用的一格：不清洗就相当于把别人上传的文件名（以及「这台
     # 面板上有谁在传什么镜像」）列给每个用户看。真正的写入口由
     # ``guestguard.require_storage_volume`` 挡住，这里只是不再列出别人的文件。
-    scope = security.visible_owner(user)
+    scope = await security.visible_owners(user)
     import_owners: Optional[Dict[str, str]] = None
     for (name, content), items in zip(plans, results):
         if isinstance(items, BaseException) or items is None:
@@ -576,7 +576,7 @@ async def list_cloud_images(
                 ref = ownership.import_ref(
                     guestguard.call_connection(), name, volume
                 )
-                if import_owners.get(ref) != scope:
+                if not ownership.sees(scope, import_owners.get(ref)):
                     continue
             images.append(
                 {

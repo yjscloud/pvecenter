@@ -10,7 +10,16 @@ from urllib.parse import unquote, urlsplit
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Request, UploadFile
 
-from .. import guestguard, i18n, ownership, pvecache, pve_errors, security, store, vmconfig
+from .. import (
+    guestguard,
+    i18n,
+    ownership,
+    pvecache,
+    pve_errors,
+    security,
+    store,
+    vmconfig,
+)
 from ..pve import (
     ProxmoxClient,
     ProxmoxError,
@@ -26,7 +35,12 @@ from ..pve import (
 from ..formatters import normalize_storage, pve_flag
 from ..schemas import StorageDownloadUrl
 from ..vm_scope import resolve_node_connection
-from .backups import BACKUP_CONTENT_TTL, assert_backup_access
+from .backups import (
+    BACKUP_CONTENT_TTL,
+    _effective_owner,
+    _owner_of,
+    assert_backup_access,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -239,12 +253,14 @@ async def list_storages(
     from ..store import get_active_connection_id
 
     fallback = requested_connection() or str(get_active_connection_id() or "")
-    return [
+    rows = [
         normalize_storage(
             {**s, "connection_id": s.get("connection_id") or fallback}, node
         )
         for s in (storages or [])
     ]
+
+    return rows
 
 
 #: PBS 存储概况复用备份页的归档缓存（``BACKUP_CONTENT_TTL``）：两边读的是同一份
@@ -281,6 +297,68 @@ def _verify_state(entry: Optional[Dict[str, Any]]) -> Optional[str]:
     return state or None
 
 
+def _backup_archive_owner(
+    item: Dict[str, Any],
+    owners: Dict[str, str],
+    node: str,
+    connection_id: str,
+) -> Optional[str]:
+    """归档的生效归属：机器归属优先，``[owner:x]`` 标记只作回落。
+
+    与 ``routers/backups.list_backups`` 同一口径（那里是可见性判定的唯一实现，
+    这里只是复用同一对函数）。两边口径一旦分叉，就会出现「备份列表里有 3 份、
+    PBS 概况说 5 份」这种对不上的数字。
+    """
+    return _effective_owner(
+        _owner_of(item.get("notes")), owners, node, item.get("vmid"), connection_id
+    )
+
+
+async def _scope_backup_archives(
+    items: List[Dict[str, Any]],
+    user: Dict[str, Any],
+    node: str,
+    connection_id: str,
+) -> List[Dict[str, Any]]:
+    """按当前用户的可见范围裁剪备份归档；管理员原样返回。
+
+    **必须在缓存之外调用**（见 :func:`_scope_storage_content` 的同名说明）：
+    ``backups:content`` 缓存的是 PVE 原始条目，把用户相关的过滤放进被缓存的
+    lambda 会把 A 的可见集合缓存给 B。
+
+    无归属记录、也没有创建者标记的归档对非管理员不可见 —— 与 ``/backups``
+    的严格隔离一致（「未归属 = 管理员」）。
+    """
+    scope = await security.visible_owners(user)
+    if scope is None:
+        return list(items)
+    owners = await ownership.guest_owners_map()
+    # 运维代管（P2-7）：归档跟着机器归属走，但代管人也要能看见自己代管机器的备份，
+    # 否则「能运维这台机器」在备份页上断掉。按 ref 精确匹配，不做节点名推断。
+    steward_refs = await ownership.stewarded_refs_for(
+        str(user.get("username") or "")
+    )
+
+    def _stewarded(item: Dict[str, Any]) -> bool:
+        vmid = item.get("vmid")
+        if vmid is None or not steward_refs:
+            return False
+        refs = {
+            ownership.vm_ref(connection_id, node, vmid),
+            ownership.vm_ref("", node, vmid),
+        }
+        return bool(refs & steward_refs)
+
+    return [
+        item
+        for item in items or []
+        if ownership.sees(
+            scope, _backup_archive_owner(item, owners, node, connection_id)
+        )
+        or _stewarded(item)
+    ]
+
+
 @router.get("/storages/pbs-summary")
 async def pbs_summary(
     node: Optional[str] = None,
@@ -300,7 +378,9 @@ async def pbs_summary(
     独立的数据，前端用它跟存储列表逐行对齐。
 
     ``console_url`` 只回给管理员（见下），其余字段仍是普通用户存备份所需的
-    最小集：容量 / 归档数 / 最近一次备份时间。
+    最小集：容量 / 归档数 / 最近一次备份时间。**非管理员看到的归档数、最近备份
+    与最近 vmid 只统计自己可见的归档**（按归属表 + ``[owner:x]`` 标记解析，
+    与 ``/backups`` 同口径）；无归属归档只对管理员可见。
     """
     from ..store import get_active_connection_id
 
@@ -320,10 +400,14 @@ async def pbs_summary(
 
         key = f"backups:content:{cid or '-'}:{node_name}:{name}:-"
         try:
-            return await pvecache.cached(key, BACKUP_CONTENT_TTL, _load)
+            items = await pvecache.cached(key, BACKUP_CONTENT_TTL, _load)
         except ProxmoxError:
             # 单个存储读不到（未挂载 / 权限不足）只影响它自己
             return None
+        # 缓存里是**原始**条目：归属裁剪必须在其外按当前用户现算，否则 A 的
+        # 可见集合会被缓存给 B。租户只该看到自己机器（或带自己标记）的归档 ——
+        # 归档数 / 最近备份 / 最近 vmid 全部从裁剪后的结果算。
+        return await _scope_backup_archives(items or [], user, node_name, cid)
 
     async def collect(profile: Dict[str, Any], client: ProxmoxClient) -> List[Dict[str, Any]]:
         cid = str((profile or {}).get("id") or "") or fallback
@@ -448,7 +532,7 @@ async def _scope_storage_content(
       对普通用户不可见（与 ``/vms`` 同一套严格隔离）；
     * 其余（ISO、容器模板、片段）：共享资源，保持可见。
     """
-    scope = security.visible_owner(user)
+    scope = await security.visible_owners(user)
     if scope is None:
         return items
 
@@ -469,7 +553,7 @@ async def _scope_storage_content(
             if import_owners is None:
                 import_owners = await ownership.owners_map(ownership.KIND_IMPORT)
             ref = ownership.import_ref(connection_id, storage, volume)
-            if import_owners.get(ref) == scope:
+            if ownership.sees(scope, import_owners.get(ref)):
                 out.append(item)
             continue
 
@@ -484,7 +568,9 @@ async def _scope_storage_content(
         if vmid is None:
             # 明确是客户机内容却拿不到 vmid：无法判定归属，严格隔离
             continue
-        if ownership.vm_owner_from(owners, node, vmid, connection_id) == scope:
+        if ownership.sees(
+            scope, ownership.vm_owner_from(owners, node, vmid, connection_id)
+        ):
             out.append(item)
     return out
 

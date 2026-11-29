@@ -1429,3 +1429,58 @@
     width: 100%;
   }
 }
+
+/* ---------------------------------------------------------------------------
+   窄屏卡片列表（<Table mobileCards>）
+   ---------------------------------------------------------------------------
+   手机上没有「列」这个概念：横向滚动一张十几列的表，用户既看不出哪一列是
+   什么，也很难点中行尾的操作。这里把每一行折成一张卡，单元格用 data-label
+   回显列名；选择框 / 操作列没有列名，就不渲染标签、左对齐。
+   --------------------------------------------------------------------------- */
+@media (max-width: 767px) {
+  .table-cards {
+    display: block;
+    width: auto !important;
+    min-width: 0 !important;
+  }
+  .table-cards thead {
+    display: none;
+  }
+  .table-cards tbody {
+    display: block;
+  }
+  .table-cards tbody tr {
+    display: block;
+    margin: 0 0 10px;
+    padding: 6px 12px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    background: var(--bg-surface);
+  }
+  .table-cards tbody tr:hover {
+    background: var(--bg-surface);
+  }
+  .table-cards td {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 6px 0;
+    border: 0;
+    text-align: right;
+    white-space: normal;
+  }
+  .table-cards td::before {
+    content: attr(data-label);
+    flex: 0 0 38%;
+    text-align: left;
+    color: var(--text-secondary);
+    font-size: var(--font-size-sm);
+  }
+  .table-cards td[data-label='']::before {
+    display: none;
+  }
+  .table-cards td[data-label=''] {
+    justify-content: flex-start;
+  }
+}

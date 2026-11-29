@@ -20,7 +20,7 @@ import { errorMessage } from '../api/client';
 import { AskAiButton } from '../components/AskAiButton';
 import { LocalHostNotice, useLocalHost } from '../components/LocalHostNotice';
 import { PageShell } from '../components/Layout';
-import { Card, CardHeader, KpiCard } from '../components/ui/Card';
+import { Card, CardHeader, StatCell, StatStrip } from '../components/ui/Card';
 import { Badge } from '../components/ui/Badge';
 import { Button } from '../components/ui/Button';
 import { SegmentedControl, Select } from '../components/ui/Input';
@@ -534,8 +534,16 @@ export function SecurityBaseline() {
   const localHostInfo = useLocalHost();
   const localUsable = isAdmin && localHostInfo.enabled;
   const hostParam = searchParams.get('host') ?? '';
-  const view: 'fleet' | 'host' = hostParam ? 'host' : 'fleet';
-  const hostId = hostParam || 'local';
+  /*
+    单机详情不预选任何主机。以前这里没有 ?host= 就回落到 'local'，于是普通用户
+    一点「单机详情」页面就替他去查「面板本机」—— 本机默认不管控、也不在他能看的
+    范围里，拿回来一条报错，看起来像页面坏了。现在「进了单机视图但还没选主机」
+    用 ?view=host 表示（地址里不带 host），谁都没选就什么都不查。
+  */
+  const view: 'fleet' | 'host' =
+    hostParam || searchParams.get('view') === 'host' ? 'host' : 'fleet';
+  /** 空串 = 还没选主机；所有单机请求都要求它非空 */
+  const hostId = hostParam;
   const [busyKey, setBusyKey] = useState<string | null>(null);
   const [busyAll, setBusyAll] = useState(false);
   /* 正在单机扫描的 host_id：让「扫描」按钮就地转圈，不阻塞其它主机 */
@@ -592,7 +600,8 @@ export function SecurityBaseline() {
   const hostQuery = useQuery({
     queryKey: ['baseline', 'host', hostId],
     queryFn: () => baselineApi.host(hostId),
-    enabled: view === 'host',
+    /* 没选主机就不发请求：空 id 会落到后端的「本机」兜底，等于又替用户选了一次 */
+    enabled: view === 'host' && Boolean(hostId),
     staleTime: SCAN_STALE_TIME,
     gcTime: SCAN_GC_TIME,
     retry: false,
@@ -622,8 +631,9 @@ export function SecurityBaseline() {
     await queryClient.invalidateQueries({ queryKey: ['baseline'] });
   };
 
-  /** 进单机详情；再点一次「总览」= 清掉 ?host= */
-  const openHost = (id: string) => setSearchParams({ host: id });
+  /** 进单机详情；不带 id = 只切到单机视图，具体主机交给用户自己选 */
+  const openHost = (id?: string) =>
+    id ? setSearchParams({ host: id }) : setSearchParams({ view: 'host' });
   const showFleet = () => setSearchParams({});
 
   /* 单机扫描：只体检这一台，再把总览拉一遍。
@@ -893,8 +903,14 @@ export function SecurityBaseline() {
   };
 
   const busy = view === 'fleet' ? rescanningAll : hostQuery.isFetching;
+  /* 没选主机时「重新体检」无从下手：refetch() 对 disabled 的查询也会真发请求，
+     那就会带着空 id 去查本机 —— 与「等用户主动选」相违背，直接挡住 */
   const refetch = () =>
-    view === 'fleet' ? void rescanAll() : void hostQuery.refetch();
+    view === 'fleet'
+      ? void rescanAll()
+      : hostId
+        ? void hostQuery.refetch()
+        : undefined;
 
   const pending = report
     ? report.checks.filter((c) => c.status === 'fail' || c.status === 'warn')
@@ -928,6 +944,10 @@ export function SecurityBaseline() {
             variant="ghost"
             icon={<IconRefresh size={14} />}
             loading={busy}
+            disabled={view === 'host' && !hostId}
+            title={
+              view === 'host' && !hostId ? t('baseline.noHostAction') : undefined
+            }
             onClick={refetch}
           >
             {view === 'fleet' ? t('baseline.rescanAll') : t('baseline.rescan')}
@@ -956,7 +976,7 @@ export function SecurityBaseline() {
               role="tab"
               aria-selected={view === 'host'}
               className={`segmented-item ${view === 'host' ? 'is-active' : ''}`}
-              onClick={() => openHost(hostId)}
+              onClick={() => openHost(hostParam)}
             >
               {t('baseline.hostView')}
             </button>
@@ -966,6 +986,9 @@ export function SecurityBaseline() {
             <Select
               aria-label={t('baseline.selectHostAria')}
               value={hostId}
+              /* 未选中时显示占位项，而不是让下拉框停在第一台上（那样看起来像
+                 已经选好了） */
+              placeholder={t('baseline.selectHostPlaceholder')}
               onChange={(event) => openHost(event.target.value)}
               options={
                 hostOptions.length
@@ -1032,11 +1055,11 @@ export function SecurityBaseline() {
           {/* 没有数据时也把 KPI 摆上（转骨架）：一轮体检要几秒到几十秒，
               这段时间页面不该只剩底下那一行「正在体检」 */}
           {!fleetQuery.isError ? (
-            <div className="grid grid-4">
-              <KpiCard
+            <StatStrip columns={4}>
+              <StatCell
                 label={t('baseline.kpi.hosts')}
                 value={fleet?.totals.hosts ?? '—'}
-                icon={<IconServer size={16} />}
+                icon={<IconServer size={18} />}
                 tone="accent"
                 loading={fleetQuery.isLoading}
                 hint={
@@ -1050,10 +1073,10 @@ export function SecurityBaseline() {
                     : undefined
                 }
               />
-              <KpiCard
+              <StatCell
                 label={t('baseline.kpi.avg')}
                 value={fleet?.totals.avg_score ?? '—'}
-                icon={<IconShield size={16} />}
+                icon={<IconShield size={18} />}
                 tone={
                   !fleet || fleet.totals.avg_score >= 90
                     ? 'success'
@@ -1074,10 +1097,10 @@ export function SecurityBaseline() {
                     : undefined
                 }
               />
-              <KpiCard
+              <StatCell
                 label={t('baseline.kpi.fail')}
                 value={fleet?.totals.fail ?? '—'}
-                icon={<IconAlert size={16} />}
+                icon={<IconAlert size={18} />}
                 tone={fleet?.totals.fail ? 'danger' : 'success'}
                 loading={fleetQuery.isLoading}
                 hint={
@@ -1088,10 +1111,10 @@ export function SecurityBaseline() {
                     : undefined
                 }
               />
-              <KpiCard
+              <StatCell
                 label={t('baseline.kpi.warn')}
                 value={fleet?.totals.warn ?? '—'}
-                icon={<IconInfo size={16} />}
+                icon={<IconInfo size={18} />}
                 tone={fleet?.totals.warn ? 'warning' : 'success'}
                 loading={fleetQuery.isLoading}
                 hint={
@@ -1102,7 +1125,7 @@ export function SecurityBaseline() {
                     : undefined
                 }
               />
-            </div>
+</StatStrip>
           ) : null}
 
           {/* 趋势：与总览分开的一张卡，看「这几周有没有在变好」 */}
@@ -1222,6 +1245,21 @@ export function SecurityBaseline() {
       {/* ================================================== 单机详情 */}
       {view === 'host' ? (
         <>
+          {/* 还没选主机：明确说清楚现在什么都没有做，别让人以为看的是某台机器 */}
+          {!hostId ? (
+            <Card collapsible={false}>
+              <EmptyState
+                title={t('baseline.noHostTitle')}
+                description={
+                  hostOptions.length || targetsQuery.isLoading
+                    ? t('baseline.noHostHint')
+                    : t('baseline.noHostOptions')
+                }
+                icon={<IconServer size={26} />}
+              />
+            </Card>
+          ) : null}
+
           {hostQuery.isError ? (
             <Card collapsible={false}>
               <ErrorState

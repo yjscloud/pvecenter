@@ -140,6 +140,229 @@ export function Collapsible({
 }
 
 /* -------------------------------------------------------------- 更新说明 */
+
+/** 标点符号统一替换为空格：更新说明区域只保留文字与层级，不显示任何标点。 */
+function stripPunctuation(text: string, multiline = false): string {
+  const cleaned = text.replace(/\p{P}+/gu, ' ');
+  if (multiline) {
+    return cleaned
+      .split('\n')
+      .map((line) => line.replace(/[ \t]+/g, ' ').trim())
+      .join('\n')
+      .trim();
+  }
+  return cleaned.replace(/\s+/g, ' ').trim();
+}
+
+/** 只允许 http(s)、站内绝对路径与锚点，避免 Release 正文里的 javascript 链接。 */
+function safeHref(url: string): string | null {
+  const value = url.trim();
+  if (/^(?:https?:)?\/\//i.test(value) || value.startsWith('/') || value.startsWith('#')) {
+    return value;
+  }
+  return null;
+}
+
+const INLINE_MARKDOWN =
+  /`([^`]+)`|\*\*([^*]+)\*\*|\[([^\]]+)\]\(([^)\s]+)\)|\*([^*]+)\*/g;
+
+function renderInlineMarkdown(text: string, keyPrefix: string): ReactNode[] {
+  const nodes: ReactNode[] = [];
+  let lastIndex = 0;
+  let index = 0;
+  INLINE_MARKDOWN.lastIndex = 0;
+  let match = INLINE_MARKDOWN.exec(text);
+  while (match !== null) {
+    if (match.index > lastIndex) {
+      const plain = stripPunctuation(text.slice(lastIndex, match.index));
+      if (plain) nodes.push(plain);
+    }
+    const key = `${keyPrefix}-${index}`;
+    index += 1;
+    const [, code, strong, linkText, linkUrl, emphasis] = match;
+    if (code !== undefined) {
+      const value = stripPunctuation(code);
+      if (value) nodes.push(<code key={key}>{value}</code>);
+    } else if (strong !== undefined) {
+      const value = stripPunctuation(strong);
+      if (value) nodes.push(<strong key={key}>{value}</strong>);
+    } else if (linkText !== undefined && linkUrl !== undefined) {
+      const value = stripPunctuation(linkText);
+      const href = safeHref(linkUrl);
+      if (value && href) {
+        nodes.push(
+          <a key={key} href={href} target="_blank" rel="noreferrer">
+            {value}
+          </a>,
+        );
+      } else if (value) {
+        nodes.push(value);
+      }
+    } else if (emphasis !== undefined) {
+      const value = stripPunctuation(emphasis);
+      if (value) nodes.push(<em key={key}>{value}</em>);
+    }
+    lastIndex = INLINE_MARKDOWN.lastIndex;
+    match = INLINE_MARKDOWN.exec(text);
+  }
+  if (lastIndex < text.length) {
+    const plain = stripPunctuation(text.slice(lastIndex));
+    if (plain) nodes.push(plain);
+  }
+  return nodes;
+}
+
+type ReleaseNoteBlock =
+  | { kind: 'heading'; level: number; text: string }
+  | { kind: 'paragraph'; text: string }
+  | { kind: 'list'; ordered: boolean; items: Array<{ text: string; level: number }> }
+  | { kind: 'code'; text: string }
+  | { kind: 'quote'; text: string }
+  | { kind: 'rule' };
+
+const BLOCK_START =
+  /^\s*(?:```|#{1,6}\s|>\s?|[-*+]\s+|\d+[.)]\s+|(?:---|\*\*\*|___)\s*$)/;
+
+/** 只解析更新说明实际用到的 Markdown 子集：标题 / 列表 / 段落 / 代码 / 引用 / 分隔线。 */
+function parseReleaseNotes(source: string): ReleaseNoteBlock[] {
+  const lines = source.replace(/\r\n?/g, '\n').split('\n');
+  const blocks: ReleaseNoteBlock[] = [];
+  let index = 0;
+
+  while (index < lines.length) {
+    const line = lines[index];
+    if (!line.trim()) {
+      index += 1;
+      continue;
+    }
+
+    const fence = line.match(/^\s*```\s*([\w-]*)\s*$/);
+    if (fence) {
+      const code: string[] = [];
+      index += 1;
+      while (index < lines.length && !/^\s*```\s*$/.test(lines[index])) {
+        code.push(lines[index]);
+        index += 1;
+      }
+      index += 1;
+      blocks.push({ kind: 'code', text: code.join('\n') });
+      continue;
+    }
+
+    const heading = line.match(/^\s{0,3}(#{1,6})\s+(.*)$/);
+    if (heading) {
+      blocks.push({
+        kind: 'heading',
+        level: heading[1].length,
+        text: heading[2].trim(),
+      });
+      index += 1;
+      continue;
+    }
+
+    if (/^\s{0,3}(?:---|\*\*\*|___)\s*$/.test(line)) {
+      blocks.push({ kind: 'rule' });
+      index += 1;
+      continue;
+    }
+
+    if (/^\s*>\s?/.test(line)) {
+      const quote: string[] = [];
+      while (index < lines.length && /^\s*>\s?/.test(lines[index])) {
+        quote.push(lines[index].replace(/^\s*>\s?/, ''));
+        index += 1;
+      }
+      blocks.push({ kind: 'quote', text: quote.join(' ') });
+      continue;
+    }
+
+    const list = line.match(/^(\s*)([-*+]|\d+[.)])\s+(.*)$/);
+    if (list) {
+      const ordered = /\d/.test(list[2]);
+      const items: Array<{ text: string; level: number }> = [];
+      while (index < lines.length) {
+        const item = lines[index].match(/^(\s*)([-*+]|\d+[.)])\s+(.*)$/);
+        if (!item) break;
+        items.push({
+          text: item[3].trim(),
+          level: Math.floor(item[1].replace(/\t/g, '  ').length / 2),
+        });
+        index += 1;
+      }
+      blocks.push({ kind: 'list', ordered, items });
+      continue;
+    }
+
+    const paragraph: string[] = [line.trim()];
+    index += 1;
+    while (index < lines.length && lines[index].trim() && !BLOCK_START.test(lines[index])) {
+      paragraph.push(lines[index].trim());
+      index += 1;
+    }
+    blocks.push({ kind: 'paragraph', text: paragraph.join(' ') });
+  }
+
+  return blocks;
+}
+
+function ReleaseNotesBody({ notes }: { notes: string }) {
+  const blocks = parseReleaseNotes(notes);
+  return (
+    <div className="release-notes">
+      {blocks.map((block, blockIndex) => {
+        switch (block.kind) {
+          case 'heading': {
+            const Tag: 'h3' | 'h4' | 'h5' =
+              block.level <= 2 ? 'h3' : block.level === 3 ? 'h4' : 'h5';
+            return (
+              <Tag key={blockIndex}>
+                {renderInlineMarkdown(block.text, `h-${blockIndex}`)}
+              </Tag>
+            );
+          }
+          case 'list': {
+            const ListTag: 'ul' | 'ol' = block.ordered ? 'ol' : 'ul';
+            return (
+              <ListTag key={blockIndex} className="release-notes-list">
+                {block.items.map((item, itemIndex) => (
+                  <li
+                    key={`${blockIndex}-${itemIndex}`}
+                    style={{ marginLeft: item.level * 14 }}
+                  >
+                    {renderInlineMarkdown(item.text, `li-${blockIndex}-${itemIndex}`)}
+                  </li>
+                ))}
+              </ListTag>
+            );
+          }
+          case 'code': {
+            const code = stripPunctuation(block.text, true);
+            if (!code) return null;
+            return (
+              <pre key={blockIndex} className="release-notes-code">
+                <code>{code}</code>
+              </pre>
+            );
+          }
+          case 'quote': {
+            const quote = renderInlineMarkdown(block.text, `q-${blockIndex}`);
+            if (!quote.length) return null;
+            return <blockquote key={blockIndex}>{quote}</blockquote>;
+          }
+          case 'rule':
+            return <hr key={blockIndex} />;
+          case 'paragraph':
+          default: {
+            const paragraph = renderInlineMarkdown(block.text, `p-${blockIndex}`);
+            if (!paragraph.length) return null;
+            return <p key={blockIndex}>{paragraph}</p>;
+          }
+        }
+      })}
+    </div>
+  );
+}
+
 export function UpdateNotes({
   status,
   defaultOpen = false,
@@ -152,9 +375,7 @@ export function UpdateNotes({
   if (!notes) return null;
   return (
     <Collapsible label={t('update.notes')} defaultOpen={defaultOpen}>
-      <div className="fs-sm" style={{ whiteSpace: 'pre-wrap' }}>
-        {notes}
-      </div>
+      <ReleaseNotesBody notes={notes} />
       {status.release_url ? (
         <a className="link fs-sm" href={status.release_url} target="_blank" rel="noreferrer">
           {t('update.release')}

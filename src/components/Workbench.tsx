@@ -33,6 +33,7 @@ import {
 } from '../api/endpoints';
 import { useAuth } from '../hooks/useAuth';
 import { useRefreshInterval } from '../hooks/useRefreshInterval';
+import { QuotaApprovalList, useQuotaApprovals } from './QuotaApproval';
 import {
   IconAlert,
   IconBell,
@@ -44,6 +45,7 @@ import {
   IconPlus,
   IconServer,
   IconShield,
+  IconShieldCheck,
   IconTasks,
   IconUsers,
   IconVm,
@@ -92,12 +94,24 @@ export function Workbench() {
   const navigate = useNavigate();
   const { isAdmin, hasPermission } = useAuth();
 
-  /* 能力开关：没这个权限就不去请求、也不显示对应条目（否则一点就 403） */
+  /* 能力开关：没这个权限就不去请求、也不显示对应条目（否则一点就 403）。
+     连接探活 / 待审批这两路还额外受后端权限约束 —— 管理员带用户级权限覆盖时
+     可能没有 settings.manage / users.view，只按 isAdmin 发请求会换回 403。 */
   const canVmCreate = hasPermission('vm.create');
   const canFrp = hasPermission('frp.view');
   const canAlert = hasPermission('alert.view');
   const canBaseline = hasPermission('baseline.view');
   const canNodes = hasPermission('node.view');
+  const canManageSettings = hasPermission('settings.manage');
+  const canViewUsers = hasPermission('users.view');
+  const canTasks = hasPermission('task.view');
+  /* 额度审批的可见范围与后端列表一致：超管、租户管理员（tenant.quota.manage），
+     以及持有 users.manage / settings.manage 的账号（后端允许他们审批）。 */
+  const canApproveQuota =
+    isAdmin ||
+    hasPermission('tenant.quota.manage') ||
+    hasPermission('users.manage') ||
+    hasPermission('settings.manage');
 
   const t = useT();
 
@@ -106,7 +120,7 @@ export function Workbench() {
     queryKey: ['connections'],
     queryFn: connectionsApi.list,
     staleTime: 60_000,
-    enabled: isAdmin,
+    enabled: isAdmin && canManageSettings,
   });
 
   const connStatusQuery = useQuery({
@@ -116,15 +130,15 @@ export function Workbench() {
        按设置里的间隔（默认 30 秒、最小可到 5 秒）反复打会把 PVE 敲满。
        后端另有 30 秒缓存；多开标签也不会反复打 PVE。 */
     staleTime: 120_000,
-    refetchInterval: 180_000,
-    enabled: isAdmin,
+    refetchInterval: canManageSettings ? 180_000 : false,
+    enabled: isAdmin && canManageSettings,
   });
 
   const pendingQuery = useQuery({
     queryKey: ['users', 'pending'],
-    queryFn: () => usersApi.list('pending'),
+    queryFn: () => usersApi.list({ status: 'pending' }),
     staleTime: 60_000,
-    enabled: isAdmin,
+    enabled: isAdmin && canViewUsers,
   });
 
   const quotaQuery = useQuery({
@@ -132,6 +146,10 @@ export function Workbench() {
     queryFn: vmsApi.quota,
     staleTime: 60_000,
   });
+
+  /* 待审批的额度申请。与租户页共用同一个 query key，审批动作会让两边一起刷新。 */
+  const approvalsQuery = useQuotaApprovals(canApproveQuota);
+  const approvals = approvalsQuery.data?.items ?? [];
 
   const refresh = useRefreshInterval();
   const alertsQuery = useQuery({
@@ -166,7 +184,7 @@ export function Workbench() {
 
     /* 1) 连接未配置 / 2) 已配置的 PVE 连不上。
        这是最该先说的事：它一断，页面上到处都是空的，别让用户以为是数据不刷新。 */
-    if (isAdmin && connectionsQuery.data) {
+    if (canManageSettings && connectionsQuery.data) {
       const connections = connectionsQuery.data;
       if (connections.length === 0) {
         items.push({
@@ -197,7 +215,7 @@ export function Workbench() {
 
     /* 3) 待审批注册（管理员）：账号在门外等着，审批前一步也走不了 */
     const pendingCount = pendingQuery.data?.length ?? 0;
-    if (isAdmin && pendingCount > 0) {
+    if (canViewUsers && pendingCount > 0) {
       items.push({
         id: 'pending-users',
         tone: 'warning',
@@ -232,7 +250,7 @@ export function Workbench() {
                   quota: quota.quota,
                   hint: exhausted ? '' : t('wb.todo.quotaAdjust'),
                 }),
-          to: isAdmin ? '/settings' : '/vms',
+          to: canManageSettings ? '/settings' : '/vms',
           icon: <IconVm size={16} />,
         });
       }
@@ -282,7 +300,8 @@ export function Workbench() {
 
     return items.sort((a, b) => TONE_ORDER[a.tone] - TONE_ORDER[b.tone]);
   }, [
-    isAdmin,
+    canManageSettings,
+    canViewUsers,
     connectionsQuery.data,
     connStatusQuery.data,
     pendingQuery.data,
@@ -319,7 +338,7 @@ export function Workbench() {
         icon: <IconFrp size={15} />,
       });
     }
-    if (isAdmin) {
+    if (canTasks) {
       list.push({
         id: 'tasks',
         label: t('wb.action.tasks'),
@@ -360,7 +379,7 @@ export function Workbench() {
       });
     }
     return list.slice(0, 6);
-  }, [canVmCreate, canFrp, isAdmin, canAlert, canNodes, canBaseline, t]);
+  }, [canVmCreate, canFrp, canTasks, canAlert, canNodes, canBaseline, t]);
 
   /* ---- 单键快捷键 ----
      只在「没在输入框里、没按修饰键」时生效：面板里到处是搜索框，若不加这层
@@ -395,11 +414,13 @@ export function Workbench() {
      阻塞工作的事一起等，是本末倒置。它到了自己会补上来。 */
   const loading =
     todos.length === 0 &&
-    ((isAdmin && (connectionsQuery.isPending || pendingQuery.isPending)) ||
+    ((canManageSettings && connectionsQuery.isPending) ||
+      (canViewUsers && pendingQuery.isPending) ||
       quotaQuery.isPending ||
+      (canApproveQuota && approvalsQuery.isPending) ||
       (canAlert && alertsQuery.isPending));
 
-  if (todos.length === 0 && actions.length === 0) return null;
+  if (todos.length === 0 && actions.length === 0 && approvals.length === 0) return null;
 
   return (
     <section className="wb" aria-label={t('wb.aria')}>
@@ -407,9 +428,13 @@ export function Workbench() {
         <div className="wb-head-title">
           <IconLayout size={16} />
           <span>{t('wb.title')}</span>
-          {todos.length > 0 ? (
-            <span className={`wb-head-count wb-tone-${todos[0].tone}`}>
-              {t('wb.todoCount', { n: todos.length })}
+          {todos.length + approvals.length > 0 ? (
+            <span
+              className={`wb-head-count wb-tone-${
+                todos.length > 0 ? todos[0].tone : 'warning'
+              }`}
+            >
+              {t('wb.todoCount', { n: todos.length + approvals.length })}
             </span>
           ) : null}
         </div>
@@ -421,18 +446,46 @@ export function Workbench() {
         <div className="wb-col">
           <div className="wb-col-title">{t('wb.colTodos')}</div>
 
+          {/* 额度审批排在最前：这是唯一一件「别人在等我」的事 */}
+          {approvals.length > 0 ? (
+            <div className="wb-approvals">
+              <div className="wb-approvals-head">
+                <span className="wb-approvals-icon" aria-hidden="true">
+                  <IconShieldCheck size={15} />
+                </span>
+                <span className="wb-approvals-title">
+                  {t('wb.approvalTitle', { n: approvals.length })}
+                </span>
+                <button
+                  type="button"
+                  className="wb-approvals-all"
+                  onClick={() => navigate('/users?tab=tenants')}
+                >
+                  {t('wb.approvalAll')}
+                  <IconChevronRight size={12} />
+                </button>
+              </div>
+              <QuotaApprovalList items={approvals.slice(0, 2)} compact />
+              {approvals.length > 2 ? (
+                <div className="wb-approvals-more">
+                  {t('wb.approvalMore', { n: approvals.length - 2 })}
+                </div>
+              ) : null}
+            </div>
+          ) : null}
+
           {loading ? (
             <div className="wb-list" aria-hidden="true">
               {[0, 1].map((i) => (
                 <div key={i} className="skeleton wb-skeleton" />
               ))}
             </div>
-          ) : todos.length === 0 && baselineQuery.isPending ? (
+          ) : todos.length === 0 && approvals.length === 0 && baselineQuery.isPending ? (
             /* 体检还没回来：这时候不能先说「待办已清空」—— 它随时可能带出一条 */
             <div className="wb-list">
               <div className="skeleton wb-skeleton" />
             </div>
-          ) : todos.length === 0 ? (
+          ) : todos.length === 0 && approvals.length === 0 ? (
             <div className="wb-clear">
               <span className="wb-clear-icon" aria-hidden="true">
                 <IconCheck size={17} />
@@ -442,7 +495,7 @@ export function Workbench() {
                 <div className="wb-clear-desc">{t('wb.clearDesc')}</div>
               </div>
             </div>
-          ) : (
+          ) : todos.length === 0 ? null : (
             <div className="wb-list">
               {todos.map((todo) => (
                 <button

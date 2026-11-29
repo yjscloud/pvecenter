@@ -552,6 +552,13 @@ export const enSecurity: Partial<Record<MessageKey, string>> = {
   'baseline.fleetView': 'Platform overview',
   'baseline.hostView': 'Single host',
   'baseline.selectHostAria': 'Select a server',
+  'baseline.selectHostPlaceholder': 'Select a server',
+  'baseline.noHostTitle': 'No server selected yet',
+  'baseline.noHostHint':
+    'Single-host view covers one server. Pick one from the selector above; nothing is inspected or connected until you do.',
+  'baseline.noHostOptions':
+    'No managed hosts are available. Non-admin accounts only see the hosts they added themselves — add one under "SSH security → Hosts & alerts".',
+  'baseline.noHostAction': 'Select a server first',
   'baseline.localOption': 'This host',
   'baseline.checkedAt': 'Inspected {time}',
   'baseline.rescanning': ' · re-inspecting…',
@@ -717,6 +724,8 @@ export const enSecurity: Partial<Record<MessageKey, string>> = {
   'ports.scanningAll':
     'Inspecting all servers concurrently… (one SSH connection each; the first run takes a few seconds and results are cached for 5 minutes, so revisiting this page does not rescan)',
   'ports.fleetCaption': 'Port and process inspection overview',
+  'ports.noHostHint':
+    'Single-host view covers one server. Pick one from the selector above; nothing is inspected and no dispositions or policy are read until you do.',
   'ports.emptyFleetTitle': 'No servers to inspect yet',
   'ports.emptyFleetDesc':
     'The panel host is always available; to inspect other servers, add them under "SSH security → Hosts & alerts" first.',

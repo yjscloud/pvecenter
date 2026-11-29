@@ -14,7 +14,7 @@ from typing import Any, AsyncIterator, Dict, List, Optional
 from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request, Response
 from fastapi.responses import StreamingResponse
 
-from .. import certflow_store, certs, dnsproviders, i18n, security, store
+from .. import certflow_store, certs, dnsproviders, i18n, ownership, security, store
 from ..acme import DIRECTORIES
 from ..certproviders import (
     PROVIDERS as CLOUD_PROVIDERS,
@@ -120,7 +120,7 @@ def _own(user: Optional[Dict[str, Any]]) -> str:
     """当前用户名。
 
     正常情况下拿到的都是用户字典；这里容错非字典入参 —— 曾经有调用点把
-    ``security.visible_owner(user)``（管理员为 ``None``）当作 user 传进来，
+    ``await security.visible_owners(user)``（管理员为 ``None``）当作 user 传进来，
     直接 ``user.get`` 炸成 500。现在退化成「归属为空」，最坏是查不到站点（404）。
     """
     if not isinstance(user, dict):
@@ -168,7 +168,7 @@ async def _visible_run(run_id: str, scope: Optional[str]) -> Optional[Dict[str, 
         return record
     head_owner = str(record.get("username") or "")
     if head_owner:
-        return record if head_owner == scope else None
+        return record if ownership.sees(scope, head_owner) else None
     # 没有运行头：有本人日志才认为「这条运行存在」
     return record if record.get("logs") else None
 
@@ -322,7 +322,7 @@ async def get_certs(
     user: Dict[str, Any] = Depends(CERT_VIEW),
 ) -> Dict[str, Any]:
     own = _own(user)
-    scope = security.visible_owner(user)
+    scope = await security.visible_owners(user)
     cfg = await certs.load_tencent(own)
     safe = dict(cfg)
     secret_set = bool(safe.get("secret_key"))
@@ -615,7 +615,7 @@ async def get_inventory_stats(
     user: Dict[str, Any] = Depends(CERT_VIEW),
 ) -> Dict[str, Any]:
     """证书到期分布与渠道/状态统计（页面统计卡与到期日历用）。"""
-    return await certs.inventory_stats(security.visible_owner(user))
+    return await certs.inventory_stats(await security.visible_owners(user))
 
 
 @router.get("/inventory")
@@ -623,7 +623,7 @@ async def get_inventory(
     user: Dict[str, Any] = Depends(CERT_VIEW),
 ) -> Dict[str, Any]:
     """站点证书清单：按「厂商 + 证书 ID」聚合，能看到一张证书绑了哪些站点。"""
-    items = await certs.inventory(security.visible_owner(user))
+    items = await certs.inventory(await security.visible_owners(user))
     return {"items": items, "count": len(items)}
 
 
@@ -661,7 +661,7 @@ async def bind_inventory(
     )
     return {
         **result,
-        "inventory": await certs.inventory(security.visible_owner(user)),
+        "inventory": await certs.inventory(await security.visible_owners(user)),
     }
 
 
@@ -1097,7 +1097,7 @@ async def bulk_site_action(
     批量操作里一个越权 ID 不该让另外 19 个合法站点白跑。
     """
     own = _own(user)
-    scope = security.visible_owner(user)
+    scope = await security.visible_owners(user)
     all_sites = certs.visible_sites(await certs.load_sites(), scope)
     by_id = {str(item.get("id")): item for item in all_sites}
     sites: List[Dict[str, Any]] = []
@@ -1146,7 +1146,7 @@ async def cert_prometheus_metrics(
     权限与页面一致（``cert.view``）：管理员拿到全量，普通用户只拿到自己的站点。
     指标里只有站点 ID / 域名 / 渠道这类非敏感标签，不含任何私钥或凭据。
     """
-    scope = security.visible_owner(user)
+    scope = await security.visible_owners(user)
     sites = certs.visible_sites(await certs.load_sites(), scope)
     return Response(
         content=certs.metrics_text(sites),
@@ -1233,14 +1233,13 @@ async def list_flow_runs(
     只读旁路：``certflow_enabled`` 关闭时这些表是空的，返回空列表而不是报错 ——
     前端可以无条件请求，用 ``engine_enabled`` 决定是否展示「运行历史」入口。
     """
-    own = _own(user)
-    scope = security.visible_owner(user)
+    scope = await security.visible_owners(user)
     items = await certflow_store.list_runs(
         scope, site_id=site_id, limit=max(1, min(200, limit))
     )
-    # 归属兜底：管理员 scope=None 能看全部，普通用户只可能是自己那批
-    if scope is not None:
-        items = [r for r in items if str(r.get("username") or "") == own]
+    # 不再在这里按 ``== own`` 二次过滤：``scope`` 可能是本租户成员集合
+    # （shared / 租户管理员），SQL 已经按它完成了过滤；再按单值过滤会把同租户
+    # 成员的运行记录重新挡掉。
     return {"items": items, "engine_enabled": bool(settings.certflow_enabled)}
 
 
@@ -1255,7 +1254,7 @@ async def get_flow_run(
     依然按 ``run_id``/``node_id`` 归因。所以这里始终返回 ``logs`` 与 ``groups``，
     前端不必区分「新引擎 / 旧路径」两套渲染。
     """
-    record = await _visible_run(run_id, security.visible_owner(user))
+    record = await _visible_run(run_id, await security.visible_owners(user))
     if record is None:
         raise HTTPException(status_code=404, detail="run not found")
     return record
@@ -1272,7 +1271,7 @@ async def retry_flow_run(
     导入与绑定依赖原始输入，重跑会返回 400，提示回站点上执行 —— 与其猜一份
     PEM，不如让用户重新选一次。
     """
-    scope = security.visible_owner(user)
+    scope = await security.visible_owners(user)
     try:
         result = await certs.retry_run(run_id, scope)
     except certs.CertError as exc:
@@ -1308,7 +1307,7 @@ async def get_flow_run_logs(
     前端把上次返回的 ``cursor`` 作为 ``after`` 传回来即可，不必记住时间戳 ——
     同一秒内的多条日志靠自增主键定序，不会漏也不会重。
     """
-    scope = security.visible_owner(user)
+    scope = await security.visible_owners(user)
     if await _visible_run(run_id, scope) is None:
         raise HTTPException(status_code=404, detail="run not found")
     return await certs.run_logs(
@@ -1340,7 +1339,7 @@ async def stream_flow_run(
     跑流水线的进程和接 SSE 的进程通常不是同一个；数据库是唯一共享状态，按主键
     增量读既能跨进程，也天然保序（同一秒的多条日志不会乱序）。
     """
-    scope = security.visible_owner(user)
+    scope = await security.visible_owners(user)
     if await _visible_run(run_id, scope) is None:
         raise HTTPException(status_code=404, detail="run not found")
 
@@ -1408,7 +1407,7 @@ async def clear_logs(
     request: Request,
     user: Dict[str, Any] = Depends(CERT_MANAGE),
 ) -> Dict[str, Any]:
-    removed = await certs.clear_logs(security.visible_owner(user))
+    removed = await certs.clear_logs(await security.visible_owners(user))
     await security.audit(
         request, user, "cert.logs.clear", "certs", "success", "清空证书部署日志 " + str(removed) + " 条"
     )

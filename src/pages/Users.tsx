@@ -5,18 +5,27 @@
 
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import { quotaApi, rolesApi, usersApi } from '../api/endpoints';
+import { useSearchParams } from 'react-router';
+import {
+  quotaApi,
+  rolesApi,
+  tenantsApi,
+  userGroupsApi,
+  usersApi,
+} from '../api/endpoints';
 import { PermissionPicker } from '../components/PermissionPicker';
 import { QuotaEditor } from '../components/QuotaEditor';
+import { MultiSelect } from '../components/ui/MultiSelect';
 import { errorMessage, isNotImplemented } from '../api/client';
 import { invalidateQuota } from '../hooks/quotaCache';
 import { PageShell } from '../components/Layout';
-import { Card, CardHeader, KpiCard } from '../components/ui/Card';
+import { Card, CardHeader } from '../components/ui/Card';
 import { Badge } from '../components/ui/Badge';
 import { Button, IconButton } from '../components/ui/Button';
 import { Input, Select, Switch, Textarea, Field } from '../components/ui/Input';
 import { Table, type Column } from '../components/ui/Table';
 import { useColumnSettings } from '../components/ui/ColumnSettings';
+import { useTenantScope } from '../hooks/useTenantScope';
 import { Modal } from '../components/ui/Modal';
 import { ProgressBar } from '../components/ui/ProgressBar';
 import { ErrorState, Notice, CollapsibleCard } from '../components/ui/EmptyState';
@@ -49,14 +58,19 @@ import { tStatic, useT, type MessageKey } from '../i18n';
 import { useToast } from '../hooks/useToast';
 import { useAuth } from '../hooks/useAuth';
 import { PagerBar, usePaged } from '../hooks/usePaged';
+import { TenantsTab } from './users/TenantsTab';
+import { UserGroupsTab } from './users/UserGroupsTab';
 import type {
   PanelRole,
   PermissionGroup,
   QuotaLimits,
   RoleOut,
+  TenantOut,
   UserAccountStatus,
   UserOut,
   QuotaOverviewRow,
+  QuotaTemplateOut,
+  UserGroupOut,
 } from '../api/types';
 
 const ROLE_ORDER: PanelRole[] = ['admin', 'operator', 'viewer'];
@@ -146,15 +160,115 @@ export function Users() {
   const t = useT();
   const queryClient = useQueryClient();
   const toast = useToast();
-  const { hasPermission, user: currentUser } = useAuth();
+  const { hasPermission, isAdmin, user: currentUser } = useAuth();
   /* 「看」与「管」是两个权限：users.view 就能进这一页（后端读接口只要它），
-     增删改用户 / 角色要 users.manage。所有写操作按钮一律按 canManage 禁用，
-     与后端 require_permission("users.manage") 对齐。 */
-  const canManage = hasPermission('users.manage');
+     增删改用户 / 角色要 users.manage。租户管理员没有 users.*，用
+     tenant.member.manage 管本租户成员 —— 两者任一命中即可写。
+     所有写操作按钮一律按 canManage 禁用，与后端 require_any_permission 对齐。 */
+  const canManage =
+    hasPermission('users.manage') || hasPermission('tenant.member.manage');
+
+  /* ---- 页签 ----
+     用户 / 角色 / 用户组 / 租户同属「谁和谁在一起」，合成一页而不是四个菜单：
+     系统管理组已经 5 项满员，再拆一组只会让「找人」和「找租户」分成两个入口。
+     当前页签写进 URL（?tab=roles），刷新、分享、后退都能回到同一视图。 */
+  const [searchParams, setSearchParams] = useSearchParams();
+  const canViewRoles =
+    hasPermission('users.view') || hasPermission('tenant.settings.manage');
+  const canViewGroups = hasPermission('tenant.member.manage');
+  const canViewTenants = hasPermission('tenant.view');
+  type UsersTabKey = 'users' | 'roles' | 'groups' | 'tenants';
+  const tabs = useMemo<Array<{ key: UsersTabKey; label: string }>>(
+    () => [
+      { key: 'users', label: t('identity.tabs.users') },
+      ...(canViewRoles
+        ? [{ key: 'roles' as const, label: t('identity.tabs.roles') }]
+        : []),
+      ...(canViewGroups
+        ? [{ key: 'groups' as const, label: t('identity.tabs.groups') }]
+        : []),
+      ...(canViewTenants
+        ? [{ key: 'tenants' as const, label: t('identity.tabs.tenants') }]
+        : []),
+    ],
+    [canViewRoles, canViewGroups, canViewTenants, t],
+  );
+  const tabParam = searchParams.get('tab');
+  const allowedTab = (value: string | null): value is UsersTabKey =>
+    value === 'roles'
+      ? canViewRoles
+      : value === 'groups'
+        ? canViewGroups
+        : value === 'tenants'
+          ? canViewTenants
+          : value === 'users';
+  const tab: UsersTabKey = allowedTab(tabParam) ? tabParam : 'users';
+  const setTab = (next: UsersTabKey) => {
+    const params = new URLSearchParams(searchParams);
+    if (next === 'users') {
+      params.delete('tab');
+      /* 用户页的租户筛选只能来自工具栏或租户详情的「在用户页查看」。
+         从租户页签直接切过来时清掉，避免「用户列表莫名只剩一个租户」。 */
+      params.delete('tenant');
+      setTenantScope('');
+    } else {
+      params.set('tab', next);
+    }
+    if (next !== 'groups') params.delete('group');
+    setSearchParams(params);
+  };
+  const openUsersOfTenant = (tenantId: string) => {
+    setTenantScope(tenantId);
+    const params = new URLSearchParams(searchParams);
+    params.set('tab', 'users');
+    params.set('tenant', tenantId);
+    setSearchParams(params);
+  };
+  /* 租户页签的选中项也走 ?tenant=：详情常驻右栏，但「我正看哪个租户」
+     必须能从 URL 恢复 —— 否则刷新后右栏空着，还得再点一次。 */
+  const selectTenant = (tenantId: string) => {
+    setTenantScope(tenantId);
+    const params = new URLSearchParams(searchParams);
+    params.set('tab', 'tenants');
+    if (!tenantId) params.delete('tenant');
+    else params.set('tenant', tenantId);
+    setSearchParams(params);
+  };
+  /* 用户组的选中项单独用 ?group=：租户筛选（?tenant=）同时是它的过滤条件，
+     两者必须能分开表达，否则「切租户」会把选中的组弄丢。 */
+  const selectedGroup = searchParams.get('group') ?? '';
+  const selectGroup = (groupId: string) => {
+    const params = new URLSearchParams(searchParams);
+    params.set('tab', 'groups');
+    if (!groupId) params.delete('group');
+    else params.set('group', groupId);
+    setSearchParams(params);
+  };
 
   const [search, setSearch] = useState('');
   const [roleFilter, setRoleFilter] = useState('');
+  /* 租户筛选写进 URL：租户页签的「查看成员」与用户页签共用同一个参数，
+     刷新 / 分享 / 从租户详情跳过来都能落到同一份筛选上。 */
+  /* URL 显式指定优先；否则跟随顶栏的租户作用域（仅超管会设置）。 */
+  const [tenantScope, setTenantScope] = useTenantScope();
+  const tenantFilter = searchParams.get('tenant') ?? tenantScope;
+  const setTenantFilter = (value: string) => {
+    /* 页内筛选与顶栏作用域保持同一个值：否则「切了顶栏，用户页还停在旧租户」
+       或「页内选了租户，顶栏显示全部」—— 两处都声称在过滤同一个维度。 */
+    setTenantScope(value);
+    const params = new URLSearchParams(searchParams);
+    if (!value) params.delete('tenant');
+    else params.set('tenant', value);
+    setSearchParams(params);
+  };
+  /* 分享链接 / 从别处带 ?tenant= 进来时，把它同步成全局作用域：刷新后顶栏与
+     列表才不会显示两个不同的范围。只在 URL 有值时同步，清空由用户操作触发。 */
+  useEffect(() => {
+    const urlTenant = searchParams.get('tenant') ?? '';
+    if (urlTenant && urlTenant !== tenantScope) setTenantScope(urlTenant);
+  }, [searchParams, tenantScope, setTenantScope]);
   const [editorOpen, setEditorOpen] = useState(false);
+  const [bulkQuotaOpen, setBulkQuotaOpen] = useState(false);
   const [editTarget, setEditTarget] = useState<UserOut | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<UserOut | null>(null);
   const [resetTarget, setResetTarget] = useState<UserOut | null>(null);
@@ -168,21 +282,35 @@ export function Users() {
 
   /* ---- 用户列表 ---- */
   const usersQuery = useQuery({
-    queryKey: ['users'],
-    queryFn: () => usersApi.list(),
+    queryKey: ['users', tenantFilter],
+    queryFn: () =>
+      usersApi.list({ tenant_id: tenantFilter || undefined }),
     staleTime: 20_000,
   });
 
-  /* ---- 角色列表 ----
-     与「用户编辑器 / 审批弹窗 / 角色管理」共用 `/api/roles` 这一份：它带
-     user_count（角色卡片要显示「N 个用户在用」），而 `/users/roles` 那份只有
-     id/name/permissions。同一个 queryKey 也让四处共享缓存，改完角色失效一次即可。 */
+  /* ---- 角色选项 ----
+     走 `/users/roles` 而不是 `/roles`：前者对租户管理员开放，并已过滤成
+     「本租户私有角色 + 全局角色 + 可分配的那些」。`/roles` 要 users.view，
+     租户管理员拿它只会 403，下拉退化成只有三个内置角色。
+     `user_count` 只在角色页签需要，RoleManager 自己拉 `/roles`。 */
   const rolesQuery = useQuery({
-    queryKey: ['roles'],
-    queryFn: () => rolesApi.list(),
+    queryKey: ['roles', 'assignable'],
+    queryFn: () => usersApi.roles(),
     staleTime: 60_000,
     retry: false,
   });
+
+  /* ---- 租户列表 ----
+     用户列表的租户筛选与编辑器下拉都用它。租户管理员只拿得到自己那一个，
+     所以「筛选」在只有一项时会隐藏。 */
+  const tenantsQuery = useQuery({
+    queryKey: ['tenants'],
+    queryFn: tenantsApi.list,
+    enabled: canViewTenants,
+    staleTime: 60_000,
+    retry: false,
+  });
+  const tenants = useMemo(() => tenantsQuery.data ?? [], [tenantsQuery.data]);
 
   const users = useMemo(() => usersQuery.data ?? [], [usersQuery.data]);
 
@@ -202,7 +330,7 @@ export function Users() {
   /* 分页交给统一的分页 hook（原先这一段是手写的页码 / 每页条数 + 两个 effect）：
      它一并处理「筛选条件换了回第 1 页」与「删到最后一页时越界夹取」，
      初始条数也跟随「设置 → 面板设置 → 列表每页条数」，而不是写死 10。 */
-  const userPage = usePaged(filtered, `${search}|${roleFilter}`);
+  const userPage = usePaged(filtered, `${search}|${roleFilter}|${tenantFilter}`);
 
   /* 等待审批的注册申请：直接从完整列表里筛，不额外发一次请求 */
   const pendingUsers = useMemo(
@@ -297,7 +425,11 @@ export function Users() {
     }));
     for (const [role, count] of stats.roleCounts) {
       if (ROLE_ORDER.includes(role as PanelRole)) continue;
-      rows.push({ key: role, label: customRoleNames.get(role) ?? role, count });
+      rows.push({
+        key: role,
+        label: customRoleNames.get(role) ?? roleMeta(role, t).label,
+        count,
+      });
     }
     if (stats.pending > 0) {
       rows.push({
@@ -321,6 +453,9 @@ export function Users() {
   const overviewQuery = useQuery({
     queryKey: ['quota', 'overview'],
     queryFn: quotaApi.overview,
+    /* 后端这条接口只认 users.view；租户管理员有 tenant.view 但没有它，
+       发出去必然 403。无权限时整块「谁快满了」不渲染，不留一个红框。 */
+    enabled: hasPermission('users.view'),
     staleTime: 30_000,
     retry: false,
   });
@@ -339,12 +474,17 @@ export function Users() {
      只排一项不逐项罗列：一个人的核数 / 内存 / 磁盘经常同时见底，逐项排出来
      每一行都是同一个意思，占的却是不同的列。 */
   const atRisk = useMemo(
-    () =>
-      (overviewQuery.data?.users ?? [])
+    () => {
+      /* 只排当前租户作用域内的人：切到某个租户后，预警卡还列着别的租户
+         「快满了」的人，会让人以为这份额度属于当前租户。 */
+      const visible = new Set(users.map((item) => item.username));
+      return (overviewQuery.data?.users ?? [])
+        .filter((row) => visible.has(row.username))
         .map((row) => ({ row, tight: tightestQuota(row) }))
         .filter((item) => item.tight && item.tight.ratio <= AT_RISK_RATIO)
-        .sort((a, b) => a.tight!.ratio - b.tight!.ratio),
-    [overviewQuery.data],
+        .sort((a, b) => a.tight!.ratio - b.tight!.ratio);
+    },
+    [overviewQuery.data, users],
   );
   /* 从用户列表里取 UserOut 对象：预警行上那个「调整额度」要的是完整用户对象，
      而总览里只有用户名与额度。取不到就把按钮藏起来 —— 宁可少一个入口，
@@ -365,6 +505,10 @@ export function Users() {
     void queryClient.invalidateQueries({ queryKey: ['users'] });
     /* 角色列表一起失效：改用户的角色会动到各角色的「N 个用户在用」 */
     void queryClient.invalidateQueries({ queryKey: ['roles'] });
+    /* 迁租户会改变成员数，租户列表的计数也要跟着更新 */
+    void queryClient.invalidateQueries({ queryKey: ['tenants'] });
+    /* 用户组列表的成员数同理 */
+    void queryClient.invalidateQueries({ queryKey: ['user-groups'] });
     /* 额度读数一起失效（见 hooks/quotaCache）。漏掉它的表现是「改完再打开还是旧
        数字」：编辑器是拿缓存初始化草稿的，于是管理员以为设置没生效、甚至以为额度
        重置不了。编辑器内部有「只在打开时初始化一次」的守卫（quotaInitRef），所以
@@ -398,6 +542,26 @@ export function Users() {
       ),
       sortable: true,
       sortValue: (u) => u.username,
+    },
+    {
+      key: 'tenant',
+      header: t('users.colTenant'),
+      width: '9%',
+      render: (u) => {
+        const id = u.tenant_id || 'default';
+        const name = tenants.find((item) => item.id === id)?.name || id;
+        return (
+          <Badge
+            variant={id === 'default' ? 'neutral' : 'accent'}
+            size="sm"
+            title={id}
+          >
+            {name}
+          </Badge>
+        );
+      },
+      sortable: true,
+      sortValue: (u) => u.tenant_id || 'default',
     },
     {
       key: 'quotaLimit',
@@ -616,31 +780,63 @@ export function Users() {
           {t('users.title')}
         </>
       }
-      subtitle={t('users.subtitle')}
+      subtitle={t('identity.subtitle')}
       actions={
         <>
           <Button
             variant="secondary"
             icon={<IconRefresh size={15} />}
             onClick={() => invalidate()}
-            loading={usersQuery.isFetching && !usersQuery.isLoading}
+            loading={
+              (usersQuery.isFetching && !usersQuery.isLoading) ||
+              (tenantsQuery.isFetching && !tenantsQuery.isLoading)
+            }
           >
             {t('common.refresh')}
           </Button>
-          <Button
-            variant="primary"
-            icon={<IconPlus size={15} />}
-            disabled={!canManage}
-            onClick={() => {
-              setEditTarget(null);
-              setEditorOpen(true);
-            }}
-          >
-            {t('users.newUser')}
-          </Button>
+          {tab === 'users' &&
+          (hasPermission('users.manage') ||
+            hasPermission('tenant.quota.manage')) ? (
+            <Button
+              variant="secondary"
+              onClick={() => setBulkQuotaOpen(true)}
+            >
+              {t('users.bulkQuota')}
+            </Button>
+          ) : null}
+          {tab === 'users' ? (
+            <Button
+              variant="primary"
+              icon={<IconPlus size={15} />}
+              disabled={!canManage}
+              onClick={() => {
+                setEditTarget(null);
+                setEditorOpen(true);
+              }}
+            >
+              {t('users.newUser')}
+            </Button>
+          ) : null}
         </>
       }
     >
+      <div className="tabs" role="tablist" aria-label={t('identity.tabs.aria')}>
+        {tabs.map((item) => (
+          <button
+            key={item.key}
+            type="button"
+            role="tab"
+            aria-selected={tab === item.key}
+            className={`tab ${tab === item.key ? 'is-active' : ''}`}
+            onClick={() => setTab(item.key)}
+          >
+            {item.label}
+          </button>
+        ))}
+      </div>
+
+      {tab === 'users' ? (
+        <>
       {!canManage ? (
         <Notice tone="info" title={t('users.readonlyTitle')}>
           {t('users.readonlyBody')}
@@ -767,21 +963,33 @@ export function Users() {
         </Card>
       ) : null}
 
-      {/* 统计按「账号状态」分（启用 / 禁用 / 待审批），不再写死角色卡：角色可以
-          自定义、数量不固定，写死 admin / operator / viewer 迟早失真。角色分布放在
-          「用户总数」点开的浮层里 —— 角色有几个都能列全。 */}
-      <div className="grid grid-4">
-        <div className="kpi-popover-wrap" ref={totalRef}>
-          <KpiCard
-            label={t('users.kpiTotal')}
-            value={stats.total}
-            icon={<IconUsers size={18} />}
-            tone="accent"
-            loading={usersQuery.isLoading}
-            hint={roles.length > 0 ? t('users.kpiRoleCountHint', { n: roles.length }) : undefined}
+      {/* 概览压成一条，与租户 / 用户组页保持同一套外壳：
+          四张独立 KPI 大卡会把页面头部做得比列表还重。 */}
+      <div className="tenant-overview" role="group" aria-label={t('users.overviewAria')}>
+        <div className="tenant-overview-item is-interactive" ref={totalRef}>
+          <button
+            type="button"
+            className="tenant-overview-hit"
             onClick={() => setTotalOpen((prev) => !prev)}
+            aria-expanded={totalOpen}
+            aria-haspopup="dialog"
+            aria-label={t('users.kpiTotalHint')}
             title={t('users.kpiTotalHint')}
           />
+          <span className="tenant-overview-icon is-accent" aria-hidden="true">
+            <IconUsers size={18} />
+          </span>
+          <div className="tenant-overview-body">
+            <div className="tenant-overview-value">
+              {usersQuery.isLoading ? '—' : stats.total}
+            </div>
+            <div className="tenant-overview-label">{t('users.kpiTotal')}</div>
+            <div className="tenant-overview-hint">
+              {roles.length > 0
+                ? t('users.kpiRoleCountHint', { n: roles.length })
+                : t('users.kpiTotalHint')}
+            </div>
+          </div>
           {totalOpen ? (
             <div
               className="kpi-popover"
@@ -800,32 +1008,55 @@ export function Users() {
             </div>
           ) : null}
         </div>
-        <KpiCard
-          label={t('users.kpiEnabled')}
-          value={stats.enabled}
-          icon={<IconUser size={18} />}
-          tone="success"
-          loading={usersQuery.isLoading}
-        />
-        <KpiCard
-          label={t('users.kpiDisabled')}
-          value={stats.disabled}
-          icon={<IconEyeOff size={18} />}
-          tone={stats.disabled > 0 ? 'warning' : 'neutral'}
-          loading={usersQuery.isLoading}
-        />
-        <KpiCard
-          label={t('status.user.pending')}
-          value={stats.pending}
-          icon={<IconClock size={18} />}
-          tone={stats.pending > 0 ? 'warning' : 'neutral'}
-          loading={usersQuery.isLoading}
-          hint={
-            stats.pending > 0
-              ? t('users.kpiPendingHint')
-              : t('users.kpiPendingNone')
-          }
-        />
+
+        <div className="tenant-overview-item">
+          <span className="tenant-overview-icon is-success" aria-hidden="true">
+            <IconUser size={18} />
+          </span>
+          <div className="tenant-overview-body">
+            <div className="tenant-overview-value">
+              {usersQuery.isLoading ? '—' : stats.enabled}
+            </div>
+            <div className="tenant-overview-label">{t('users.kpiEnabled')}</div>
+            <div className="tenant-overview-hint">{t('users.kpiEnabledHint')}</div>
+          </div>
+        </div>
+
+        <div className="tenant-overview-item">
+          <span
+            className={`tenant-overview-icon${stats.disabled > 0 ? ' is-warning' : ''}`}
+            aria-hidden="true"
+          >
+            <IconEyeOff size={18} />
+          </span>
+          <div className="tenant-overview-body">
+            <div className="tenant-overview-value">
+              {usersQuery.isLoading ? '—' : stats.disabled}
+            </div>
+            <div className="tenant-overview-label">{t('users.kpiDisabled')}</div>
+            <div className="tenant-overview-hint">{t('users.kpiDisabledHint')}</div>
+          </div>
+        </div>
+
+        <div className="tenant-overview-item">
+          <span
+            className={`tenant-overview-icon${stats.pending > 0 ? ' is-warning' : ''}`}
+            aria-hidden="true"
+          >
+            <IconClock size={18} />
+          </span>
+          <div className="tenant-overview-body">
+            <div className="tenant-overview-value">
+              {usersQuery.isLoading ? '—' : stats.pending}
+            </div>
+            <div className="tenant-overview-label">{t('status.user.pending')}</div>
+            <div className="tenant-overview-hint">
+              {stats.pending > 0
+                ? t('users.kpiPendingHint')
+                : t('users.kpiPendingNone')}
+            </div>
+          </div>
+        </div>
       </div>
 
       {/* ---- 待审批注册申请 ----
@@ -862,6 +1093,20 @@ export function Users() {
             block={false}
             aria-label={t('users.searchAria')}
           />
+          {tenants.length > 1 ? (
+            <Select
+              value={tenantFilter}
+              onChange={(e) => setTenantFilter(e.target.value)}
+              options={[
+                { label: t('users.filterAllTenants'), value: '' },
+                ...tenants.map((item) => ({
+                  label: item.name || item.id,
+                  value: item.id,
+                })),
+              ]}
+              aria-label={t('users.filterTenantAria')}
+            />
+          ) : null}
           <Select
             value={roleFilter}
             onChange={(e) => setRoleFilter(e.target.value)}
@@ -929,8 +1174,7 @@ export function Users() {
       )}
 
       {/* ---- 角色与权限 ----
-          查看 / 新建 / 编辑 / 删除都在表格行上（见 RoleManager），不再分成两块 */}
-      <RoleManager />
+          角色页签见本组件末尾的 RoleManager 分支 */}
 
       <CollapsibleCard title={t('users.securityTitle')} icon={<IconKey size={15} />}>
         <div className="desc-list">
@@ -952,12 +1196,33 @@ export function Users() {
           </div>
         </div>
       </CollapsibleCard>
+        </>
+      ) : tab === 'roles' ? (
+        <RoleManager />
+      ) : tab === 'groups' ? (
+        <UserGroupsTab
+          selectedId={selectedGroup}
+          onSelect={selectGroup}
+          tenantFilter={tenantFilter}
+          onTenantFilter={setTenantFilter}
+        />
+      ) : (
+        <TenantsTab
+          selectedId={tenantFilter}
+          tenantFilter={tenantFilter}
+          onSelect={selectTenant}
+          onOpenUsers={openUsersOfTenant}
+        />
+      )}
 
       {/* ---- 编辑器 ---- */}
       <UserEditor
         open={editorOpen}
         user={editTarget}
         roleOptions={roleOptions}
+        tenants={tenants}
+        canChangeTenant={isAdmin}
+        defaultTenant={tenantFilter || 'default'}
         onClose={() => setEditorOpen(false)}
         onDone={() => {
           setEditorOpen(false);
@@ -1044,7 +1309,317 @@ export function Users() {
         })}
       />
 
+      <BulkQuotaDialog
+        open={bulkQuotaOpen}
+        users={users}
+        onClose={() => setBulkQuotaOpen(false)}
+        onDone={() => {
+          setBulkQuotaOpen(false);
+          invalidate();
+        }}
+      />
     </PageShell>
+  );
+}
+
+/* ---------------------------------------------------------------------------
+   批量额度
+   --------------------------------------------------------------------------- */
+
+function BulkQuotaDialog({
+  open,
+  users,
+  onClose,
+  onDone,
+}: {
+  open: boolean;
+  users: UserOut[];
+  onClose: () => void;
+  onDone: () => void;
+}) {
+  const t = useT();
+  const toast = useToast();
+  const [selected, setSelected] = useState<string[]>([]);
+  const [quota, setQuota] = useState<QuotaLimits | null>(null);
+  const [quotaValid, setQuotaValid] = useState(true);
+  const [reason, setReason] = useState('');
+  const [busy, setBusy] = useState(false);
+  /* 模板：选中即回填额度；这里不直接改用户，只是省去重复填表 */
+  const [templates, setTemplates] = useState<QuotaTemplateOut[]>([]);
+  const [templateId, setTemplateId] = useState('');
+  const [templateName, setTemplateName] = useState('');
+  const [savingTemplate, setSavingTemplate] = useState(false);
+  /* 按组选中：组的成员清单要单独拉（用户列表里没有组成员关系） */
+  const [groups, setGroups] = useState<UserGroupOut[]>([]);
+  const [groupId, setGroupId] = useState('');
+  const [loadingGroup, setLoadingGroup] = useState(false);
+  /* 上一次提交里失败的用户名：对话框不关，用于「只重试失败项」 */
+  const [failed, setFailed] = useState<string[]>([]);
+
+  const activeUsers = useMemo(
+    () => users.filter((item) => item.status === 'active'),
+    [users],
+  );
+
+  useEffect(() => {
+    if (!open) return;
+    setSelected([]);
+    setQuota(null);
+    setQuotaValid(true);
+    setReason('');
+    setTemplateId('');
+    setTemplateName('');
+    setGroupId('');
+    setFailed([]);
+    /* 模板 / 组列表读失败时保持空列表：弹窗仍可手工填额度，不必用一个 toast
+       打断「我只是想批量改个额度」的操作。 */
+    let alive = true;
+    void quotaApi
+      .templates()
+      .then((items) => {
+        if (alive) setTemplates(items);
+      })
+      .catch(() => {
+        if (alive) setTemplates([]);
+      });
+    void userGroupsApi
+      .list()
+      .then((items) => {
+        if (alive) setGroups(items);
+      })
+      .catch(() => {
+        if (alive) setGroups([]);
+      });
+    return () => {
+      alive = false;
+    };
+  }, [open]);
+
+  const addGroupMembers = async () => {
+    if (!groupId) return;
+    setLoadingGroup(true);
+    try {
+      const members = await userGroupsApi.members(groupId);
+      /* 只并入当前列表里可见的启用账号：停用/不可见的成员即便加进 selected，
+         MultiSelect 也没有对应的选项，会被当成「已选但看不到」。 */
+      const allowed = new Set(activeUsers.map((item) => item.username));
+      const names = members
+        .map((item) => item.username)
+        .filter((name) => allowed.has(name));
+      const merged = Array.from(new Set([...selected, ...names]));
+      setSelected(merged);
+      const added = merged.length - selected.length;
+      if (added > 0) {
+        toast.success(t('users.bulkQuotaGroupAdded', { n: added }));
+      } else {
+        toast.info(t('users.bulkQuotaGroupEmpty'));
+      }
+    } catch (err) {
+      toast.error(t('users.bulkQuotaGroupFailed'), errorMessage(err));
+    } finally {
+      setLoadingGroup(false);
+    }
+  };
+
+  const saveAsTemplate = async () => {
+    if (!quota) {
+      toast.error(t('users.quotaTplNeedQuota'));
+      return;
+    }
+    const name = templateName.trim();
+    if (!name) return;
+    setSavingTemplate(true);
+    try {
+      const created = await quotaApi.createTemplate({ name, quota });
+      setTemplates((prev) => [...prev, created]);
+      setTemplateId(created.id);
+      setTemplateName('');
+      toast.success(t('users.quotaTplSaved', { name: created.name }));
+    } catch (err) {
+      toast.error(t('users.quotaTplSaveFailed'), errorMessage(err));
+    } finally {
+      setSavingTemplate(false);
+    }
+  };
+
+  /** 下发一次并记住失败名单；返回是否全部成功。 */
+  const applyTo = async (usernames: string[]): Promise<boolean> => {
+    const result = await quotaApi.bulkApply({
+      usernames,
+      quota,
+      reason: reason.trim() || undefined,
+    });
+    const bad = result.results.filter((item) => !item.ok);
+    setFailed(bad.map((item) => item.username));
+    if (bad.length) {
+      toast.error(
+        t('users.bulkQuotaPartial', { ok: result.applied, bad: bad.length }),
+        bad[0]?.error,
+      );
+    } else {
+      toast.success(t('users.bulkQuotaDone', { n: result.applied }));
+    }
+    return bad.length === 0;
+  };
+
+  const submit = async () => {
+    if (!selected.length) return;
+    setBusy(true);
+    try {
+      /* 有失败时不关闭：调用方一关弹窗，失败名单就没了，用户只能从头再来 */
+      if (await applyTo(selected)) onDone();
+    } catch (err) {
+      toast.error(t('users.bulkQuotaFailed'), errorMessage(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const retryFailed = async () => {
+    if (!failed.length) return;
+    setBusy(true);
+    try {
+      if (await applyTo(failed)) onDone();
+    } catch (err) {
+      toast.error(t('users.bulkQuotaFailed'), errorMessage(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <Modal
+      open={open}
+      onClose={busy ? () => undefined : onClose}
+      title={t('users.bulkQuotaTitle')}
+      description={t('users.bulkQuotaHint')}
+      size="lg"
+      footer={
+        <>
+          <Button variant="secondary" onClick={onClose} disabled={busy}>
+            {t('common.cancel')}
+          </Button>
+          <Button
+            variant="primary"
+            onClick={() => void submit()}
+            loading={busy}
+            disabled={!selected.length || !quotaValid}
+          >
+            {t('users.bulkQuotaApply')}
+          </Button>
+        </>
+      }
+    >
+      <div className="dyn-list">
+        {failed.length ? (
+          <Notice
+            tone="warning"
+            title={t('users.bulkQuotaRetryTitle', { n: failed.length })}
+            action={
+              <Button
+                variant="secondary"
+                onClick={() => void retryFailed()}
+                loading={busy}
+                disabled={busy}
+              >
+                {t('users.bulkQuotaRetry')}
+              </Button>
+            }
+          >
+            <span className="fs-xs">{failed.join(', ')}</span>
+          </Notice>
+        ) : null}
+        <MultiSelect
+          label={t('users.bulkQuotaPick')}
+          value={selected}
+          onChange={setSelected}
+          options={activeUsers.map((item) => ({
+            label: item.username,
+            value: item.username,
+            hint: `${item.role}${item.tenant_id ? ` · ${item.tenant_id}` : ''}`,
+          }))}
+          selectAllLabel={t('users.bulkQuotaSelectAll')}
+          disabled={busy}
+        />
+        <Field label={t('users.bulkQuotaGroup')} hint={t('users.bulkQuotaGroupHint')}>
+          <div style={{ display: 'flex', gap: 8 }}>
+            <Select
+              value={groupId}
+              onChange={(e) => setGroupId(e.target.value)}
+              options={[
+                { label: t('users.bulkQuotaGroupNone'), value: '' },
+                ...groups.map((item) => ({
+                  label: `${item.name} · ${item.tenant_id} (${item.member_count})`,
+                  value: item.id,
+                })),
+              ]}
+              disabled={busy || loadingGroup || groups.length === 0}
+            />
+            <Button
+              variant="secondary"
+              onClick={() => void addGroupMembers()}
+              loading={loadingGroup}
+              disabled={busy || !groupId}
+            >
+              {t('users.bulkQuotaGroupAdd')}
+            </Button>
+          </div>
+        </Field>
+        <Field label={t('users.quotaTemplate')}>
+          <Select
+            value={templateId}
+            onChange={(e) => {
+              const id = e.target.value;
+              setTemplateId(id);
+              const picked = templates.find((item) => item.id === id);
+              /* 选「不使用模板」时保留当前填的内容：它可能正是用户手填的一份 */
+              if (picked) setQuota(picked.quota);
+            }}
+            options={[
+              { label: t('users.quotaTemplateNone'), value: '' },
+              ...templates.map((item) => ({
+                label: `${item.name} · ${
+                  item.tenant_id || t('users.quotaTemplateGlobal')
+                }`,
+                value: item.id,
+              })),
+            ]}
+            disabled={busy || savingTemplate}
+          />
+        </Field>
+        <QuotaEditor
+          value={quota}
+          onChange={setQuota}
+          onValidityChange={setQuotaValid}
+          disabled={busy}
+        />
+        <Field label={t('users.quotaTplName')}>
+          <div style={{ display: 'flex', gap: 8 }}>
+            <Input
+              value={templateName}
+              onChange={(e) => setTemplateName(e.target.value)}
+              placeholder={t('users.quotaTplNamePlaceholder')}
+              disabled={busy || savingTemplate}
+            />
+            <Button
+              variant="secondary"
+              onClick={() => void saveAsTemplate()}
+              loading={savingTemplate}
+              disabled={busy || !quota || !quotaValid || !templateName.trim()}
+            >
+              {t('users.quotaTplSave')}
+            </Button>
+          </div>
+        </Field>
+        <Field label={t('users.bulkQuotaReason')}>
+          <Input
+            value={reason}
+            onChange={(e) => setReason(e.target.value)}
+            placeholder={t('users.bulkQuotaReasonPlaceholder')}
+          />
+        </Field>
+      </div>
+    </Modal>
   );
 }
 
@@ -1348,6 +1923,9 @@ function UserEditor({
   open,
   user,
   roleOptions,
+  tenants,
+  canChangeTenant,
+  defaultTenant,
   onClose,
   onDone,
   existingUsers,
@@ -1355,17 +1933,28 @@ function UserEditor({
   open: boolean;
   user: UserOut | null;
   roleOptions: Array<{ label: string; value: string }>;
+  /** 可分配的租户；租户管理员只拿得到自己那一个 */
+  tenants: TenantOut[];
+  /** 只有超管能改账号所属租户（后端 PUT /users 同样限制） */
+  canChangeTenant: boolean;
+  /** 新建时的默认租户（跟随列表筛选） */
+  defaultTenant: string;
   onClose: () => void;
   onDone: () => void;
   existingUsers: UserOut[];
 }) {
   const t = useT();
   const toast = useToast();
+  const { hasPermission } = useAuth();
+  const canViewAllRoles = hasPermission('users.view');
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
   const [confirm, setConfirm] = useState('');
   const [showPassword, setShowPassword] = useState(false);
   const [role, setRole] = useState<string>('viewer');
+  /* 所属租户：只有超管能改；租户管理员创建时由后端强制本租户 */
+  const [tenantId, setTenantId] = useState(defaultTenant);
+  const [confirmTenant, setConfirmTenant] = useState(false);
   /* 区域管理员可管理的区域（只有 role === 'region_admin' 时有意义） */
   const [regions, setRegions] = useState<string[]>([]);
   const [email, setEmail] = useState('');
@@ -1382,14 +1971,17 @@ function UserEditor({
   const [useOverride, setUseOverride] = useState(false);
   /* 资源额度：null = 继承角色默认（与权限覆盖同一个套路） */
   const [quotaDraft, setQuotaDraft] = useState<QuotaLimits | null>(null);
+  const [quotaValid, setQuotaValid] = useState(true);
   const [quotaTouched, setQuotaTouched] = useState(false);
   const quotaInitRef = useRef('');
 
   const isEdit = Boolean(user);
 
   const rolesQuery = useQuery({
-    queryKey: ['roles'],
-    queryFn: () => rolesApi.list(),
+    /* 租户管理员没有 users.view，`/roles` 会 403；`/users/roles` 两个权限
+       任一即可，且已按「本租户 + 全局 + 可分配」过滤。 */
+    queryKey: ['roles', canViewAllRoles ? 'full' : 'assignable'],
+    queryFn: () => (canViewAllRoles ? rolesApi.list() : usersApi.roles()),
     enabled: open,
     staleTime: 60_000,
     retry: false,
@@ -1417,7 +2009,8 @@ function UserEditor({
   const roleQuotaQuery = useQuery({
     queryKey: ['role-quota', role],
     queryFn: () => rolesApi.getQuota(role),
-    enabled: open && Boolean(role),
+    /* 角色默认额度接口只认 users.view；租户管理员读不到，别发这个必然 403 的请求 */
+    enabled: open && Boolean(role) && canViewAllRoles,
     staleTime: 30_000,
     retry: false,
   });
@@ -1448,6 +2041,7 @@ function UserEditor({
     if (user) {
       setUsername(user.username);
       setRole(user.role);
+      setTenantId(user.tenant_id || 'default');
       setRegions(user.regions ?? []);
       setEmail(user.email ?? '');
       setComment(user.comment ?? '');
@@ -1463,6 +2057,7 @@ function UserEditor({
     } else {
       setUsername('');
       setRole('viewer');
+      setTenantId(defaultTenant || 'default');
       setRegions([]);
       setEmail('');
       setComment('');
@@ -1479,7 +2074,7 @@ function UserEditor({
     }
     setShowPassword(false);
     setErrors({});
-  }, [open, user]);
+  }, [open, user, defaultTenant]);
 
   /* 跟随角色时，勾选结果随角色变化（但不要覆盖用户手动改的） */
   useEffect(() => {
@@ -1527,8 +2122,19 @@ function UserEditor({
     return Object.keys(next).length === 0;
   };
 
-  const submit = async () => {
+  /* 换租户是一次跨租户迁移：后端会清空该用户的组成员关系、同步名下机器的
+     归属租户（见 store._after_tenant_change），所以必须先让人确认。 */
+  const tenantChanged =
+    isEdit && Boolean(user) && (user?.tenant_id || 'default') !== tenantId;
+  const tenantLabel = (id: string) =>
+    tenants.find((item) => item.id === id)?.name || id;
+
+  const submit = async (skipTenantConfirm = false) => {
     if (!validate()) return;
+    if (tenantChanged && !skipTenantConfirm) {
+      setConfirmTenant(true);
+      return;
+    }
     setBusy(true);
     try {
       if (isEdit && user) {
@@ -1537,7 +2143,8 @@ function UserEditor({
           email: email.trim() || undefined,
           enabled,
           password: password || undefined,
-          permissions: useOverride ? perms : null,
+          /* 超管固定全权限，覆盖没有意义；顺手清掉历史覆盖 */
+          permissions: role === 'admin' ? null : useOverride ? perms : null,
           set_permissions: true,
           status: status as UserAccountStatus,
           /* 0 是有意义的：清空 = 永不过期 */
@@ -1546,6 +2153,10 @@ function UserEditor({
              否则下次改回区域管理员会「继承」上一轮的区域 */
           regions: role === 'region_admin' ? regions : [],
           set_regions: true,
+          /* 只有真的换了租户才写：不带 set_tenant 时后端一个字都不动 */
+          ...(tenantChanged
+            ? { tenant_id: tenantId, set_tenant: true }
+            : {}),
         });
         toast.success(t('users.updatedToast', { name: user.username }));
       } else {
@@ -1555,9 +2166,11 @@ function UserEditor({
           role,
           email: email.trim() || undefined,
           comment: comment.trim() || undefined,
-          permissions: useOverride ? perms : null,
+          /* 超管固定全权限，覆盖没有意义；顺手清掉历史覆盖 */
+          permissions: role === 'admin' ? null : useOverride ? perms : null,
           expires_at: expires ? fromLocalInput(expires) : 0,
           regions: role === 'region_admin' ? regions : [],
+          tenant_id: tenantId,
         });
         toast.success(
           t('users.createdToast', { name: username.trim() }),
@@ -1604,6 +2217,7 @@ function UserEditor({
             variant="primary"
             onClick={() => void submit()}
             loading={busy}
+            disabled={!quotaValid}
           >
             {isEdit ? t('users.saveChanges') : t('users.createUser')}
           </Button>
@@ -1675,6 +2289,33 @@ function UserEditor({
             options={roleOptions}
           />
         </Field>
+
+        {/* 所属租户：创建时只有超管能选（租户管理员由后端强制本租户）；
+            编辑时只有超管能改，其他人看到的是只读值。 */}
+        {canChangeTenant || isEdit ? (
+          <Field
+            label={t('users.fieldTenant')}
+            hint={
+              canChangeTenant
+                ? t('users.fieldTenantHint')
+                : t('users.fieldTenantLockedHint')
+            }
+          >
+            <Select
+              value={tenantId}
+              onChange={(e) => setTenantId(e.target.value)}
+              disabled={!canChangeTenant}
+              options={
+                tenants.length
+                  ? tenants.map((item) => ({
+                      label: `${item.name || item.id}（${item.id}）`,
+                      value: item.id,
+                    }))
+                  : [{ label: tenantId, value: tenantId }]
+              }
+            />
+          </Field>
+        ) : null}
 
         {/* ---- 可管理区域（仅区域管理员）----------------------------------
             区域不是独立实体，选项直接来自各 PVE 连接上的「区域 / 机房」标签。
@@ -1802,7 +2443,11 @@ function UserEditor({
                 setQuotaTouched(true);
               }}
               inherited={roleQuotaQuery.data?.quota ?? null}
+              inheritHint={
+                canViewAllRoles ? undefined : t('users.tenantRoleQuotaHidden')
+              }
               usage={quotaQuery.data?.usage ?? null}
+              onValidityChange={setQuotaValid}
               disabled={busy}
             />
           )}
@@ -1835,8 +2480,19 @@ function UserEditor({
           </Field>
         ) : null}
 
-        {/* ---- 权限：默认跟随角色，可切到自定义逐条勾选 ---- */}
+        {/* ---- 权限：默认跟随角色，可切到自定义逐条勾选 ----
+            权限目录接口只认 users.view；租户管理员看不到这套勾选，也就不显示，
+            避免出现一个空白的选择器。他们的能力边界由角色决定。 */}
+        {canViewAllRoles ? (
         <div className="perm-block">
+          {role === 'admin' ? (
+            /* 管理员角色 = 被授予的超级管理员：后端固定返回 ["*"]，用户级覆盖
+               不会生效。这里不再给勾选器，免得「取消了却没用」看起来像没保存。 */
+            <Notice tone="info" title={t('users.adminFullPermsTitle')}>
+              {t('users.adminFullPermsBody')}
+            </Notice>
+          ) : (
+            <>
           <div className="perm-block-head">
             <span className="fw-600">{t('users.permBlock')}</span>
             <span className="fs-xs text-muted">
@@ -1870,12 +2526,31 @@ function UserEditor({
             /* 覆盖权限是给「这个账号」的，能不能用指派归属取决于它所属的角色 */
             roleId={role}
           />
+            </>
+          )}
         </div>
+        ) : null}
       </div>
 
       <Notice tone="info" title={t('users.pwSecurityTitle')}>
         {t('users.pwSecurityBody')}
       </Notice>
+
+      <ConfirmDialog
+        open={confirmTenant}
+        onCancel={() => setConfirmTenant(false)}
+        onConfirm={() => {
+          setConfirmTenant(false);
+          void submit(true);
+        }}
+        title={t('users.tenantConfirmTitle')}
+        message={t('users.tenantConfirmBody', {
+          from: tenantLabel(user?.tenant_id || 'default'),
+          to: tenantLabel(tenantId),
+        })}
+        confirmText={t('users.tenantConfirmAction')}
+        loading={busy}
+      />
     </Modal>
   );
 }
@@ -1897,6 +2572,8 @@ function ApprovalDialog({
 }) {
   const t = useT();
   const toast = useToast();
+  const { hasPermission } = useAuth();
+  const canViewAllRoles = hasPermission('users.view');
   const open = Boolean(user);
 
   const [role, setRole] = useState<string>('viewer');
@@ -1905,8 +2582,8 @@ function ApprovalDialog({
   const [busy, setBusy] = useState(false);
 
   const rolesQuery = useQuery({
-    queryKey: ['roles'],
-    queryFn: () => rolesApi.list(),
+    queryKey: ['roles', canViewAllRoles ? 'full' : 'assignable'],
+    queryFn: () => (canViewAllRoles ? rolesApi.list() : usersApi.roles()),
     enabled: open,
     staleTime: 60_000,
     retry: false,
@@ -1936,7 +2613,8 @@ function ApprovalDialog({
     try {
       await usersApi.approve(user.username, {
         role,
-        permissions: useOverride ? perms : null,
+        /* 超管固定全权限，覆盖没有意义；顺手清掉历史覆盖 */
+          permissions: role === 'admin' ? null : useOverride ? perms : null,
         set_permissions: true,
       });
       toast.success(
@@ -2011,8 +2689,16 @@ function ApprovalDialog({
           />
         </Field>
 
-        {/* ---- 权限：默认跟随角色，可切到自定义逐条勾选 ---- */}
+        {/* ---- 权限：默认跟随角色，可切到自定义逐条勾选 ----
+            租户管理员没有权限目录的读权限，整套勾选隐藏。 */}
+        {canViewAllRoles ? (
         <div className="perm-block">
+          {role === 'admin' ? (
+            <Notice tone="info" title={t('users.adminFullPermsTitle')}>
+              {t('users.adminFullPermsBody')}
+            </Notice>
+          ) : (
+            <>
           <div className="perm-block-head">
             <span className="fw-600">{t('users.permBlock')}</span>
             <span className="fs-xs text-muted">
@@ -2046,7 +2732,10 @@ function ApprovalDialog({
             /* 同上：适用角色按这次要授予的角色判断（默认就是申请者原本的角色） */
             roleId={role}
           />
+            </>
+          )}
         </div>
+        ) : null}
       </div>
     </Modal>
   );
@@ -2315,9 +3004,10 @@ function RoleManager() {
   const t = useT();
   const toast = useToast();
   const queryClient = useQueryClient();
-  const { hasPermission } = useAuth();
+  const { hasPermission, user: currentUser, isAdmin } = useAuth();
   /* 增删改角色要 users.manage；而看角色清单与权限说明只要进得来这一页（users.view） */
-  const canManage = hasPermission('users.manage');
+  const canManage =
+    hasPermission('users.manage') || hasPermission('tenant.settings.manage');
   const [editorOpen, setEditorOpen] = useState(false);
   const [editTarget, setEditTarget] = useState<RoleOut | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<RoleOut | null>(null);
@@ -2334,6 +3024,23 @@ function RoleManager() {
     retry: false,
   });
   const roles = useMemo(() => rolesQuery.data ?? [], [rolesQuery.data]);
+
+  /* 归属租户：只有超管能改；租户管理员创建的角色由后端强制落在本租户。 */
+  const tenantsQuery = useQuery({
+    queryKey: ['tenants'],
+    queryFn: tenantsApi.list,
+    enabled: canManage && isAdmin,
+    staleTime: 60_000,
+    retry: false,
+  });
+  const tenantName = (id?: string | null) => {
+    if (!id) return t('users.roleTenantGlobal');
+    const hit = (tenantsQuery.data ?? []).find((item) => item.id === id);
+    return hit?.name ? `${hit.name}（${id}）` : id;
+  };
+
+  /* 列宽按账号隔离存在本机：拖过「权限」列后刷新页面仍保持用户设定的宽度 */
+  const widthStorageKey = `${currentUser?.username || 'anonymous'}:roles`;
 
   /* 权限目录：只读清单与「权限说明」共用（与 PermissionPicker 同一份缓存） */
   const catalogQuery = useQuery({
@@ -2427,6 +3134,17 @@ function RoleManager() {
       sortValue: (role) => role.user_count ?? 0,
     },
     {
+      key: 'tenant',
+      header: t('users.colRoleTenant'),
+      width: 150,
+      render: (role) =>
+        role.tenant_id ? (
+          <Badge variant="info" size="sm">{tenantName(role.tenant_id)}</Badge>
+        ) : (
+          <span className="fs-sm text-muted">{t('users.roleTenantGlobal')}</span>
+        ),
+    },
+    {
       key: 'description',
       header: t('users.fieldDesc'),
       render: (role) => (
@@ -2442,7 +3160,10 @@ function RoleManager() {
       align: 'right',
       render: (role) => {
         /* 超管角色本身不可改（后端也拒）；仍在用的角色不可删 */
-        const canDelete = !role.builtin && (role.user_count ?? 0) === 0;
+        /* 租户管理员只能改本租户私有角色；全局角色仍归平台。 */
+        const tenantOwned = Boolean(role.tenant_id) || isAdmin;
+        const canDelete =
+          !role.builtin && (role.user_count ?? 0) === 0 && tenantOwned;
         return (
           <span className="row-actions">
             <IconButton
@@ -2456,7 +3177,7 @@ function RoleManager() {
                 <IconButton
                   label={t('users.roleEditAria', { name: role.name })}
                   variant="primary"
-                  disabled={role.id === 'admin'}
+                  disabled={role.id === 'admin' || !tenantOwned}
                   onClick={() => {
                     setEditTarget(role);
                     setEditorOpen(true);
@@ -2523,6 +3244,7 @@ function RoleManager() {
           rowKey={(role) => role.id}
           caption={t('users.rolesCaption')}
           emptyTitle={t('users.rolesEmpty')}
+          storageKey={widthStorageKey}
           dense
         />
       )}
@@ -2542,6 +3264,8 @@ function RoleManager() {
       <RoleEditor
         open={editorOpen}
         role={editTarget}
+        tenants={tenantsQuery.data ?? []}
+        canSetTenant={isAdmin}
         onClose={() => setEditorOpen(false)}
         onDone={() => {
           setEditorOpen(false);
@@ -2570,11 +3294,16 @@ function RoleManager() {
 function RoleEditor({
   open,
   role,
+  tenants,
+  canSetTenant,
   onClose,
   onDone,
 }: {
   open: boolean;
   role: RoleOut | null;
+  tenants: TenantOut[];
+  /** 只有超管能改归属；租户管理员创建的私有角色由后端固定在本租户 */
+  canSetTenant: boolean;
   onClose: () => void;
   onDone: () => void;
 }) {
@@ -2583,10 +3312,13 @@ function RoleEditor({
   const [name, setName] = useState('');
   const [description, setDescription] = useState('');
   const [perms, setPerms] = useState<string[]>([]);
+  /* 空串 = 全局角色 */
+  const [tenantId, setTenantId] = useState('');
   const [busy, setBusy] = useState(false);
   const [errors, setErrors] = useState<Record<string, string>>({});
   /* 角色默认额度：null = 该角色没有默认额度（用户级也没配就是不限制） */
   const [quotaDraft, setQuotaDraft] = useState<QuotaLimits | null>(null);
+  const [quotaValid, setQuotaValid] = useState(true);
   const [quotaTouched, setQuotaTouched] = useState(false);
   const quotaInitRef = useRef('');
 
@@ -2625,6 +3357,7 @@ function RoleEditor({
     setName(role?.name ?? '');
     setDescription(role?.description ?? '');
     setPerms(role?.permissions ?? []);
+    setTenantId(role?.tenant_id ?? '');
     setErrors({});
   }, [open, role]);
 
@@ -2641,6 +3374,7 @@ function RoleEditor({
           name: cleaned,
           description: description.trim(),
           permissions: perms,
+          ...(canSetTenant ? { tenant_id: tenantId || null, set_tenant: true } : {}),
         });
         // 默认额度是独立的一份配置：只改名字时别去动它（否则会把已配好的抹掉）
         if (quotaApplies && quotaTouched) {
@@ -2652,6 +3386,7 @@ function RoleEditor({
           name: cleaned,
           description: description.trim(),
           permissions: perms,
+          ...(canSetTenant ? { tenant_id: tenantId || null } : {}),
         });
         // 新建时才需要写（继承 = null 不用写）
         if (quotaDraft) await rolesApi.saveQuota(created.id, quotaDraft);
@@ -2684,7 +3419,12 @@ function RoleEditor({
           <Button variant="secondary" onClick={onClose} disabled={busy}>
             {t('common.cancel')}
           </Button>
-          <Button variant="primary" onClick={() => void submit()} loading={busy}>
+          <Button
+            variant="primary"
+            onClick={() => void submit()}
+            loading={busy}
+            disabled={!quotaValid}
+          >
             {isEdit ? t('users.saveChanges') : t('users.roleCreate')}
           </Button>
         </>
@@ -2708,6 +3448,22 @@ function RoleEditor({
           />
         </Field>
 
+        {canSetTenant ? (
+          <Field label={t('users.colRoleTenant')} hint={t('users.roleTenantHint')}>
+            <Select
+              value={tenantId}
+              onChange={(e) => setTenantId(e.target.value)}
+              options={[
+                { label: t('users.roleTenantGlobal'), value: '' },
+                ...tenants.map((item) => ({
+                  label: item.name ? `${item.name}（${item.id}）` : item.id,
+                  value: item.id,
+                })),
+              ]}
+            />
+          </Field>
+        ) : null}
+
         {/* ---- 角色默认额度 -------------------------------------------------
             紧跟「说明」：说明回答「这个角色是干什么的」，额度回答「默认给多少」，
             两者放在一起看最顺；权限勾选放在它们后面。 */}
@@ -2725,6 +3481,7 @@ function RoleEditor({
                 setQuotaDraft(next);
                 setQuotaTouched(true);
               }}
+              onValidityChange={setQuotaValid}
               disabled={busy}
             />
           )}

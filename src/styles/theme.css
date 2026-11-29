@@ -53,6 +53,8 @@
      图例 / 纹理使用，两边改色时一起改。 */
   --chart-accent:#0052d9; --chart-success:#2ba471; --chart-warning:#e37318; --chart-danger:#d54941;
   --chart-purple:#7d5fff; --chart-cyan:#00a4ff; --chart-grey:#a9aeb8;
+  /* 第二档灰：同一张图里区分「两类停机」时用，与 JS 的 greyDeep 对应 */
+  --chart-grey-deep:#6b7683;
   /* 刻度从 #c9cdd4 提亮到 #8c8c8c：细线刻度在白底上要满足 3:1 非文本对比度 */
   --chart-axis:#8c8c8c; --chart-grid:rgba(0,0,0,.07);
 
@@ -111,6 +113,7 @@
 
   --chart-accent:#4c8dff; --chart-success:#3ecf8e; --chart-warning:#ffab3d; --chart-danger:#ff6b63;
   --chart-purple:#9b8cff; --chart-cyan:#33d6ff; --chart-grey:#6b7683;
+  --chart-grey-deep:#a9aeb8;
   --chart-axis:#8a94a1; --chart-grid:rgba(255,255,255,.08);
 
   --glow-accent:0 4px 16px -6px rgba(76,141,255,.5);

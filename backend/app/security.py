@@ -9,7 +9,7 @@ import time
 import uuid
 from contextvars import ContextVar
 from datetime import datetime, timedelta, timezone
-from typing import Any, Callable, Dict, List, Optional, Set, Tuple
+from typing import Any, Callable, Dict, FrozenSet, List, Optional, Set, Tuple
 from urllib.parse import urlsplit
 
 import jwt
@@ -17,7 +17,7 @@ from fastapi import Depends, HTTPException, Request, Response, status
 from fastapi.security import OAuth2PasswordBearer
 
 from .config import settings
-from . import apitokens, i18n, maintenance, store, trusteddevices
+from . import apitokens, i18n, maintenance, store, tenants, trusteddevices, usergroups
 
 logger = logging.getLogger(__name__)
 
@@ -148,10 +148,33 @@ ROLE_PERMISSIONS["region_admin"] = [
     "ct.assign",
 ]
 
+# 租户管理员：本租户内的管理员。
+#
+# 它**不是**缩小版超管 —— 没有 users.* / settings.* / node.scope / audit.view /
+# 全局 quota，也碰不到连接配置。成员管理刻意走独立的 tenant.member.*，而不复用
+# users.manage：后者能读全平台账号目录（邮箱、审批状态、最后登录时间），把它发给
+# 「只管自己客户」的人等于把账号库开出去。租户边界由 security 里的
+# ensure_can_manage_account / ensure_can_assign_role 强制，不靠角色自觉。
+#
+# vm.assign / ct.assign 给它是必要的（租户内要能把机器分给同事），但目标范围在
+# 改派接口里另外收口（机器与目标人都必须在本租户）。
+ROLE_PERMISSIONS["tenant_admin"] = [
+    *ROLE_PERMISSIONS["operator"],
+    "vm.assign",
+    "ct.assign",
+    "tenant.view",
+    "tenant.member.manage",
+    "tenant.quota.manage",
+    "tenant.settings.manage",
+]
+
 ROLE_DESCRIPTIONS: Dict[str, str] = {
     "admin": "超级管理员：可见并管理全部资源（不受用户隔离限制），可管理用户、连接配置与宿主机网络。",
     "region_admin": "区域管理员：管理指派区域内（可多个）的全部虚拟机与容器，可指派区域内机器的归属；"
     "不能管理用户、全局连接配置或其它区域。",
+    "tenant_admin": "租户管理员：管理本租户的成员、额度与机器归属，可见本租户的全部资源；"
+    "看不到也不能操作其它租户的任何内容，不能调整账号所属租户，也不能授予超级管理员或"
+    "租户管理员角色。",
     "operator": "普通用户：可创建、开关机、控制台、快照、备份、克隆，并删除「自己创建」的"
     "虚拟机与容器；只能看到自己名下的机器，不能管理用户、连接配置或宿主机网络。"
     "防火墙只读；ssh.* / ai.terminal / 防火墙写权限属于基础设施运维，需在自定义角色里单独授予。",
@@ -182,9 +205,10 @@ PERMISSION_CATALOG: List[Dict[str, Any]] = [
             {
                 "key": "vm.assign",
                 "label": "指派归属",
-                "desc": "把虚拟机指派给指定用户（含存量无主机）。仅对「超级管理员」与"
-                "「区域管理员」生效：归属改派是管理动作，普通角色勾选后不会生效。",
-                "roles": ["admin", "region_admin"],
+                "desc": "把虚拟机指派给指定用户（含存量无主机）。仅对「超级管理员」、"
+                "「区域管理员」与「租户管理员」生效：归属改派是管理动作，普通角色"
+                "勾选后不会生效；租户管理员只能在本租户内改派。",
+                "roles": ["admin", "region_admin", "tenant_admin"],
             },
             {"key": "vm.power", "label": "电源操作", "desc": "开机 / 关机 / 重启 / 挂起"},
             {"key": "vm.console", "label": "控制台", "desc": "打开 VNC 控制台"},
@@ -225,9 +249,10 @@ PERMISSION_CATALOG: List[Dict[str, Any]] = [
             {
                 "key": "ct.assign",
                 "label": "指派归属",
-                "desc": "把容器指派给指定用户（含存量无主机）。仅对「超级管理员」与"
-                "「区域管理员」生效：归属改派是管理动作，普通角色勾选后不会生效。",
-                "roles": ["admin", "region_admin"],
+                "desc": "把容器指派给指定用户（含存量无主机）。仅对「超级管理员」、"
+                "「区域管理员」与「租户管理员」生效：归属改派是管理动作，普通角色"
+                "勾选后不会生效；租户管理员只能在本租户内改派。",
+                "roles": ["admin", "region_admin", "tenant_admin"],
             },
             {"key": "ct.power", "label": "电源操作", "desc": "开机 / 关机 / 重启 / 挂起"},
             {"key": "ct.console", "label": "控制台", "desc": "打开容器控制台（VNC / 终端）"},
@@ -439,6 +464,39 @@ PERMISSION_CATALOG: List[Dict[str, Any]] = [
         ],
     },
     {
+        "key": "tenant",
+        "label": "租户",
+        # 四条都限定给 admin / tenant_admin：自定义角色拿到它们没有意义
+        # （判定的边界是「你的租户是哪个」，而不是「你有没有这个权限」），
+        # 而放开勾选只会让人以为「勾上就能管别的租户」。
+        "permissions": [
+            {
+                "key": "tenant.view",
+                "label": "查看",
+                "desc": "仅对「超级管理员」与「租户管理员」生效：查看本租户的概览与成员列表",
+                "roles": ["admin", "tenant_admin"],
+            },
+            {
+                "key": "tenant.member.manage",
+                "label": "成员管理",
+                "desc": "仅对「超级管理员」与「租户管理员」生效：增删改本租户成员、审批注册、重置密码（不含其它租户）",
+                "roles": ["admin", "tenant_admin"],
+            },
+            {
+                "key": "tenant.quota.manage",
+                "label": "额度管理",
+                "desc": "仅对「超级管理员」与「租户管理员」生效：设置本租户成员的资源额度",
+                "roles": ["admin", "tenant_admin"],
+            },
+            {
+                "key": "tenant.settings.manage",
+                "label": "租户配置",
+                "desc": "仅对「超级管理员」与「租户管理员」生效：写本租户级配置（节点备注等），不影响其它租户",
+                "roles": ["admin", "tenant_admin"],
+            },
+        ],
+    },
+    {
         "key": "settings",
         "label": "系统设置",
         "permissions": [
@@ -480,6 +538,7 @@ PERMISSION_LABELS: Dict[str, str] = {
 BUILTIN_ROLE_NAMES = {
     "admin": "超级管理员",
     "region_admin": "区域管理员",
+    "tenant_admin": "租户管理员",
     "operator": "普通用户",
     "viewer": "只读用户",
 }
@@ -714,7 +773,15 @@ def has_permission(role: str, permission: str) -> bool:
 
 
 def effective_permissions(user: Dict[str, Any]) -> List[str]:
-    """用户的实际权限：有用户级覆盖就完全按它来，否则继承角色。"""
+    """用户的实际权限：超管固定全权限；其余有用户级覆盖就按覆盖，否则继承角色。
+
+    ``role == 'admin'`` 就是「被授予的超级管理员」，它必须与内置 admin 账号等价：
+    用户级 ``permissions`` 覆盖只能用于收窄**普通角色**，不能把超管裁成一个
+    「角色显示管理员、实际什么都点不开」的账号。否则前端按角色放行、后端按覆盖
+    拒绝，同一份权限会出现两套视图（见 2026-11-28 的浏览器烟测）。
+    """
+    if str((user or {}).get("role") or "") == "admin":
+        return ["*"]
     override = (user or {}).get("permissions_override")
     if override is not None:
         return list(override)
@@ -850,6 +917,17 @@ async def ensure_can_assign_role(actor: Dict[str, Any], role_id: str) -> None:
             detail="只有超级管理员可以授予「超级管理员」角色",
         )
     role = await store.get_role(role_id)
+
+    # 租户管理员的角色池：内置的 operator / viewer，以及本租户的私有角色。
+    # 其余一律拒绝 —— 特别是 tenant_admin 自己：能发这个角色就等于能造出和自己
+    # 平级的账号，租户内的成员边界就失去意义了。
+    if is_tenant_admin(actor):
+        role_tenant = str((role or {}).get("tenant_id") or "")
+        if role_id not in TENANT_ASSIGNABLE_ROLES and role_tenant != tenant_of(actor):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="租户管理员只能分配「普通用户」「只读用户」或本租户的角色",
+            )
     perms = {str(p) for p in (role or {}).get("permissions") or []}
     if "*" in perms:
         raise HTTPException(
@@ -864,6 +942,102 @@ async def ensure_can_assign_role(actor: Dict[str, Any], role_id: str) -> None:
         )
 
 
+#: 租户管理员可以分配的角色（其余一律拒绝，含 tenant_admin 自己）。
+TENANT_ASSIGNABLE_ROLES = ("operator", "viewer")
+
+
+def tenant_of(user: Dict[str, Any]) -> str:
+    """账号所属租户，缺失一律兜底默认租户（与 ``store._row_to_user`` 一致）。"""
+    return str((user or {}).get("tenant_id") or "").strip() or tenants.DEFAULT_TENANT_ID
+
+
+async def ensure_tenant_active(user: Dict[str, Any]) -> None:
+    """所属租户被停用时，拒绝这个账号的一切使用。
+
+    为什么放在鉴权链而不是各业务接口：停用租户是「整个客户停服」，漏掉任何一个
+    读取入口都等于停用没生效。这里与账号 pending / 冻结同层，HTTP 会话、API
+    Token、WebSocket、登录与刷新共用。
+
+    管理员不受影响：他是平台侧运维，需要能进去重新启用租户。
+    """
+    if is_admin(user):
+        return
+    tenant_id = tenant_of(user)
+    if tenant_id == tenants.DEFAULT_TENANT_ID:
+        return
+    if await tenants.status_of(tenant_id) != tenants.STATUS_ACTIVE:
+        raise HTTPException(
+            status_code=403,
+            detail="所属租户已停用，请联系平台管理员",
+        )
+
+
+def ensure_same_tenant(actor: Dict[str, Any], target: Dict[str, Any]) -> None:
+    """租户管理员不能跨租户看 / 管账号。
+
+    **404 而不是 403**：403 等于承认「这个人存在，只是不属于你」，拿用户名批量
+    试一遍就能把别的租户有哪些账号摸出来 —— 与 guestguard 对客户机用 404 是同一
+    条理由。
+
+    只对 ``tenant_admin`` 生效：区域管理员与自定义 ``users.manage`` 角色维持现状
+    （全平台视角），收窄它们属于另一项变更，不在本期范围。
+    """
+    if not is_tenant_admin(actor):
+        return
+    if tenant_of(actor) != tenant_of(target):
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="用户不存在"
+        )
+
+
+def ensure_can_view_account(actor: Dict[str, Any], target: Dict[str, Any]) -> None:
+    """能不能读这个账号的资料（邮箱、审批状态、最后登录…）。"""
+    ensure_same_tenant(actor, target)
+
+
+def ensure_can_assign_in_tenant(
+    actor: Dict[str, Any],
+    guest_tenant: Optional[str],
+    target: Optional[Dict[str, Any]],
+) -> None:
+    """租户管理员的归属改派边界：机器与目标人都必须在本租户。
+
+    ``guest_tenant`` 为空表示存量无归属机器 —— 允许收编（否则租户管理员永远
+    没法把老机器接进自己的租户），但「清空归属」同样受这条约束：不能把别的
+    租户的机器释放成无主，那等于替他租户制造一台谁都看不见的孤儿机。
+    """
+    if not is_tenant_admin(actor):
+        return
+    mine = tenant_of(actor)
+    owner_tenant = str(guest_tenant or "").strip()
+    if owner_tenant and owner_tenant != mine:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN, detail="该机器不属于本租户"
+        )
+    if target is not None and tenant_of(target) != mine:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN, detail="只能指派给本租户的成员"
+        )
+
+
+def can_assign_role_id(actor: Dict[str, Any], role: Dict[str, Any]) -> bool:
+    """这个角色能不能被 ``actor`` 分配（同步版，只给列表过滤用）。
+
+    判定口径必须与 :func:`ensure_can_assign_role` 一致，否则会出现「下拉里有、
+    一点就 403」或者「下拉里没有、手工拼请求却成功了」。写入侧仍然以那个异步
+    函数为准（它还要查角色的权限集合）。
+    """
+    if is_admin(actor):
+        return True
+    role_id = str((role or {}).get("id") or "")
+    if role_id == ADMIN_ROLE:
+        return False
+    if is_tenant_admin(actor):
+        role_tenant = str((role or {}).get("tenant_id") or "")
+        return role_id in TENANT_ASSIGNABLE_ROLES or role_tenant == tenant_of(actor)
+    return True
+
+
 async def ensure_can_manage_account(
     actor: Dict[str, Any], target: Dict[str, Any]
 ) -> None:
@@ -871,9 +1045,12 @@ async def ensure_can_manage_account(
 
     这条挡的是「降维打击」：被委派者不能给管理员改密码 / 换邮箱 / 踢下线 /
     删号 —— 那几条都不是提权，但都能拿到更强的凭据。
+
+    租户边界也在这里：租户管理员连「看到」别的租户账号都不该发生，更不用说改。
     """
     if is_admin(actor):
         return
+    ensure_same_tenant(actor, target)
     if str((target or {}).get("role") or "") == ADMIN_ROLE:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
@@ -926,8 +1103,157 @@ def is_admin(user: Dict[str, Any]) -> bool:
 
 
 def visible_owner(user: Dict[str, Any]) -> Optional[str]:
-    """返回「只能看自己」时的用户名；管理员返回 None 表示不限制。"""
+    """返回「只能看自己」时的用户名；管理员返回 None 表示不限制。
+
+    **多租户改造后这个函数保持原样**：它是 60 多处调用点的兼容壳，语义仍是
+    「单人视角」。需要租户视角的地方用 :func:`visible_owners`（集合版）或
+    :func:`can_see_guest`（对象级判定）。两者含义不同，不能互相替换。
+    """
     return None if is_admin(user) else str((user or {}).get("username") or "")
+
+
+# ------------------------------------------------------------ 租户视角的主体
+#: 租户管理员角色 id。内置角色在 ``ROLE_PERMISSIONS`` 里注册，这里的常量只用于
+#: 判定分支：它的权限点可以配，但「只看本租户」是硬编码的结构性约束，不能靠
+#: 配权限点来表达。
+TENANT_ADMIN_ROLE = "tenant_admin"
+
+
+def is_tenant_admin(user: Dict[str, Any]) -> bool:
+    """租户管理员：本租户内全放行，跨租户一律按不存在处理。"""
+    return str((user or {}).get("role") or "") == TENANT_ADMIN_ROLE
+
+
+def principal(user: Dict[str, Any]) -> Dict[str, Any]:
+    """把 user 归一成授权判定用的主体，**纯函数、不查库**。
+
+    为什么可以零 I/O：``get_current_user`` 每个请求都会 ``store.get_user()``
+    （见 :func:`_authenticate`），而 ``_row_to_user`` 已经把 ``tenant_id`` /
+    ``regions`` 带出来了。所以这里只是取值 + 布尔推导。
+
+    组不在这个结构里：组只有 ``node_visibility`` 用得上，而它已经按「有没有
+    group 授权行」做了惰性预判（没有就不查成员表）。把组塞进来会让每个请求都
+    多一次查询，收益为零。
+    """
+    data = user or {}
+    tenant_id = str(data.get("tenant_id") or "").strip() or tenants.DEFAULT_TENANT_ID
+    return {
+        "username": str(data.get("username") or ""),
+        "role": str(data.get("role") or ""),
+        "tenant_id": tenant_id,
+        "regions": user_regions(user),
+        "is_admin": is_admin(user),
+        "is_region_admin": is_region_admin(user),
+        "is_tenant_admin": is_tenant_admin(user),
+    }
+
+
+async def tenant_visibility(tenant_id: str) -> str:
+    """租户内部可见性（``isolated`` / ``shared``），带 5 秒缓存。"""
+    return await tenants.visibility_of(tenant_id)
+
+
+async def visible_owners(user: Dict[str, Any]) -> Optional[FrozenSet[str]]:
+    """当前用户「可见归属」的用户名集合；``None`` 表示不限制（不逐人过滤）。
+
+    | 身份 | 结果 |
+    |---|---|
+    | 管理员 | ``None``（不限制） |
+    | 区域管理员 | 只有自己（区域限制在连接 / 节点层另做） |
+    | 租户管理员 | 本租户全部成员 |
+    | 普通用户 + 租户 ``shared`` | 本租户全部成员 |
+    | 普通用户 + 租户 ``isolated`` | 只有自己 |
+
+    集合版替代单值版的唯一目的：``shared`` 租户下「同租户可见」要落到列表 /
+    任务 / 主机的过滤逻辑里，而这些逻辑原本只会拿一个 username 去比对。
+
+    **区域管理员不能返回 ``None``**：``None`` 在受管主机那边等于「全部可见」，
+    而区域是 PVE 连接上的概念，SSH 受管主机没有区域可言 —— 返回 ``None`` 会让
+    区域管理员凭空多看见全平台的主机。
+    """
+    if is_admin(user):
+        return None
+
+    data = principal(user)
+    username = data["username"]
+    if not username:
+        return frozenset()
+    if data["is_region_admin"]:
+        return frozenset((username,))
+    # 默认租户被强制保持 isolated（见 app.tenants.update_tenant 的硬约束），
+    # 连租户管理员也不例外：默认租户里装着升级前的全部账号，如果让一个
+    # tenant_admin 在这里生效，「把角色发给某个人」就变成「他接管所有老用户」。
+    # 要真正的租户管理员，请先把人分到独立租户。
+    if data["tenant_id"] == tenants.DEFAULT_TENANT_ID:
+        return frozenset((username,))
+    if data["is_tenant_admin"]:
+        members = await store.usernames_in_tenant(data["tenant_id"])
+        return frozenset({*members, username})
+    if await tenant_visibility(data["tenant_id"]) == tenants.VISIBILITY_SHARED:
+        members = await store.usernames_in_tenant(data["tenant_id"])
+        return frozenset({*members, username})
+    return frozenset((username,))
+
+
+async def can_see_guest(
+    subject: Dict[str, Any],
+    owner: str,
+    guest_tenant: Optional[str] = None,
+) -> bool:
+    """能不能看见「归属为 ``owner``、归属租户为 ``guest_tenant``」这台机器。
+
+    ``subject`` 是 :func:`principal` 的返回值。判定顺序：
+
+    1. 管理员 → 是；
+    2. 归属人就是自己 → 是；
+    3. 租户管理员且与机器的归属租户相同 → 是；
+    4. 与机器归属租户相同，且该租户 ``internal_visibility=shared`` → 是；
+    5. 其余 → 否（调用方翻译成 404）。
+
+    **区域管理员在这里一律返回否**：他们的放行条件是「连接落在区域内」，那是
+    调用方（:mod:`app.guestguard`）先做的短路，不能在这里用租户语义近似。
+    这样即使将来有人绕过 guestguard 直接调本函数，结果也是拒绝而不是放行。
+    """
+    if subject.get("is_admin"):
+        return True
+    username = str(subject.get("username") or "")
+    owner_text = str(owner or "")
+    if not owner_text:
+        return False
+    if owner_text == username:
+        return True
+    if subject.get("is_region_admin"):
+        return False
+    tenant_id = str(subject.get("tenant_id") or "")
+    owner_tenant = str(guest_tenant or "").strip()
+    if not tenant_id or not owner_tenant or owner_tenant != tenant_id:
+        return False
+    # 默认租户恒为 isolated，连租户管理员也不享受「本租户全放行」：
+    # 这个租户里装着升级前的全部账号（理由见 visible_owners）。
+    if tenant_id == tenants.DEFAULT_TENANT_ID:
+        return False
+    if subject.get("is_tenant_admin"):
+        return True
+    return await tenant_visibility(tenant_id) == tenants.VISIBILITY_SHARED
+
+
+def scope_key(user: Dict[str, Any]) -> str:
+    """缓存分档指纹：把「谁在看」压成一个短字符串。
+
+    必须**同时**含租户与用户名：同一租户内如果 ``isolated``，两个人看到的集合
+    不同；只有 ``shared`` 时才等价。反过来省掉用户名会让甲的数据缓存给乙 ——
+    这是多租户里最容易漏、后果最严重的一类错误。
+
+    管理员用 ``all``，区域管理员用区域集合（区域内可见范围相同，可以共享缓存）。
+    """
+    data = user or {}
+    if is_admin(data):
+        return "all"
+    if is_region_admin(data):
+        regions = ",".join(sorted(user_regions(data)))
+        return f"r:{regions or '-'}"
+    tenant_id = str(data.get("tenant_id") or "").strip() or tenants.DEFAULT_TENANT_ID
+    return f"t:{tenant_id}:u:{str(data.get('username') or '')}"
 
 
 # ------------------------------------------------------- 区域 / 节点可见范围
@@ -986,7 +1312,15 @@ async def node_visibility(user: Dict[str, Any]) -> Callable[[str, str], bool]:
     """返回 ``(connection_id, node) -> 是否可见`` 的判定函数。
 
     管理员与区域管理员不做节点级限制（区域外的连接在连接/节点清单里已被挡掉）；
-    其余人按 ``node_scope`` 解析：用户行 > 角色行 > 默认行 > 无行（可见）。
+    其余人按 ``node_scope`` 解析，优先级（主体为主、精确节点优先）：
+
+        user(精确) > user(*) > group(精确) > group(*) > tenant(精确) > tenant(*)
+        > role(精确) > role(*) > 默认(精确) > 默认(*) > 无行（可见）
+
+    ``node='*'`` 表示整条连接：不这么写就得给连接下每个节点各配一行，新增节点
+    漏配就又变成默认可见。
+
+    多组时按 **OR 取最宽松**（``app.usergroups`` 的约定）：任一组允许即允许。
 
     读库失败时**放行**：升级前的行为就是「所有节点可见」，一次读库异常不该把
     所有人的建机入口关掉；真正的授权仍由写操作时的 :func:`ensure_node_allowed`
@@ -1003,29 +1337,56 @@ async def node_visibility(user: Dict[str, Any]) -> Callable[[str, str], bool]:
 
     username = str((user or {}).get("username") or "")
     role = str((user or {}).get("role") or "")
+    tenant_id = str((user or {}).get("tenant_id") or "") or tenants.DEFAULT_TENANT_ID
+
+    # 先按「这批行里到底有没有组 / 租户维度」决定要不要查成员关系。绝大多数部署
+    # 只配 user / role 行，这一步能省掉每个请求两次额外查询。
+    has_group_rows = any(str(r.get("subject_type") or "") == "group" for r in rows)
+    has_tenant_rows = any(str(r.get("subject_type") or "") == "tenant" for r in rows)
+
+    group_ids: Set[str] = set()
+    if has_group_rows and username:
+        try:
+            group_ids = set(await usergroups.group_ids_of_user(username))
+        except Exception:  # noqa: BLE001 - 读不到成员关系时按「不在任何组」处理
+            logger.warning("读取用户所属组失败，按无组处理", exc_info=True)
+            group_ids = set()
+
     user_map: Dict[Tuple[str, str], bool] = {}
+    # 组可能有多行（一人多组），逐组收集后再 OR
+    group_map: Dict[Tuple[str, str], List[bool]] = {}
+    tenant_map: Dict[Tuple[str, str], bool] = {}
     role_map: Dict[Tuple[str, str], bool] = {}
     default_map: Dict[Tuple[str, str], bool] = {}
     for row in rows:
         kind = str(row.get("subject_type") or "")
         subject = str(row.get("subject") or "")
         key = (str(row.get("connection_id") or ""), str(row.get("node") or ""))
-        allowed = bool(row.get("allowed"))
+        value = bool(row.get("allowed"))
         if kind == "user" and subject == username:
-            user_map[key] = allowed
+            user_map[key] = value
+        elif kind == "group" and subject in group_ids:
+            group_map.setdefault(key, []).append(value)
+        elif kind == "tenant" and has_tenant_rows and subject == tenant_id:
+            tenant_map[key] = value
         elif kind == "role" and subject == role:
-            role_map[key] = allowed
+            role_map[key] = value
         elif kind == "*" and subject == "*":
-            default_map[key] = allowed
+            default_map[key] = value
+
+    # 顺序即优先级：主体为主，同类主体里「精确节点」先于「整条连接」
+    subject_maps: List[Any] = [user_map, group_map, tenant_map, role_map, default_map]
 
     def allowed(connection_id: str, node: str) -> bool:
-        key = (str(connection_id or ""), str(node or ""))
-        if key in user_map:
-            return user_map[key]
-        if key in role_map:
-            return role_map[key]
-        if key in default_map:
-            return default_map[key]
+        base = (str(connection_id or ""), str(node or ""))
+        wildcard = (base[0], "*")
+        for mapping in subject_maps:
+            for key in (base, wildcard):
+                if key not in mapping:
+                    continue
+                value = mapping[key]
+                # 组的值是列表（一人多组），按 OR 取最宽松
+                return any(value) if isinstance(value, list) else bool(value)
         return True
 
     return allowed
@@ -1076,6 +1437,84 @@ def scoped_username(user: Dict[str, Any], requested: Any = None) -> Optional[str
             detail="只能查看自己的记录",
         )
     return scope
+
+
+async def scoped_usernames(
+    user: Dict[str, Any], requested: Any = None
+) -> Optional[List[str]]:
+    """审计 / 导出用的「能看哪些人的记录」：``None`` = 不限制。
+
+    与 :func:`scoped_username` 的区别是**返回集合**：租户 ``shared`` 下同租户成员的
+    审计记录互相可见，而这个值最终会变成 SQL 的 ``username IN (...)``（见
+    ``store.audit_filters``）。单值版留着给只接受一个用户名的老调用点。
+
+    **显式索要集合外的人一律 403**，不悄悄换成自己：默默替换会让界面上的「按用户
+    筛选」看起来生效了，实际返回的却是自己的数据 —— 审计场景里这比报错更糟。
+    """
+    owners = await visible_owners(user)
+    wanted = str(requested or "").strip()
+    if owners is None:
+        return [wanted] if wanted else None
+    if not owners:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="无法确定当前用户身份，拒绝读取记录",
+        )
+    if wanted:
+        if wanted not in owners:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="只能查看自己（或本租户）的记录",
+            )
+        return [wanted]
+    return sorted(owners)
+
+
+async def tenant_member_scope(
+    user: Dict[str, Any], tenant_id: Any = None
+) -> Optional[List[str]]:
+    """管理员「按租户筛选」对应的成员用户名；``None`` = 不按租户收窄。
+
+    只对管理员生效：租户管理员 / 普通成员的可见范围本来就被限制在本租户，
+    传这个参数既不能扩大也不能缩小范围，直接忽略（而不是报错 —— 同一个前端
+    请求模板会被不同角色复用，「传了但无效」比「传了就 403」更不容易把页面
+    打挂；真正越权的索取仍由 :func:`scoped_usernames` 拦下）。
+
+    租户 id 不合法或不存在时返回空集合：调用方把它当成「什么都看不到」，
+    列表返回空页而不是 500。审计与告警都是只读查询，筛选框里一个拼错的 id
+    不该让整页报错。
+    """
+    text = str(tenant_id or "").strip()
+    if not text:
+        return None
+    if await visible_owners(user) is not None:
+        return None
+    try:
+        tid = tenants.normalise_id(text)
+    except ValueError:
+        return []
+    if not await tenants.tenant_exists(tid):
+        return []
+    return await store.usernames_in_tenant(tid)
+
+
+async def scoped_usernames_in_tenant(
+    user: Dict[str, Any], requested: Any = None, tenant_id: Any = None
+) -> Optional[List[str]]:
+    """审计 / 导出用：在 :func:`scoped_usernames` 之上再按管理员的租户筛选收窄。
+
+    两个条件取交集：``username=alice&tenant_id=acme`` 只在 alice 属于 acme 时
+    返回她的记录，否则返回空集合（不是放开成整个 acme）。非管理员传
+    ``tenant_id`` 不生效，仍按自身可见范围返回。
+    """
+    names = await scoped_usernames(user, requested)
+    tenant_scope = await tenant_member_scope(user, tenant_id)
+    if tenant_scope is None:
+        return names
+    allowed = set(tenant_scope)
+    if not names:
+        return sorted(allowed)
+    return [name for name in names if name in allowed]
 
 
 # ------------------------------------------------------------------ passwords
@@ -1483,6 +1922,11 @@ def _user_view(user: Dict[str, Any], path: str) -> Dict[str, Any]:
         # （连接清单、节点列表、单机访问）读的都是这份视图。之前漏了这个字段，
         # 区域管理员在 HTTP 请求里恒等于「没分配区域」，节点与机器全是空的。
         "regions": user_regions(user),
+        # 租户同上，而且更隐蔽：漏了它 ``principal()`` 会退化成默认租户，于是
+        # 「租户 shared」和「租户管理员」在真实请求里全部退化成 isolated ——
+        # 内核单测直接拿 DB 行去算，所以测不出来；只有端到端（HTTP + 真实登录）
+        # 会表现成「后台改了租户设置，页面上什么都没变」。
+        "tenant_id": user.get("tenant_id") or tenants.DEFAULT_TENANT_ID,
         "totp_enabled": bool(user.get("totp_enabled")),
         # 角色被要求绑定 2FA、但这个账号还没绑：前端据此把人直接带到绑定页。
         # 只在登录响应里给的话，会话还在时刷新页面就绕过了这道门 —— 用户会
@@ -1521,6 +1965,9 @@ async def _api_token_user(request: Request, token: str) -> Dict[str, Any]:
         raise HTTPException(
             status_code=401, detail="API Token 对应的用户不存在"
         )
+
+    # 停用租户的成员，API Token 同样不可用（令牌可能永不过期，必须逐次判）。
+    await ensure_tenant_active(user)
 
     # 记下是哪枚令牌在调用：审计日志与服务端日志才回答得了「这条操作是
     # 哪个脚本用哪枚令牌干的」。会话路径不需要这个，user 里有用户名。
@@ -1582,6 +2029,10 @@ async def _authenticate(request: Request, token: str) -> Dict[str, Any]:
         request.state.session = session
         request.state.session_id = session_id
 
+    # 租户停用：整租户停服。放在会话校验之后、视图判定之前 ——
+    # 「你是谁」与「会话还有效吗」先确认，再判断「这个租户现在让不让用」。
+    await ensure_tenant_active(user)
+
     # 审批状态 / 启用状态 / 强制两步验证的统一判定收在 _user_view 里 ——
     # 与 API Token 路径共用同一份实现，两条链的可用性口径才不会各走一套。
     return _user_view(user, request.url.path)
@@ -1642,6 +2093,7 @@ async def ensure_session_active(payload: Dict[str, Any]) -> None:
         raise HTTPException(status_code=401, detail="用户不存在")
     if int(payload.get("ver", 0)) != int(user.get("token_version", 0)):
         raise HTTPException(status_code=401, detail="登录状态已失效，请重新登录")
+    await ensure_tenant_active(user)
     # WebSocket 握手也要挡住已过期的账号：HTTP 侧由 _user_view 负责，
     # 这条路径不经过它（否则过期账号还能继续看控制台）。
     if is_account_expired(user):
@@ -1717,6 +2169,31 @@ def require_step_up() -> Callable[..., Any]:
         return user
 
     return _dependency
+
+
+async def revoke_tenant_sessions(tenant_id: str) -> int:
+    """停用 / 删除租户时撤销其全部成员的凭据，返回处理的账号数。
+
+    只 bump token_version 不够：refresh token 与 API Token 各自有独立的失效标记，
+    少撤一样就等于「停用了，但脚本还能用」。复用 :func:`revoke_user_credentials`
+    的四件事，保证与「改密码 / 踢下线」同一口径。
+    """
+    text = str(tenant_id or "").strip().lower()
+    if not text or text == tenants.DEFAULT_TENANT_ID:
+        return 0
+    members = await store.list_users(tenant_id=text)
+    count = 0
+    for member in members:
+        username = str(member.get("username") or "").strip()
+        if not username:
+            continue
+        try:
+            await revoke_user_credentials(username)
+            count += 1
+        except Exception:  # noqa: BLE001 - 单个账号撤销失败不应阻断停用
+            logger.warning("撤销租户 %s 成员 %s 的凭据失败", text, username, exc_info=True)
+    tenants.clear_visibility_cache(text)
+    return count
 
 
 # --------------------------------------------------------------- 凭据生命周期

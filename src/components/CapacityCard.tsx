@@ -21,7 +21,7 @@ import { EmptyState } from './ui/EmptyState';
 import { ErrorState } from './ui/EmptyState';
 import { SegmentedControl } from './ui/Input';
 import { ChartSkeleton } from './ui/Spinner';
-import { formatBytes, formatTimeLabel, trendColor } from '../utils/format';
+import { formatBytes, formatNumber, formatTimeLabel, trendColor } from '../utils/format';
 import { CHART_TOKENS } from '../utils/chartColors';
 import { useT, type TFunc } from '../i18n';
 
@@ -174,7 +174,7 @@ export function CapacityCard({
   } else if (forecast.days_to_full != null) {
     const days = Math.round(forecast.days_to_full);
     verdict = {
-      text: t('capacity.verdictFillIn', { days: days.toLocaleString() }),
+      text: t('capacity.verdictFillIn', { days: formatNumber(days) }),
       tone: days < 90 ? 'danger' : days < 365 ? 'warning' : 'success',
     };
   } else if ((forecast.daily_rate_bytes ?? 0) < 0) {

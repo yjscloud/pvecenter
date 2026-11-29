@@ -719,3 +719,109 @@ class TestRunBulk:
         assert "without --online" not in error
         # 一次注定失败的迁移不该发到 PVE
         assert not any(c[0] == "qemu_migrate" for c in client.calls)
+
+
+class TestBulkSteward:
+    """批量代管（P2-7）：只写代管行，不动归属，整批只作废一次缓存。"""
+
+    def test_steward_role_requires_a_user(self) -> None:
+        assert bulk.assign_target_error(BulkParams(role="steward", steward="bob")) == ""
+        assert "撤销代管请在单台" in bulk.assign_target_error(
+            BulkParams(role="steward")
+        )
+
+    def test_owner_role_still_requires_a_user(self) -> None:
+        assert bulk.assign_target_error(BulkParams(username="bob")) == ""
+        assert "收回归属请在单台" in bulk.assign_target_error(BulkParams())
+
+    def test_unknown_role_is_rejected(self) -> None:
+        with pytest.raises(HTTPException) as exc:
+            bulk.validate_action("assign", BulkParams(role="operate", steward="bob"))
+        assert exc.value.status_code == 400
+        assert "owner 或 steward" in exc.value.detail
+
+    def test_audit_name_marks_steward(self) -> None:
+        params = BulkParams(role="steward", steward="bob")
+        assert bulk._audit_action("assign", "vm", params) == "vm.steward"
+        params = BulkParams(role="steward", steward="")
+        assert bulk._audit_action("assign", "ct", params) == "ct.unsteward"
+
+    def test_bulk_sets_steward_without_transferring_ownership(self, monkeypatch) -> None:
+        seen: list = []
+
+        async def _set(user, request, **kwargs):
+            seen.append(kwargs)
+            return {"steward": "bob", "previous_steward": None}
+
+        async def _row(kind, ref):
+            return {"username": "alice", "tenant_id": "acme"}
+
+        async def _user_row(name):
+            return {"username": name, "tenant_id": "acme"}
+
+        async def _transfer(*args, **kwargs):
+            raise AssertionError("批量代管不应调用 transfer_guest")
+
+        audits: list = []
+
+        async def _audit(*args, **kwargs):
+            audits.append((args, kwargs))
+
+        monkeypatch.setattr(bulk.guestguard, "set_guest_steward", _set)
+        monkeypatch.setattr(ownership, "get_owner_row", _row)
+        monkeypatch.setattr(ownership, "transfer_guest", _transfer)
+        monkeypatch.setattr(bulk.store, "get_user", _user_row)
+        monkeypatch.setattr(security, "audit", _audit)
+
+        async def _invalidate():
+            return None
+
+        # 整批末尾的代际号自增要连库；这里只验证「调用了一次」
+        monkeypatch.setattr(ownership, "invalidate_caches", _invalidate)
+        _install(monkeypatch, FakeClient())
+
+        result = run(
+            bulk.run_bulk(
+                _request(),
+                _user(),
+                _req("assign", role="steward", steward="bob", reason="oncall"),
+            )
+        )
+        assert result["ok"] == 1, result
+        assert result["results"][0]["steward"] == "bob"
+        assert len(seen) == 1
+        call = seen[0]
+        assert call["steward"] == "bob"
+        # 归属租户从库里那一行取，代管写入要据此做同租户校验
+        assert call["owner_tenant"] == "acme"
+        # 缓存与审计都留给批量末尾 / 统一审计，否则 N 台就是 N 次冷启动
+        assert call["notify"] is False
+        assert call["record_audit"] is False
+        assert audits and audits[0][0][2] == "vm.steward"
+        assert audits[0][1]["detail"]["role"] == "steward"
+
+    def test_owner_role_dispatches_to_transfer(self, monkeypatch) -> None:
+        seen: list = []
+
+        async def _transfer(kind, ref, username, **kwargs):
+            seen.append((kind, ref, username, kwargs))
+            return {"previous": "alice", "snapshots_removed": 1}
+
+        async def _user_row(name):
+            return {"username": name, "tenant_id": "default"}
+
+        monkeypatch.setattr(ownership, "transfer_guest", _transfer)
+        monkeypatch.setattr(bulk.store, "get_user", _user_row)
+
+        async def _invalidate():
+            return None
+
+        monkeypatch.setattr(ownership, "invalidate_caches", _invalidate)
+        _install(monkeypatch, FakeClient())
+
+        result = run(
+            bulk.run_bulk(_request(), _user(), _req("assign", username="bob"))
+        )
+        assert result["ok"] == 1, result
+        assert seen == [(ownership.KIND_VM, "conn-1:pve:100", "bob",
+                         {"notify": False, "restart": False})]

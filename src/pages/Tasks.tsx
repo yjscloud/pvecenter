@@ -8,7 +8,7 @@ import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { clusterApi, exportUrl, nodesApi, tasksApi } from '../api/endpoints';
 import { errorMessage, isNotImplemented } from '../api/client';
 import { PageShell } from '../components/Layout';
-import { KpiCard } from '../components/ui/Card';
+import { StatCell, StatStrip } from '../components/ui/Card';
 import { Badge } from '../components/ui/Badge';
 import { Button, IconButton } from '../components/ui/Button';
 import { Input, Select, Switch } from '../components/ui/Input';
@@ -448,36 +448,36 @@ export function Tasks() {
       }
     >
       {/* 统计 */}
-      <div className="grid grid-4">
-        <KpiCard
+      <StatStrip columns={4}>
+        <StatCell
           label={t('tasks.kpi.total')}
           value={stats.total}
           icon={<IconActivity size={18} />}
           tone="accent"
           loading={tasksQuery.isLoading}
         />
-        <KpiCard
+        <StatCell
           label={t('tasks.kpi.running')}
           value={stats.running}
           icon={<IconClock size={18} />}
           tone={stats.running > 0 ? 'warning' : 'neutral'}
           loading={tasksQuery.isLoading}
         />
-        <KpiCard
+        <StatCell
           label={t('tasks.kpi.success')}
           value={stats.success}
           icon={<IconCheck size={18} />}
           tone="success"
           loading={tasksQuery.isLoading}
         />
-        <KpiCard
+        <StatCell
           label={t('tasks.kpi.failed')}
           value={stats.failed}
           icon={<IconAlert size={18} />}
           tone={stats.failed > 0 ? 'danger' : 'neutral'}
           loading={tasksQuery.isLoading}
         />
-      </div>
+      </StatStrip>
 
       {wsStatus === 'error' ? (
         <Notice tone="warning" title={t('tasks.wsNoticeTitle')}>

@@ -55,12 +55,21 @@ export function OwnerAssignDialog({
   const [owner, setOwner] = useState('');
   /** 读到的当前归属：既做「原归 xxx」提示，也是「这是改派」的判定依据 */
   const [previous, setPrevious] = useState('');
+  /**
+   * 写哪个角色：``owner`` 改归属（额度、可见性都跟着走），``steward`` 只设
+   * 运维代管（能操作、不能改派）。两个角色共用这一个弹窗，避免再造一个
+   * 「代管弹窗」然后两边规则慢慢分叉。
+   */
+  const [mode, setMode] = useState<'owner' | 'steward'>('owner');
+  const [steward, setSteward] = useState('');
   const [loading, setLoading] = useState(false);
   const [busy, setBusy] = useState(false);
   /** 读失败时禁止保存：见 submit 里的说明 */
   const [loadError, setLoadError] = useState('');
   /** 是否动过下拉 —— 「清除」与「还没选」的唯一区别 */
   const [touched, setTouched] = useState(false);
+  /** 代管下拉同理：空值 = 撤销代管，没动过 = 还没选 */
+  const [stewardTouched, setStewardTouched] = useState(false);
   /** 改派的二次确认：第一次点只是把按钮换成「确认改派」 */
   const [confirming, setConfirming] = useState(false);
   /** 变更理由 / 工单号：只进审计。改派是覆盖式写入，事后只有它答得了「为什么改」 */
@@ -70,9 +79,12 @@ export function OwnerAssignDialog({
     if (!guest) return;
     setBusy(false);
     setTouched(false);
+    setStewardTouched(false);
     setConfirming(false);
     setReason('');
     setLoadError('');
+    setMode('owner');
+    setSteward('');
     setLoading(true);
     guestsApi
       .getOwner(guest, guest.connection_id ?? undefined)
@@ -80,10 +92,13 @@ export function OwnerAssignDialog({
         const current = res.owner ?? '';
         setOwner(current);
         setPrevious(current);
+        const currentSteward = res.steward ?? '';
+        setSteward(currentSteward);
       })
       .catch((err) => {
         setOwner('');
         setPrevious('');
+        setSteward('');
         setLoadError(errorMessage(err));
       })
       .finally(() => setLoading(false));
@@ -93,8 +108,21 @@ export function OwnerAssignDialog({
   }, [guest?.node, guest?.vmid, guest?.type, guest?.connection_id]);
 
   const nextOwner = owner.trim();
-  /** 从某个人名下转到另一个人名下 —— 只有这种情况才需要二次确认 */
-  const isTransfer = Boolean(previous) && Boolean(nextOwner) && nextOwner !== previous;
+  const nextSteward = steward.trim();
+  const isStewardMode = mode === 'steward';
+  /** 当前模式下的目标值 / 原值 / 「动过没有」—— 下面所有判定都只看这一组 */
+  const nextName = isStewardMode ? nextSteward : nextOwner;
+  const activeTouched = isStewardMode ? stewardTouched : touched;
+  /** 从某个人名下转到另一个人名下 —— 只有这种情况才需要二次确认。
+      代管变更不转移归属，不需要这层确认。 */
+  const isTransfer =
+    !isStewardMode && Boolean(previous) && Boolean(nextOwner) && nextOwner !== previous;
+
+  const switchMode = (next: 'owner' | 'steward') => {
+    if (next === mode) return;
+    setMode(next);
+    setConfirming(false);
+  };
 
   const submit = async () => {
     if (!guest || loading) return;
@@ -104,10 +132,10 @@ export function OwnerAssignDialog({
       toast.error(t('guestList.assignLoadFailed'), loadError);
       return;
     }
-    /* 空值 = 清除归属。没动过下拉时空值只说明「还没选人」，不能当成清除 ——
-       否则在输完用户名直接点保存（点外面会收起并丢掉搜索词）时，
+    /* 空值 = 清除归属 / 撤销代管。没动过下拉时空值只说明「还没选人」，不能
+       当成清除 —— 否则在输完用户名直接点保存（点外面会收起并丢掉搜索词）时，
        一次保存就把归属抹了，而且全程不报错。 */
-    if (!nextOwner && !touched) {
+    if (!nextName && !activeTouched) {
       toast.error(t('guestList.assignPickFirst'));
       return;
     }
@@ -123,33 +151,52 @@ export function OwnerAssignDialog({
         nextOwner || null,
         guest.connection_id ?? undefined,
         reason.trim() || undefined,
+        isStewardMode ? 'steward' : 'owner',
+        isStewardMode ? nextSteward : null,
       );
-      /* 归属决定额度算在谁头上：改派之后「我的额度 / 平台台数」都变了。
-         这个弹窗不经过 useTaskRunner（那里会自动作废），所以在这里显式作废 ——
-         否则被改派的人还看到旧余量（见 scripts/check-quota-invalidation.mjs）。 */
-      invalidateQuota(qc);
-      /* 结果里带上这次连带处理了什么：快照标记清了几条、活动告警搬了几条、
-         穿透规则失效了几条。管理员需要知道改派不是「只改一个名字」 */
-      const notes: string[] = [];
-      if (res.previous && res.previous !== (res.owner ?? '')) {
-        notes.push(t('guestList.assignPrevOwner', { name: res.previous }));
+      if (isStewardMode) {
+        /* 代管不改变额度，也就不需要作废额度缓存；只把「谁在代管」写清楚 */
+        const note =
+          res.previous_steward && res.previous_steward !== (res.steward ?? '')
+            ? t('guestList.assignStewardPrev', { name: res.previous_steward })
+            : '';
+        toast.success(
+          res.steward
+            ? t('guestList.assignStewardDone', { noun })
+            : t('guestList.assignStewardCleared'),
+          note || res.steward || label,
+        );
+      } else {
+        /* 归属决定额度算在谁头上：改派之后「我的额度 / 平台台数」都变了。
+           这个弹窗不经过 useTaskRunner（那里会自动作废），所以在这里显式作废 ——
+           否则被改派的人还看到旧余量（见 scripts/check-quota-invalidation.mjs）。 */
+        invalidateQuota(qc);
+        /* 结果里带上这次连带处理了什么：快照标记清了几条、活动告警搬了几条、
+           穿透规则失效了几条。管理员需要知道改派不是「只改一个名字」 */
+        const notes: string[] = [];
+        if (res.previous && res.previous !== (res.owner ?? '')) {
+          notes.push(t('guestList.assignPrevOwner', { name: res.previous }));
+        }
+        if (res.snapshots_removed) {
+          notes.push(t('guestList.assignSnapshotsMoved', { n: res.snapshots_removed }));
+        }
+        if (res.active_alerts_moved) {
+          notes.push(t('guestList.assignAlertsMoved', { n: res.active_alerts_moved }));
+        }
+        if (res.frp_rules_suspended) {
+          notes.push(t('guestList.assignFrpSuspended', { n: res.frp_rules_suspended }));
+        }
+        toast.success(
+          res.owner ? t('guestList.assignDone', { noun }) : t('guestList.assignCleared'),
+          notes.length ? notes.join(' · ') : res.owner || label,
+        );
       }
-      if (res.snapshots_removed) {
-        notes.push(t('guestList.assignSnapshotsMoved', { n: res.snapshots_removed }));
-      }
-      if (res.active_alerts_moved) {
-        notes.push(t('guestList.assignAlertsMoved', { n: res.active_alerts_moved }));
-      }
-      if (res.frp_rules_suspended) {
-        notes.push(t('guestList.assignFrpSuspended', { n: res.frp_rules_suspended }));
-      }
-      toast.success(
-        res.owner ? t('guestList.assignDone', { noun }) : t('guestList.assignCleared'),
-        notes.length ? notes.join(' · ') : res.owner || label,
-      );
       onDone();
     } catch (err) {
-      toast.error(t('guestList.assignFailed'), errorMessage(err));
+      toast.error(
+        isStewardMode ? t('guestList.assignStewardFailed') : t('guestList.assignFailed'),
+        errorMessage(err),
+      );
     } finally {
       setBusy(false);
     }
@@ -159,8 +206,16 @@ export function OwnerAssignDialog({
     <Modal
       open={Boolean(guest)}
       onClose={busy ? () => undefined : onClose}
-      title={t('guestList.assignTitle', { noun })}
-      description={t('guestList.assignDesc', { noun })}
+      title={
+        isStewardMode
+          ? t('guestList.assignStewardTitle', { noun })
+          : t('guestList.assignTitle', { noun })
+      }
+      description={
+        isStewardMode
+          ? t('guestList.assignStewardDesc', { noun })
+          : t('guestList.assignDesc', { noun })
+      }
       size="md"
       closeOnOverlay={!busy}
       hideClose={busy}
@@ -184,21 +239,63 @@ export function OwnerAssignDialog({
         </>
       }
     >
+      {/* 一个弹窗两个角色：归属（决定额度与改派权）与人（只负责日常运维）。
+          分成两个入口的后果是「代管」这条路径永远比「归属」少做几步校验。 */}
+      <div className="segmented assign-role-tabs" role="tablist">
+        <button
+          type="button"
+          role="tab"
+          aria-selected={mode === 'owner'}
+          className={`segmented-item ${mode === 'owner' ? 'is-active' : ''}`}
+          onClick={() => switchMode('owner')}
+          disabled={loading || Boolean(loadError)}
+        >
+          {t('guestList.assignRoleOwner')}
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={mode === 'steward'}
+          className={`segmented-item ${mode === 'steward' ? 'is-active' : ''}`}
+          onClick={() => switchMode('steward')}
+          disabled={loading || Boolean(loadError)}
+        >
+          {t('guestList.assignRoleSteward')}
+        </button>
+      </div>
+
       <UserSelect
-        label={t('guestList.assignField')}
+        label={
+          isStewardMode
+            ? t('guestList.assignStewardField')
+            : t('guestList.assignField')
+        }
         hint={
           loading
             ? t('guestList.assignLoading')
-            : owner.trim()
-              ? t('guestList.assignCurrent', { name: owner.trim() })
-              : undefined
+            : isStewardMode
+              ? nextSteward
+                ? t('guestList.assignStewardCurrent', { name: nextSteward })
+                : t('guestList.assignStewardHint')
+              : nextOwner
+                ? t('guestList.assignCurrent', { name: nextOwner })
+                : undefined
         }
-        /* 空项的含义要说清：它不是「不填」，而是「让这台机器变回无人认领」 */
-        emptyLabel={t('guestList.assignEmpty')}
-        value={owner}
+        /* 空项的含义要说清：它不是「不填」，而是「让这台机器变回无人认领」/「撤销代管」 */
+        emptyLabel={
+          isStewardMode
+            ? t('guestList.assignStewardEmpty')
+            : t('guestList.assignEmpty')
+        }
+        value={isStewardMode ? steward : owner}
         onChange={(next) => {
-          setOwner(next);
-          setTouched(true);
+          if (isStewardMode) {
+            setSteward(next);
+            setStewardTouched(true);
+          } else {
+            setOwner(next);
+            setTouched(true);
+          }
           setConfirming(false);
         }}
         disabled={loading || Boolean(loadError)}
@@ -215,7 +312,7 @@ export function OwnerAssignDialog({
         disabled={loading || Boolean(loadError)}
       />
 
-      {isTransfer ? (
+      {!isStewardMode && isTransfer ? (
         <Notice
           tone={confirming ? 'danger' : 'warning'}
           title={t('guestList.assignTransferTitle', { from: previous, to: nextOwner })}
@@ -226,12 +323,20 @@ export function OwnerAssignDialog({
         </Notice>
       ) : null}
 
-      {/* 「会跟随 / 不会跟随」固定展示：这是唯一能让人在点确认之前知道
-          宿主机上的安全数据不会跟过来的地方。
+      {/* 代管模式的边界写在这里：它比改派窄得多，但同样要提前说清 */}
+      {isStewardMode ? (
+        <Notice tone="info" title={t('guestList.assignStewardNoticeTitle')}>
+          {t('guestList.assignStewardNotice', { noun })}
+        </Notice>
+      ) : null}
 
-          两列**结构必须一致**（每条 = 一行主文 + 一行注），否则短的那列底下会留
-          一大片空白，看起来像内容没加载出来；长的那列也会显得被挤压。 */}
-      <div className="assign-scope">
+      {isStewardMode ? null : (
+        <>
+          {/* 「会跟随 / 不会跟随」固定展示：这是唯一能让人在点确认之前知道
+              宿主机上的安全数据不会跟过来的地方。两列结构必须一致（每条 =
+              一行主文 + 一行注），否则短的那列底下会留一大片空白，看起来像
+              内容没加载出来。 */}
+          <div className="assign-scope">
         <div className="assign-scope-col">
           <span className="assign-scope-title assign-scope-follow">
             {t('guestList.assignScopeFollowTitle')}
@@ -303,6 +408,8 @@ export function OwnerAssignDialog({
           </ul>
         </div>
       </div>
+        </>
+      )}
 
       {loadError ? (
         <Notice tone="danger" title={t('guestList.assignLoadFailed')}>

@@ -112,6 +112,12 @@ def world(monkeypatch) -> SimpleNamespace:
     monkeypatch.setattr(
         security, "has_user_permission", lambda user, perm: perm in user["_perms"]
     )
+    # 列表过滤已改成集合版（visible_owners）：桩也必须跟着换（旧函数的 patch 保留，
+    # 写入语义仍在用它）。
+    async def _visible_scope(*_a, **_kw):
+        return None
+
+    monkeypatch.setattr(security, "visible_owners", _visible_scope)
     monkeypatch.setattr(security, "visible_owner", lambda user: None)
     monkeypatch.setattr(security, "is_region_admin", lambda user: False)
 
@@ -236,6 +242,12 @@ def test_snapshot_level_isolation_is_reported_per_item(
     world: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """普通用户还原别人的快照：整批照常，越权那条只失败自己。"""
+    # 列表过滤已改成集合版（visible_owners）：桩也必须跟着换（旧函数的 patch 保留，
+    # 写入语义仍在用它）。
+    async def _visible_scope(*_a, **_kw):
+        return frozenset(("alice",))
+
+    monkeypatch.setattr(security, "visible_owners", _visible_scope)
     monkeypatch.setattr(security, "visible_owner", lambda user: "alice")
 
     async def fake_get_owner(kind: str, ref: str) -> str:

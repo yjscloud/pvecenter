@@ -96,7 +96,12 @@ SEARCH_SOURCE_TTL = 10.0
 
 
 def _per_user_key(user: Dict[str, Any], kind: str) -> str:
-    return f"search:{kind}:{str(user.get('username') or '')}"
+    """按「可见范围」分档的缓存键。
+
+    不能只放用户名：账号换租户后用户名不变，旧租户的搜索结果会继续被命中。
+    指纹同时含租户与用户名（见 :func:`app.security.scope_key`），管理员是 ``all``。
+    """
+    return f"search:{kind}:{security.scope_key(user)}"
 
 
 async def _search_vms(

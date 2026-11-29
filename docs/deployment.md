@@ -138,6 +138,68 @@ FORWARDED_ALLOW_IPS=127.0.0.1
 
 `FORWARDED_ALLOW_IPS` 只填反代地址，别放宽 —— 放宽之后谁都能伪造 `X-Forwarded-Proto: https` 绕过跳转。Docker 部署把这两项写进 `docker-compose.yml` 同目录的 `.env`（或直接写进 compose 的 `environment:`）。
 
+## 升级与回滚
+
+适用于含多租户改造（`panel_tenants`、`users.tenant_id`、`scoped_settings`、`resource_owner.tenant_id`、`scope_quota`）的版本。
+
+**升级前**
+
+1. 备份数据库与 `backend/.env`：`mysqldump --single-transaction ... > pvecenter-$(date +%F).sql`。
+2. 记录当前版本与运行方式（systemd / Docker），确认回滚包可用。
+
+**升级**
+
+1. 停服务，替换代码，安装依赖，构建前端：
+   ```bash
+   systemctl stop pvecenter
+   cd /data/pvecenter && ../.venv/bin/pip install -r backend/requirements.txt
+   npm ci && npm run build
+   ```
+2. 启动一次让 `init_db()` 完成建表 / 加列 / 回填，再重启一次验证幂等：
+   ```bash
+   systemctl start pvecenter && sleep 5 && systemctl restart pvecenter
+   ```
+3. 校验：`SELECT count(*) FROM users WHERE tenant_id IS NULL` 应为 0；`panel_tenants` 有 `default` 行；`SELECT count(*) FROM scope_quota` 与旧 `user_quota` 行数一致。
+
+新列一律可空或带默认值，旧版本代码可以读取新库；但**新版本写入的数据旧版本不认**，回滚前请按第 5 步评估。
+
+**回滚**
+
+1. 停服务，恢复上一版代码与依赖，构建对应前端。
+2. 恢复升级前的数据库备份（推荐），或至少删除新表 / 新列：
+   `panel_tenants`、`panel_scoped_settings`、`scope_quota`、`users.tenant_id`、`resource_owner.tenant_id`、`roles.tenant_id`。
+3. 启动并确认 `/api/health` 与登录正常；核对用户、归属、额度行数。
+
+**租户相关语义**
+
+- 停用租户会拒绝成员登录 / 刷新 / 旧令牌，并撤销其会话与 API Token；重新启用即恢复，不删除数据。
+- 删除租户要求成员为 0，并检查用户组 / 私有角色 / 租户配置 / 节点授权；有依赖时默认拒绝。
+
+**演练**
+
+上线前在生产副本执行一次「备份 → 升级 → 二次启动 → 登录与列表抽查 → 回滚」，记录日期、耗时与异常。已完成的本地测试库副本演练见 `hardening.md` 的测试与收尾一节；**生产副本演练待执行**，上线前补齐日期 / 环境 / 步骤 / 结果 / 耗时。
+
+## 容量与部署约束
+
+**单进程部署**。`run.py` 起一个 uvicorn 进程；调度器用数据库租约保证多副本不重复执行作业，但
+`pvecache`、`guest_created`、`scoped_settings` 等仍是进程内缓存，多 worker 会出现「同一台机器两
+个人看到不同归属 / 不同设置」。不要给 uvicorn 配 `--workers > 1`，也不要同时起两个服务进程。
+
+按 3 套 PVE × 10 节点 × 3000 台客户机估算：
+
+| 资源 | 建议 |
+|---|---|
+| 面板内存 | 512 MB 起步，1 GB 更稳（进程内缓存有上限，主要开销在并发请求与页面数据） |
+| MySQL | 留出 5 GB 给审计 + 指标；指标原始层 7 天约 3000 万行，小时聚合 90 天约 650 万行 |
+| 采样间隔 | 默认 60 秒；3000 台以上保持默认即可，客户机自动按阈值降频 |
+| 指标保留 | `METRICS_RETENTION_DAYS=7`、`METRICS_ROLLUP_RETENTION_DAYS=90`（默认值）；需要更长原始精度时再调大 |
+| 连接池 | `DB_POOL_SIZE` 按并发管理员数调整，20 人左右默认值足够 |
+| 列表分页 | 前端默认 50 行/页；服务端单页上限 500，超出会被夹住 |
+
+升级到含指标分层 / 列表分页的版本时：新表自动创建，不需要手工迁移；原始指标不会在升级当轮被
+清理（聚合层覆盖到保留边界前，清理任务会跳过）。首次启动后建议在「后台任务」里看一眼
+`监控历史小时聚合` 与 `监控历史保留清理` 两条作业是否正常。
+
 ## 服务管理
 
 `./deploy.sh` 装的是 systemd 服务，开机自启、进程挂了自动重启：

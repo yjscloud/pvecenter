@@ -182,6 +182,24 @@ def _patch(monkeypatch: pytest.MonkeyPatch, stub: _Stub, overview: Dict[str, Any
 
     monkeypatch.setattr(quotaalert.quota, "init_table", init_table)
     monkeypatch.setattr(quotaalert.quota, "overview", fake_overview)
+
+    # 「刚下发完先别喊」的宽限判定默认给 0（名下没有刚建的机器）。真实实现要查
+    # resource_owner，而本文件是纯桩单元测试、不建库也不清库：一旦库里留着某个
+    # 用例（别的文件也一样）刚写给 alice 的归属行，宽限分支就会静默吞掉整轮告警，
+    # 表现为「明明造了 95% 的数据却 0 条触发」。宽限本身由 TestEvaluate 里那两个
+    # 显式 monkeypatch 的用例专门覆盖。
+    async def no_recent_claim(_username: str) -> int:
+        return 0
+
+    # 附加收件人（组负责人 / 租户管理员）默认给空表：本文件是纯桩单元测试，
+    # 不建库也不清库，真去查 users / user_group_members 会把事件循环与连接池
+    # 搅在一起；收件人扩展本身由下面的专门用例覆盖。
+    async def no_extra_recipients(_username: str, _tenant=None):
+        return []
+
+    monkeypatch.setattr(quotaalert.quota, "alert_recipients", no_extra_recipients)
+
+    monkeypatch.setattr(quotaalert.ownership, "last_created", no_recent_claim)
     for name in (
         "load_active",
         "dispatch",
@@ -219,6 +237,66 @@ class TestEvaluate:
         assert stub.marked and stub.recorded
         # 历史里的渠道跟着实际投递走：这个桩只开了飞书，邮件与 Webhook 都关着
         assert stub.recorded[0]["channels"] == ["feishu"]
+
+    def test_extra_recipients_get_the_same_alarm(self, monkeypatch) -> None:
+        """组负责人 / 租户管理员也收到：能改额度的人必须知道谁被卡住了。
+
+        历史与站内信记在**收件人**名下（告警页按 username 过滤），但调度摘要
+        只该数「被限额的人」，多一个收件人不该把「本轮触发」翻倍。
+        """
+        stub = _Stub()
+        limits, usage, remaining = _vm(100, 95, 5)
+        _patch(
+            monkeypatch,
+            stub,
+            {"users": [_row("alice", limits=limits, usage=usage, remaining=remaining)], "error": ""},
+        )
+
+        async def extra(_username: str, _tenant=None):
+            return ["boss"]
+
+        monkeypatch.setattr(quotaalert.quota, "alert_recipients", extra)
+        fired = _run(quotaalert.evaluate())
+
+        assert [item["owner"] for item in stub.dispatched] == ["alice", "boss"]
+        assert len(fired) == 1
+        assert {item["username"] for item in stub.recorded} == {"alice", "boss"}
+        assert stub.marked == [
+            alerting.alarm_key("alice", quotaalert.RULE_ID, "vm.memory_mb")
+        ]
+
+    def test_recovery_also_reaches_extra_recipients(self, monkeypatch) -> None:
+        """恢复通知同样要发给组负责人 / 租户管理员，否则他们只见过告警。"""
+        key = alerting.alarm_key("alice", quotaalert.RULE_ID, "vm.memory_mb")
+        stub = _Stub(
+            active={
+                key: {
+                    "username": "alice",
+                    "metric": "quota",
+                    "notify_source": alerting.SOURCE_QUOTA,
+                }
+            }
+        )
+        healthy = _vm(100, 10, 90)
+        _patch(
+            monkeypatch,
+            stub,
+            {
+                "users": [
+                    _row("alice", limits=healthy[0], usage=healthy[1], remaining=healthy[2])
+                ],
+                "error": "",
+            },
+        )
+
+        async def extra(_username: str, _tenant=None):
+            return ["boss"]
+
+        monkeypatch.setattr(quotaalert.quota, "alert_recipients", extra)
+        _run(quotaalert.evaluate())
+
+        assert [item["owner"] for item in stub.dispatched] == ["alice", "boss"]
+        assert {item["username"] for item in stub.recorded} == {"alice", "boss"}
 
     def test_stores_used_ratio_not_remaining(self, monkeypatch) -> None:
         """历史里存的是**已用比例**，不是剩余比例。

@@ -88,6 +88,9 @@ export interface AuthContextValue {
  * 这里的口径是「拥有任意一个非 ``.view`` 权限」，只回答「这个人是不是纯只读」。
  * **具体某一项操作该用哪个权限，仍要单独判断**（``hasPermission('vm.power')``）：
  * 粗判为 true 只说明他不是只读用户，不代表他能做这一件事。
+ *
+ * 超管直接为可写：``role === 'admin'`` 是**被授予的超级管理员**，后端
+ * ``effective_permissions()`` 对它固定返回 ``["*"]``，用户级权限覆盖不能收窄。
  */
 function canWriteFor(user: UserInfo | null): boolean {
   if (!user) return false;
@@ -96,7 +99,13 @@ function canWriteFor(user: UserInfo | null): boolean {
 }
 
 /**
- * 权限判定的**唯一口径**：超管短路 + ``*`` 通配 + 具体键。
+ * 权限判定的**唯一口径**：超管身份 + ``*`` 通配 + 具体键。
+ *
+ * 超管（``role === 'admin'``）等价于内置 admin 账号：后端
+ * ``effective_permissions()`` 对它固定返回 ``["*"]``，用户级权限覆盖不能收窄，
+ * 因此这里直接放行，避免「角色显示管理员、实际什么都点不开」。普通账号仍按
+ * ``permissions`` / ``*`` 判定 —— 管理员给普通账号配的用户级覆盖在后端也是
+ * 整份替换角色权限，两边必须同口径。
  *
  * 关于 ``*``：后端 ``_has()`` 认它（``"*" in perms``），而它不只在内置超管角色上
  * 出现 —— 历史数据里，自定义角色或用户级覆盖都可能带着 ``["*"]``。前端只认具体键

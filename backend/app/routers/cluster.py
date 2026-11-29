@@ -6,7 +6,14 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 
-from .. import fleetstatus, guestguard, ownership, pvecache, security, store
+from .. import (
+    fleetstatus,
+    guestguard,
+    ownership,
+    pvecache,
+    security,
+    store,
+)
 from ..formatters import pve_flag
 from ..nodeaccess import require_node_visible
 from ..pve import (
@@ -131,7 +138,7 @@ async def _scope_resources(
     模板也在裁剪范围内：需要浏览模板库时用 ``GET /api/templates``（独立的
     ``template.view`` 权限与用途），不要靠资源清单顺带泄露未授权的模板名。
     """
-    scope = security.visible_owner(user)
+    scope = await security.visible_owners(user)
     if scope is None:
         return items
 
@@ -155,7 +162,7 @@ async def _scope_resources(
         ref = ownership.vm_ref(
             connection_id, str(item.get("node") or ""), item.get("vmid")
         )
-        if owners.get(ref) == scope:
+        if ownership.sees(scope, owners.get(ref)):
             out.append(item)
     return out
 
@@ -224,6 +231,13 @@ async def _fan_out(
             return profile, []
 
     return list(await asyncio.gather(*(one(p, c) for p, c in pairs)))
+
+
+def _region_reaches(user: Dict[str, Any], connection_id: str) -> bool:
+    """区域管理员是否覆盖这条连接（覆盖时池子不按分配裁剪）。"""
+    return security.is_region_admin(user) and security.region_in_scope(
+        user, store.connection_region(connection_id)
+    )
 
 
 @router.get("/cluster/tasks")
@@ -335,12 +349,12 @@ async def list_nodes(
     # SSL 指纹是连接凭据的一部分，只给管理员（安全审计 L-1）。它对 operator
     # 侧的任何一个界面都不参与展示，却是「指纹有没有被换过 / 是不是同一个
     # 集群」的现成侦察素材。
-    is_admin = security.visible_owner(user) is None
-    # 节点监控读数（CPU / 内存 / 磁盘 / uptime）与 /nodes/{node}/status 同权限：
-    # 后者要 node.view，前者不能因为「建机向导要选宿主机」就顺带泄露。只有
-    # vm.create / ct.create 的账号仍然拿得到节点名与在线状态（选机器够用），
-    # 但容量与负载字段不下发 —— 列表与详情从此口径一致（BUG-017）。
-    can_view_metrics = security.has_user_permission(user, "node.view")
+    is_admin = await security.visible_owners(user) is None
+    # 节点概况（CPU / 内存 / 磁盘 / uptime）随列表一起下发。这个接口只放行
+    # node.view / vm.create / ct.create 三种权限：建机向导要靠这三条读数挑
+    # 宿主机，缺了它下拉只能显示 0%，看起来像一台空闲机器，等于没有这层
+    # 信息。更细的读数（per-core、swap、内核版本等）仍在 /nodes/{node}/status，
+    # 那个接口继续要求 node.view。
 
     # 每条连接一次 nodes()，并发拉：串行时 C 条连接就是 C 个 RTT，而节点列表在
     # 建机向导、总览、下拉框里都要用，是最常见的首屏请求之一。
@@ -370,19 +384,13 @@ async def list_nodes(
                 "node": n.get("node"),
                 "status": n.get("status", "unknown"),
                 "level": n.get("level", ""),
-                **(
-                    {
-                        "cpu": n.get("cpu"),
-                        "maxcpu": n.get("maxcpu"),
-                        "mem": n.get("mem"),
-                        "maxmem": n.get("maxmem"),
-                        "disk": n.get("disk"),
-                        "maxdisk": n.get("maxdisk"),
-                        "uptime": n.get("uptime"),
-                    }
-                    if can_view_metrics
-                    else {}
-                ),
+                "cpu": n.get("cpu"),
+                "maxcpu": n.get("maxcpu"),
+                "mem": n.get("mem"),
+                "maxmem": n.get("maxmem"),
+                "disk": n.get("disk"),
+                "maxdisk": n.get("maxdisk"),
+                "uptime": n.get("uptime"),
                 **(
                     {"ssl_fingerprint": n.get("ssl_fingerprint")} if is_admin else {}
                 ),

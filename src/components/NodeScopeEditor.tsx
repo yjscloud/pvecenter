@@ -14,7 +14,13 @@
 
 import { useMemo, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import { nodeScopeApi, rolesApi, usersApi } from '../api/endpoints';
+import {
+  nodeScopeApi,
+  rolesApi,
+  tenantsApi,
+  userGroupsApi,
+  usersApi,
+} from '../api/endpoints';
 import { useT } from '../i18n';
 import { useToast } from '../hooks/useToast';
 import { Modal } from './ui/Modal';
@@ -37,7 +43,9 @@ export function NodeScopeEditor({
   const t = useT();
   const toast = useToast();
   const queryClient = useQueryClient();
-  const [subjectType, setSubjectType] = useState<'user' | 'role'>('user');
+  const [subjectType, setSubjectType] = useState<
+    'user' | 'role' | 'tenant' | 'group'
+  >('user');
   const [subject, setSubject] = useState('');
   const [busy, setBusy] = useState(false);
 
@@ -60,6 +68,20 @@ export function NodeScopeEditor({
   const rolesQuery = useQuery({
     queryKey: ['roles'],
     queryFn: () => rolesApi.list(),
+    enabled: open,
+    staleTime: 60_000,
+    retry: false,
+  });
+  const tenantsQuery = useQuery({
+    queryKey: ['tenants'],
+    queryFn: tenantsApi.list,
+    enabled: open,
+    staleTime: 60_000,
+    retry: false,
+  });
+  const groupsQuery = useQuery({
+    queryKey: ['user-groups'],
+    queryFn: () => userGroupsApi.list(),
     enabled: open,
     staleTime: 60_000,
     retry: false,
@@ -88,11 +110,29 @@ export function NodeScopeEditor({
         value: role.id,
       }));
     }
+    if (subjectType === 'tenant') {
+      return (tenantsQuery.data ?? []).map((item) => ({
+        label: item.name ? `${item.name}（${item.id}）` : item.id,
+        value: item.id,
+      }));
+    }
+    if (subjectType === 'group') {
+      return (groupsQuery.data ?? []).map((item) => ({
+        label: item.name ? `${item.name}（${item.id}）` : item.id,
+        value: item.id,
+      }));
+    }
     return (usersQuery.data ?? []).map((user) => ({
       label: user.username,
       value: user.username,
     }));
-  }, [subjectType, rolesQuery.data, usersQuery.data]);
+  }, [
+    subjectType,
+    rolesQuery.data,
+    tenantsQuery.data,
+    groupsQuery.data,
+    usersQuery.data,
+  ]);
 
   const refresh = async () => {
     await queryClient.invalidateQueries({ queryKey: ['node-scope'] });
@@ -204,6 +244,8 @@ export function NodeScopeEditor({
                 options={[
                   { label: t('nodes.scopeTypeUser'), value: 'user' },
                   { label: t('nodes.scopeTypeRole'), value: 'role' },
+                  { label: t('nodes.scopeTypeTenant'), value: 'tenant' },
+                  { label: t('nodes.scopeTypeGroup'), value: 'group' },
                 ]}
               />
               <Input

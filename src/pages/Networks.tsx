@@ -7,7 +7,7 @@ import { useNavigate } from 'react-router';
 import { useQuery } from '@tanstack/react-query';
 import { connectionsApi, nodesApi } from '../api/endpoints';
 import { PageShell } from '../components/Layout';
-import { Card, CardHeader } from '../components/ui/Card';
+import { Card, CardHeader, StatCell, StatStrip } from '../components/ui/Card';
 import { Badge } from '../components/ui/Badge';
 import { Button } from '../components/ui/Button';
 import { Input, Select } from '../components/ui/Input';
@@ -508,30 +508,40 @@ export function Networks() {
       </Notice>
 
       {/* ---- 概览统计 ---- */}
-      <div className="grid grid-4">
-        <Card collapsible={false}>
-          <CardHeader title={t('networks.kpi.total')} icon={<IconNetwork size={16} />} />
-          <div className="kpi-value">{stats.total}</div>
-          <div className="kpi-hint">{t('networks.kpi.totalHint', { n: groups.length })}</div>
-        </Card>
-        <Card collapsible={false}>
-          <CardHeader title={t('networks.kpi.bridges')} icon={<IconNetwork size={16} />} />
-          <div className="kpi-value">{stats.bridges}</div>
-          <div className="kpi-hint">{t('networks.kpi.bridgesHint')}</div>
-        </Card>
-        <Card collapsible={false}>
-          <CardHeader title={t('networks.kpi.physical')} icon={<IconServer size={16} />} />
-          <div className="kpi-value">{stats.physical}</div>
-          <div className="kpi-hint">{t('networks.kpi.physicalHint')}</div>
-        </Card>
-        <Card collapsible={false}>
-          <CardHeader title={t('networks.kpi.inactive')} icon={<IconNetwork size={16} />} />
-          <div className="kpi-value">{stats.inactive}</div>
-          <div className="kpi-hint">
-            {stats.inactive > 0 ? t('networks.kpi.inactiveHint') : t('networks.kpi.allOk')}
-          </div>
-        </Card>
-      </div>
+      <StatStrip columns={4}>
+        <StatCell
+          label={t('networks.kpi.total')}
+          value={stats.total}
+          icon={<IconNetwork size={18} />}
+          tone="accent"
+          hint={t('networks.kpi.totalHint', { n: groups.length })}
+        />
+        <StatCell
+          label={t('networks.kpi.bridges')}
+          value={stats.bridges}
+          icon={<IconNetwork size={18} />}
+          tone="success"
+          hint={t('networks.kpi.bridgesHint')}
+        />
+        <StatCell
+          label={t('networks.kpi.physical')}
+          value={stats.physical}
+          icon={<IconServer size={18} />}
+          tone="neutral"
+          hint={t('networks.kpi.physicalHint')}
+        />
+        <StatCell
+          label={t('networks.kpi.inactive')}
+          value={stats.inactive}
+          icon={<IconNetwork size={18} />}
+          tone={stats.inactive > 0 ? 'warning' : 'success'}
+          hint={
+            stats.inactive > 0
+              ? t('networks.kpi.inactiveHint')
+              : t('networks.kpi.allOk')
+          }
+        />
+      </StatStrip>
 
       {/* ---- 筛选 ---- */}
       <div className="toolbar">

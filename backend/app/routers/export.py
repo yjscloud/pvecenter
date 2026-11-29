@@ -19,7 +19,7 @@ from typing import Any, AsyncIterator, Dict, List, Optional, Sequence
 
 from fastapi import APIRouter, Depends, Query, Request
 
-from .. import aiaudit, alerting, exporting, i18n, ownership, security, store
+from .. import aiaudit, alerting, exporting, i18n, ownership, security, store, task_scope
 from ..formatters import normalize_task
 from ..pve import (
     ProxmoxError,
@@ -105,6 +105,7 @@ async def export_audit(
     start: Optional[float] = None,
     end: Optional[float] = None,
     search: Optional[str] = None,
+    tenant_id: Optional[str] = None,
     user: Dict[str, Any] = Depends(security.require_permission("audit.view")),
 ):
     """导出审计日志（支持与列表页相同的筛选）。
@@ -112,7 +113,9 @@ async def export_audit(
     可见范围与列表页同一口径：管理员导出全量，其他人只能导出自己的记录 ——
     导出等于把一批数据整体带走，比翻页看到的更多，隔离必须同样严格。
     """
-    username = security.scoped_username(user, username)
+    # 审计记录的可见范围：管理员 = 不限（可按用户名 / 租户筛），其他人 = 自己，
+    # 租户 ``shared`` / 租户管理员 = 本租户成员集合（SQL 走 IN）。
+    username = await security.scoped_usernames_in_tenant(user, username, tenant_id)
 
     await security.audit_read(
         request,
@@ -120,7 +123,9 @@ async def export_audit(
         "audit.export",
         target="audit_log",
         detail=(
-            f"username={username or '-'} action={action or '-'} result={result or '-'}"
+            f"username={','.join(username) if username else '-'} "
+            f"tenant={tenant_id or '-'} "
+            f"action={action or '-'} result={result or '-'}"
             f" start={start or '-'} end={end or '-'} search={search or '-'}"
         ),
     )
@@ -185,8 +190,18 @@ async def export_tasks(
         return collection_targets()
 
     async def rows() -> AsyncIterator[Sequence[Any]]:
+        # 与 /api/tasks 同一套归属判定：任务里带着节点、vmid、发起者与时间，
+        # 不对普通用户裁剪等于把全平台的任务队列直接导走（本模块开头承诺过
+        # 「导出沿用列表的可见范围」，这里补上实现）。管理员为 None，不限制。
+        scope = await task_scope.build_scope(user)
         for profile, client in targets():
             label = connection_label(profile) if profile else ""
+            # 多连接合并时每条任务属于哪台 PVE 由 profile 决定；连 profile 都没有
+            # （未配置连接的兜底客户端）时退回本次请求指定的连接，与 /api/tasks
+            # 的 guestguard.call_connection() 口径一致。
+            cid = str(profile.get("id") or "") if profile else str(
+                requested_connection() or ""
+            )
             try:
                 tasks = await client.tasks(node=node, limit=limit) or []
             except ProxmoxError:
@@ -194,6 +209,10 @@ async def export_tasks(
                 continue
             for raw in tasks:
                 task = normalize_task(raw)
+                if scope is not None and not scope.allows(
+                    cid, str(task.get("upid") or "")
+                ):
+                    continue
                 starttime = task.get("starttime")
                 endtime = task.get("endtime")
                 duration = ""
@@ -326,6 +345,7 @@ async def export_vms(
 async def export_alerts(
     request: Request,
     kind: Optional[str] = Query(default=None, pattern="^(alarm|recovery)$"),
+    tenant_id: Optional[str] = None,
     user: Dict[str, Any] = Depends(security.require_permission("alert.view")),
 ):
     """导出告警历史。``kind`` 留空导出告警与恢复两类。"""
@@ -334,11 +354,14 @@ async def export_alerts(
         user,
         "alert.export",
         target=kind or "all",
-        detail=f"kind={kind or '-'}",
+        detail=f"kind={kind or '-'} tenant={tenant_id or '-'}",
     )
 
-    # 与 /api/alerts 同一归属口径：管理员看全部，普通用户只看自己的
-    scope = security.visible_owner(user)
+    # 与 /api/alerts 同一归属口径：管理员看全部（可按租户筛），普通用户只看自己的
+    scope = await security.visible_owners(user)
+    tenant_scope = await security.tenant_member_scope(user, tenant_id)
+    if tenant_scope is not None:
+        scope = frozenset(tenant_scope)
 
     async def rows() -> AsyncIterator[Sequence[Any]]:
         async for item in alerting.stream_history(owner=scope, kind=kind):

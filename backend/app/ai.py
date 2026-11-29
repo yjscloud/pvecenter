@@ -51,6 +51,7 @@ from . import (
     sshremote,
     ssrfguard,
     store,
+    tenantprefs,
 )
 
 logger = logging.getLogger(__name__)
@@ -549,6 +550,10 @@ async def load_config(username: str = "") -> Dict[str, Any]:
             user_cfg["hours"] = min(user_cfg["hours"], hours_ceiling)
         for key, value in user_cfg.items():
             cfg[key] = value
+
+    # 租户级开关：平台开着、这个租户关掉，个人设置不能把它打开（只降不升）。
+    if username and not await tenantprefs.ai_enabled_for(username):
+        cfg["enabled"] = False
     return cfg
 
 

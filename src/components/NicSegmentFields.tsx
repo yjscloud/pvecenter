@@ -171,13 +171,25 @@ export function NicSegmentFields({
     emit({ ipMode: next });
   };
 
+  /* 目标节点还没落定时不做任何自动选择：此时「节点」这一层约束是空的，任何节点
+     的池都算匹配，挑出来的很可能不属于用户真正要建的那台宿主机 —— 等节点到达
+     还得再换一次，界面上就是「地址先出现、又跳成另一个」。等节点已知再挑，第一
+     眼看到的就是最终结果。手动选择不受影响：下拉里照旧列出当前可见的池。 */
+  const nodeKnown = Boolean((node || '').trim());
+
+  /* 静态地址走「选池 + 预填」合一的路径（下面第 3 条）：拆成两条 effect 的话，
+     中间会先渲染一帧「池已选中、地址还空着」，网络慢时这段空白格外明显。 */
+  const staticManaged = value.ipMode === 'static' && showPool;
+
   /* --- 1. 换节点 / 换连接后，选中的池可能已经不适用：清掉，别让它假装还在 ---
-     地址也一起清：它属于刚被丢掉的那个网段，留着会被当成「已填好」提交。 */
+     地址也一起清：它属于刚被丢掉的那个网段，留着会被当成「已填好」提交。
+     静态由第 3 条统一处理（同一次提交里换成新的池与地址），这里跳过 —— 两条
+     effect 都动 poolId 的话，会在同一帧里互相覆盖，反而多一次闪烁。 */
   useEffect(() => {
-    if (!ready || !value.poolId) return;
+    if (!ready || !nodeKnown || staticManaged || !value.poolId) return;
     if (segmentPools.some((p) => p.id === value.poolId)) return;
     emit({ poolId: '', ip: '', gateway: '' });
-  }, [ready, value.poolId, segmentPools, emit]);
+  }, [ready, nodeKnown, staticManaged, value.poolId, segmentPools, emit]);
 
   /* --- 2. DHCP：没有「不指定」这一档，自动挑一个网段并对齐二层网络 ---
      已选但被后来的网桥 / 手改 VLAN 弄得对不上时，换到一个仍然匹配的；一个都不
@@ -186,7 +198,7 @@ export function NicSegmentFields({
      **不受 showPool 影响**：快速部署里附加网卡不显示网段下拉，但它们的 DHCP
      地址同样要落到某个网段上（否则 N 台机器的第二张网卡会去问外部 DHCP）。 */
   useEffect(() => {
-    if (!ready || value.ipMode !== 'dhcp') return;
+    if (!ready || !nodeKnown || value.ipMode !== 'dhcp') return;
     if (segmentPools.length === 0) return;
 
     const fits = fitsPools(segmentPools, {
@@ -205,6 +217,7 @@ export function NicSegmentFields({
     emit({ poolId: pick.id, ...linkOf(pick) });
   }, [
     ready,
+    nodeKnown,
     value.ipMode,
     value.poolId,
     value.bridge,
@@ -217,27 +230,57 @@ export function NicSegmentFields({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   ]);
 
-  /* --- 3. 静态：没选网段（或所选网段已不适用，例如换了网桥）时自动挑一个 ---
-     用户不必先知道「哪台机器的地址池在哪」；挑完由下一个 effect 填具体地址。 */
+  /* --- 3. 静态：一次算出「用哪个网段、地址填什么」，一次提交 ---
+     池还适用就保留，否则按「有空闲地址的优先」重挑；换池时旧地址属于上一个
+     网段，必须跟着换掉（新池没有空闲地址就留空，让用户自己填，或由第 4 条
+     退回 DHCP）。用户手填过的地址在池未变时原样保留。 */
   useEffect(() => {
-    if (!ready || !showPool || value.ipMode !== 'static') return;
-    if (usablePools.some((p) => p.id === value.poolId)) return;
-    const first = usablePools.find((p) => p.free_count > 0) ?? usablePools[0];
-    if (!first) return;
-    emit({ poolId: first.id, ip: '' });
-  }, [ready, showPool, value.ipMode, value.poolId, usablePools, emit]);
+    if (!ready || !nodeKnown || !staticManaged) return;
+    const keep = usablePools.find((p) => p.id === value.poolId);
+    const target =
+      keep ?? usablePools.find((p) => p.free_count > 0) ?? usablePools[0];
+    if (!target) {
+      /* 一个能用的网段都没有（换了网桥 / 池被删常见）：选中的那个也留不得，
+         否则提交时会带着一个不属于当前二层网络的 pool_id，DHCP 还会按它去
+         取地址。地址属于那个网段，一并清掉。 */
+      if (value.poolId) emit({ poolId: '', ip: '', gateway: '' });
+      return;
+    }
 
-  /* --- 4. 选好网段但地址还空着：取该网段的第一个空闲地址（可改）--- */
-  useEffect(() => {
-    if (value.ipMode !== 'static' || !value.poolId) return;
-    if (hideAddress || value.ip.trim()) return;
-    const pool = pools.find((p) => p.id === value.poolId);
-    const next = pool?.free?.[0];
-    if (!next) return;
-    emit({ ip: next, gateway: pool?.gateway || value.gateway });
-  }, [value.ipMode, value.poolId, value.ip, value.gateway, hideAddress, pools, emit]);
+    const patch: Partial<SegmentValue> = {};
+    const switched = target.id !== value.poolId;
+    if (switched) patch.poolId = target.id;
 
-  /* --- 5. 一个可用网段都没有（没配 IP 池 / 池已满）：静态无从选起，退回 DHCP，
+    if (!hideAddress) {
+      /* 换网段：旧地址属于上一个网段，必须一起换掉（新网段没有空闲地址就留空，
+         由第 4 条退回 DHCP）；没换网段时只在地址还空着的时候预填一个，用户手填
+         的地址与网关一律不覆盖。 */
+      const next = switched || !value.ip.trim() ? target.free?.[0] : undefined;
+      if (next) {
+        if (value.ip !== next) patch.ip = next;
+        const gw = target.gateway || value.gateway;
+        if (value.gateway !== gw) patch.gateway = gw;
+      } else if (switched) {
+        if (value.ip) patch.ip = '';
+        if (value.gateway) patch.gateway = '';
+      }
+    }
+
+    if (Object.keys(patch).length === 0) return;
+    emit(patch);
+  }, [
+    ready,
+    nodeKnown,
+    staticManaged,
+    value.poolId,
+    value.ip,
+    value.gateway,
+    hideAddress,
+    usablePools,
+    emit,
+  ]);
+
+  /* --- 4. 一个可用网段都没有（没配 IP 池 / 池已满）：静态无从选起，退回 DHCP，
      而不是让用户对着空下拉框找原因。用户手动选过静态就不再干预。 --- */
   useEffect(() => {
     if (!ready || !autoFallbackDhcp || modeTouchedRef.current) return;

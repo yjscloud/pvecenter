@@ -109,17 +109,21 @@ export const zhMonitor = {
   'dashboard.nodes.offline': '离线',
   'dashboard.nodes.uptime': '运行 {uptime}',
   'dashboard.dist.title': '资源分布',
-  'dashboard.dist.subtitle': '虚拟机运行状态 · 共 {n} 台',
+  /* 虚拟机与容器合并统计：副标题直接写明两类都算，避免被读成「只有虚拟机」 */
+  'dashboard.dist.subtitle': '虚拟机 + 容器运行状态 · 共 {n} 台',
   /* 普通用户的版本：数字本来就只含他名下的机器，副标题得说出来，
      否则和管理员那张「共 N 台」长得一样，看不出这是谁的范围 */
-  'dashboard.dist.subtitleMine': '我名下虚拟机运行状态 · 共 {n} 台',
+  'dashboard.dist.subtitleMine': '我名下虚拟机 + 容器运行状态 · 共 {n} 台',
   'dashboard.dist.running': '运行中',
   'dashboard.dist.stopped': '已停止',
   'dashboard.dist.other': '其他',
-  'dashboard.dist.center': '虚拟机',
-  /* 下钻：点状态行 / 扇区 → 对应状态的虚拟机列表 */
-  'dashboard.dist.drillAria': '查看{name}的虚拟机列表',
-  'dashboard.dist.drillTitle': '查看{name}的虚拟机列表',
+  'dashboard.dist.center': '全部机器',
+  /* 明细行名：类型 · 状态（虚拟机 / 容器的运行中分开统计） */
+  'dashboard.dist.kindVm': '虚拟机',
+  'dashboard.dist.kindCt': '容器',
+  'dashboard.dist.row': '{kind} · {state}',
+  'dashboard.dist.empty': '还没有可统计的机器',
+  'dashboard.dist.emptyHint': '创建虚拟机或容器后会在这里显示运行状态分布。',
   'dashboard.top.title': '资源占用排行',
   'dashboard.top.subtitle': '运行中的虚拟机 · Top {n}',
   /* 普通用户的版本：榜单只含他名下的机器，副标题与空态都得写明范围，
@@ -143,6 +147,9 @@ export const zhMonitor = {
   /* ---------------------------------------------------------------- 工作台 */
   'wb.title': '工作台',
   'wb.todoCount': '{n} 项待办',
+  'wb.approvalTitle': '{n} 条额度申请待审批',
+  'wb.approvalAll': '查看全部',
+  'wb.approvalMore': '还有 {n} 条待处理',
   'wb.shortcutNote': '按快捷键直达常用操作',
   'wb.colTodos': '待办事项',
   'wb.clearTitle': '待办已清空',

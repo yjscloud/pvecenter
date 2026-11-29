@@ -189,6 +189,12 @@ def test_storage_location_accepts_real_names(node: str, storage: str) -> None:
 
 def test_storage_content_drops_unrecognised_items(monkeypatch) -> None:
     """打到别的 PVE 接口时，返回的条目没有 content 字段，不能原样透传。"""
+    # 列表过滤已改成集合版（visible_owners）：桩也必须跟着换（旧函数的 patch 保留，
+    # 写入语义仍在用它）。
+    async def _visible_scope(*_a, **_kw):
+        return frozenset(("alice",))
+
+    monkeypatch.setattr(storages.security, "visible_owners", _visible_scope)
     monkeypatch.setattr(storages.security, "visible_owner", lambda user: "alice")
     monkeypatch.setattr(storages.security, "is_region_admin", lambda user: False)
     monkeypatch.setattr(storages.guestguard, "call_connection", lambda *a, **k: "c1")

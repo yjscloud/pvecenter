@@ -426,13 +426,14 @@ export const NAV_SECTIONS: NavSection[] = [
         icon: <IconRestart size={18} />,
         permission: 'settings.manage',
       },
-      /* 用户与角色：给它的人进得来（后端 /users、/roles 读接口只要 users.view），
-         但增删改还要 users.manage，页面内再判一次 */
+      /* 用户 / 角色 / 用户组 / 租户同属一页（见 pages/Users.tsx 的页签）。
+         三个权限任一命中就进得来：只有 users.view 的人管账号与角色，租户管理员
+         只有 tenant.*，不该因为少了 users.view 就看丢自己租户的成员。 */
       {
         to: '/users',
         labelKey: 'nav.users',
         icon: <IconUsers size={18} />,
-        permission: 'users.view',
+        permissions: ['users.view', 'tenant.view', 'tenant.member.manage'],
       },
       /* 审计日志：后端 audit.py 用 audit.view */
       {
@@ -467,6 +468,8 @@ export function canAccessNav(
   },
   user: { role?: string; permissions?: string[] } | null | undefined,
 ): boolean {
+  /* 超管身份：后端 effective_permissions() 对 role=admin 固定返回 ["*"]，
+     用户级覆盖不能收窄；这里与它同口径，避免「角色是管理员、菜单却被裁掉」。 */
   if (user?.role === 'admin') return true;
   if (item.adminOnly) return false;
   // 逐项判定统一走 useAuth 的那一份（含 `*` 通配），不在两处各写一遍

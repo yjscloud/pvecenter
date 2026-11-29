@@ -12,11 +12,11 @@ import json
 import logging
 import secrets
 import time
-from typing import Any, AsyncIterator, Dict, List, Optional, Tuple
+from typing import Any, AsyncIterator, Dict, List, Optional, Sequence, Tuple, Union
 
 from passlib.context import CryptContext
 
-from . import crypto, database, pvecache
+from . import crypto, database, pvecache, tenants
 from .config import (
     DATA_DIR,
     WEAK_ADMIN_PASSWORDS,
@@ -70,8 +70,13 @@ CREATE TABLE IF NOT EXISTS users (
     -- 最近一次成功登录的时间（Unix 秒）。0 = 建号后从未登录过。
     -- 只是给人看的统计，不参与任何鉴权判断，见 touch_last_login。
     last_login    DOUBLE       NOT NULL DEFAULT 0,
+    -- 所属租户（多租户隔离的顶层归属，见 app.tenants）。
+    -- DEFAULT 'default' 是刻意的：存量账号、以及「还没建 tenants 表」的旧库，
+    -- 加列那一步就直接完成了回填，不需要再跑一次 UPDATE。
+    tenant_id     VARCHAR(32)  NOT NULL DEFAULT 'default',
     PRIMARY KEY (id),
-    UNIQUE KEY uk_users_username (username)
+    UNIQUE KEY uk_users_username (username),
+    KEY idx_users_tenant (tenant_id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 -- 自定义角色：角色 = 一组权限的命名预设，admin 可增删改。
@@ -87,7 +92,12 @@ CREATE TABLE IF NOT EXISTS roles (
     -- TEXT 不能带 DEFAULT，所以允许 NULL：NULL = 这个角色没配默认额度，
     -- 用户级额度也没配时就是「不限制」。
     quota       TEXT,
-    PRIMARY KEY (id)
+    -- 所属租户：NULL = 全局角色（4 个内置角色与升级前创建的自定义角色）。
+    -- 非空 = 租户私有角色，只有该租户的成员能被分配。主键仍是全局唯一的 id，
+    -- 所以租户私有角色要用带前缀的 id（如 t-acme-ops），存量关联不需要迁移。
+    tenant_id   VARCHAR(32)  DEFAULT NULL,
+    PRIMARY KEY (id),
+    KEY idx_roles_tenant (tenant_id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 CREATE TABLE IF NOT EXISTS audit_log (
@@ -173,13 +183,19 @@ CREATE TABLE IF NOT EXISTS refresh_tokens (
 -- subject='*' / allowed=0 —— 该节点从此对普通用户默认隐藏，再给需要的人
 -- 写 subject_type='user' 或 'role' 的 allowed=1 行放开。
 --
--- 取值优先级：user 行 > role 行 > 默认行（'*'/'*'）> 无行（可见）。
+-- 取值优先级：user 行 > group 行 > tenant 行 > role 行 > 默认行（'*'/'*'）
+--             > 无行（可见）。多组时按 OR 取最宽松（见 app.usergroups）。
 -- 用一张表而不是「受限节点表 + 白名单表」，是因为判定要按这个顺序短路，
 -- 两张表反而要在代码里手工拼优先级，容易两处不一致。
+--
+-- subject_type 用 VARCHAR(16) 而不是 8：``tenant`` 有 6 个字符，8 位宽度余量只剩
+-- 2 个，以后再加主体类型（如 ``tenant_admin`` 这类）就要改表。
+-- ``node='*'`` 表示「整条连接」，避免给连接下的每个节点各写一行（新增节点时
+-- 漏写就会默认可见，等于越权）。
 CREATE TABLE IF NOT EXISTS node_scope (
     connection_id VARCHAR(64) NOT NULL DEFAULT '',
     node          VARCHAR(64) NOT NULL,
-    subject_type  VARCHAR(8)  NOT NULL,
+    subject_type  VARCHAR(16) NOT NULL,
     subject       VARCHAR(64) NOT NULL,
     allowed       TINYINT     NOT NULL DEFAULT 0,
     PRIMARY KEY (connection_id, node, subject_type, subject),
@@ -188,8 +204,48 @@ CREATE TABLE IF NOT EXISTS node_scope (
 """
 
 
+async def _widen_node_scope_subject_type(db: Any) -> None:
+    """把 ``node_scope.subject_type`` 从 VARCHAR(8) 放宽到 VARCHAR(16)。
+
+    幂等：已经是 16（或更宽）就什么都不做。失败只记日志 —— 这一列变更只是为
+    「租户 / 组主体」预留空间，旧库即使改不动也不影响现有功能（user / role 都
+    只有 4-5 个字符，放得下）。
+    """
+    try:
+        cursor = await db.execute(
+            "SELECT CHARACTER_MAXIMUM_LENGTH FROM information_schema.columns"
+            " WHERE table_schema = DATABASE() AND table_name = 'node_scope'"
+            " AND column_name = 'subject_type'"
+        )
+        row = await cursor.fetchone()
+        if row is None:
+            return
+        try:
+            width = int(row[0] or 0)
+        except (TypeError, ValueError):
+            width = 0
+        if width >= 16:
+            return
+        await db.execute(
+            "ALTER TABLE node_scope MODIFY COLUMN subject_type VARCHAR(16) NOT NULL"
+        )
+        await db.commit()
+        logger.info("node_scope.subject_type 已放宽到 VARCHAR(16)")
+    except Exception:  # noqa: BLE001 - 改不动不影响现有判定
+        logger.warning(
+            "放宽 node_scope.subject_type 失败：租户 / 组主体暂时无法写入", exc_info=True
+        )
+
+
 async def init_db() -> None:
     """Create tables and bootstrap the initial admin account."""
+    # 租户表必须先建、默认租户必须先落库：``users.tenant_id`` 的默认值就是
+    # ``default``，「加列即完成回填」依赖这一行已经存在。放在最前面还有个好处 ——
+    # 所有直接调 init_db() 的测试与脚本都自动带上租户表，不会出现
+    # 「create_user 校验租户时表不存在」这种只在某些入口才炸的问题。
+    await tenants.init_table()
+    await tenants.ensure_default()
+
     async with database.connect() as db:
         await db.executescript(SCHEMA)
         # 旧库补列。每一列都必须能通过 DEFAULT 补齐，存量账号才不需要数据迁移：
@@ -248,18 +304,38 @@ async def init_db() -> None:
                     "last_login",
                     "ALTER TABLE users ADD COLUMN last_login DOUBLE NOT NULL DEFAULT 0",
                 ),
+                # 所属租户。NOT NULL + DEFAULT 'default' 让存量账号在 ALTER 的那一
+                # 瞬间就全部落到默认租户，不需要任何数据迁移；索引用于「按租户列成员」。
+                (
+                    "tenant_id",
+                    "ALTER TABLE users ADD COLUMN tenant_id VARCHAR(32) NOT NULL"
+                    " DEFAULT 'default', ADD KEY idx_users_tenant (tenant_id)",
+                ),
             ),
         )
         await db.commit()
 
         # 角色表补列：quota = 角色默认资源额度（JSON，见 app.quota）。
         # NULL = 未配置；用户级额度也没配时按「不限制」处理，存量角色无需迁移。
+        # tenant_id：NULL = 全局角色，存量角色天然落在这个分支，无需回填。
         await database.add_columns(
             db,
             "roles",
-            (("quota", "ALTER TABLE roles ADD COLUMN quota TEXT"),),
+            (
+                ("quota", "ALTER TABLE roles ADD COLUMN quota TEXT"),
+                (
+                    "tenant_id",
+                    "ALTER TABLE roles ADD COLUMN tenant_id VARCHAR(32) DEFAULT NULL,"
+                    " ADD KEY idx_roles_tenant (tenant_id)",
+                ),
+            ),
         )
         await db.commit()
+
+        # node_scope.subject_type 从 VARCHAR(8) 放宽到 VARCHAR(16)：要容纳
+        # ``tenant``（6 字符）与 ``group``。这是**改列宽**而不是补列，add_columns
+        # 管不到，单独判断一次；字符集/排序规则沿用原来的，避免整表重建。
+        await _widen_node_scope_subject_type(db)
 
         # 审计表补列：target_guest = target 里的「那台机器」（取 `a -> b` 的最后
         # 一段）。创建时间回填要按 node/vmid 查克隆记录，而 target 有两种形态
@@ -453,6 +529,13 @@ def _row_to_user(row: database.Row) -> Dict[str, Any]:
     except (KeyError, IndexError, TypeError, ValueError):
         last_login = 0.0
 
+    # 所属租户：后补的列。缺失（补列之前的行 / 列被手工删掉）按默认租户兜底，
+    # 空串同样收敛到 default —— 拿空串去匹配会让这个人在所有租户里都看不见。
+    try:
+        tenant_id = str(row["tenant_id"] or "").strip() or tenants.DEFAULT_TENANT_ID
+    except (KeyError, IndexError):
+        tenant_id = tenants.DEFAULT_TENANT_ID
+
     # 可管理区域（区域管理员用）：后补的列，缺失 / 非法 JSON 一律按「不限」兜底。
     try:
         raw_regions = row["regions"]
@@ -483,13 +566,31 @@ def _row_to_user(row: database.Row) -> Dict[str, Any]:
         "expiry_frozen": expiry_frozen,
         "regions": regions,
         "last_login": last_login,
+        "tenant_id": tenant_id,
     }
 
 
 # --------------------------------------------------------------------- roles
-async def list_roles() -> List[Dict[str, Any]]:
+async def list_roles(
+    tenant_id: Optional[str] = None, include_global: bool = True
+) -> List[Dict[str, Any]]:
+    """列出角色。
+
+    ``tenant_id`` 为空 = 不过滤（管理员的总览与启动时的缓存加载都要看全部）。
+    给定租户时返回「该租户的私有角色 + 全局角色」，``include_global=False`` 则
+    只返回私有角色（租户管理界面用）。
+    """
+    query = "SELECT * FROM roles"
+    params: tuple = ()
+    if tenant_id:
+        if include_global:
+            query += " WHERE tenant_id IS NULL OR tenant_id = '' OR tenant_id = ?"
+        else:
+            query += " WHERE tenant_id = ?"
+        params = (str(tenant_id),)
+    query += " ORDER BY builtin DESC, id"
     async with database.connect() as db:
-        cursor = await db.execute("SELECT * FROM roles ORDER BY builtin DESC, id")
+        cursor = await db.execute(query, params)
         return [_row_to_role(row) for row in await cursor.fetchall()]
 
 
@@ -506,28 +607,40 @@ async def save_role(
     description: str,
     permissions: List[str],
     builtin: bool = False,
+    tenant_id: Optional[str] = None,
+    tenant_provided: bool = False,
 ) -> Dict[str, Any]:
     # 通配符只属于内置超管角色（``_seed_roles`` 用 builtin=True 写入）。
     # 路由层已经拒过 ``*``（security.validate_permissions），这里是落库前的兜底：
     # 一旦让 ``*`` 从别的路径进来，等于凭空多出一个超管。
     if not builtin and "*" in {str(item) for item in permissions or []}:
         raise ValueError("自定义角色不能包含通配符 *")
+    # 内置角色必须全局可见：给它挂租户等于让别的租户「凭空少一个角色」。
+    if builtin and tenant_provided and tenant_id:
+        raise ValueError("内置角色不能归属到某个租户")
+
+    # tenant_provided 而不是 ``tenant_id is not None``：要能区分「这次不改归属」
+    # 与「把归属清成全局」。少了这个开关，任何一次改名都会把租户私有角色
+    # 悄悄变回全局角色。
+    columns = ["id", "name", "description", "permissions", "builtin", "created"]
+    values: List[Any] = [
+        role_id,
+        name,
+        description,
+        json.dumps(sorted(set(permissions))),
+        1 if builtin else 0,
+        time.time(),
+    ]
+    updates = ["name", "description", "permissions"]
+    if tenant_provided:
+        columns.append("tenant_id")
+        values.append((str(tenant_id).strip() or None) if tenant_id else None)
+        updates.append("tenant_id")
+
     async with database.connect() as db:
         await db.execute(
-            database.upsert_sql(
-                "roles",
-                ["id", "name", "description", "permissions", "builtin", "created"],
-                ["id"],
-                ["name", "description", "permissions"],
-            ),
-            (
-                role_id,
-                name,
-                description,
-                json.dumps(sorted(set(permissions))),
-                1 if builtin else 0,
-                time.time(),
-            ),
+            database.upsert_sql("roles", columns, ["id"], updates),
+            tuple(values),
         )
         await db.commit()
     found = await get_role(role_id)
@@ -565,12 +678,19 @@ def _row_to_role(row: database.Row) -> Dict[str, Any]:
         perms = json.loads(row["permissions"] or "[]")
     except (ValueError, TypeError):
         perms = []
+    # tenant_id：NULL / 缺失 / 空串一律表示「全局角色」。空串必须和 NULL 一样
+    # 处理 —— 前端传空字符串比传 null 常见得多。
+    try:
+        raw_tenant = row["tenant_id"]
+    except (KeyError, IndexError):
+        raw_tenant = None
     return {
         "id": row["id"],
         "name": row["name"],
         "description": row["description"] or "",
         "permissions": perms if isinstance(perms, list) else [],
         "builtin": bool(row["builtin"]),
+        "tenant_id": (str(raw_tenant).strip() or None) if raw_tenant else None,
     }
 
 
@@ -602,18 +722,47 @@ async def get_user(username: str) -> Optional[Dict[str, Any]]:
         return out
 
 
-async def list_users(status: Optional[str] = None) -> List[Dict[str, Any]]:
-    """列出用户；``status`` 给定时只返回该审批状态的账号（审批队列用）。"""
-    query = "SELECT * FROM users"
-    params: tuple = ()
+async def list_users(
+    status: Optional[str] = None, tenant_id: Optional[str] = None
+) -> List[Dict[str, Any]]:
+    """列出用户。
+
+    ``status`` 给定时只返回该审批状态的账号（审批队列用）；``tenant_id`` 给定时
+    只返回该租户的成员（租户管理界面用）。两者可叠加。
+    """
+    conditions: List[str] = []
+    params: List[Any] = []
     if status:
-        query += " WHERE status = ?"
-        params = (status,)
+        conditions.append("status = ?")
+        params.append(status)
+    if tenant_id:
+        conditions.append("tenant_id = ?")
+        params.append(str(tenant_id))
+    query = "SELECT * FROM users"
+    if conditions:
+        query += " WHERE " + " AND ".join(conditions)
     query += " ORDER BY id"
     async with database.connect() as db:
         cursor = await db.execute(query, params)
         rows = await cursor.fetchall()
         return [_row_to_user(r) for r in rows]
+
+
+async def usernames_in_tenant(tenant_id: str) -> List[str]:
+    """某个租户下的全部成员用户名（「同租户可见」用来算可见归属集合）。
+
+    **不过滤 status**：停用账号名下的机器还在，同事仍应能看到并接手。过滤掉会让
+    这些机器在租户视角里凭空消失，而管理员视角又看得到 —— 这种「只有某些人看不见」
+    的问题最难排查。
+    """
+    text = str(tenant_id or "").strip().lower()
+    if not text:
+        return []
+    async with database.connect() as db:
+        cursor = await db.execute(
+            "SELECT username FROM users WHERE tenant_id = ? ORDER BY username", (text,)
+        )
+        return [str(row[0]) for row in await cursor.fetchall()]
 
 
 async def create_user(
@@ -625,6 +774,7 @@ async def create_user(
     status: str = STATUS_ACTIVE,
     expires_at: float = 0.0,
     regions: Optional[List[str]] = None,
+    tenant_id: str = tenants.DEFAULT_TENANT_ID,
 ) -> Dict[str, Any]:
     """新建用户。
 
@@ -633,11 +783,20 @@ async def create_user(
     ``status`` 默认 active（管理员直接建号）；自助注册传 pending，
     等管理员审批后才允许登录。
     ``expires_at`` 是账号有效期（Unix 秒，0 = 永不过期），见 app.userexpiry。
+    ``tenant_id`` 是所属租户，默认落在内置租户上。默认值**不做存在性校验**：
+    它是 ``users.tenant_id`` 的列默认值，tenants 表里必然有这一行（init_db 保证），
+    而每次建号多查一次库没有收益。非默认租户必须真实存在 —— 写进一个不存在的
+    租户，这个人会从所有租户视角里一起消失。
     """
     if status not in USER_STATUSES:
         status = STATUS_ACTIVE
     expires = max(float(expires_at or 0), 0.0)
     clean_regions = _clean_regions(regions)
+    clean_tenant = str(tenant_id or "").strip().lower() or tenants.DEFAULT_TENANT_ID
+    if clean_tenant != tenants.DEFAULT_TENANT_ID and not await tenants.tenant_exists(
+        clean_tenant
+    ):
+        raise ValueError(f"租户 {clean_tenant} 不存在")
     # 落库前的最后一道不变量：角色必须存在、权限覆盖里不能出现通配符。
     # 路由层已经校验过（routers/users.py），但 store 是唯一的写入口 —— 脚本、
     # 迁移、以后新增的调用方都不该能绕过。写进一个不存在的角色会让
@@ -649,8 +808,8 @@ async def create_user(
     async with database.connect() as db:
         cursor = await db.execute(
             "INSERT INTO users (username, password_hash, role, email, enabled,"
-            " created, permissions, status, expires_at, regions)"
-            " VALUES (?, ?, ?, ?, 1, ?, ?, ?, ?, ?)",
+            " created, permissions, status, expires_at, regions, tenant_id)"
+            " VALUES (?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?)",
             (
                 username,
                 pwd_context.hash(password),
@@ -661,6 +820,7 @@ async def create_user(
                 status,
                 expires,
                 json.dumps(clean_regions) if clean_regions else None,
+                clean_tenant,
             ),
         )
         await db.commit()
@@ -678,6 +838,7 @@ async def create_user(
         "expiry_notice": 0,
         "expiry_frozen": 0.0,
         "regions": clean_regions,
+        "tenant_id": clean_tenant,
     }
 
 
@@ -694,6 +855,8 @@ async def update_user(
     expires_at: Optional[float] = None,
     regions: Optional[List[str]] = None,
     regions_provided: bool = False,
+    tenant_id: Optional[str] = None,
+    tenant_provided: bool = False,
 ) -> Optional[Dict[str, Any]]:
     fields: List[str] = []
     values: List[Any] = []
@@ -743,14 +906,77 @@ async def update_user(
         fields.append("regions = ?")
         values.append(json.dumps(clean) if clean else None)
 
+    tenant_changed = False
+    clean_tenant = ""
+    if tenant_provided:
+        clean_tenant = (
+            str(tenant_id or "").strip().lower() or tenants.DEFAULT_TENANT_ID
+        )
+        current = await get_user(username)
+        if current is None:
+            return None
+        if clean_tenant != tenants.DEFAULT_TENANT_ID and not await tenants.tenant_exists(
+            clean_tenant
+        ):
+            raise ValueError(f"租户 {clean_tenant} 不存在")
+        previous_tenant = str(
+            current.get("tenant_id") or tenants.DEFAULT_TENANT_ID
+        )
+        if clean_tenant != previous_tenant:
+            tenant_changed = True
+            fields.append("tenant_id = ?")
+            values.append(clean_tenant)
+
     if not fields:
         return await get_user(username)
 
     values.append(username)
     async with database.connect() as db:
         await db.execute(f"UPDATE users SET {', '.join(fields)} WHERE username = ?", values)
+        if tenant_changed:
+            await _after_tenant_change(db, username, clean_tenant)
         await db.commit()
     return await get_user(username)
+
+
+async def _after_tenant_change(db: Any, username: str, tenant_id: str) -> None:
+    """用户换租户后的连带修复（与主 UPDATE 同一个事务）。
+
+    两件事必须跟着走，否则会留下互相矛盾的记录：
+
+    1. **组成员关系**：``user_group_members.tenant_id`` 必须等于成员自己的租户。
+       换租户后旧组全部跨越了边界，直接清掉，由管理员在新租户里重新分配 ——
+       自动「搬」到新租户的同名组是不可靠的（组名是自由文本）。
+    2. **资源归属**：``resource_owner.tenant_id`` 是 owner 所属租户的派生冗余
+       （见 app.ownership）。不跟着改，会出现「人已经在新租户，机器还挂在旧
+       租户账上」。
+
+    两张表都可能在极早的启动路径或只调 ``store.init_db`` 的单模块测试里还没
+    建出来：失败只记日志，不能因为一次连带修复把「改个租户」整个搞挂。
+    """
+    try:
+        await db.execute(
+            "DELETE FROM user_group_members WHERE username = ?", (username,)
+        )
+    except Exception:  # noqa: BLE001 - 表不存在时跳过
+        logger.debug("清理组成员关系失败（表可能还没建）", exc_info=True)
+    try:
+        await db.execute(
+            "UPDATE resource_owner SET tenant_id = ? WHERE username = ?",
+            (tenant_id, username),
+        )
+    except Exception:  # noqa: BLE001 - 表不存在时跳过
+        logger.debug("同步资源归属租户失败（表可能还没建）", exc_info=True)
+
+    # 缓存里存的是「按可见范围过滤后的结果」：人换了租户，旧的过滤结果必须作废，
+    # 否则最长一个 TTL 内还能看到他原来租户的机器。走归属模块现成的代际号，
+    # 不另造一套失效机制。
+    try:
+        from . import ownership as _ownership  # 局部导入：ownership 依赖 tenants，避免环
+
+        await _ownership.invalidate_caches()
+    except Exception:  # noqa: BLE001 - 缓存作废失败不该让改租户整体回滚
+        logger.debug("作废归属相关缓存失败", exc_info=True)
 
 
 async def touch_last_login(username: str, at: Optional[float] = None) -> None:
@@ -1174,7 +1400,7 @@ async def purge_audit_old(days: int) -> int:
 
 def audit_filters(
     *,
-    username: Optional[str] = None,
+    username: Optional[Union[str, Sequence[str]]] = None,
     action: Optional[str] = None,
     result: Optional[str] = None,
     start: Optional[float] = None,
@@ -1190,8 +1416,23 @@ def audit_filters(
     params: List[Any] = []
 
     if username:
-        where.append("username = ?")
-        params.append(username)
+        # 用户名也接受集合：租户 ``shared`` 下「能看谁」是一个集合（同租户成员），
+        # 逐人拼 OR 会在成员多时把 SQL 撑爆，统一用 IN。单值时 IN (?) 等价，
+        # 照样走 username 上的索引。
+        names = (
+            [username]
+            if isinstance(username, str)
+            else [str(name) for name in username if str(name)]
+        )
+        if names:
+            marks = ", ".join("?" for _ in names)
+            where.append(f"username IN ({marks})")
+            params.extend(names)
+    elif isinstance(username, (list, tuple, set, frozenset)):
+        # 空集合 = 「一个都看不到」，必须显式写成恒假。``if username`` 对空集合
+        # 为假，漏掉这一支就会退化成「不加过滤」——按一个没有成员的租户筛选，
+        # 反而看到全平台审计。单值 ``None`` / 空串仍表示不过滤。
+        where.append("1 = 0")
     if action:
         # 前缀匹配而不是 `%x%`：``action`` 上有 idx_audit_action，前置通配符会让
         # 它彻底失效（每次翻页都是一次全表扫）。界面上的「动作」是从
@@ -1258,7 +1499,7 @@ async def update_audit_ip(row_id: int, ip: str, detail: str) -> None:
 async def list_audit(
     limit: int = 100,
     offset: int = 0,
-    username: Optional[str] = None,
+    username: Optional[Union[str, Sequence[str]]] = None,
     action: Optional[str] = None,
     result: Optional[str] = None,
     start: Optional[float] = None,
@@ -1322,9 +1563,20 @@ async def list_audit(
 AUDIT_FACETS_TTL = 60.0
 
 
-async def _audit_actions(username: Optional[str]) -> List[str]:
-    clause = "WHERE username = ?" if username else ""
-    params = (username,) if username else ()
+async def _audit_actions(username: Optional[Union[str, Sequence[str]]]) -> List[str]:
+    # 用户名可能是集合（租户视角）：统一走 IN，单值退化成 IN (?)。
+    names = (
+        [username]
+        if isinstance(username, str)
+        else [str(name) for name in (username or ()) if str(name)]
+    )
+    if isinstance(username, (list, tuple, set, frozenset)) and not names:
+        return []
+    clause = ""
+    params: Tuple[Any, ...] = ()
+    if names:
+        clause = "WHERE username IN (" + ", ".join("?" for _ in names) + ")"
+        params = tuple(names)
     async with database.connect() as db:
         cursor = await db.execute(
             f"SELECT DISTINCT action FROM audit_log {clause} ORDER BY action", params
@@ -1342,10 +1594,18 @@ async def _audit_users() -> List[str]:
     return [str(r["username"]) for r in rows if r and r["username"]]
 
 
-async def audit_facets(username: Optional[str]) -> Tuple[List[str], List[str]]:
-    """筛选下拉的候选值：``(动作列表, 用户名列表)``，各自 60 秒缓存。"""
+async def audit_facets(
+    username: Optional[Union[str, Sequence[str]]],
+) -> Tuple[List[str], List[str]]:
+    """筛选下拉的候选值：``(动作列表, 用户名列表)``，各自 60 秒缓存。
+
+    ``username`` 支持集合（租户视角）：动作候选按 ``IN`` 裁剪，缓存 key 用同一份
+    指纹，否则同租户成员会互相命中对方算出来的动作列表。
+    """
+    from . import ownership
+
     actions = await pvecache.cached(
-        f"audit:actions:{username or '-'}",
+        f"audit:actions:{ownership.scope_fingerprint(username) or '-'}",
         AUDIT_FACETS_TTL,
         lambda: _audit_actions(username),
     )
@@ -1358,7 +1618,7 @@ async def audit_facets(username: Optional[str]) -> Tuple[List[str], List[str]]:
 async def stream_audit(
     *,
     batch: int = 2_000,
-    username: Optional[str] = None,
+    username: Optional[Union[str, Sequence[str]]] = None,
     action: Optional[str] = None,
     result: Optional[str] = None,
     start: Optional[float] = None,
@@ -1882,18 +2142,21 @@ def public_connection_config(config: Optional[Dict[str, Any]] = None) -> Dict[st
 
 
 def public_connection_brief(config: Dict[str, Any]) -> Dict[str, Any]:
-    """连接的**最小视图**：只保留标识与展示名。
+    """连接的**最小视图**：标识、展示名与区域标签。
 
     普通用户确实需要连接列表 —— 节点列表按来源 PVE 分组、创建向导要选目标、
-    地址池要按连接限定适用范围 —— 但这些只需要「认得出是哪台」，既不需要地址、
-    令牌、控制台凭据，也不需要区域 / 暂停 / 配置完成度 / 兜底标记这些基础设施
-    状态（审计项 PVE-01）。
+    地址池要按连接限定适用范围 —— 但这些只需要「认得出是哪台」。地址 / 端口 /
+    令牌与控制台凭据 / 暂停与兜底状态仍然只在管理员的完整视图里（审计项 PVE-01）。
 
-    能认出来就够了：详细的拓扑与运行状态仍只在管理员的完整视图里。
+    ``region`` 是唯一的例外，且只作为**分组标签**下发：节点、存储、网络三页都按
+    「区域 → 连接 → 节点」展开，不下发时普通用户只能把所有连接塞进「未分区」，
+    与管理员看到的层级对不上。它不含地址或凭据，也不参与普通用户的授权判定
+    （区域管理员能看哪些连接仍由服务端按配置过滤）。
     """
     return {
         "id": str(config.get("id", "")),
         "name": str(config.get("name", "")),
+        "region": str(config.get("region") or ""),
     }
 
 
@@ -1918,6 +2181,13 @@ async def first_admin_username() -> str:
 
 
 # --------------------------------------------------------------- node scope
+
+#: ``node_scope.subject_type`` 的合法取值。新增主体类型时只改这里与
+#: ``app.schemas.NodeScopeIn`` 的正则，判定侧（``security.node_visibility``）
+#: 只认这几种，写进别的值等于一条永远不生效的授权。
+NODE_SCOPE_SUBJECT_TYPES = ("user", "role", "tenant", "group", "*")
+
+
 async def list_node_scope() -> List[Dict[str, Any]]:
     """节点可见性授权全表（判定侧一次读全，避免逐节点查库）。
 
@@ -1938,7 +2208,15 @@ async def save_node_scope(
     subject: str,
     allowed: bool,
 ) -> None:
-    """写入/覆盖一条节点授权（按主键 upsert）。"""
+    """写入/覆盖一条节点授权（按主键 upsert）。
+
+    主体类型限制在 :data:`NODE_SCOPE_SUBJECT_TYPES` 里：写进一个判定侧不认识
+    的值，界面上看起来「配好了」，实际谁都不受影响 —— 静默失效比直接报错难查
+    得多。
+    """
+    kind = str(subject_type or "").strip()
+    if kind not in NODE_SCOPE_SUBJECT_TYPES:
+        raise ValueError(f"未知的授权主体类型：{subject_type}")
     async with database.connect() as db:
         await db.execute(
             "INSERT INTO node_scope"
@@ -1948,7 +2226,7 @@ async def save_node_scope(
             (
                 str(connection_id or ""),
                 str(node or ""),
-                str(subject_type or ""),
+                kind,
                 str(subject or ""),
                 1 if allowed else 0,
             ),

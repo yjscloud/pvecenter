@@ -31,7 +31,11 @@ def test_region_admin_ships_both_assign_keys():
 
 
 def _patch_users(monkeypatch: pytest.MonkeyPatch, rows: List[Dict[str, Any]]) -> None:
-    async def _list_users(status: Optional[str] = None) -> List[Dict[str, Any]]:
+    # 桩要跟着 store.list_users 的签名走：指派接口现在会按「租户范围」查人
+    # （租户管理员只在本租户内列），少写这个关键字就是 TypeError。
+    async def _list_users(
+        status: Optional[str] = None, tenant_id: Optional[str] = None
+    ) -> List[Dict[str, Any]]:
         return rows
 
     monkeypatch.setattr(users_router.store, "list_users", _list_users)

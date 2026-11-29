@@ -2,3 +2,6 @@
 # 安装：  .venv/bin/python -m pip install -r backend/requirements-dev.txt
 -r requirements.txt
 pytest==8.3.3
+# 并行跑测试（pytest.ini 的 addopts 里默认 -n 4）。每个 worker 用一份独立
+# 测试库，见 tests/conftest.py 的 _worker_shard_letter()。
+pytest-xdist==3.8.0

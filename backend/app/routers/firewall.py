@@ -974,7 +974,7 @@ async def apply_template(
     except (ValidationError, TypeError) as exc:
         raise HTTPException(status_code=400, detail=f"模板规则不合法：{exc}") from exc
 
-    owner = security.visible_owner(user)
+    owner = await security.visible_owners(user)
     results: List[Dict[str, Any]] = []
     for target in payload.targets:
         item: Dict[str, Any] = {

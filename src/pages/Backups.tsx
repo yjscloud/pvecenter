@@ -17,7 +17,7 @@ import type { BackupStats } from '../api/types';
 import { errorMessage, isNotImplemented } from '../api/client';
 import { getGlobalScope } from '../api/scope';
 import { PageShell } from '../components/Layout';
-import { Card, CardHeader, KpiCard } from '../components/ui/Card';
+import { Card, CardHeader, StatCell, StatStrip } from '../components/ui/Card';
 import { Badge } from '../components/ui/Badge';
 import { Button, IconButton } from '../components/ui/Button';
 import { Input, Select, Switch, Textarea, Field } from '../components/ui/Input';
@@ -1297,15 +1297,15 @@ function BackupFilesTab({
       {/* PBS 概览与备份 KPI 合并成一张监控面板。
           PBS 未对接 / 无权限时组件会把 children 原样交回，KPI 不会跟着消失。 */}
       <PbsOverviewCard>
-        <div className="grid grid-4">
-          <KpiCard
+        <StatStrip columns={4} variant="flush">
+          <StatCell
             label={t('backups.kpiFiles')}
             value={stats.count}
             icon={<IconBackup size={18} />}
             tone="accent"
             loading={listQuery.isLoading}
           />
-          <KpiCard
+          <StatCell
             /* 主数字是**盘上真实占用**，与上面 PBS 仓库的「已用」同一个口径：
                目录型存储取归档文件大小之和，PBS 取存储状态里的 used（已去重）。
                归档行自带的 size 只是快照记录的逻辑大小，相加会放大约两个数量级。 */
@@ -1316,14 +1316,14 @@ function BackupFilesTab({
             tone="neutral"
             loading={listQuery.isLoading || pbsUsageQuery.isLoading}
           />
-          <KpiCard
+          <StatCell
             label={t('backups.kpiVms')}
             value={stats.vms}
             icon={<IconCheck size={18} />}
             tone="success"
             loading={listQuery.isLoading}
           />
-          <KpiCard
+          <StatCell
             label={t('backups.kpiSuccess')}
             value={
               backupStats?.success_rate === null ||
@@ -1353,7 +1353,7 @@ function BackupFilesTab({
             }
             title={backupStats?.failed ? t('backups.failuresOpen') : undefined}
           />
-        </div>
+        </StatStrip>
       </PbsOverviewCard>
 
       {/* 正在跑的备份不在这张列表里（归档要等任务结束才出现），单独给一条提示，

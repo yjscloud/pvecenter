@@ -337,6 +337,17 @@ class Settings(BaseSettings):
     # 时生效 —— 「前序失败就跳过后面」只有在顺序执行下才有确定语义。
     batch_concurrency: int = 3
     http_timeout: float = 30.0
+    # --- PVE 连接熔断（P2-2）--------------------------------------------
+    # 同一条连接连续失败 N 次后，在冷却窗口内直接快速失败，不再让每次轮询
+    # 都等满 http_timeout。只对传输层错误（超时 / 连不上）计数，4xx 不算 ——
+    # 权限错误是配置问题，快速重试没有意义，也不该触发熔断。
+    pve_breaker_failures: int = 3
+    # 失败计数的滑动窗口（秒）：窗口内没再失败就清零，避免一天里偶发三次
+    # 超时就把连接永久判断成坏的。
+    pve_breaker_window: int = 60
+    # 熔断冷却时间（秒）：到点后放一个请求过去试探（半开）。
+    pve_breaker_cooldown: int = 60
+
     # 「全量快照汇总」（/api/snapshots）的 fan-out 并发上限：每台客户机一次 PVE
     # 请求，200 台时 6 并发要跑 34 轮。小规格 PVE 或 API 限流严格的环境可下调。
     pve_snapshot_concurrency: int = 16
@@ -364,8 +375,17 @@ class Settings(BaseSettings):
     metrics_history_enabled: bool = True
     # 采样周期（秒）。60s 与告警巡检同档，一天约 1440 点/对象。
     metrics_sample_interval: int = 60
-    # 保留天数。采样循环每小时清一次超期行；<= 0 表示永久保留（会一直涨）。
-    metrics_retention_days: int = 30
+    # 原始层保留天数。采样循环每小时清一次超期行；<= 0 表示永久保留（会一直涨）。
+    # P2：默认从 30 天降到 7 天 —— 更长的回看走小时聚合层（见下），
+    # 3000 台时原始行从 1.3 亿降到约 3000 万，清理与区间查询都轻一个量级。
+    metrics_retention_days: int = 7
+    # 小时聚合层：把原始点折成每小时一行（加权平均 + 峰值），默认保留 90 天。
+    # 这是长区间图表与月报的读取来源；关掉即回滚到「只查原始行」。
+    metrics_rollup_enabled: bool = True
+    metrics_rollup_retention_days: int = 90
+    # 客户机数量超过这个值后，客户机行改为按 vmid 错峰降频采样（节点行不受影响）。
+    # 0 = 关闭自适应采样。1000 台以下保持每分钟全量，排障精度不受影响。
+    metrics_guest_sample_threshold: int = 1000
 
     # --- 巡检快照落库 ------------------------------------------------------
     # 「端口进程」「安全基线」的现场巡检结果按主机落一张快照表，读接口只读

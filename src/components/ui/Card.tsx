@@ -294,7 +294,7 @@ export function KpiCard({
       </div>
       <div className="kpi-value">{value}</div>
       {hint ? <div className="kpi-hint">{hint}</div> : null}
-      {trend && trend.length > 1 ? (
+      {trend && trend.length > 2 ? (
         <div className="kpi-spark">
           <Sparkline points={trend} color={trendColor} width={112} height={26} />
         </div>
@@ -336,4 +336,183 @@ export function KpiCard({
   }
 
   return <div className={`kpi-card kpi-${tone}${featureClass}`}>{body}</div>;
+}
+
+/* ---------------------------------------------------------------------------
+   连体统计条：一排指标共用一张外框，内部用发丝线分格。
+
+   与 KpiCard 的区别只在容器：单张卡有自己的边框 / 阴影，四张并排会让页面
+   出现四块同等重量的「盒子」，标题区被读成一排卡片；连体条只保留一个外框，
+   数字、标签、说明仍按格排列，视线沿一条横线扫读。
+   --------------------------------------------------------------------------- */
+
+export interface StatStripProps {
+  children: ReactNode;
+  /** 桌面列数；窄屏由 CSS 统一折成 2 列 / 1 列 */
+  columns?: 2 | 3 | 4 | 5;
+  /** 无障碍分组名（可选） */
+  label?: string;
+  /** flush：嵌在已有卡片里，去掉外框与阴影，只保留格间分隔 */
+  variant?: 'page' | 'flush';
+  /** sm：更紧凑的字体与内边距（用于弹窗 / 详情面板内部） */
+  size?: 'md' | 'sm';
+  className?: string;
+}
+
+export function StatStrip({
+  children,
+  columns = 4,
+  label,
+  variant = 'page',
+  size = 'md',
+  className,
+}: StatStripProps) {
+  return (
+    <div
+      className={[
+        'stat-strip',
+        variant === 'flush' ? 'stat-strip--flush' : '',
+        size === 'sm' ? 'stat-strip--sm' : '',
+        className ?? '',
+      ]
+        .filter(Boolean)
+        .join(' ')}
+      data-cols={columns}
+      role={label ? 'group' : undefined}
+      aria-label={label}
+    >
+      {children}
+    </div>
+  );
+}
+
+export interface StatCellProps {
+  label: ReactNode;
+  value: ReactNode;
+  hint?: ReactNode;
+  icon?: ReactNode;
+  tone?: KpiTone;
+  /** 底部进度条（0~100） */
+  progress?: number;
+  progressColor?: string;
+  /** 最近若干采样值（时间先后），有 2 个以上时画一条迷你趋势线 */
+  trend?: number[];
+  loading?: boolean;
+  /** 可点整格（覆盖一层透明按钮，键盘可达） */
+  onClick?: () => void;
+  title?: string;
+  /** 可点格的读屏名称 */
+  ariaLabel?: string;
+  /** 配合 onClick 的展开态（用户页「用户总数」） */
+  expanded?: boolean;
+  /** 格内附加内容（例如明细浮层） */
+  children?: ReactNode;
+  className?: string;
+}
+
+export function StatCell({
+  label,
+  value,
+  hint,
+  icon,
+  tone = 'accent',
+  progress,
+  progressColor,
+  trend,
+  loading = false,
+  onClick,
+  title,
+  ariaLabel,
+  expanded,
+  children,
+  className,
+}: StatCellProps) {
+  const t = useT();
+  const interactive = Boolean(onClick);
+  const trendColor = progressColor ?? `var(--${tone === 'neutral' ? 'accent' : tone})`;
+
+  return (
+    <div
+      className={[
+        'stat-cell',
+        `stat-tone-${tone}`,
+        interactive ? 'is-interactive' : '',
+        loading ? 'is-loading' : '',
+        className ?? '',
+      ]
+        .filter(Boolean)
+        .join(' ')}
+      title={interactive ? title : undefined}
+      role={loading ? 'status' : undefined}
+      aria-label={loading ? t('common.loading') : undefined}
+      aria-busy={loading || undefined}
+    >
+      {interactive ? (
+        <button
+          type="button"
+          className="stat-cell-hit"
+          aria-label={
+            ariaLabel ??
+            (typeof label === 'string' ? label : t('common.details'))
+          }
+          aria-expanded={expanded}
+          aria-haspopup={expanded === undefined ? undefined : 'dialog'}
+          onClick={onClick}
+        />
+      ) : null}
+
+      {icon ? (
+        <span className="stat-cell-icon" aria-hidden="true">
+          {icon}
+        </span>
+      ) : null}
+
+      <div className="stat-cell-body">
+        {loading ? (
+          <>
+            <div
+              className="skeleton skeleton-text"
+              style={{ width: '38%', height: 22, marginBottom: 8 }}
+            />
+            <div className="skeleton skeleton-text" style={{ width: '56%' }} />
+            <div
+              className="skeleton skeleton-text"
+              style={{ width: '78%', marginTop: 7 }}
+            />
+          </>
+        ) : (
+          <>
+            <div className="stat-cell-value">{value}</div>
+            <div className="stat-cell-label">{label}</div>
+            {hint ? (
+              <div
+                className="stat-cell-hint"
+                title={typeof hint === 'string' ? hint : undefined}
+              >
+                {hint}
+              </div>
+            ) : null}
+            {trend && trend.length > 1 ? (
+              <div className="stat-cell-spark" aria-hidden="true">
+                <Sparkline points={trend} color={trendColor} width={112} height={22} />
+              </div>
+            ) : null}
+            {progress !== undefined ? (
+              <div className="stat-cell-progress" role="presentation">
+                <div
+                  className="stat-cell-progress-fill"
+                  style={{
+                    width: `${Math.min(100, Math.max(0, progress))}%`,
+                    background: trendColor,
+                  }}
+                />
+              </div>
+            ) : null}
+          </>
+        )}
+      </div>
+
+      {children}
+    </div>
+  );
 }

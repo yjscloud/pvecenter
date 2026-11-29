@@ -524,6 +524,13 @@ export const zhSecurity = {
   'baseline.fleetView': '全平台总览',
   'baseline.hostView': '单机详情',
   'baseline.selectHostAria': '选择服务器',
+  'baseline.selectHostPlaceholder': '请选择服务器',
+  'baseline.noHostTitle': '还没有选择服务器',
+  'baseline.noHostHint':
+    '单机详情只针对一台服务器：请先在上方下拉框中选择，选好之前不会发起任何巡检或连接。',
+  'baseline.noHostOptions':
+    '当前没有可选的受管主机。普通用户只能查看自己添加的受管主机，可先在「SSH 安全 → 受管主机」里添加。',
+  'baseline.noHostAction': '请先选择服务器',
   'baseline.localOption': '本机',
   'baseline.checkedAt': '体检时间 {time}',
   'baseline.rescanning': ' · 正在重新体检…',
@@ -677,6 +684,8 @@ export const zhSecurity = {
   'ports.scanningAll':
     '正在并发巡检所有服务器…（每台一条 SSH，首次要等几秒；结果会缓存 5 分钟，期间进这一页不再重扫）',
   'ports.fleetCaption': '服务器端口进程巡检总览',
+  'ports.noHostHint':
+    '单机详情只针对一台服务器：请先在上方下拉框中选择，选好之前不会巡检、也不会读取处置记录与巡检策略。',
   'ports.emptyFleetTitle': '还没有可巡检的服务器',
   'ports.emptyFleetDesc':
     '本机应该总是可用；要巡检其它服务器，先去「SSH 安全 → 受管主机」把它们加进来。',

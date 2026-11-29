@@ -4891,28 +4891,39 @@
    用 flex-wrap 而不是 grid：磁贴数量是 7 块 + 1 条整行的（浏览器），除不尽
    任何列数，grid 的末行必然留下填不满的空轨道，宽度一变就露一块白。
    flex-grow 会让末行自己把剩余宽度分掉，什么宽度下都铺满。 */
+/* 版本对照等元信息：一张连体外框，内部 1px 发丝线分格。
+   以前是四个各自描边、间隔 10px 的小方块，和页面里的统计条不是一套语言。 */
 .set-info-grid {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 10px;
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+  gap: 1px;
+  overflow: hidden;
+  border: 1px solid var(--border-muted);
+  border-radius: var(--radius);
+  background: var(--border-muted);
 }
 
 .set-info-tile {
   display: flex;
-  flex: 1 1 240px;
   flex-direction: column;
   gap: 4px;
   min-width: 0;
-  padding: 11px 13px;
-  border: 1px solid var(--border-muted);
-  border-radius: var(--radius-sm);
+  padding: 12px 14px;
+  border: 0;
+  border-radius: 0;
   background: var(--bg-base);
 }
 
 /* 长得多的那条（浏览器 UA）：给三倍底宽、让它跟前面一块挤同一行。
    写 flex-basis:100% 独占整行的话，最后一行就只剩这一块孤零零撑满全宽。 */
 .set-info-tile.is-wide {
-  flex: 2 1 320px;
+  grid-column: span 2;
+}
+
+@media (max-width: 640px) {
+  .set-info-tile.is-wide {
+    grid-column: auto;
+  }
 }
 
 .set-info-label {
@@ -4924,6 +4935,148 @@
   font-size: var(--font-size-base);
   color: var(--text-primary);
   overflow-wrap: anywhere;
+}
+
+/* ---- 更新说明（Markdown 渲染）----
+   列表标记用伪元素画出来，避免把 ``•`` / ``1.`` 这类标点带进正文；
+   正文文本本身在渲染前已统一去掉标点（见 components/UpdateInfo.tsx）。 */
+.release-notes {
+  color: var(--text-secondary);
+  font-size: var(--font-size-sm);
+  line-height: 1.7;
+}
+
+.release-notes > :first-child {
+  margin-top: 0;
+}
+
+.release-notes > :last-child {
+  margin-bottom: 0;
+}
+
+.release-notes h3,
+.release-notes h4,
+.release-notes h5 {
+  margin: 16px 0 8px;
+  color: var(--text-primary);
+  font-weight: var(--font-weight-semibold);
+  line-height: 1.4;
+}
+
+.release-notes h3 {
+  font-size: var(--font-size-base);
+}
+
+.release-notes h4 {
+  font-size: var(--font-size-sm);
+}
+
+.release-notes h5 {
+  font-size: var(--font-size-xs);
+}
+
+.release-notes p {
+  margin: 8px 0;
+}
+
+.release-notes strong {
+  color: var(--text-primary);
+  font-weight: var(--font-weight-semibold);
+}
+
+.release-notes em {
+  font-style: italic;
+}
+
+.release-notes a {
+  color: var(--accent);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.release-notes code {
+  padding: 1px 5px;
+  border: 1px solid var(--border-muted);
+  border-radius: 4px;
+  background: var(--bg-elevated);
+  color: var(--text-primary);
+  font-family: var(--font-mono);
+  font-size: 0.92em;
+}
+
+.release-notes pre.release-notes-code {
+  margin: 10px 0;
+  padding: 12px 14px;
+  overflow-x: auto;
+  border: 1px solid var(--border-muted);
+  border-radius: var(--radius-sm);
+  background: var(--bg-elevated);
+  color: var(--text-primary);
+  font-family: var(--font-mono);
+  font-size: var(--font-size-xs);
+  line-height: 1.6;
+}
+
+.release-notes pre.release-notes-code code {
+  padding: 0;
+  border: 0;
+  background: none;
+  font-size: inherit;
+}
+
+.release-notes blockquote {
+  margin: 10px 0;
+  padding: 2px 0 2px 12px;
+  border-left: 3px solid var(--accent);
+  color: var(--text-secondary);
+}
+
+.release-notes hr {
+  margin: 16px 0;
+  border: 0;
+  border-top: 1px solid var(--border-muted);
+}
+
+.release-notes ul,
+.release-notes ol {
+  margin: 8px 0;
+  padding: 0;
+  list-style: none;
+}
+
+.release-notes li {
+  position: relative;
+  margin: 4px 0;
+  padding-left: 18px;
+}
+
+.release-notes ul > li::before {
+  content: "";
+  position: absolute;
+  top: 0.62em;
+  left: 4px;
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: var(--accent);
+}
+
+.release-notes ol {
+  counter-reset: release-note-item;
+}
+
+.release-notes ol > li {
+  counter-increment: release-note-item;
+}
+
+.release-notes ol > li::before {
+  content: counter(release-note-item);
+  position: absolute;
+  top: 0;
+  left: 0;
+  color: var(--text-muted);
+  font-size: 0.92em;
+  font-variant-numeric: tabular-nums;
 }
 
 /* ---- PVE 连接明细（设置 → 系统信息） ---- */
@@ -7073,6 +7226,61 @@
   font-size: var(--font-size-xs);
   font-weight: 600;
   letter-spacing: 0.04em;
+  color: var(--text-muted);
+}
+
+/* 额度审批：待办列表最上面的一块，别人在等的事优先于「自己要做的事」。
+   外框给一点点暖色，表示「这里有待处理」；内部的申请行不再套白卡片，
+   否则会变成收件箱里摆着一排小卡片。 */
+.wb-approvals {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 12px 14px;
+  border: 1px solid color-mix(in srgb, var(--warning) 22%, var(--border-muted));
+  border-radius: var(--radius);
+  background: color-mix(in srgb, var(--warning) 4%, var(--bg-surface));
+}
+
+.wb-approvals-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.wb-approvals-icon {
+  display: inline-flex;
+  color: var(--warning);
+}
+
+.wb-approvals-title {
+  font-size: var(--font-size-xs);
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.wb-approvals-all {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  margin-left: auto;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--accent);
+  font: inherit;
+  font-size: 11.5px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.wb-approvals-all:hover {
+  color: var(--accent-hover);
+}
+
+.wb-approvals-more {
+  font-size: 11px;
   color: var(--text-muted);
 }
 

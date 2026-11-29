@@ -4,7 +4,7 @@
 
 import { StrictMode } from 'react';
 import { createRoot } from 'react-dom/client';
-import { BrowserRouter } from 'react-router';
+import { RouterProvider, createBrowserRouter } from 'react-router';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { App } from './App';
 import { ToastProvider } from './hooks/useToast';
@@ -23,14 +23,9 @@ import './styles/components.css';
 import './styles/layout.css';
 import './styles/charts.css';
 import './styles/settings.css';
-import './styles/workflow.css';
-/* 产品官网（公开首页 /）的样式。按页面自上而下拆成四块，便于单块改动与
-   增量解析 —— 首页整页样式集中在一个文件里时，任何一次微调都要全量重解析。
-   四块的顺序即层叠顺序：令牌 → 骨架/顶栏 → 首屏与中段 → 后段与响应式。 */
-import './styles/landing.css';
-import './styles/landing-sections.css';
-import './styles/landing-detail.css';
-import './styles/landing-tail.css';
+/* 证书工作流（workflow.css）与产品官网（landing*.css）只被各自的懒加载页面
+   使用，样式跟着页面走：首屏不再为一个没打开的页面下载 120KB+ 的规则。
+   级联顺序在那两个页面内部维持原样（landing 四块：令牌 → 骨架 → 首屏 → 后段）。 */
 /* 移动端适配放最后：它要在既有规则之上做窄屏覆盖 */
 import './styles/responsive.css';
 
@@ -84,6 +79,37 @@ const queryClient = new QueryClient({
 });
 
 /* ---------------------------------------------------------------------------
+   路由挂载（data router）
+   ---------------------------------------------------------------------------
+   为什么不是 `<BrowserRouter>`：只有 data router 才提供 `useBlocker`，而未保存
+   修改的站内跳转拦截依赖它。这里用一条 splat 路由渲染原来的 `<App/>`（内部仍是
+   `<Routes>`），所以所有既有的路由守卫、懒加载、404 兜底都原样生效。
+   --------------------------------------------------------------------------- */
+
+const router = createBrowserRouter([
+  {
+    path: '*',
+    element: (
+      <ToastProvider>
+        <AuthProvider>
+          {/* 必须在 AuthProvider 内层：二次确认要按当前用户判断有没有开 2FA */}
+          <StepUpProvider>
+            <App />
+            {/* 后台重装作业的通知器（没有界面）：只负责在作业结束 / 失败时
+                弹出提示与日志。挂在这里而不是向导里 —— 向导早被关掉了。 */}
+            <ReinstallWatcher />
+            {/* 客户机状态实时监听（没有界面）：实时流里状态 / 锁一变，
+                就把列表与详情页的查询作废，让页面自己刷新 —— 不必在
+                启动、重装之后手动刷新浏览器。 */}
+            <GuestLiveWatcher />
+          </StepUpProvider>
+        </AuthProvider>
+      </ToastProvider>
+    ),
+  },
+]);
+
+/* ---------------------------------------------------------------------------
    挂载
    --------------------------------------------------------------------------- */
 
@@ -103,23 +129,7 @@ createRoot(container).render(
           {/* 后端按 Accept-Language 本地化的接口（作业名、权限目录、角色名…）
               其 queryKey 不含语言，切语言后必须重取，否则一直显示旧语言 */}
           <LanguageCacheReset />
-          <BrowserRouter>
-            <ToastProvider>
-              <AuthProvider>
-                {/* 必须在 AuthProvider 内层：二次确认要按当前用户判断有没有开 2FA */}
-                <StepUpProvider>
-                  <App />
-                  {/* 后台重装作业的通知器（没有界面）：只负责在作业结束 / 失败时
-                      弹出提示与日志。挂在这里而不是向导里 —— 向导早被关掉了。 */}
-                  <ReinstallWatcher />
-                  {/* 客户机状态实时监听（没有界面）：实时流里状态 / 锁一变，
-                      就把列表与详情页的查询作废，让页面自己刷新 —— 不必在
-                      启动、重装之后手动刷新浏览器。 */}
-                  <GuestLiveWatcher />
-                </StepUpProvider>
-              </AuthProvider>
-            </ToastProvider>
-          </BrowserRouter>
+          <RouterProvider router={router} />
         </QueryClientProvider>
       </ErrorBoundary>
     </I18nProvider>

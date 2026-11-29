@@ -25,6 +25,7 @@ export const zhCore = {
   'common.done': '完成',
   'common.back': '返回',
   'common.copy': '复制',
+  'common.details': '查看详情',
   'common.more': '更多',
   'common.enable': '启用',
   'common.disable': '禁用',
@@ -96,6 +97,7 @@ export const zhCore = {
   /* --------------------------------------------------------------- 顶栏 */
   'topbar.openNav': '打开导航菜单',
   'topbar.searchPlaceholder': '搜索…',
+
   'topbar.searchAria': '全局搜索（页面与资源）',
   'topbar.searchTitle': '全局搜索：页面 / 虚拟机 / 容器 / 节点 / 存储 / 用户',
   'topbar.refreshAll': '刷新全部数据',
@@ -616,6 +618,8 @@ export const zhCore = {
   'status.user.rejected': '已拒绝',
   'status.role.admin': '管理员',
   'status.role.operator': '普通用户',
+  'status.role.region_admin': '区域管理员',
+  'status.role.tenant_admin': '租户管理员',
   'status.role.viewer': '只读',
   'status.net.bridge': 'Linux 网桥',
   'status.net.ovsBridge': 'OVS 网桥',

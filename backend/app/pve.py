@@ -31,6 +31,62 @@ from .backup_volid import archive_guest_type
 from .config import settings
 
 
+# --------------------------------------------------------------------- 熔断
+#: 连接级熔断状态：``key -> {failures, first, open_until}``。
+#:
+#: 为什么放在进程内：这是「保护本进程不再把请求发给一台已经无响应的 PVE」，
+#: 不是分布式限流。多副本部署时每个实例各自判断即可 —— 一个实例刚发现连接
+#: 断了，另一个实例下一轮也会发现，最坏多等一个超时，不值得为此引入共享存储。
+_BREAKERS: Dict[str, Dict[str, float]] = {}
+
+
+def breaker_open(key: str) -> bool:
+    """这条连接现在是否处于熔断期（到点后半开放行一个请求试水）。"""
+    state = _BREAKERS.get(key)
+    if not state:
+        return False
+    now = time.monotonic()
+    until = state.get("open_until") or 0.0
+    if until and now < until:
+        return True
+    if until:
+        # 冷却结束：清掉计数，让下一个请求去试探（半开）
+        state["open_until"] = 0.0
+        state["failures"] = 0.0
+        state["first"] = 0.0
+    return False
+
+
+def breaker_failure(key: str) -> None:
+    """记一次传输层失败；窗口内累计到阈值就熔断。"""
+    if not key:
+        return
+    now = time.monotonic()
+    window = max(1, int(settings.pve_breaker_window))
+    threshold = max(1, int(settings.pve_breaker_failures))
+    state = _BREAKERS.setdefault(
+        key, {"failures": 0.0, "first": 0.0, "open_until": 0.0}
+    )
+    first = state.get("first") or 0.0
+    if not first or now - first > window:
+        state["failures"] = 0.0
+        state["first"] = now
+    state["failures"] = (state.get("failures") or 0.0) + 1
+    if state["failures"] >= threshold:
+        state["open_until"] = now + max(1, int(settings.pve_breaker_cooldown))
+
+
+def breaker_success(key: str) -> None:
+    """任意一次成功都立刻恢复：熔断只应挡住连续失败，不该惩罚恢复中的连接。"""
+    if key and key in _BREAKERS:
+        _BREAKERS.pop(key, None)
+
+
+def reset_breakers() -> None:
+    """测试与运维用：清空所有熔断状态。"""
+    _BREAKERS.clear()
+
+
 def api_path(*segments: Any) -> str:
     """把路径段拼成 PVE API 路径，**逐段编码**。
 
@@ -424,6 +480,15 @@ class ProxmoxClient:
                 code="pve_not_configured",
             )
 
+        breaker_key = self.conn.base_url
+        if breaker_open(breaker_key):
+            raise ProxmoxError(
+                "Proxmox 连接暂不可达（已熔断），稍后自动重试",
+                status_code=503,
+                endpoint=f"{method} {path}",
+                code="pve_breaker_open",
+            )
+
         url = f"{self.conn.api_url}{path}"
         client = await self._http()
         # 所有 PVE 调用都从这个出口出去（含 fan-out 的并发子任务）——
@@ -454,12 +519,14 @@ class ProxmoxClient:
         except httpx.TimeoutException as exc:
             # TimeoutException subclasses TransportError, so it is matched
             # first and must not be reordered below.
+            breaker_failure(breaker_key)
             raise ProxmoxError(
                 f"Proxmox request timed out ({method} {path})",
                 status_code=504,
                 endpoint=f"{method} {path}",
             ) from exc
         except httpx.ProxyError as exc:
+            # 代理劫持不是 PVE 的问题，不记入熔断（否则配置错误会被当成连接坏了）
             # Raised when an HTTP_PROXY/HTTPS_PROXY in the environment hijacks
             # the request. Point the operator at the actual cause.
             raise ProxmoxError(
@@ -472,12 +539,15 @@ class ProxmoxClient:
             ) from exc
         except httpx.TransportError as exc:
             # ConnectError, TLS failures, protocol errors, read errors …
+            breaker_failure(breaker_key)
             raise ProxmoxError(
                 f"Cannot reach Proxmox at {self.conn.base_url}: {exc}",
                 status_code=502,
                 endpoint=f"{method} {path}",
             ) from exc
 
+        # 有响应就说明连接是通的：4xx / 5xx 是 PVE 的业务错误，不该继续熔断。
+        breaker_success(breaker_key)
         if resp.status_code >= 400:
             status_code = resp.status_code
             # 401/403 来自 Proxmox 本身（Token 失效 / 权限不足），不是面板会话

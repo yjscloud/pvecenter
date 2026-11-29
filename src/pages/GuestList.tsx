@@ -24,7 +24,7 @@ import {
   type ReactNode,
 } from 'react';
 import { useNavigate, useSearchParams } from 'react-router';
-import { useQuery, useQueryClient } from '@tanstack/react-query';
+import { keepPreviousData, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useT, type MessageKey } from '../i18n';
 import {
   connectionsApi,
@@ -55,15 +55,16 @@ import {
   Select,
   Switch,
 } from '../components/ui/Input';
-import { Table, sortRows, type Column, type SortState } from '../components/ui/Table';
+import { Table, type Column, type SortState } from '../components/ui/Table';
 import { useColumnSettings } from '../components/ui/ColumnSettings';
-import { PagerBar, usePaged } from '../hooks/usePaged';
+import { PagerBar } from '../hooks/usePaged';
 import { InlineMeter } from '../components/ui/ProgressBar';
 import { Notice } from '../components/ui/EmptyState';
 import { QuotaChip } from '../components/QuotaChip';
 import { PveQueryError } from '../components/SetupRequired';
 import { usePveReady } from '../hooks/usePveStatus';
 import { useRefreshInterval } from '../hooks/useRefreshInterval';
+import { panelPageSize } from '../utils/panelSettings';
 import { guestLiveKey, useMetricsStream } from '../hooks/useMetricsStream';
 import { ConfirmDialog, useConfirm } from '../components/ui/ConfirmDialog';
 import { UserSelect } from '../components/ui/UserSelect';
@@ -527,11 +528,6 @@ function RowMenu({
    列表页主体
    --------------------------------------------------------------------------- */
 
-/* 列表首次只拉这么多条：千台集群的整份清单能到 1MB+，而页面一次只渲染 20 行。
-   截断交给后端（``limit``），总数由 ``X-Total-Count`` 带回来，状态栏照实显示
-   「显示 20 / 共 3120」，超出时给一个「加载全部」的入口。 */
-const GUEST_LOAD_LIMIT = 500;
-
 export function GuestListPage({ kind }: { kind: GuestKind }) {
   const t = useT();
   const meta = KIND_META[kind];
@@ -698,8 +694,15 @@ export function GuestListPage({ kind }: { kind: GuestKind }) {
   /* 轮询间隔跟「设置 → 面板设置 → 数据刷新间隔」走（见 useRefreshInterval） */
   const refresh = useRefreshInterval();
 
-  /* 「加载全部」是一次性动作：切换后重新拉一份不带 limit 的清单。 */
-  const [loadAllGuests, setLoadAllGuests] = useState(false);
+  /* 服务端分页：页大小跟「设置 → 列表每页条数」的默认值走；翻页不再由前端
+     对已加载数组切片，总数以后端 X-Total-Count 为准。 */
+  const [page, setPage] = useState(1);
+  const [pageSize, setPageSize] = useState(() => panelPageSize());
+  /* 搜索防抖：每敲一个字都发一次请求会把 3000 台的列表打成筛子 */
+  const [appliedSearch, setAppliedSearch] = useState('');
+  /* 置顶 / 收藏：按账号存在服务端（/api/prefs 的 guest_pins）。查询要带上置顶
+     顺序，所以这个 hook 必须排在 guestsQuery 之前。 */
+  const pins = useGuestPins();
 
   /* ---- 实时读数 ----
      状态 / CPU / 内存 / 运行时长改为跟着实时流走（后端 3 秒一帧），不再只等
@@ -712,23 +715,89 @@ export function GuestListPage({ kind }: { kind: GuestKind }) {
      实时帧里没有它们，硬改会把列表改出一堆空格子。 */
   const live = useMetricsStream(pveReady);
 
+  /* 服务端筛选：状态 / 归属 / 搜索词 / 收藏白名单 / 置顶顺序；排序与分页也在
+     后端做，浏览器只拿当前页。规则与 /lxc 共用 app/guestquery.py。 */
+  const serverSort = useMemo(() => {
+    const key = sort?.key === 'sourceTemplate' ? 'source' : sort?.key || 'created';
+    return { sort: key, order: sort?.direction ?? 'asc' } as const;
+  }, [sort]);
+  const guestQueryKey = useMemo(
+    () =>
+      [
+        isLxc ? 'lxc' : 'vms',
+        'paged',
+        connFilter || 'all',
+        nodeFilter || 'all',
+        statusFilter,
+        ownerFilter,
+        starredOnly ? 'starred' : 'all',
+        appliedSearch,
+        page,
+        pageSize,
+        serverSort.sort,
+        serverSort.order,
+        pins.pinned.join('|'),
+        [...pins.starredSet].sort().join('|'),
+      ] as const,
+    [
+      isLxc,
+      connFilter,
+      nodeFilter,
+      statusFilter,
+      ownerFilter,
+      starredOnly,
+      appliedSearch,
+      page,
+      pageSize,
+      serverSort,
+      pins.pinned,
+      pins.starredSet,
+    ],
+  );
+
   const guestsQuery = useQuery({
-    queryKey: isLxc
-      ? ['lxc', 'with-ip', connFilter || 'all', nodeFilter || 'all', loadAllGuests]
-      : ['vms', 'with-ip', connFilter || 'all', nodeFilter || 'all', loadAllGuests],
+    queryKey: guestQueryKey,
     queryFn: () =>
       isLxc
         ? lxcApi.listPaged(nodeFilter || undefined, {
             withIp: true,
             connectionId: connFilter || undefined,
-            limit: loadAllGuests ? undefined : GUEST_LOAD_LIMIT,
+            page,
+            pageSize,
+            status: statusFilter === 'all' ? '' : statusFilter,
+            includeTemplates: statusFilter !== 'all',
+            owner: ownerFilter === 'unowned' ? 'unowned' : '',
+            q: appliedSearch,
+            refs: starredOnly
+              ? [...pins.starredSet].length
+                ? [...pins.starredSet]
+                : ['-:-/0']
+              : undefined,
+            sort: serverSort.sort,
+            order: serverSort.order,
+            pins: pins.pinned,
           })
         : vmsApi.listPaged(nodeFilter || undefined, {
             withIp: true,
             type: 'qemu',
             connectionId: connFilter || undefined,
-            limit: loadAllGuests ? undefined : GUEST_LOAD_LIMIT,
+            page,
+            pageSize,
+            status: statusFilter === 'all' ? '' : statusFilter,
+            includeTemplates: statusFilter !== 'all',
+            owner: ownerFilter === 'unowned' ? 'unowned' : '',
+            q: appliedSearch,
+            refs: starredOnly
+              ? [...pins.starredSet].length
+                ? [...pins.starredSet]
+                : ['-:-/0']
+              : undefined,
+            sort: serverSort.sort,
+            order: serverSort.order,
+            pins: pins.pinned,
           }),
+    /* 翻页时保留上一页数据，避免表体在请求期间塌成骨架再弹回来 */
+    placeholderData: keepPreviousData,
     /* IP 列现在读后端的落库快照（后台作业预热，见 app.inspection），请求本身
        已经很便宜；间隔由「数据刷新间隔」定，列表要的是「状态大致是新的」。 */
     enabled: pveReady,
@@ -766,6 +835,9 @@ export function GuestListPage({ kind }: { kind: GuestKind }) {
   const sshHostsQuery = useQuery({
     queryKey: ['ssh', 'hosts'],
     queryFn: sshFleetApi.hosts,
+    /* 没有 ssh.view 时别发：这个查询只为「问 AI」预选主机，拿不到就按空表处理。
+       不加门会让每个无权限账号打开列表都吃一个 403（烟测 zbh 实测）。 */
+    enabled: hasPermission('ssh.view'),
     staleTime: 60_000,
     retry: false,
   });
@@ -988,10 +1060,7 @@ export function GuestListPage({ kind }: { kind: GuestKind }) {
     return patched ? next : rows;
   }, [guestsQuery.data, live]);
   const guestTotal = guestsQuery.data?.total ?? guestRows.length;
-  const guestTruncated = guestTotal > guestRows.length;
 
-  /* 置顶 / 收藏：按账号存在服务端（/api/prefs 的 guest_pins），换设备也跟着走 */
-  const pins = useGuestPins();
 
   /* 多台 PVE 合并展示时，不同主机的同名节点/VMID 会撞车，键里必须带连接。
      放在 filtered 之前：收藏筛选要用它，选择逻辑也用同一把键。 */
@@ -1000,78 +1069,53 @@ export function GuestListPage({ kind }: { kind: GuestKind }) {
     [],
   );
 
-  /* ---- 过滤 ---- */
-  /* 搜索统一匹配「名称 / VMID / 节点 / IP / 标签 / 来源 PVE」。
-     列表页的搜索框是「我只记得这台机器的一部分」时唯一的入口，只认名称等于
-     逼用户先猜对字段名；IP 尤其重要 —— 排障时手里往往只有个地址。
-     空格分隔按「与」处理：多敲一个词只会缩小范围，不会突然放宽。 */
-  const filtered = useMemo(() => {
-    const list = guestRows;
-    const tokens = search.trim().toLowerCase().split(/\s+/).filter(Boolean);
-    const starred = pins.starredSet;
+  /* ---- 过滤 ----
+     筛选与排序已经下沉到服务端（见 app/guestquery.py），这里拿到的就是当前页。
+     保留 `filtered` 这个名字给选择 / 批量 / 计数用，但它的含义已经是「本页」。 */
+  const filtered = guestRows;
 
-    return list.filter((vm) => {
-      // 状态过滤
-      if (statusFilter === 'running' && !isRunning(vm.status)) return false;
-      if (statusFilter === 'stopped' && !isStopped(vm.status)) return false;
-      if (statusFilter === 'template' && !vm.template) return false;
-      if (statusFilter !== 'template' && vm.template) {
-        // 非模板视图默认隐藏模板
-        if (statusFilter === 'all') return false;
-      }
+  /* 「空表」有两种：本来就没有，和筛没了。后者要给一个一键清除筛选的出口，
+     否则用户只能逐个回想自己点过哪些 chip。 */
+  const hasActiveFilters = Boolean(
+    search.trim() ||
+      statusFilter !== 'all' ||
+      ownerFilter !== 'all' ||
+      starredOnly ||
+      connFilter ||
+      nodeFilter,
+  );
 
-      // 归属过滤。只认真实的空值：后端只给能看全量的人回填这个字段，
-      // 拿不到时不会误判成「无归属」。
-      if (ownerFilter === 'unowned' && vm.owner) return false;
+  /* 搜索防抖：输入框立刻响应，请求等 300ms；清空时立即生效。 */
+  useEffect(() => {
+    if (!search.trim()) {
+      setAppliedSearch('');
+      return;
+    }
+    const timer = window.setTimeout(() => setAppliedSearch(search.trim()), 300);
+    return () => window.clearTimeout(timer);
+  }, [search]);
 
-      // 只看收藏：放在搜索之前，先按最粗的条件剪枝
-      if (starredOnly && !starred.has(rowKeyOf(vm))) return false;
-
-      if (tokens.length === 0) return true;
-      const haystack = [
-        vm.name,
-        String(vm.vmid),
-        vm.node,
-        vm.ip,
-        // 手动填的地址也要能搜到：它往往是用户手上唯一记得的标识
-        manualIpOf(vm),
-        // 网络列也要能搜：按池名（业务网 / 测试网）筛出整段网段下的机器
-        vm.ip_pool_name ?? '',
-        vm.tags,
-        vm.tags,
-        // 列里显示的是来源模板名，搜索也要能按它命中
-        vm.source_template?.name,
-        vm.connection_name,
-      ]
-        .filter(Boolean)
-        .join(' ')
-        .toLowerCase();
-      return tokens.every((token) => haystack.includes(token));
-    });
+  /* 任一筛选条件变化都回到第 1 页；否则会拿着第 5 页去查一个只有 2 页的结果集，
+     用户看到一张空表还以为数据没了。 */
+  useEffect(() => {
+    setPage(1);
   }, [
-    guestRows,
-    search,
+    connFilter,
+    nodeFilter,
     statusFilter,
     ownerFilter,
     starredOnly,
-    pins.starredSet,
-    rowKeyOf,
-    manualIpOf,
+    appliedSearch,
+    pageSize,
+    serverSort.sort,
+    serverSort.order,
   ]);
 
-  /* 「无人认领」的台数。从已加载的清单里数，不另发请求 —— 列表本来就是它算出来的。
-     模板不算在内：模板页另有归属语义，这里要的是「能认领的机器」。 */
-  const unownedCount = useMemo(
-    () => guestRows.filter((vm) => !vm.template && !vm.owner).length,
-    [guestRows],
-  );
-
-  /* 收藏台数：只数**已加载**的清单。收藏里可能存着已被删除、或不在当前
-     500 条窗口里的机器，那些数不进来 —— 否则 chip 会显示 5 台、点开只有 3 行。 */
-  const starredCount = useMemo(
-    () => guestRows.filter((vm) => pins.starredSet.has(rowKeyOf(vm))).length,
-    [guestRows, pins.starredSet, rowKeyOf],
-  );
+  /* 跨页选择没有意义：批量操作只作用于「当前页看得见的行」，翻页时清空选择，
+     避免把上一页勾中的机器带进这一页的批量里。 */
+  useEffect(() => {
+    setSelected(new Set());
+  }, [page, appliedSearch, statusFilter, ownerFilter, starredOnly, connFilter, nodeFilter]);
 
   /* ---- 选择 ---- */
   const allSelected =
@@ -1608,6 +1652,13 @@ export function GuestListPage({ kind }: { kind: GuestKind }) {
               {t('guestList.isolated')}
             </Badge>
           ) : null}
+          {/* 代管标记：这台不是我的，但由我日常运维（能操作、不能改派）。
+              只看自己机器的人拿不到 ``owner``，没有这枚标记就会误以为机器归自己。 */}
+          {vm.steward && vm.steward === user?.username ? (
+            <Badge variant="info" size="sm" title={t('guestList.stewardBadgeTitle')}>
+              {t('guestList.stewardBadge')}
+            </Badge>
+          ) : null}
           {vm.lock ? (
             <Badge
               variant="warning"
@@ -1975,8 +2026,18 @@ export function GuestListPage({ kind }: { kind: GuestKind }) {
               width: 132,
               render: (vm: VmSummary) =>
                 vm.owner ? (
-                  <span className="truncate" title={vm.owner}>
-                    {vm.owner}
+                  <span className="vm-owner-cell">
+                    <span className="truncate" title={vm.owner}>
+                      {vm.owner}
+                    </span>
+                    {vm.steward ? (
+                      <span
+                        className="fs-xs text-muted truncate"
+                        title={t('guestList.stewardLine', { name: vm.steward })}
+                      >
+                        {t('guestList.stewardLine', { name: vm.steward })}
+                      </span>
+                    ) : null}
                   </span>
                 ) : (
                   <span className="fs-xs text-muted">{t('guestList.ownerNone')}</span>
@@ -2116,35 +2177,23 @@ export function GuestListPage({ kind }: { kind: GuestKind }) {
      （状态在前）作废，回到新的默认顺序；隐藏偏好保留。 */
   const cols = useColumnSettings(columns, isLxc ? 'lxc' : 'vms', 1);
 
-  /* ---- 排序 + 分页 ----
-     这两步的**顺序不能反**：先按整份 filtered 排好，再交给 usePaged 切页。
-     反过来的话排的只是当前这一页 —— 第 2 页里 CPU 最高的那台排不到前面来，
-     翻页时排序看起来像坏了。排序规则与表格内部共用同一个 sortRows。
-     筛选条件（连接 / 节点 / 状态 / 关键词）作为重置键：换了条件还停在第 5 页
-     只会看到一张空表。 */
-  const sorted = useMemo(() => {
-    /* 置顶分区发生在排序**之前**，而且只排「非置顶」那一半：
-       置顶组的顺序由用户建立置顶的先后决定（pinned 数组顺序），不能被点表头
-       打散；非置顶组照常跟着表头走。这样「点两次表头取消排序」也不会让置顶
-       消失 —— 分区和排序是两件事。 */
-    const byKey = new Map(filtered.map((vm) => [rowKeyOf(vm), vm]));
-    const pinnedRows: VmSummary[] = [];
-    for (const ref of pins.pinned) {
-      const vm = byKey.get(ref);
-      if (vm) pinnedRows.push(vm);
-    }
-    if (pinnedRows.length === 0) return sortRows(filtered, cols.columns, sort);
+  /* 数据变少（筛选 / 删除）时把页码夹回有效范围：服务端对越界页返回空数组，
+     界面会显示一张空表却还能点「下一页」，看起来像数据丢了。 */
+  useEffect(() => {
+    const pageCount = Math.max(1, Math.ceil(guestTotal / pageSize));
+    if (page > pageCount) setPage(pageCount);
+  }, [guestTotal, pageSize, page]);
 
-    const pinnedKeys = new Set(pinnedRows.map(rowKeyOf));
-    const rest = filtered.filter((vm) => !pinnedKeys.has(rowKeyOf(vm)));
-    return [...pinnedRows, ...sortRows(rest, cols.columns, sort)];
-  }, [filtered, pins.pinned, rowKeyOf, cols.columns, sort]);
-  const guestPage = usePaged(
-    sorted,
-    /* starredOnly 也进重置键：在第 3 页点「只看收藏」（往往只有两三台）时，
-       不回到第 1 页就会看到一张空表。 */
-    `${connFilter}|${nodeFilter}|${statusFilter}|${ownerFilter}|${starredOnly}|${search}`,
-  );
+  /* ---- 分页 ----
+     页大小与页码都由后端执行；这里只把 PagerBar 需要的形状拼出来。总数取
+     X-Total-Count（getWithTotal 已经解析成 data.total）。 */
+  const guestPage = {
+    page,
+    pageSize,
+    total: guestTotal,
+    setPage,
+    setPageSize,
+  };
 
   /* 未配置时查询被 enabled 关掉、不出错也不出数据：这里一并按「取不到数据」处理，
      否则页面会渲染成一张空表，比报错更让人摸不着头脑 */
@@ -2160,7 +2209,7 @@ export function GuestListPage({ kind }: { kind: GuestKind }) {
       }
       subtitle={
         guestsQuery.data
-          ? `${t('guestList.countTotal', { count: filtered.length, unit: L.unit })}${
+          ? `${t('guestList.countTotal', { count: guestTotal, unit: L.unit })}${
               selected.size > 0
                 ? t('guestList.countSelected', { count: selected.size, unit: L.unit })
                 : ''
@@ -2437,13 +2486,15 @@ export function GuestListPage({ kind }: { kind: GuestKind }) {
             <QuotaChip
               quota={quota}
               mine={myGroup}
+              current={myQuotaQuery.data}
+              group={isLxc ? 'ct' : 'vm'}
               unit={L.unit}
               noun={L.noun}
             />
             {/* 无人认领是个**入口**而不是统计数字：点一下就把列表筛到那几台，
                 接着逐台指派归属。没有它，这类机器在界面上完全看不见。
                 能指派的人都需要它 —— 区域管理员就是靠它找出本区域待分配的机器。 */}
-            {canSeeOwner && unownedCount > 0 ? (
+            {canSeeOwner ? (
               <button
                 type="button"
                 className={`unowned-chip${
@@ -2457,14 +2508,14 @@ export function GuestListPage({ kind }: { kind: GuestKind }) {
                 }
                 title={t('guestList.unownedHint')}
               >
-                {t('guestList.unownedCount', { n: unownedCount })}
+                {t('guestList.unownedFilter')}
               </button>
             ) : null}
             {/* 只看收藏：与「无人认领」同一套 chip 交互，点一下筛到标了星的那几台，
                 再点一下取消。没有收藏时不显示 —— 一枚永远是 0 的入口只会占地方。 */}
             {/* 条件里带 starredOnly：否则「开着筛选又取消了最后一颗星」会让 chip
                 消失，而筛选还生效着 —— 用户面对一张空表却找不到关掉它的地方。 */}
-            {starredCount > 0 || starredOnly ? (
+            {pins.starredSet.size > 0 || starredOnly ? (
               <button
                 type="button"
                 className={`unowned-chip starred-chip${
@@ -2475,27 +2526,16 @@ export function GuestListPage({ kind }: { kind: GuestKind }) {
                 title={t('guestList.starredOnlyHint')}
               >
                 <IconStar size={12} filled />
-                {t('guestList.starredCount', { n: starredCount })}
+                {t('guestList.starredFilter')}
               </button>
             ) : null}
             <span className="fs-sm text-muted">
               {t('guestList.showing', {
-                shown: filtered.length,
+                shown: guestRows.length,
                 total: guestTotal,
                 unit: L.unit,
               })}
             </span>
-            {/* 只加载了前 N 条时给一个明确的出口：否则用户会以为「就这么多台」 */}
-            {guestTruncated && !loadAllGuests ? (
-              <button
-                type="button"
-                className="link-button"
-                onClick={() => setLoadAllGuests(true)}
-                title={t('guestList.loadAllHint')}
-              >
-                {t('guestList.loadAll', { total: guestTotal, unit: L.unit })}
-              </button>
-            ) : null}
             {/* 「列」按钮直接排进状态栏这一行：原先交给 Table 渲染，它会落在表格
                 上方单独一条工具条里（.table-colbar）——为了一个按钮多占一整行，
                 还把这张卡从中间切成两截。渲染位置本来就由调用方决定（见
@@ -2517,30 +2557,43 @@ export function GuestListPage({ kind }: { kind: GuestKind }) {
              内部再排一次会把置顶项按字段放回原位，置顶看起来就失效了。 */
           <Table<VmSummary>
             columns={cols.columns}
-            rows={guestPage.rows}
+            rows={guestRows}
             rowKey={rowKeyOf}
             /* 列宽按「账号 + 资源类型」记住：虚拟机与容器各存一份，
                切页 / 刷新后拖过的宽度不会被重置 */
             storageKey={`${user?.username || 'anonymous'}:guest-list:${kind}`}
             loading={guestsQuery.isLoading}
             caption={t('guestList.caption', { noun: L.noun })}
+            mobileCards
             sort={sort}
             onSortChange={setSort}
             presorted
             onRowClick={(vm) => navigate(guestPath(vm))}
             isRowSelected={(vm) => selected.has(rowKeyOf(vm))}
             emptyTitle={
-              search || statusFilter !== 'all'
+              hasActiveFilters
                 ? t('guestList.noMatch', { noun: L.noun })
                 : t('guestList.empty', { noun: L.noun })
             }
             emptyDescription={
-              search || statusFilter !== 'all'
-                ? t('guestList.emptyFiltered')
-                : L.empty
+              hasActiveFilters ? t('guestList.emptyFiltered') : L.empty
             }
             emptyAction={
-              canCreate && !search ? (
+              hasActiveFilters ? (
+                <Button
+                  variant="secondary"
+                  onClick={() => {
+                    setSearch('');
+                    setStatusFilter('all');
+                    setOwnerFilter('all');
+                    setStarredOnly(false);
+                    setConnFilter('');
+                    setNodeFilter('');
+                  }}
+                >
+                  {t('guestList.clearFilters')}
+                </Button>
+              ) : canCreate ? (
                 <Button
                   variant="primary"
                   icon={meta.createIcon}
@@ -3534,6 +3587,8 @@ function BulkParamsDialog({
   const [balloon, setBalloon] = useState('');
   /** 批量指派的目标用户；空 = 没选（不能提交，**不支持**批量清除归属） */
   const [assignUser, setAssignUser] = useState('');
+  /** 批量 assign 写的是归属还是代管：代管只换运维的人，不动归属 */
+  const [assignRole, setAssignRole] = useState<'owner' | 'steward'>('owner');
   const [assignReason, setAssignReason] = useState('');
 
   useEffect(() => {
@@ -3548,6 +3603,7 @@ function BulkParamsDialog({
     setVmstate(false);
     setBalloon('');
     setAssignUser('');
+    setAssignRole('owner');
     setAssignReason('');
   }, [action]);
 
@@ -3592,7 +3648,20 @@ function BulkParamsDialog({
       onSubmit({ target_node: target, online: hasContainer ? true : online });
     else if (action === 'balloon') onSubmit({ balloon: balloonValue });
     else if (action === 'assign')
-      onSubmit({ username: assignUser.trim(), reason: assignReason.trim() });
+      /* 两种角色共用同一个选人控件；空值在两边都是「清除」，后端会拒整批 */
+      onSubmit(
+        assignRole === 'steward'
+          ? {
+              role: 'steward',
+              steward: assignUser.trim(),
+              reason: assignReason.trim(),
+            }
+          : {
+              role: 'owner',
+              username: assignUser.trim(),
+              reason: assignReason.trim(),
+            },
+      );
     else onSubmit({ name: snapName, description: snapDesc, vmstate });
   };
 
@@ -3740,11 +3809,39 @@ function BulkParamsDialog({
 
       {action === 'assign' ? (
         <div className="flex flex-col gap-16">
+          {/* 归属 vs 代管：两者都写在同一个 resource_owner/代管边上，但语义差很远
+              （代管人只拿到运维权、不能转移归属），必须显式选一次 */}
+          <RadioGroup
+            name="bulk-assign-role"
+            label={t('guestList.bulkDialog.assignRole')}
+            value={assignRole}
+            onChange={(v) => setAssignRole(v as 'owner' | 'steward')}
+            options={[
+              {
+                label: t('guestList.bulkDialog.assignRoleOwner'),
+                value: 'owner',
+                hint: t('guestList.bulkDialog.assignRoleOwnerHint'),
+              },
+              {
+                label: t('guestList.bulkDialog.assignRoleSteward'),
+                value: 'steward',
+                hint: t('guestList.bulkDialog.assignRoleStewardHint'),
+              },
+            ]}
+          />
           <UserSelect
-            label={t('guestList.bulkDialog.assignField')}
+            label={
+              assignRole === 'steward'
+                ? t('guestList.bulkDialog.stewardField')
+                : t('guestList.bulkDialog.assignField')
+            }
             value={assignUser}
             onChange={setAssignUser}
-            hint={t('guestList.bulkDialog.assignHint')}
+            hint={
+              assignRole === 'steward'
+                ? t('guestList.bulkDialog.stewardHint')
+                : t('guestList.bulkDialog.assignHint')
+            }
           />
           <Input
             label={t('guestList.bulkDialog.assignReason')}
@@ -3754,9 +3851,15 @@ function BulkParamsDialog({
             onChange={(e) => setAssignReason(e.target.value)}
             hint={t('guestList.bulkDialog.assignReasonHint')}
           />
-          <Notice tone="warning" title={t('guestList.bulkDialog.assignWarnTitle')}>
-            {t('guestList.bulkDialog.assignWarnDesc')}
-          </Notice>
+          {assignRole === 'steward' ? (
+            <Notice tone="info" title={t('guestList.bulkDialog.stewardWarnTitle')}>
+              {t('guestList.bulkDialog.stewardWarnDesc')}
+            </Notice>
+          ) : (
+            <Notice tone="warning" title={t('guestList.bulkDialog.assignWarnTitle')}>
+              {t('guestList.bulkDialog.assignWarnDesc')}
+            </Notice>
+          )}
         </div>
       ) : null}
 

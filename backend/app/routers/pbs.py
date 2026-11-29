@@ -6,6 +6,9 @@
   凭据本身决定面板能看到多少 PBS 数据，不能跟着 ``storage.view`` 扩散。
 * ``pbs.view`` —— 看概览。PBS 没有“归属”维度（任务是仓库级的，不含客户机
   归属），所以这一项默认只给管理员，与 ``ssh.view`` / ``baseline.view`` 同类。
+  它**可以**发给租户只读账号：此时概览自动裁成 ``scope='tenant'``（去掉容量 /
+  主机负载 / 任务，只保留接入与在线状态），租户自己的归档统计走
+  ``/api/storages/pbs-summary``（按归属裁剪）。
 
 三态判定也在这里收口：``pve_storages`` 是「PVE 侧有没有 PBS 存储」，
 ``connections`` 是「有没有直连凭据」，前端据此在「未对接 / 仅间接 / 完整」之间
@@ -341,13 +344,41 @@ async def test_config(
     return result
 
 
+def _tenant_overview(data: Dict[str, Any]) -> Dict[str, Any]:
+    """租户视角：只保留「是否接入 / 是否在线」，去掉平台侧明细。
+
+    * ``datastores``：仓库容量是全平台共用的，按任何维度都摊不到单个租户，
+      展示出来只会让人以为「这是本租户的配额」；
+    * ``tasks``：PBS 任务条目不携带 vmid（见 ``pbs._slim_task``），无法归属到
+      客户机 —— 无法归属的数据只给管理员，与「未归属归档仅管理员可见」同一原则；
+    * ``node`` 的负载 / 内存 / 磁盘健康：PBS 主机的基础设施信息。
+    """
+    data["scope"] = "tenant"
+    for conn in data.get("connections") or []:
+        conn["node"] = None
+        conn["datastores"] = []
+        conn["tasks"] = []
+        conn.pop("datastore_hint", None)
+    return data
+
+
 @router.get("/overview")
 async def overview(
     user: Dict[str, Any] = Depends(VIEW),
 ) -> Dict[str, Any]:
-    """PBS 概览 + PVE 侧的对接情况。"""
+    """PBS 概览 + PVE 侧的对接情况。
+
+    **管理员看全量；租户只读账号拿到裁剪版**（``scope='tenant'``）：仓库容量、
+    节点负载 / 磁盘健康与任务列表都被清空，只保留「接了哪台 PBS、在不在线」。
+    理由见 :func:`_tenant_overview`。租户自己机器的归档数与最近备份在
+    ``/api/storages/pbs-summary``（已按归属裁剪）。
+    """
     data = await pbs.collect_overview()
     data["pve_storages"] = await _pve_pbs_storages()
+    if await security.visible_owners(user) is None:
+        data["scope"] = "all"
+    else:
+        _tenant_overview(data)
     return data
 
 
@@ -363,7 +394,13 @@ async def task_log(
     只给 ``pbs.view``：任务日志里可能出现仓库路径与客户机编号，与概览同级。
     不缓存 —— 日志本来就是「点开看当时发生了什么」，缓存会把“还在跑”的任务
     日志冻在旧状态。
+
+    **仅管理员**：任务不携带 vmid，无法确认它属于谁的机器；租户视角下这类
+    数据一律不可见（概览里也没有任务列表可点）。非管理员直接 404，不确认
+    ``upid`` 是否存在。
     """
+    if await security.visible_owners(user) is not None:
+        raise HTTPException(status_code=404, detail="pbs_task_not_found")
     conns = await pbs.load_connections()
     if not conns:
         raise HTTPException(status_code=404, detail="pbs_not_configured")

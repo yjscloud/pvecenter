@@ -22,6 +22,7 @@ import {
   panelApi,
   rolesApi,
   siteApi,
+  tenantsApi,
 } from '../api/endpoints';
 import { errorMessage, isNotImplemented } from '../api/client';
 import { faqApi } from '../api/endpoints';
@@ -44,7 +45,7 @@ import {
 } from '../components/Sidebar';
 import { DEFAULT_UI_PREFS } from '../hooks/useUiPrefs';
 import { useT } from '../i18n';
-import { Card, CardHeader, KpiCard } from '../components/ui/Card';
+import { Card, CardHeader, StatCell, StatStrip } from '../components/ui/Card';
 import { Badge } from '../components/ui/Badge';
 import { Button, IconButton } from '../components/ui/Button';
 import {
@@ -87,6 +88,7 @@ import {
 import { useConfirm } from '../components/ui/ConfirmDialog';
 import { formatDateTime } from '../utils/format';
 import { useToast } from '../hooks/useToast';
+import { UnsavedChangesDialog, useUnsavedChanges } from '../hooks/useUnsavedChanges';
 import { useAuth } from '../hooks/useAuth';
 import { useSectionSpy } from '../hooks/useSectionSpy';
 import { useMaintenance } from '../hooks/useMaintenance';
@@ -537,6 +539,9 @@ function PanelSection() {
     [settings, saved],
   );
 
+  /* 刷新 / 关标签页时提醒一下：站内跳转的拦截要等路由迁移，见 hook 注释 */
+  const unsaved = useUnsavedChanges(dirty);
+
   const patch = <K extends keyof PanelSettings>(
     key: K,
     value: PanelSettings[K],
@@ -561,6 +566,7 @@ function PanelSection() {
 
   return (
     <Card>
+      <UnsavedChangesDialog blocker={unsaved} />
       <CardHeader
         title={t('settings.panelTitle')}
         subtitle={t('settings.panelSubtitle')}
@@ -2067,6 +2073,7 @@ function buildQuotaPayload(draft: QuotaDraft): { quota?: QuotaLimits; bad: boole
       vm: group(vmCount, vmCores, vmMemory, vmDisk),
       ct: group(ctCount, ctCores, ctMemory, ctDisk),
       snapshot: { count: num(draft.snapCount), per_guest: num(draft.snapPerGuest) },
+      ip: { count: null },
     },
   };
 }
@@ -2154,8 +2161,9 @@ function RegistrationSection() {
   const [note, setNote] = useState('');
   const [ttl, setTtl] = useState('');
   const [maxUses, setMaxUses] = useState('1');
-  /* 两种模式共用的「新用户名分」：角色 + 资源额度 */
+  /* 两种模式共用的「新用户名分」：角色 + 资源额度 + 目标租户 */
   const [assignRole, setAssignRole] = useState('viewer');
+  const [tenantId, setTenantId] = useState('default');
   const [quotaDraft, setQuotaDraft] = useState<QuotaDraft>(EMPTY_QUOTA_DRAFT);
   /* 审批策略两种凭证共用：注册码与邀请链接都能关掉审批；次数、有效期按形态分开存 */
   const [approval, setApproval] = useState(true);
@@ -2251,6 +2259,13 @@ function RegistrationSection() {
   const rolesQuery = useQuery({
     queryKey: ['roles'],
     queryFn: () => rolesApi.list(),
+    enabled: needsCredential,
+    staleTime: 60_000,
+    retry: false,
+  });
+  const tenantsQuery = useQuery({
+    queryKey: ['tenants'],
+    queryFn: tenantsApi.list,
     enabled: needsCredential,
     staleTime: 60_000,
     retry: false,
@@ -2380,6 +2395,7 @@ function RegistrationSection() {
           max_uses: Math.floor(linkUses),
           ttl_days: Math.floor(linkDays),
           quota: quotaResult.quota,
+          tenant_id: tenantId,
         });
         setIssued({
           type: 'link',
@@ -2396,6 +2412,7 @@ function RegistrationSection() {
           role: assignRole,
           quota: quotaResult.quota,
           requires_approval: approval,
+          tenant_id: tenantId,
         });
         setIssued({
           type: 'code',
@@ -2506,15 +2523,9 @@ function RegistrationSection() {
     }
   };
 
-  /* 到期时间只到分钟：完整时间串会把条目挤成两行 */
-  const fmtTime = (sec: number) =>
-    new Date(sec * 1000).toLocaleString(undefined, {
-      year: 'numeric',
-      month: '2-digit',
-      day: '2-digit',
-      hour: '2-digit',
-      minute: '2-digit',
-    });
+  /* 到期时间只到分钟：完整时间串会把条目挤成两行。走统一格式化器，
+     面板设置里换了时区，这里的到期时间也要跟着变。 */
+  const fmtTime = (sec: number) => formatDateTime(sec).slice(0, 16);
 
   const codes = query.data?.codes ?? [];
   /* 注册码制只列注册码；历史邀请码（kind=invite）不再出现在任何清单里 ——
@@ -2659,6 +2670,20 @@ function RegistrationSection() {
                     onChange={(e) => setAssignRole(e.target.value)}
                     options={roleOptions}
                     hint={t('settings.inviteRoleHint')}
+                    disabled={!canManage || issuing}
+                  />
+                </div>
+
+                <div className="reg-field-cell">
+                  <Select
+                    label={t('settings.inviteTenant')}
+                    value={tenantId}
+                    onChange={(e) => setTenantId(e.target.value)}
+                    options={(tenantsQuery.data ?? []).map((item) => ({
+                      label: item.name ? `${item.name}（${item.id}）` : item.id,
+                      value: item.id,
+                    }))}
+                    hint={t('settings.inviteTenantHint')}
                     disabled={!canManage || issuing}
                   />
                 </div>
@@ -2884,6 +2909,13 @@ function RegistrationSection() {
                       <span className="reg-item-kind">
                         {roleNameOf(item.row.role || 'viewer')}
                       </span>
+                      {/* 凭证绑定租户：同一张清单里可能混着多个租户的码，
+                          不写清楚就只能靠猜这张码会把新人放进哪里 */}
+                      <span className="reg-item-kind">
+                        {t('settings.regTenant', {
+                          tenant: item.row.tenant_id || 'default',
+                        })}
+                      </span>
                       {item.row.note ? (
                         <span className="reg-item-note" title={item.row.note}>
                           {item.row.note}
@@ -2949,6 +2981,11 @@ function RegistrationSection() {
                       <span className="reg-item-kind">{t('settings.regKindLink')}</span>
                       <span className="reg-item-kind">
                         {item.row.role_name || roleNameOf(item.row.role) || t('settings.inviteRoleFallback')}
+                      </span>
+                      <span className="reg-item-kind">
+                        {t('settings.regTenant', {
+                          tenant: item.row.tenant_id || 'default',
+                        })}
                       </span>
                       {item.row.note ? (
                         <span className="reg-item-note" title={item.row.note}>
@@ -3987,8 +4024,8 @@ function SystemSection({
         }
       />
 
-      <div className="set-kpi-grid mt-16">
-        <KpiCard
+      <StatStrip columns={4} variant="flush" className="mt-16">
+        <StatCell
           label={t('settings.systemKpiPanel')}
           value={health?.status ?? '—'}
           icon={<IconShield size={18} />}
@@ -3999,7 +4036,7 @@ function SystemSection({
           }
           loading={healthLoading}
         />
-        <KpiCard
+        <StatCell
           label={t('settings.systemKpiVersion')}
           value={health?.pve_version || cluster?.version || '—'}
           hint={
@@ -4011,7 +4048,7 @@ function SystemSection({
           tone="accent"
           loading={healthLoading || clusterLoading}
         />
-        <KpiCard
+        <StatCell
           label={
             totals ? t('settings.systemKpiNodesFleet') : t('settings.systemKpiNodes')
           }
@@ -4048,7 +4085,7 @@ function SystemSection({
           }
           loading={clusterLoading || fleet.isLoading}
         />
-        <KpiCard
+        <StatCell
           label={t('settings.systemKpiConnections')}
           value={totals ? totals.connections : '—'}
           hint={
@@ -4063,7 +4100,7 @@ function SystemSection({
           tone={totals && totals.online < totals.connections ? 'warning' : 'accent'}
           loading={fleet.isLoading}
         />
-      </div>
+      </StatStrip>
 
       {/* 集群级接口的兜底读取目标。
           它**不是「主集群」**：连接一律同级，节点 / 虚拟机 / 存储列表始终汇总

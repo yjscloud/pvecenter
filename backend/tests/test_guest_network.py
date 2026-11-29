@@ -154,7 +154,13 @@ def _patch_common(monkeypatch, module) -> None:
     async def noop(*_a, **_kw):
         return None
 
-    monkeypatch.setattr(module.security, "visible_owner", lambda _user: None)
+    # 列表过滤已改成集合版（visible_owners）：桩也必须跟着换，否则真实实现
+    # 会按「只看自己」把桩造出来的机器全过滤掉。旧函数的 patch 保留 ——
+    # 写入语义（IP 池分配 / 克隆登记）仍在用它。
+    async def _visible_scope(*_a, **_kw):
+        return None
+
+    monkeypatch.setattr(module.security, "visible_owners", _visible_scope)
     monkeypatch.setattr(module.security, "is_region_admin", lambda _user: False)
     monkeypatch.setattr(module.ownership, "owners_map", empty_map)
     monkeypatch.setattr(module.ownership, "owners_map_for", empty_map)

@@ -14,6 +14,7 @@ import { useNavigate } from 'react-router';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { errorMessage } from '../api/client';
 import { notificationsApi } from '../api/endpoints';
+import { invalidateQuota } from '../hooks/quotaCache';
 import { Button } from './ui/Button';
 import { ConfirmDialog } from './ui/ConfirmDialog';
 import { Notice } from './ui/EmptyState';
@@ -220,6 +221,11 @@ export function NotificationPanel({ limit = 200, onNavigate }: NotificationPanel
                         variant="ghost"
                         size="sm"
                         onClick={() => {
+                          /* 额度审批结果：先作废额度读数再跳转。
+                             审批发生在审批人的会话里，申请人这边的 ['quota','me']
+                             可能还在 staleTime 内；不作废就会「点了通知，
+                             列表顶部的额度还是旧数字」。 */
+                          if (item.kind === 'quota_decision') invalidateQuota(qc);
                           onNavigate?.();
                           navigate(item.link);
                         }}

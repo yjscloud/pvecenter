@@ -18,6 +18,7 @@ import type * as Node from './zh-CN.node';
 import type * as Security from './zh-CN.security';
 import type * as Monitor from './zh-CN.monitor';
 import type * as Settings from './zh-CN.settings';
+import type * as Identity from './zh-CN.identity';
 import type * as Ai from './zh-CN.ai';
 import type * as Landing from './zh-CN.landing';
 
@@ -29,5 +30,6 @@ export type MessageKey =
   | keyof typeof Security.zhSecurity
   | keyof typeof Monitor.zhMonitor
   | keyof typeof Settings.zhSettings
+  | keyof typeof Identity.zhIdentity
   | keyof typeof Ai.zhAi
   | keyof typeof Landing.zhLanding;

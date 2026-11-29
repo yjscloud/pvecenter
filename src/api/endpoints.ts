@@ -55,6 +55,18 @@ import type {
   FleetStatus,
   PermissionGroup,
   RoleOut,
+  TenantOut,
+  TenantQuotaReport,
+  TenantSettings,
+  TenantUsage,
+  UsageReport,
+  BulkQuotaResult,
+  QuotaRequestOut,
+  TenantStatus,
+  TenantVisibility,
+  UserGroupMember,
+  UserGroupOut,
+  GroupQuotaReport,
   UserAccountStatus,
   UserOut,
   ConnectionRepairResult,
@@ -228,9 +240,12 @@ import type {
   VmHardwareResult,
   MyQuotaReport,
   QuotaOverviewReport,
+  QuotaDelta,
   QuotaLimits,
+  QuotaTemplateOut,
   RoleQuotaReport,
   UserQuotaReport,
+  GuestListQuery,
   GuestPasswordMethods,
   GuestPasswordRequest,
   GuestPasswordResult,
@@ -772,9 +787,20 @@ export const ipPoolsApi = {
    --------------------------------------------------------------------------- */
 
 export const nodeNotesApi = {
-  get: () => get<{ notes: Record<string, string> }>('/node-notes'),
-  save: (notes: Record<string, string>) =>
-    put<{ notes: Record<string, string> }>('/node-notes', notes),
+  get: () =>
+    get<{
+      notes: Record<string, string>;
+      /** 这次读到的备注来自哪一层：租户覆盖行存在时是 tenant，否则回落 global */
+      source: 'global' | 'tenant';
+      /** 判定来源时用的租户 id（无租户归属为 null） */
+      tenant_id: string | null;
+    }>('/node-notes'),
+  save: (notes: Record<string, string>, scope: 'global' | 'tenant' = 'global') =>
+    put<{
+      notes: Record<string, string>;
+      scope: 'global' | 'tenant';
+      tenant_id: string | null;
+    }>('/node-notes', notes, { params: { scope } }),
 };
 
 /* ---------------------------------------------------------------------------
@@ -790,7 +816,7 @@ export const nodeScopeApi = {
   save: (body: {
     connection_id?: string;
     node: string;
-    subject_type?: '*' | 'role' | 'user';
+    subject_type?: '*' | 'role' | 'user' | 'tenant' | 'group';
     subject?: string;
     allowed?: boolean;
   }) => put<Omit<NodeScopeEntry, 'allowed'> & { allowed: boolean }>('/node-scope', body),
@@ -1066,6 +1092,24 @@ export const pbsApi = {
    虚拟机
    --------------------------------------------------------------------------- */
 
+/** 列表查询参数 -> query string；数组按逗号拼，空值一律不下发。 */
+function guestQueryParams(opts?: GuestListQuery): Record<string, string | number | boolean> {
+  if (!opts) return {};
+  const out: Record<string, string | number | boolean> = {};
+  if (opts.page) out.page = opts.page;
+  if (opts.pageSize) out.page_size = opts.pageSize;
+  if (opts.status) out.status = opts.status;
+  if (opts.tag) out.tag = opts.tag;
+  if (opts.q) out.q = opts.q;
+  if (opts.owner) out.owner = opts.owner;
+  if (opts.refs?.length) out.refs = opts.refs.join(',');
+  if (opts.includeTemplates === false) out.include_templates = false;
+  if (opts.sort) out.sort = opts.sort;
+  if (opts.order) out.order = opts.order;
+  if (opts.pins?.length) out.pins = opts.pins.join(',');
+  return out;
+}
+
 export const vmsApi = {
   /**
    * 虚拟机列表。
@@ -1092,21 +1136,14 @@ export const vmsApi = {
    * 前 N 条，同时拿回 ``X-Total-Count``，页面上显示「已加载 500 / 共 3120」，
    * 用户点「加载全部」再去掉 limit。
    */
-  listPaged: (
-    node?: string,
-    opts?: {
-      withIp?: boolean;
-      connectionId?: string;
-      type?: 'qemu' | 'lxc' | 'all';
-      limit?: number;
-    },
-  ) =>
+  listPaged: (node?: string, opts?: GuestListQuery) =>
     getWithTotal<VmSummary[]>('/vms', {
       params: {
         ...(node ? { node } : {}),
         ...(opts?.withIp ? { with_ip: true } : {}),
         ...(opts?.type ? { type: opts.type } : {}),
         ...(opts?.limit ? { limit: opts.limit } : {}),
+        ...guestQueryParams(opts),
       },
       ...scoped(opts?.connectionId),
     }),
@@ -1209,7 +1246,7 @@ export const vmsApi = {
 
   /* 归属指派（管理员：把存量虚拟机交给某个用户） */
   getOwner: (node: string, vmid: number, connectionId?: string) =>
-    get<{ node: string; vmid: number; owner: string | null }>(
+    get<{ node: string; vmid: number; owner: string | null; steward: string | null }>(
       `/vms/${node}/${vmid}/owner`,
       {
         ...scoped(connectionId),
@@ -1225,6 +1262,13 @@ export const vmsApi = {
     guestType?: string,
     /** 变更理由 / 工单号：只进审计，不参与任何判定 */
     reason?: string,
+    /**
+     * 写哪个角色：``owner``（默认）改归属，``steward`` 只设运维代管。
+     * 代管人不参与归属判定，也拿不到转移归属的资格（后端会拒）。
+     */
+    role?: 'owner' | 'steward',
+    /** 代管人用户名；``role=steward`` 时生效，空串 = 撤销代管 */
+    steward?: string | null,
   ) =>
     put<AssignOwnerResult>(
       `/vms/${node}/${vmid}/owner`,
@@ -1233,6 +1277,8 @@ export const vmsApi = {
         connection_id: connectionId || null,
         guest_type: guestType ?? null,
         reason: reason || null,
+        role: role ?? null,
+        steward: role === 'steward' ? (steward ?? null) : null,
       },
       /* 归属读写都在「已知在哪条连接上」的场景里发生：把连接一并声明出去，
          后端就不用再按节点 / VMID 推断（那一步要么查归属表、要么逐台 PVE
@@ -1338,15 +1384,13 @@ export const lxcApi = {
   /**
    * 列表页专用：带 ``limit`` 与总条数（语义同 ``vmsApi.listPaged``）。
    */
-  listPaged: (
-    node?: string,
-    opts?: { withIp?: boolean; connectionId?: string; limit?: number },
-  ) =>
+  listPaged: (node?: string, opts?: GuestListQuery) =>
     getWithTotal<VmSummary[]>('/lxc', {
       params: {
         ...(node ? { node } : {}),
         ...(opts?.withIp ? { with_ip: true } : {}),
         ...(opts?.limit ? { limit: opts.limit } : {}),
+        ...guestQueryParams(opts),
       },
       ...scoped(opts?.connectionId),
     }),
@@ -1496,7 +1540,7 @@ export const lxcApi = {
 
   /* 归属指派（管理员） */
   getOwner: (node: string, vmid: number, connectionId?: string) =>
-    get<{ node: string; vmid: number; owner: string | null }>(
+    get<{ node: string; vmid: number; owner: string | null; steward: string | null }>(
       `/lxc/${node}/${vmid}/owner`,
       {
         ...scoped(connectionId),
@@ -1509,10 +1553,18 @@ export const lxcApi = {
     username: string | null,
     connectionId?: string,
     reason?: string,
+    role?: 'owner' | 'steward',
+    steward?: string | null,
   ) =>
     put<AssignOwnerResult>(
       `/lxc/${node}/${vmid}/owner`,
-      { username, connection_id: connectionId || null, reason: reason || null },
+      {
+        username,
+        connection_id: connectionId || null,
+        reason: reason || null,
+        role: role ?? null,
+        steward: role === 'steward' ? (steward ?? null) : null,
+      },
       scoped(connectionId),
     ),
 };
@@ -1789,9 +1841,20 @@ export const tasksApi = {
    --------------------------------------------------------------------------- */
 
 export const usersApi = {
-  /** status 给定时只返回该审批状态的账号（审批队列用） */
-  list: (status?: UserAccountStatus) =>
-    get<UserOut[]>('/users', status ? { params: { status } } : undefined),
+  /**
+   * 用户列表。``status`` 给定时只返回该审批状态的账号（审批队列用）；
+   * ``tenant_id`` 给定时只返回该租户成员（租户管理界面用），两者可叠加。
+   *
+   * 租户管理员传不传 ``tenant_id`` 都一样：后端会忽略入参并强制本租户，
+   * 放行入参等于让他改一个 ``?tenant=xxx`` 就能看见别家的账号。
+   */
+  list: (params?: { status?: UserAccountStatus; tenant_id?: string }) =>
+    get<UserOut[]>(
+      '/users',
+      params && (params.status || params.tenant_id)
+        ? { params }
+        : undefined,
+    ),
   /**
    * 指派归属时的候选人：只有用户名与角色 id。
    *
@@ -1812,6 +1875,8 @@ export const usersApi = {
     expires_at?: number;
     /** 区域管理员可管理的区域名（连接的 region 标签），可多个 */
     regions?: string[];
+    /** 所属租户；不传 = 默认租户。租户管理员会被后端强制改写为本租户 */
+    tenant_id?: string;
   }) => post<UserOut>('/users', body),
   update: (
     username: string,
@@ -1831,6 +1896,13 @@ export const usersApi = {
       regions?: string[];
       /** 只有为 true 时才改动区域列表（用于区分「不改」与「清空」） */
       set_regions?: boolean;
+      /**
+       * 所属租户。与 set_regions 同一个套路：靠 set_tenant 区分「不改」与
+       * 「改回默认租户」—— 没有这个开关，任何一次改名都会把人搬回 default。
+       * 只有超管能真正改动，其他人传了也会 403。
+       */
+      tenant_id?: string;
+      set_tenant?: boolean;
     },
   ) => put<UserOut>(`/users/${username}`, body),
   remove: (username: string) => del<{ deleted?: boolean; username?: string }>(`/users/${username}`),
@@ -1876,6 +1948,108 @@ export const usersApi = {
 };
 
 /* ---------------------------------------------------------------------------
+   多租户边界
+   --------------------------------------------------------------------------- */
+
+export const tenantsApi = {
+  /** 全部租户（默认租户在前）。租户管理员只拿得到自己那一个 */
+  list: () => get<TenantOut[]>('/tenants'),
+  get: (id: string) => get<TenantOut>(`/tenants/${id}`),
+  create: (body: {
+    id: string;
+    name: string;
+    description?: string;
+    status?: TenantStatus;
+    internal_visibility?: TenantVisibility;
+  }) => post<TenantOut>('/tenants', body),
+  update: (
+    id: string,
+    body: {
+      name?: string;
+      description?: string;
+      status?: TenantStatus;
+      internal_visibility?: TenantVisibility;
+    },
+  ) => put<TenantOut>(`/tenants/${id}`, body),
+  remove: (id: string) => del<{ deleted: string }>(`/tenants/${id}`),
+  /** 租户级行为开关（AI 助手、告警抄送本租户管理员） */
+  getSettings: (id: string) => get<TenantSettings>(`/tenants/${id}/settings`),
+  saveSettings: (
+    id: string,
+    body: { ai_enabled?: boolean; notify_tenant_admins?: boolean },
+  ) => put<TenantSettings>(`/tenants/${id}/settings`, body),
+  /** 租户兜底额度：用户/组没配时才用它，不是上限 */
+  getQuota: (id: string) => get<TenantQuotaReport>(`/tenants/${id}/quota`),
+  saveQuota: (id: string, quota: QuotaLimits | null) =>
+    put<TenantQuotaReport>(`/tenants/${id}/quota`, { quota }),
+  /** 用量看板：总量 → 组 → 人；group 非空时只统计该组 */
+  usage: (id: string, groupId?: string) =>
+    get<TenantUsage>(
+      `/tenants/${id}/usage${groupId ? `?group_id=${encodeURIComponent(groupId)}` : ''}`,
+    ),
+  usageReports: (id: string) => get<UsageReport[]>(`/tenants/${id}/usage/reports`),
+  saveUsageReport: (
+    id: string,
+    body: {
+      id?: string;
+      group_id?: string;
+      period: 'weekly' | 'monthly';
+      recipients: string;
+      enabled?: boolean;
+    },
+  ) => post<UsageReport>(`/tenants/${id}/usage/reports`, body),
+  deleteUsageReport: (id: string, reportId: string) =>
+    del<{ deleted: string }>(`/tenants/${id}/usage/reports/${reportId}`),
+  /** 立即生成并投递一份；dryRun 默认 true（只渲染、不外发） */
+  runUsageReport: (id: string, reportId: string, dryRun = true) =>
+    post<{ ok: boolean; detail: string; subject: string; dry_run: boolean }>(
+      `/tenants/${id}/usage/reports/${reportId}/run?dry_run=${dryRun}`,
+    ),
+};
+
+/* ---------------------------------------------------------------------------
+   用户组（租户内的一组人）
+   --------------------------------------------------------------------------- */
+
+export const userGroupsApi = {
+  /** 组列表；租户管理员无论传什么都只看得到自己租户 */
+  list: (tenantId?: string) =>
+    get<UserGroupOut[]>(
+      tenantId
+        ? `/user-groups?tenant_id=${encodeURIComponent(tenantId)}`
+        : '/user-groups',
+    ),
+  get: (id: string) => get<UserGroupOut>(`/user-groups/${id}`),
+  create: (body: {
+    name: string;
+    description?: string;
+    /** 仅超管有效；租户管理员由后端强制为自己租户 */
+    tenant_id?: string;
+  }) => post<UserGroupOut>('/user-groups', body),
+  update: (
+    id: string,
+    body: { name?: string; description?: string },
+  ) => put<UserGroupOut>(`/user-groups/${id}`, body),
+  remove: (id: string) => del<{ deleted: string }>(`/user-groups/${id}`),
+  members: (id: string) =>
+    get<UserGroupMember[]>(`/user-groups/${id}/members`),
+  addMember: (id: string, username: string) =>
+    post<{ group_id: string; username: string; tenant_id: string }>(
+      `/user-groups/${id}/members`,
+      { username },
+    ),
+  removeMember: (id: string, username: string) =>
+    del<{ removed: string }>(
+      `/user-groups/${id}/members/${encodeURIComponent(username)}`,
+    ),
+  /** 组额度：成员没配个人额度时继承这一份（P2-1） */
+  getQuota: (id: string) => get<GroupQuotaReport>(`/user-groups/${id}/quota`),
+  /** ``quota=null`` = 清除这一层、回到继承（不是「显式不限」） */
+  saveQuota: (id: string, quota: QuotaLimits | null) =>
+    put<GroupQuotaReport>(`/user-groups/${id}/quota`, { quota }),
+};
+
+/* ---------------------------------------------------------------------------
    角色与权限目录
    --------------------------------------------------------------------------- */
 
@@ -1888,10 +2062,17 @@ export const rolesApi = {
     name: string;
     description?: string;
     permissions: string[];
+    tenant_id?: string | null;
   }) => post<RoleOut>('/roles', body),
   update: (
     id: string,
-    body: { name?: string; description?: string; permissions: string[] },
+    body: {
+      name?: string;
+      description?: string;
+      permissions: string[];
+      tenant_id?: string | null;
+      set_tenant?: boolean;
+    },
   ) => put<RoleOut>(`/roles/${id}`, body),
   remove: (id: string) => del<{ deleted: string }>(`/roles/${id}`),
   /** 角色默认额度：没单独配过的用户就按它走（超管角色不受额度限制，拒收） */
@@ -1919,6 +2100,43 @@ export const quotaApi = {
    * 「谁快满了」不必逐个打开用户编辑器，也不必为此发 N 次 PVE 请求。
    */
   overview: () => get<QuotaOverviewReport>('/quota/overview'),
+  /** 批量设置用户级额度；quota=null = 清除（回到继承） */
+  bulkApply: (body: {
+    usernames: string[];
+    quota: QuotaLimits | null;
+    reason?: string;
+  }) => post<BulkQuotaResult>('/quota/bulk', body),
+  /**
+   * 额度模板：保存一份额度，批量下发时直接选。
+   *
+   * 租户管理员只看得到「全局 + 本租户」；删除模板不会回滚已下发的额度。
+   */
+  templates: () => get<QuotaTemplateOut[]>('/quota/templates'),
+  createTemplate: (body: {
+    name: string;
+    quota: QuotaLimits;
+    description?: string;
+    tenant_id?: string;
+  }) => post<QuotaTemplateOut>('/quota/templates', body),
+  updateTemplate: (
+    id: string,
+    body: { name: string; quota: QuotaLimits; description?: string },
+  ) => put<QuotaTemplateOut>(`/quota/templates/${id}`, body),
+  deleteTemplate: (id: string) =>
+    del<{ deleted: string }>(`/quota/templates/${id}`),
+  /** 把模板应用到一批用户；逐条回报，部分失败不影响其余 */
+  applyTemplate: (id: string, body: { usernames: string[]; reason?: string }) =>
+    post<BulkQuotaResult>(`/quota/templates/${id}/apply`, body),
+  /** 提交额度申请（给自己）；普通用户默认传增量，绝对值仅保留兼容路径 */
+  requestQuota: (body: { delta?: QuotaDelta; quota?: QuotaLimits; reason?: string }) =>
+    post<QuotaRequestOut>('/quota/requests', body),
+  /** 申请列表：超管全量 / 租户管理员本租户 / 普通用户自己 */
+  requests: (status?: 'pending' | 'approved' | 'rejected') =>
+    get<{ items: QuotaRequestOut[] }>('/quota/requests', {
+      params: status ? { status } : {},
+    }),
+  decideRequest: (id: string, body: { approve: boolean; note?: string }) =>
+    post<QuotaRequestOut>(`/quota/requests/${id}/decide`, body),
 };
 
 /* ---------------------------------------------------------------------------
@@ -2247,9 +2465,15 @@ export const frpApi = {
 };
 
 export const alertsApi = {
-  /** 告警总览；q 同时匹配对象名称与规则名称（服务端筛，不是只筛当前页） */
-  get: (q?: string) =>
-    get<AlertsOverview>("/alerts", q ? { params: { q } } : undefined),
+  /** 告警总览；q 同时匹配对象名称与规则名称（服务端筛，不是只筛当前页）。
+   *  tenantId 仅管理员生效：按租户成员收窄规则 / 历史 / 进行中告警。 */
+  get: (q?: string, tenantId?: string) =>
+    get<AlertsOverview>("/alerts", {
+      params: {
+        ...(q ? { q } : {}),
+        ...(tenantId ? { tenant_id: tenantId } : {}),
+      },
+    }),
   /** 保存当前用户的邮件 / 飞书文案模板 */
   saveTemplate: (cfg: AlertTemplate) =>
     put<{ template: AlertTemplate; template_placeholders: string[] }>(

@@ -41,19 +41,23 @@ def is_local(host_id: str) -> bool:
     return str(host_id or "") in ("", LOCAL_HOST_ID)
 
 
-def _scope(user: Dict[str, Any]) -> Optional[str]:
-    """``None`` = 管理员（不限）。"""
-    return security.visible_owner(user)
+async def scope_owners(user: Dict[str, Any]) -> Optional[Set[str]]:
+    """可见归属集合：``None`` = 管理员（不限）。
+
+    多租户改造后从一个用户名变成集合：租户 ``shared`` 或租户管理员能看到本租户
+    同事添加的主机。``isolated``（默认）与改造前完全一致（只有自己）。
+    """
+    return await security.visible_owners(user)
 
 
 async def visible_host_rows(user: Dict[str, Any]) -> List[Dict[str, Any]]:
     """当前用户可见的受管主机**原始行**（含加密凭据，只允许后端内部使用）。"""
     rows = await sshremote.list_hosts()
-    scope = _scope(user)
+    scope = await scope_owners(user)
     if scope is None:
         return rows
     owners = await ownership.owners_map(ownership.KIND_SSH_HOST)
-    return [row for row in rows if owners.get(str(row.get("id") or "")) == scope]
+    return [row for row in rows if owners.get(str(row.get("id") or "")) in scope]
 
 
 async def allowed_host_ids(user: Dict[str, Any]) -> Optional[Set[str]]:
@@ -66,7 +70,7 @@ async def allowed_host_ids(user: Dict[str, Any]) -> Optional[Set[str]]:
     ``None`` 只表示「受管主机不限」，**不代表本机也在内** —— 本机是否算数由
     ``localhost.enabled()`` 单独决定，那五个聚合函数里都会再与一次。
     """
-    scope = _scope(user)
+    scope = await scope_owners(user)
     if scope is None:
         return None
     return {str(row.get("id") or "") for row in await visible_host_rows(user)}
@@ -76,8 +80,11 @@ def assert_admin(user: Dict[str, Any]) -> None:
     """只校验「是管理员」，不看本机是否已导入。
 
     本机状态查询接口用它 —— 否则未导入时连「该显示导入按钮」这件事都问不出来。
+
+    「管理员」就只认 ``is_admin``：不能拿 ``visible_owners(...) is None`` 来判断，
+    因为那会把「不限制」与「管理员」混为一谈（区域管理员在主机视角下是受限的）。
     """
-    if _scope(user) is None:
+    if security.is_admin(user):
         return
     raise HTTPException(
         status_code=403,
@@ -107,11 +114,11 @@ async def assert_host_access(user: Dict[str, Any], host_id: str) -> Dict[str, An
     row = await sshremote.get_host(host_id)
     if not row:
         raise HTTPException(status_code=404, detail="主机不存在")
-    scope = _scope(user)
+    scope = await scope_owners(user)
     if scope is None:
         return row
     owner = await ownership.get_owner(ownership.KIND_SSH_HOST, host_id)
-    if owner != scope:
+    if owner not in scope:
         raise HTTPException(
             status_code=403,
             detail="该受管主机不属于当前用户，无权查看或操作",

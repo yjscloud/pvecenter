@@ -364,12 +364,30 @@ export function LxcCreateWizard({
     open && Boolean(targetConn),
   );
 
-  /* IP 地址池（可选）：网段选择与静态地址预填都用它，与快速部署同一个接口 */
+  /* 网桥初始值是写死的 vmbr0，但节点上未必有它（只配了 OVS 桥的环境很常见）。
+     清单回来后，当前值不在这台节点上就换成第一个真实网桥 —— 否则界面上那个框
+     是空的、状态里却还留着 vmbr0，提交时按一个不存在的桥下发；池又按二层网络
+     过滤，网桥对不上就一个网段都选不出来，静态地址自然没有回填。用户自己选过
+     的值一定在候选里，不会被改掉。 */
+  useEffect(() => {
+    if (!open || bridges.options.length === 0) return;
+    setForm((f) => {
+      if (f.bridge && bridges.options.some((o) => o.value === f.bridge)) return f;
+      const first =
+        bridges.options.find((o) => o.value.startsWith('vmbr')) ?? bridges.options[0];
+      return { ...f, bridge: first.value };
+    });
+  }, [open, bridges.options]);
+
+  /* IP 地址池（可选）：网段选择与静态地址预填都用它，与快速部署同一个接口。
+     staleTime 对齐后端的快照 TTL（app/ippool.py 的 SCAN_TTL_SECONDS = 10s）：
+     比它短没有意义 —— 后端返回的仍是同一份快照；比它长则可能拿着一份过时的
+     空闲清单去预填，别人刚占的地址会被填进来，提交时才撞车。 */
   const poolsQuery = useQuery({
     queryKey: ['ip-pools'],
     queryFn: ipPoolsApi.get,
     enabled: open,
-    staleTime: 30_000,
+    staleTime: 10_000,
     retry: false,
   });
 
@@ -957,7 +975,10 @@ export function LxcCreateWizard({
               node={form.node}
               connection={targetConn}
               pools={poolsQuery.data?.pools ?? []}
-              ready={Boolean(poolsQuery.data)}
+              /* 网桥清单没到之前先不做自动选择：此时 form.bridge 还是兜底的
+                 vmbr0，池按它过滤可能一个都不匹配，会先把用户退回 DHCP；等真实
+                 网桥拿到再判一次，结论才是对的。 */
+              ready={Boolean(poolsQuery.data) && !bridges.isLoading}
               poolError={
                 poolsQuery.isError ? errorMessage(poolsQuery.error) : undefined
               }

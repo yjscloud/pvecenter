@@ -21,7 +21,7 @@ import { schedulerApi } from '../api/endpoints';
 import { errorMessage } from '../api/client';
 import type { BadgeVariant, SchedulerJob } from '../api/types';
 import { PageShell } from '../components/Layout';
-import { Card, CardHeader, KpiCard } from '../components/ui/Card';
+import { Card, CardHeader, StatCell, StatStrip } from '../components/ui/Card';
 import { Badge } from '../components/ui/Badge';
 import { Button } from '../components/ui/Button';
 import { Field, Input } from '../components/ui/Input';
@@ -382,40 +382,40 @@ export function Scheduler() {
       ) : null}
 
       {/* ---- KPI ---- */}
-      <div className="grid grid-4">
-        <KpiCard
+      <StatStrip columns={4}>
+        <StatCell
           label={t('scheduler.kpi.total')}
           value={query.data?.total ?? 0}
-          icon={<IconTasks size={16} />}
+          icon={<IconTasks size={18} />}
           tone="accent"
           loading={query.isLoading}
           hint={t('scheduler.kpi.enabledHint', { n: query.data?.enabled ?? 0 })}
         />
-        <KpiCard
+        <StatCell
           label={t('scheduler.kpi.running')}
           value={query.data?.running ?? 0}
-          icon={<IconActivity size={16} />}
+          icon={<IconActivity size={18} />}
           tone="accent"
           loading={query.isLoading}
           hint={t('scheduler.kpi.runningHint')}
         />
-        <KpiCard
+        <StatCell
           label={t('scheduler.kpi.failing')}
           value={failing.length}
-          icon={<IconAlert size={16} />}
+          icon={<IconAlert size={18} />}
           tone={failing.length ? 'danger' : 'success'}
           loading={query.isLoading}
           hint={failing.length ? t('scheduler.kpi.failingHint') : t('scheduler.kpi.allOk')}
         />
-        <KpiCard
+        <StatCell
           label={t('scheduler.kpi.stale')}
           value={stale.length}
-          icon={<IconClock size={16} />}
+          icon={<IconClock size={18} />}
           tone={stale.length ? 'warning' : 'success'}
           loading={query.isLoading}
           hint={t('scheduler.kpi.staleHint')}
         />
-      </div>
+      </StatStrip>
 
       {/* ---- 失败明细：放在最上面，这是最该被处理的信息 ---- */}
       {failing.length > 0 ? (

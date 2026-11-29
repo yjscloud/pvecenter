@@ -216,12 +216,16 @@ def _patch_connections(monkeypatch) -> None:
 
 
 def test_connections_list_is_minimal_for_operator(api, monkeypatch) -> None:
-    """普通用户只拿 id + 展示名：地址 / 区域 / 状态 / 兜底标记都不下发。"""
+    """普通用户只拿 id / 展示名 / 区域：地址、凭据、状态与兜底标记都不下发。
+
+    区域是节点 / 存储 / 网络三页的分组标签，缺了它普通用户只能看到「未分区」；
+    它不是地址也不是凭据，与区域管理员的范围判定无关。
+    """
     _patch_connections(monkeypatch)
     operator = user_with_permissions(api, ["node.view"], "conn-operator")
     resp = api.get("/api/connections", headers=operator)
     assert resp.status_code == 200, resp.text
-    assert resp.json() == [{"id": "c1", "name": "广州机房"}]
+    assert resp.json() == [{"id": "c1", "name": "广州机房", "region": "gz"}]
 
 
 def test_connections_list_full_view_is_admin_only(api, monkeypatch) -> None:
@@ -245,16 +249,22 @@ def test_connection_status_probe_is_admin_only(api) -> None:
     assert api.get("/api/connections/status", headers=operator).status_code == 403
 
 
-# ------------------------------------------------- BUG-017 节点口径一致
-def test_creator_without_node_view_gets_desensitised_nodes(api) -> None:
+# --------------------------------------- 节点概况对建机账号可见（选宿主机用）
+def test_creator_without_node_view_still_gets_placement_metrics(api) -> None:
+    """只有 vm.create、没有 node.view 的账号也要拿到 CPU / 内存 / 磁盘。
+
+    建机向导的「部署位置」卡片刻度就靠这三条：缺了它们，节点下拉只能显示
+    0%，看起来像一台空闲机器。列表只放概况；更细的节点详情仍然 403。
+    """
     creator = user_with_permissions(api, ["vm.create"], "node-creator")
     response = api.get("/api/nodes", headers=creator)
     assert response.status_code == 200
     nodes = response.json()
     assert nodes and nodes[0]["node"] == "pve1"
-    # 选宿主机够用的字段还在
     assert nodes[0]["status"] == "online"
-    # 监控读数不下发；详情接口仍是 403，两处口径一致
-    for key in ("cpu", "maxcpu", "mem", "maxmem", "disk", "maxdisk", "uptime"):
-        assert key not in nodes[0]
+    assert nodes[0]["cpu"] == 0.15
+    assert nodes[0]["maxcpu"] == 16
+    assert nodes[0]["maxmem"] == 64 * 1024**3
+    assert nodes[0]["maxdisk"] == 500 * 1024**3
+    # 更细的读数仍只对 node.view 开放：列表与详情不再强行同一口径
     assert api.get("/api/nodes/pve1/status", headers=creator).status_code == 403

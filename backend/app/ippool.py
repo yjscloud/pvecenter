@@ -41,7 +41,7 @@ import time
 from dataclasses import dataclass
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
-from . import database, store
+from . import database, ownership, store
 from .pve import parallel
 
 logger = logging.getLogger(__name__)
@@ -128,13 +128,24 @@ def owners_of(pool: Dict[str, Any]) -> List[str]:
     return clean_owners(pool.get("owner"))
 
 
-def visible_to(pool: Dict[str, Any], username: str) -> bool:
+def visible_to(pool: Dict[str, Any], username: Any) -> bool:
     """普通用户能不能看到这个池：名单里有他本人，或者名单是「全部用户」。
 
     空名单（公共池）对普通用户不可见 —— 与单归属时代一致。
+
+    ``username`` 支持三种形态（与 ``ownership.Scope`` 同一套口径）：``None`` =
+    不限制（管理员）、单个用户名（写路径 / 老调用）、用户名集合（租户视角 ——
+    名单与可见集合有交集就算可见）。池名单本身是管理员显式配的，集合里只会有
+    本租户成员，所以不会把别人的池放出去。
     """
     owners = owners_of(pool)
-    return ALL_USERS in owners or username in owners
+    if ALL_USERS in owners:
+        return True
+    if username is None:
+        return True
+    if isinstance(username, str):
+        return username in owners
+    return bool(set(owners) & set(username))
 
 
 def legacy_pool_id(pool: Dict[str, Any]) -> str:

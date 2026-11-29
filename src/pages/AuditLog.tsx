@@ -5,10 +5,10 @@
 
 import { useEffect, useMemo, useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
-import { auditApi, exportUrl } from '../api/endpoints';
+import { auditApi, exportUrl, tenantsApi } from '../api/endpoints';
 import { errorMessage, isNotImplemented } from '../api/client';
 import { PageShell } from '../components/Layout';
-import { Card, CardHeader, KpiCard } from '../components/ui/Card';
+import { Card, CardHeader, StatCell, StatStrip } from '../components/ui/Card';
 import { Badge } from '../components/ui/Badge';
 import { Button } from '../components/ui/Button';
 import { Input, Select, Field } from '../components/ui/Input';
@@ -115,7 +115,17 @@ export function AuditLog() {
      筛选框摆给一个永远只能看自己的人。 */
   const { isAdmin } = useAuth();
 
+  /* 租户下拉只给管理员：租户管理员/普通成员的可见范围由后端按自身租户收窄，
+     传 tenant_id 也不生效，摆出来只会让人以为能切到别处。 */
+  const tenantsQuery = useQuery({
+    queryKey: ['tenants'],
+    queryFn: tenantsApi.list,
+    enabled: isAdmin,
+    staleTime: 60_000,
+  });
+
   const [username, setUsername] = useState('');
+  const [tenantId, setTenantId] = useState('');
   const [action, setAction] = useState('');
   const [result, setResult] = useState('');
   const [range, setRange] = useState('');
@@ -147,6 +157,7 @@ export function AuditLog() {
       limit: pageSize,
       offset,
       username: username.trim() || undefined,
+      tenant_id: tenantId || undefined,
       action: action || undefined,
       result: result || undefined,
       start: timeWindow.start,
@@ -155,7 +166,7 @@ export function AuditLog() {
          当前这一页 —— 审计表几十万行，本页过滤搜 IP 基本搜不到。 */
       search: search.trim() || undefined,
     }),
-    [pageSize, offset, username, action, result, timeWindow, search],
+    [pageSize, offset, username, tenantId, action, result, timeWindow, search],
   );
 
   const auditQuery = useQuery({
@@ -167,7 +178,7 @@ export function AuditLog() {
   /* 条件变化时回到第 1 页 */
   useEffect(() => {
     setPage(1);
-  }, [username, action, result, range, search, pageSize]);
+  }, [username, tenantId, action, result, range, search, pageSize]);
 
   /* 关键词已上移到服务端，这里只剩「被额度挡住」的本地收窄：额度拒绝的原因
      藏在 detail JSON 的 reason 里（quota / quota_stats），后端没有这一列可筛。 */
@@ -259,6 +270,7 @@ export function AuditLog() {
 
   const resetFilters = () => {
     setUsername('');
+    setTenantId('');
     setAction('');
     setResult('');
     setRange('');
@@ -267,7 +279,9 @@ export function AuditLog() {
     setPage(1);
   };
 
-  const hasFilters = Boolean(username || action || result || range || search || quotaOnly);
+  const hasFilters = Boolean(
+    username || tenantId || action || result || range || search || quotaOnly,
+  );
 
   /* ---- 导出 CSV（当前页） ---- */
   const exportCsv = () => {
@@ -320,6 +334,7 @@ export function AuditLog() {
     window.open(
       exportUrl('audit', {
         username: username.trim() || undefined,
+        tenant_id: tenantId || undefined,
         action: action || undefined,
         result: result || undefined,
         start: seconds(timeWindow.start),
@@ -459,35 +474,35 @@ export function AuditLog() {
       ) : null}
 
       {/* 统计 */}
-      <div className="grid grid-4">
-        <KpiCard
+      <StatStrip columns={4}>
+        <StatCell
           label={t('audit.kpi.total')}
           value={total}
           icon={<IconAudit size={18} />}
           tone="accent"
           loading={auditQuery.isLoading}
         />
-        <KpiCard
+        <StatCell
           label={t('audit.kpi.pageSuccess')}
           value={pageStats.success}
           icon={<IconCheck size={18} />}
           tone="success"
           loading={auditQuery.isLoading}
         />
-        <KpiCard
+        <StatCell
           label={t('audit.kpi.pageFailed')}
           value={pageStats.failure}
           icon={<IconAlert size={18} />}
           tone={pageStats.failure > 0 ? 'danger' : 'neutral'}
           loading={auditQuery.isLoading}
         />
-        <KpiCard
+        <StatCell
           label={t('audit.kpi.pageSize')}
           value={pageSize}
           icon={<IconFilter size={18} />}
           tone="neutral"
         />
-      </div>
+      </StatStrip>
 
       {/* 筛选区 */}
       <Card>
@@ -505,6 +520,24 @@ export function AuditLog() {
         />
         <div className="dyn-list">
           <div className="dyn-row">
+            {/* 租户筛选：只有管理员能跨租户看；租户管理员/普通成员传了也不
+                生效（后端忽略），所以不摆给他们。 */}
+            {isAdmin ? (
+              <Field label={t('audit.fieldTenant')}>
+                <Select
+                  value={tenantId}
+                  onChange={(e) => setTenantId(e.target.value)}
+                  options={[
+                    { label: t('audit.tenantAll'), value: '' },
+                    ...(tenantsQuery.data ?? []).map((item) => ({
+                      label: item.name || item.id,
+                      value: item.id,
+                    })),
+                  ]}
+                />
+              </Field>
+            ) : null}
+
             {/* 「操作者」筛选只对管理员有意义：其他人无论填谁都只会拿到自己的
                 记录（后端会 403），摆出来只会让人以为能看到别人的日志。 */}
             {isAdmin ? (
@@ -719,6 +752,10 @@ const ACTION_LABELS: Record<string, MessageKey> = {
   vm_move: 'audit.act.vm_move',
   vm_migrate: 'audit.act.vm_migrate',
   vm_template: 'audit.act.vm_template',
+  vm_steward: 'audit.act.vm_steward',
+  vm_unsteward: 'audit.act.vm_unsteward',
+  ct_steward: 'audit.act.ct_steward',
+  ct_unsteward: 'audit.act.ct_unsteward',
   snapshot_create: 'audit.act.snapshot_create',
   snapshot_rollback: 'audit.act.snapshot_rollback',
   snapshot_delete: 'audit.act.snapshot_delete',
@@ -738,6 +775,15 @@ const ACTION_LABELS: Record<string, MessageKey> = {
   user_delete: 'audit.act.user_delete',
   user_password: 'audit.act.user_password',
   user_expire: 'audit.act.user_expire',
+  tenant_create: 'audit.act.tenant_create',
+  tenant_update: 'audit.act.tenant_update',
+  tenant_delete: 'audit.act.tenant_delete',
+  tenant_quota: 'audit.act.tenant_quota',
+  user_group_create: 'audit.act.user_group_create',
+  user_group_update: 'audit.act.user_group_update',
+  user_group_delete: 'audit.act.user_group_delete',
+  user_group_member_add: 'audit.act.user_group_member_add',
+  user_group_member_remove: 'audit.act.user_group_member_remove',
   auth_new_ip: 'audit.act.auth_new_ip',
   config_update: 'audit.act.config_update',
   task_stop: 'audit.act.task_stop',

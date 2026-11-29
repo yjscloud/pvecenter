@@ -113,10 +113,14 @@ async def list_isolated(user: Dict[str, Any] = Depends(VIEW)) -> Dict[str, Any]:
     不该跨用户可见。
     """
     records = await quarantine_store.list_records()
-    scope = security.visible_owner(user)
+    scope = await security.visible_owners(user)
     if scope is not None:
         vm_owners = await ownership.guest_owners_map()
-        records = [item for item in records if _record_owner(item, vm_owners) == scope]
+        records = [
+            item
+            for item in records
+            if ownership.sees(scope, _record_owner(item, vm_owners))
+        ]
     items: List[Dict[str, Any]] = records
     return {"items": items, "count": len(items)}
 

@@ -17,7 +17,14 @@ from typing import Any, Dict
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 
-from .. import guestguard, ownership, reinstall, security, store, vmconfig
+from .. import (
+    guestguard,
+    ownership,
+    reinstall,
+    security,
+    store,
+    vmconfig,
+)
 from ..vm_scope import bind_node_connection
 from ..pve import ProxmoxError, get_client, requested_connection
 from ..schemas import VmReinstallRequest
@@ -132,7 +139,7 @@ async def reinstall_vm(
             target_storage=payload.target_storage,
             # 地址池的可见范围：重装要沿用 / 重新分配池内地址，普通用户只能用
             # 分给自己的池；管理员传 None（不限）。
-            owner_scope=security.visible_owner(user),
+            owner_scope=security.visible_owner(user),  # 写入语义：归属只能记一个人
             hostname=payload.hostname or None,
             ci_user=payload.ci_user or None,
             ci_password=payload.ci_password or None,

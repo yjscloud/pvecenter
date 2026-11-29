@@ -156,19 +156,26 @@ async def build_scope(user: Dict[str, Any]) -> Optional[TaskScope]:
     if security.is_region_admin(user):
         return TaskScope(regions=list(security.user_regions(user)))
 
-    owner = security.visible_owner(user)
-    if owner is None:
+    # 可见归属从一个用户名变成用户名集合：
+    #   * 租户 isolated（默认）→ 只有自己，与改造前完全一致；
+    #   * 租户 shared / 租户管理员 → 本租户全体成员；
+    #   * 管理员 / 区域管理员 → None（上面已经短路）。
+    owners = await security.visible_owners(user)
+    if owners is None:
         return None
+    if not owners:
+        return TaskScope(owned={}, legacy=set())
+
     owned: Dict[str, Set[Tuple[str, str]]] = {}
     legacy: Set[Tuple[str, str]] = set()
-    for kind in ownership.GUEST_KINDS:
-        for ref in await ownership.list_owned(kind, owner):
-            parts = str(ref).rsplit(":", 2)
-            if len(parts) != 3:
-                continue
-            cid, node, vmid = parts
-            if cid in (LEGACY_CONNECTION, ""):
-                legacy.add((node, vmid))
-            else:
-                owned.setdefault(cid, set()).add((node, vmid))
+    # 一次查完（类别 × 人名），不再按 kind 逐次往返
+    for ref in await ownership.list_owned_multi(ownership.GUEST_KINDS, owners):
+        parts = str(ref).rsplit(":", 2)
+        if len(parts) != 3:
+            continue
+        cid, node, vmid = parts
+        if cid in (LEGACY_CONNECTION, ""):
+            legacy.add((node, vmid))
+        else:
+            owned.setdefault(cid, set()).add((node, vmid))
     return TaskScope(owned=owned, legacy=legacy)

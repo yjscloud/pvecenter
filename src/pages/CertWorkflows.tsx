@@ -7,6 +7,8 @@
    编辑器以全屏浮层打开，不再单独占一个页面；顶部返回即回到本工作台。
    ========================================================================== */
 
+/* 工作流样式只服务这几个页面：随路由懒加载，不占后台首屏 */
+import '../styles/workflow.css';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { useQuery, useQueryClient } from '@tanstack/react-query';

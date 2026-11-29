@@ -51,6 +51,7 @@ from . import (
     dnsproviders,
     formatters,
     i18n,
+    ownership,
     store,
 )
 from .certpipeline import Context, Pipeline, RunResult, Step, StepResult
@@ -1629,7 +1630,7 @@ async def rewrap_secrets(owner: str = "") -> Dict[str, int]:
         for item in items:
             if not isinstance(item, dict):
                 continue
-            if owner and str(item.get("username") or "") != owner:
+            if not ownership.sees(owner, item.get("username")):
                 continue
             has_secret = _rewrap_fields(item, SITE_SECRETS)
             for target in item.get("targets") or []:
@@ -1763,7 +1764,7 @@ def visible_sites(sites: List[Dict[str, Any]], owner: Optional[str]) -> List[Dic
     """按可见范围过滤站点：``owner=None``（管理员）表示全部。"""
     if owner is None:
         return list(sites)
-    return [site for site in sites if site_owner(site) == owner]
+    return [site for site in sites if ownership.sees(owner, site_owner(site))]
 
 
 async def get_site(site_id: str, owner: Optional[str] = None) -> Optional[Dict[str, Any]]:
@@ -2154,7 +2155,7 @@ async def record_log(
 async def logs(
     limit: int = 80,
     site_id: str = "",
-    owner: Optional[str] = None,
+    owner: "ownership.Scope" = None,
     *,
     run_id: str = "",
     node_id: str = "",
@@ -2163,9 +2164,13 @@ async def logs(
 ) -> List[Dict[str, Any]]:
     """部署日志查询。
 
-    ``owner=None``（管理员）返回全部，否则只看该用户的。可按运行 / 步骤过滤，
-    ``after_id`` 是做增量拉取的游标（自增主键，比时间戳更可靠 —— 同一秒里
-    可能连着写好几条）。
+    ``owner`` 支持三种形态（与 ``security.visible_owners`` 的三态一致）：
+    ``None``（管理员）返回全部；单个用户名只看该用户；用户名集合（租户
+    ``shared`` / 租户管理员）按 ``IN (...)`` 过滤。**集合不能当单个绑定参数用** ——
+    直接塞进 ``username = ?`` 会让 MySQL 报「Operand should contain 1 column(s)」。
+
+    可按运行 / 步骤过滤，``after_id`` 是做增量拉取的游标（自增主键，比时间戳更
+    可靠 —— 同一秒里可能连着写好几条）。
 
     ``ascending=True`` 时按写入顺序返回：步骤内的日志要的是「先申请、后下载、
     再写盘」的因果顺序，倒序读起来是反的。
@@ -2176,8 +2181,17 @@ async def logs(
         clauses.append("site_id = ?")
         params.append(str(site_id))
     if owner is not None:
-        clauses.append("username = ?")
-        params.append(owner)
+        if isinstance(owner, str):
+            clauses.append("username = ?")
+            params.append(owner)
+        else:
+            names = sorted({str(name) for name in owner if str(name)})
+            if not names:
+                # 空集合 = 什么都看不见（不能退化成「不过滤」）
+                return []
+            marks = ", ".join("?" for _ in names)
+            clauses.append(f"username IN ({marks})")
+            params.extend(names)
     if run_id:
         clauses.append("run_id = ?")
         params.append(str(run_id))
@@ -2206,7 +2220,7 @@ async def run_logs(
     node_id: str = "",
     after_id: int = 0,
     limit: int = 200,
-    owner: Optional[str] = None,
+    owner: "ownership.Scope" = None,
 ) -> Dict[str, Any]:
     """某次运行的步骤日志（增量拉取）。
 
@@ -2242,7 +2256,7 @@ async def run_detail(run_id: str, owner: Optional[str] = None) -> Dict[str, Any]
     head = await certflow_store.get_run(run_id)
     rows = await logs(limit=500, run_id=run_id, ascending=True)
     if owner is not None:
-        rows = [r for r in rows if str(r.get("username") or "") == owner]
+        rows = [r for r in rows if ownership.sees(owner, r.get("username"))]
 
     grouped: Dict[str, List[Dict[str, Any]]] = {}
     for row in rows:
@@ -2363,12 +2377,21 @@ async def retry_run(run_id: str, owner: Optional[str] = None) -> Dict[str, Any]:
     }
 
 
-async def clear_logs(owner: Optional[str] = None) -> int:
+async def clear_logs(owner: "ownership.Scope" = None) -> int:
+    """清空部署日志；``owner`` 的语义与 :func:`logs` 相同（集合按 ``IN`` 过滤）。"""
     sql = "DELETE FROM cert_deploy_log"
     params: Tuple[Any, ...] = ()
     if owner is not None:
-        sql += " WHERE username = ?"
-        params = (owner,)
+        if isinstance(owner, str):
+            sql += " WHERE username = ?"
+            params = (owner,)
+        else:
+            names = sorted({str(name) for name in owner if str(name)})
+            if not names:
+                return 0
+            marks = ", ".join("?" for _ in names)
+            sql += f" WHERE username IN ({marks})"
+            params = tuple(names)
     async with database.connect() as db:
         cursor = await db.execute(sql, params)
         removed = cursor.rowcount or 0
@@ -4965,7 +4988,7 @@ async def _notify_bulk_summary(
             for row in rows
         ]
         marker = next(
-            (site for site in sites if site_owner(site) == owner),
+            (site for site in sites if ownership.sees(owner, site_owner(site))),
             {"id": "", "username": owner, "domain": ""},
         )
         await certnotify.notify(
@@ -6523,17 +6546,18 @@ async def _rebuild_inventory_table(items: List[Dict[str, Any]]) -> None:
         logger.warning("刷新证书库存快照表失败", exc_info=True)
 
 
-async def inventory(owner: Optional[str] = None) -> List[Dict[str, Any]]:
+async def inventory(owner: "ownership.Scope" = None) -> List[Dict[str, Any]]:
     """站点证书清单：按「厂商 + 证书 ID」聚合，一张证书绑了几个站点一目了然。
 
     站点是唯一事实来源：这里先全量派生，再把结果物化到 ``cert_inventory``
-    快照表供统计/日历使用；``owner`` 只影响返回结果的可见范围。
+    快照表供统计/日历使用；``owner`` 只影响返回结果的可见范围，支持
+    ``None`` / 单个用户名 / 用户名集合（``ownership.sees`` 统一判定）。
     """
     items = _inventory_from_sites(visible_sites(await load_sites(), None))
     await _rebuild_inventory_table(items)
     if owner is None:
         return items
-    return [item for item in items if str(item.get("username") or "") == str(owner)]
+    return [item for item in items if ownership.sees(owner, item.get("username"))]
 
 
 def _expiry_bucket(days: Optional[int]) -> str:
@@ -6575,7 +6599,7 @@ def inventory_stats_from_items(items: List[Dict[str, Any]]) -> Dict[str, Any]:
     }
 
 
-async def inventory_stats(owner: Optional[str] = None) -> Dict[str, Any]:
+async def inventory_stats(owner: "ownership.Scope" = None) -> Dict[str, Any]:
     """证书到期分布与渠道/状态统计，供页面的统计卡与到期日历使用。"""
     return inventory_stats_from_items(await inventory(owner))
 
@@ -6620,7 +6644,7 @@ async def bind_to_sites(
     for site in await load_sites():
         if str(site.get("id") or "") not in wanted:
             continue
-        if owner and site_owner(site) != owner:
+        if not ownership.sees(owner, site_owner(site)):
             continue
         missing = _cert_covered_by(info, site)
         if missing:

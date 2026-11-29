@@ -174,6 +174,8 @@ export const enNode: Partial<Record<MessageKey, string>> = {
   'nodeDetail.kpiMemUsed': 'Memory used',
   'nodeDetail.kpiNet': 'Network throughput',
   'nodeDetail.kpiDiskIo': 'Disk I/O',
+  'nodeDetail.diskIoUnsupported':
+    'Proxmox node RRD does not expose disk I/O; check a VM or container for read/write throughput.',
   'nodeDetail.read': 'Read {v}',
   'nodeDetail.write': 'Write {v}',
   /* ------------------------------------------------------------ Connection manager */
@@ -435,11 +437,21 @@ export const enNode: Partial<Record<MessageKey, string>> = {
   'ippool.empty': 'No IP pools yet; click “Add pool” in the top right to create one (e.g. 192.168.1.0/24, range 100–200).',
   /* ---------------------------------------------------------------- Node comment */
   'nodeMeta.saved': 'Comment saved',
+
+  'nodeMeta.scopeAria': 'Note scope',
+  'nodeMeta.scopeGlobal': 'Global',
+  'nodeMeta.scopeTenant': 'This tenant',
+  'nodes.scopeTenantPlaceholder': 'Tenant id',
+  'nodes.scopeGroupPlaceholder': 'Group id',
   'nodeMeta.savedDetail': 'Node {node}',
   'nodeMeta.saveFailed': 'Failed to save',
   'nodeMeta.placeholderEdit': 'Add a comment (purpose / room / owner…)',
   'nodeMeta.placeholderEmpty': 'No comment',
   'nodeMeta.aria': 'Comment for node {node}',
+  'nodeMeta.sourceTenant': 'Source: this tenant',
+  'nodeMeta.sourceGlobal': 'Source: global default',
+  'nodeMeta.sourceHint':
+    'Which layer the shown comment comes from: this tenant when it has its own, otherwise the global default',
   /* ------------------------------------------------------------ Node sub-navigation */
   'nodeNav.labelNodes': 'Nodes',
   'nodeNav.labelConnections': 'Connections',
@@ -691,6 +703,9 @@ export const enNode: Partial<Record<MessageKey, string>> = {
   'nodes.scopeAddHint':
     'Granted users / roles can see this node and select it when creating a guest.',
   'nodes.scopeTypeUser': 'User',
+
+  'nodes.scopeTypeTenant': 'Tenant',
+  'nodes.scopeTypeGroup': 'Group',
   'nodes.scopeTypeRole': 'Role',
   'nodes.scopeUserPlaceholder': 'username',
   'nodes.scopeRolePlaceholder': 'role id',

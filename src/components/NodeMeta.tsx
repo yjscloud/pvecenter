@@ -12,6 +12,7 @@ import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { nodeNotesApi, nodesApi } from '../api/endpoints';
 import { errorMessage } from '../api/client';
 import { useToast } from '../hooks/useToast';
+import { useAuth } from '../hooks/useAuth';
 import { useT } from '../i18n';
 import type { NetworkInterface } from '../api/types';
 
@@ -108,6 +109,20 @@ export function NodeNoteField({
   const qc = useQueryClient();
   const toast = useToast();
   const notesQuery = useNodeNotes();
+  const { hasPermission } = useAuth();
+  /* 平台管理员默认写全局；只有租户设置权限的账号默认写本租户。 */
+  const canWriteGlobal = hasPermission('settings.manage');
+  const canWriteTenant = hasPermission('tenant.settings.manage');
+  const [scope, setScope] = useState<'global' | 'tenant'>(
+    canWriteGlobal ? 'global' : 'tenant',
+  );
+  /* 读到的是租户覆盖时，默认也写本租户：否则管理员改一条「看起来是本租户的」
+     备注，实际写进全局，其它租户的显示会跟着变，而界面上没有任何提示。 */
+  const source = notesQuery.data?.source ?? 'global';
+  useEffect(() => {
+    if (source === 'tenant' && canWriteTenant) setScope('tenant');
+    else if (canWriteGlobal) setScope('global');
+  }, [source, canWriteGlobal, canWriteTenant]);
   const saved = readNodeNote(notesQuery.data?.notes, connectionId, node);
   const [draft, setDraft] = useState(saved);
   const [saving, setSaving] = useState(false);
@@ -127,7 +142,7 @@ export function NodeNoteField({
       /* 旧键（只有节点名）不再保留：留着会让「另一台同名节点」继续显示这份
          备注，看起来像拆开没生效。旧值已经迁移到当前连接这一条上了。 */
       if (notesQuery.data?.notes?.[node] !== undefined) delete next[node];
-      await nodeNotesApi.save(next);
+      await nodeNotesApi.save(next, scope);
       await qc.invalidateQueries({ queryKey: ['node-notes'] });
       toast.success(t('nodeMeta.saved'), t('nodeMeta.savedDetail', { node }));
     } catch (err) {
@@ -139,30 +154,57 @@ export function NodeNoteField({
 
   return (
     <div
-      className="input-wrap"
       /* 卡片整体可点击跳转详情，这里阻止冒泡，避免点输入框被导航走 */
       onClick={(e) => e.stopPropagation()}
       onKeyDown={(e) => e.stopPropagation()}
     >
-      <input
-        className="input"
-        value={draft}
-        disabled={!canEdit || saving}
-        placeholder={
-          canEdit
-            ? t('nodeMeta.placeholderEdit')
-            : t('nodeMeta.placeholderEmpty')
-        }
-        aria-label={t('nodeMeta.aria', { node })}
-        onChange={(e) => setDraft(e.target.value)}
-        onBlur={() => void save()}
-        onKeyDown={(e) => {
-          if (e.key === 'Enter') {
-            e.preventDefault();
-            (e.target as HTMLInputElement).blur();
+      <div className="input-wrap">
+        {canWriteGlobal && canWriteTenant ? (
+          <select
+            className="input"
+            style={{ maxWidth: 92, marginRight: 6 }}
+            aria-label={t('nodeMeta.scopeAria')}
+            value={scope}
+            disabled={saving}
+            onChange={(e) => setScope(e.target.value as 'global' | 'tenant')}
+          >
+            <option value="global">{t('nodeMeta.scopeGlobal')}</option>
+            <option value="tenant">{t('nodeMeta.scopeTenant')}</option>
+          </select>
+        ) : null}
+        <input
+          className="input"
+          value={draft}
+          disabled={!canEdit || saving}
+          placeholder={
+            canEdit
+              ? t('nodeMeta.placeholderEdit')
+              : t('nodeMeta.placeholderEmpty')
           }
-        }}
-      />
+          aria-label={t('nodeMeta.aria', { node })}
+          onChange={(e) => setDraft(e.target.value)}
+          onBlur={() => void save()}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter') {
+              e.preventDefault();
+              (e.target as HTMLInputElement).blur();
+            }
+          }}
+        />
+      </div>
+      {/* 生效来源：租户覆盖存在时显示的是本租户那一份，否则回落全局。
+          不显示的话，「为什么另一台同名节点/别的租户看到的备注不一样」无从判断。 */}
+      {notesQuery.data ? (
+        <div
+          className="fs-xs text-muted"
+          style={{ marginTop: 2 }}
+          title={t('nodeMeta.sourceHint')}
+        >
+          {source === 'tenant'
+            ? t('nodeMeta.sourceTenant')
+            : t('nodeMeta.sourceGlobal')}
+        </div>
+      ) : null}
     </div>
   );
 }

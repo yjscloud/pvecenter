@@ -35,6 +35,7 @@ const ZH_FILES = [
   'src/i18n/locales/zh-CN.security.ts',
   'src/i18n/locales/zh-CN.monitor.ts',
   'src/i18n/locales/zh-CN.settings.ts',
+  'src/i18n/locales/zh-CN.identity.ts',
   'src/i18n/locales/zh-CN.ai.ts',
   'src/i18n/locales/zh-CN.landing.ts',
 ];
@@ -46,6 +47,7 @@ const EN_FILES = [
   'src/i18n/locales/en.security.ts',
   'src/i18n/locales/en.monitor.ts',
   'src/i18n/locales/en.settings.ts',
+  'src/i18n/locales/en.identity.ts',
   'src/i18n/locales/en.ai.ts',
   'src/i18n/locales/en.landing.ts',
 ];

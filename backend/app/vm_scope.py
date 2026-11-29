@@ -136,7 +136,7 @@ async def resolve_vm_connection(node: str, vmid: Any, owner: Optional[str]) -> s
         # 优先，其次才是「只有一条记录」这种能确定的情况。
         if owner:
             for conn_id, username in refs:
-                if username == owner:
+                if ownership.sees(owner, username):
                     return _normalize(conn_id)
         if len(refs) == 1:
             return _normalize(refs[0][0])
@@ -248,7 +248,7 @@ async def bind_vm_connection(
     if hinted:
         set_request_connection(hinted)
         return
-    conn_id = await resolve_vm_connection(node, vmid, security.visible_owner(user))
+    conn_id = await resolve_vm_connection(node, vmid, await security.visible_owners(user))
     if conn_id:
         set_request_connection(conn_id)
 
@@ -308,7 +308,7 @@ async def bind_task_connection(
     if not target_node:
         return
     conn_id = await resolve_task_connection(
-        upid, target_node, security.visible_owner(user)
+        upid, target_node, await security.visible_owners(user)
     )
     if conn_id:
         set_request_connection(conn_id)

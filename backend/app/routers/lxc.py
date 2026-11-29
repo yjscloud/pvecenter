@@ -29,6 +29,7 @@ from .. import (
     defaults,
     diskspec,
     guest_created,
+    guestquery,
     guestostype,
     guestip,
     guestnotify,
@@ -140,9 +141,21 @@ async def list_containers(
         ge=1,
         description="只返回前 N 条（默认全量）；总数见 X-Total-Count",
     ),
+    # 与 /vms 同一理由：普通默认值，便于单测直接调用；范围校验在分页/筛选函数里。
+    page: Optional[int] = None,
+    page_size: Optional[int] = None,
+    status: str = "",
+    tag: str = "",
+    q: str = "",
+    owner: str = "",
+    refs: str = "",
+    include_templates: bool = True,
+    sort: str = "",
+    order: str = "asc",
+    pins: str = "",
     user: Dict[str, Any] = Depends(security.require_permission("ct.view")),
 ) -> List[Dict[str, Any]]:
-    """所有容器。与 ``GET /vms`` 的口径保持一致（多连接聚合 + 归属过滤 + 可选 limit）。"""
+    """所有容器。与 ``GET /vms`` 的口径保持一致（多连接聚合 + 归属过滤 + 分页/筛选）。"""
     if requested_connection():
         cid = requested_connection()
         profile = next(
@@ -251,6 +264,7 @@ async def list_containers(
                 manual_ip = manual_ips.get(
                     (str(cid), int(item.get("vmid") or 0)), ""
                 )
+                item["manual_ip"] = manual_ip
                 item["ip_pool_name"] = ippool.pool_name_for_ip(pools, value or manual_ip)
 
         # 创建时间：同 /vms，缓存未命中时逐台读一次 config。
@@ -262,12 +276,17 @@ async def list_containers(
     if not result and failure is not None:
         _raise(failure)
 
-    owner = security.visible_owner(user)
-    # 与 /vms 同一套：容器同样要在每行回填归属人（见那边的说明），
+    # 与 /vms 同一套：``visible_owners`` 返回的是「能看哪些归属人」的集合
+    # （``None`` = 不限制），租户 shared / 租户管理员能看到同租户的容器。
+    visible = await security.visible_owners(user)
+    # 容器同样要在每行回填归属人（见 /vms 的说明），
     # 否则管理员在这一页看不出哪台是「无人认领」的
     owners = await ownership.owners_map_for(ownership.KIND_CT)
     # 「连接 + VMID」索引：迁移过的容器归属行还挂在旧节点下（见 /vms 同一段说明）
     owner_index = ownership.identity_index(owners)
+    # 运维代管（P2-7）：与 /vms 同一口径 —— 代管人在列表里也要看到自己代管的容器
+    stewards = await ownership.guest_stewards_map()
+    steward_index = ownership.identity_index(stewards)
 
     def _owner_of(item: Dict[str, Any]) -> str:
         conn = str(item.get("connection_id") or "")
@@ -277,8 +296,17 @@ async def list_containers(
             return found
         return owner_index.get((conn, vmid)) or owner_index.get(("-", vmid)) or ""
 
+    def _steward_of(item: Dict[str, Any]) -> str:
+        conn = str(item.get("connection_id") or "")
+        vmid = str(item.get("vmid") or "")
+        found = stewards.get(ownership.vm_ref(conn, str(item.get("node") or ""), vmid))
+        if found:
+            return found
+        return steward_index.get((conn, vmid)) or steward_index.get(("-", vmid)) or ""
+
     region_admin = security.is_region_admin(user)
-    if owner is not None:
+    me = str(user.get("username") or "")
+    if visible is not None:
         if region_admin:
             # 区域管理员看本区域全部容器（与 /vms 同口径）
             result = [
@@ -287,11 +315,22 @@ async def list_containers(
                 if security.region_in_scope(user, str(c.get("connection_region") or ""))
             ]
         else:
-            result = [c for c in result if _owner_of(c) == owner]
-    if owner is None or region_admin:
-        # 区域管理员同样要看得到归属人（理由见 /vms 那段）
+            # ``sees`` 而不是 ``== visible``：集合永远不等于字符串（见 /vms 同段）
+            result = [
+                c
+                for c in result
+                if ownership.sees(visible, _owner_of(c)) or _steward_of(c) == me
+            ]
+    if visible is None or region_admin or len(visible) > 1:
+        # 区域管理员同样要看得到归属人（理由见 /vms 那段）；
+        # 能看到同租户别人容器的人（``len(visible) > 1``）同理。
         for item in result:
             item["owner"] = _owner_of(item) or None
+    can_see_all_guests = visible is None or region_admin or len(visible) > 1
+    for item in result:
+        steward = _steward_of(item)
+        if steward and (can_see_all_guests or steward == me):
+            item["steward"] = steward
     for item in result:
         item.pop("connection_region", None)
 
@@ -332,8 +371,23 @@ async def list_containers(
                     or names.get((key[0], origin_node, origin_vmid), ""),
                 }
 
+    result = guestquery.filter_rows(
+        result,
+        status=status,
+        tag=tag,
+        q=q,
+        owner=owner,
+        refs=[item for item in refs.split(",") if item.strip()] if refs else None,
+        include_templates=include_templates,
+    )
+    result = guestquery.sort_rows(
+        result,
+        sort=sort,
+        order=order,
+        pins=[item for item in pins.split(",") if item.strip()] if pins else None,
+    )
     result = guest_summary_rows(result) if summary else result
-    return paginate_rows(result, response, limit)
+    return paginate_rows(result, response, limit, page=page, page_size=page_size)
 
 
 @router.get("/lxc/templates")
@@ -571,7 +625,7 @@ async def _assign_dhcp_ips(
             )
             for i in targets
         ],
-        owner_scope=security.visible_owner(user),
+        owner_scope=security.visible_owner(user),  # 写入语义：归属只能记一个人
         node=str(payload.node or ""),
         connection_id=_op_connection(),
         vmid=int(vmid),
@@ -604,6 +658,8 @@ async def _create_lxc_core(
     client: Any,
 ) -> Dict[str, Any]:
     """单台容器创建主体（不含范围 / 额度预检），供单台与批量入口共用。"""
+    # 主 IP 地址数额度（每台新容器按一条主地址计）
+    await quota.enforce_ip_create(user)
     # 根盘下限：解包系统模板本身就要 1~3G，给到 0 或 1G 时 pct 会在解包阶段
     # 失败，容器建出来也起不来。规格里的最小盘是 20G，这一项只挡手填。
     if int(payload.rootfs) < diskspec.MIN_LXC_ROOTFS_GB:
@@ -876,11 +932,16 @@ async def get_container_owner(
     # 目录里标注了「仅管理员 / 区域管理员」（见 security.PERMISSION_ROLES）：
     # 库里可能还存着授予过普通角色的历史角色，光靠界面置灰挡不住这里
     security.ensure_permission_role(user, "ct.assign")
-    ref = ownership.vm_ref(connection_id or _op_connection(), node, vmid)
+    conn = connection_id or _op_connection()
+    ref = ownership.vm_ref(conn, node, vmid)
     return {
         "node": node,
         "vmid": vmid,
         "owner": await ownership.get_owner_for(ownership.KIND_CT, ref),
+        # 代管人不参与归属判定，但界面要能在同一个弹窗里显示 / 撤销他
+        "steward": await ownership.get_guest_steward(
+            ownership.KIND_CT, conn, node, vmid
+        ),
     }
 
 
@@ -892,16 +953,56 @@ async def set_container_owner(
     request: Request,
     user: Dict[str, Any] = Depends(security.require_permission("ct.assign")),
 ) -> Dict[str, Any]:
-    """把容器指派给某个用户；``username`` 为空表示清除归属。"""
+    """把容器指派给某个用户；``username`` 为空表示清除归属。
+
+    ``role=steward`` 时只写运维代管（不改归属），与虚拟机端点同一套语义。
+    """
     security.ensure_permission_role(user, "ct.assign")
+    role = str(payload.get("role") or "owner").strip().lower()
+    if role not in ("owner", "steward"):
+        raise HTTPException(status_code=400, detail="role 只能是 owner 或 steward")
+
+    conn_id = payload.get("connection_id") or _op_connection()
+    ref = ownership.vm_ref(conn_id, node, vmid)
+    current = await ownership.get_owner_row(ownership.KIND_CT, ref)
+
+    if role == "steward":
+        result = await guestguard.set_guest_steward(
+            user,
+            request,
+            kind=ownership.KIND_CT,
+            connection=conn_id,
+            node=node,
+            vmid=vmid,
+            steward=payload.get("steward"),
+            owner_tenant=str((current or {}).get("tenant_id") or ""),
+            action_prefix="ct",
+            reason=payload.get("reason"),
+        )
+        return {
+            "node": node,
+            "vmid": vmid,
+            "owner": (current or {}).get("username") or None,
+            **result,
+        }
+
     username = str(payload.get("username") or "").strip()
+    target: Optional[Dict[str, Any]] = None
     if username:
         target = await store.get_user(username)
         if not target:
             raise HTTPException(status_code=404, detail=f"用户 {username} 不存在")
 
-    conn_id = payload.get("connection_id") or _op_connection()
-    ref = ownership.vm_ref(conn_id, node, vmid)
+    # 租户管理员只能在本租户内改派（机器与目标人都要在本租户），
+    # 且必须在 transfer 之前判定 —— 写完再拒绝机器已经换主人了。
+    if security.is_tenant_admin(user):
+        security.ensure_can_assign_in_tenant(
+            user, (current or {}).get("tenant_id"), target
+        )
+    # 代管人不能自己把机器转走（与 /vms 同一条边界，理由见那里）
+    await guestguard.ensure_can_transfer_ownership(
+        user, ownership.KIND_CT, conn_id, node, vmid
+    )
     # 走归属变更的唯一入口：它同时负责清理升级前记在 KIND_VM 下的「幽灵」旧记录、
     # 清掉这台容器的快照标记、作废按人分档的读缓存（见 ownership.transfer_guest）。
     result = await ownership.transfer_guest(ownership.KIND_CT, ref, username)
@@ -924,6 +1025,10 @@ async def set_container_owner(
         "vmid": vmid,
         "owner": username or None,
         "previous": result.get("previous") or None,
+        # 改派不改代管：把当前代管人一起带回去，界面不用再读一次
+        "steward": await ownership.get_guest_steward(
+            ownership.KIND_CT, conn_id, node, vmid
+        ),
     }
 
 
@@ -1228,6 +1333,7 @@ async def resize_container_disk(
     # ``size`` 支持增量 ``+10G``（直接可得）与绝对值 ``20G``（得先知道这块盘现在
     # 多大，读一次配置）。读不到就不查这一项 —— 不装作知道。
     delta = quota.disk_grow_delta(payload.size, None)
+    target: Optional[Dict[str, Any]] = None
     if delta is None:
         try:
             config = await client.lxc_config(node, vmid) or {}

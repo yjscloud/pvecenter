@@ -150,9 +150,9 @@ export function Nodes() {
   );
 
   /* 连接列表：只为「区域标签」而读（节点按「区域 → 连接 → 节点」分组）。
-     这里**不按 isAdmin 关掉** —— 普通用户的创建向导也要认连接名；但接口对普通
-     用户只回 id + 名称（PVE-01），区域标签只有管理员拿得到，未分区时这一层会
-     统一落到「未分区」。 */
+     这里**不按 isAdmin 关掉** —— 普通用户的创建向导也要认连接名；接口对普通
+     用户回最小视图（id / 名称 / 区域），地址与凭据仍只有管理员拿得到。区域
+     必须保留：缺了它，普通用户只能看到兜底的「未分区」，与管理员层级对不上。 */
   const connectionsQuery = useQuery({
     queryKey: ['connections'],
     queryFn: connectionsApi.list,

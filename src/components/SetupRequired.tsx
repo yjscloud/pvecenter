@@ -15,6 +15,7 @@
 
 import { useNavigate } from 'react-router';
 import { ApiError, errorMessage, isNotConfigured, isNotImplemented } from '../api/client';
+import { errorHintKey } from '../utils/errorHints';
 import { useAuth } from '../hooks/useAuth';
 import { usePveStatus, type PveStatus } from '../hooks/usePveStatus';
 import { useT } from '../i18n';
@@ -185,6 +186,10 @@ export function PveQueryError({
     <ErrorState
       title={title}
       message={message ?? errorMessage(error)}
+      hint={(() => {
+        const key = errorHintKey(error);
+        return key ? t(key) : undefined;
+      })()}
       notImplemented={notImplemented ?? isNotImplemented(error)}
       onRetry={onRetry}
       action={

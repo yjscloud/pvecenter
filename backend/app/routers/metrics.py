@@ -75,11 +75,13 @@ async def read_metrics_history(
 
     owned_refs: Optional[List[str]] = None
     if scope == metrics.SCOPE_GUEST:
-        owner = security.visible_owner(user)
+        owner = await security.visible_owners(user)
         if owner is not None:
             # 虚拟机 + 容器一起纳入（两类权限各自独立，但历史读数按 ref 过滤，
             # ref 里带 VMID、跨类型不冲突）
-            owned_refs = await ownership.list_owned_guests(owner)
+            owned_refs = await ownership.list_owned_multi(
+                ownership.GUEST_KINDS, owner
+            )
 
     result = await metrics.query(
         scope=scope,

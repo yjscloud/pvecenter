@@ -414,12 +414,26 @@ class SqlSink:
 async def list_runs(
     owner: Optional[str] = None, site_id: str = "", limit: int = 50
 ) -> List[Dict[str, Any]]:
-    """运行列表。``owner=None`` 表示管理员视角（跨用户）。"""
+    """运行列表。``owner=None`` 表示管理员视角（跨用户）。
+
+    ``owner`` 可以是单个用户名，也可以是用户名集合（租户 ``shared`` / 租户
+    管理员 —— 见 ``security.visible_owners``）：集合必须落成 ``IN (...)``，
+    否则 ``str(owner)`` 会拼出一个永远匹配不上的字面量，表现为「明明同租户却
+    看不到任何运行记录」。
+    """
     clauses: List[str] = []
     params: List[Any] = []
     if owner is not None:
-        clauses.append("username = ?")
-        params.append(str(owner))
+        if isinstance(owner, str):
+            clauses.append("username = ?")
+            params.append(owner)
+        else:
+            names = sorted({str(name) for name in owner if str(name)})
+            if not names:
+                return []
+            marks = ", ".join("?" for _ in names)
+            clauses.append(f"username IN ({marks})")
+            params.extend(names)
     if site_id:
         clauses.append("site_id = ?")
         params.append(str(site_id))

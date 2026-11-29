@@ -27,7 +27,14 @@ import { Breadcrumb } from '../components/Topbar';
 import { NicSpecTags } from '../components/NicSpecTags';
 import { PoolIpSelect } from '../components/PoolIpSelect';
 import { PageShell } from '../components/Layout';
-import { Card, CardHeader, InfoGrid, InfoRow, KpiCard } from '../components/ui/Card';
+import {
+  Card,
+  CardHeader,
+  InfoGrid,
+  InfoRow,
+  StatCell,
+  StatStrip,
+} from '../components/ui/Card';
 import { Badge, TagList } from '../components/ui/Badge';
 import { Button, IconButton } from '../components/ui/Button';
 import {
@@ -982,20 +989,20 @@ export function LxcDetail() {
       {tab === 'overview' ? (
         <div className="detail-columns is-balanced">
           {/* ---- 实时资源：跨两列铺开 ---- */}
-          <div className="grid grid-4 detail-full">
-            <KpiCard
+          <StatStrip columns={4} className="detail-full">
+            <StatCell
               label="CPU"
               value={`${cpuPct.toFixed(1)}%`}
-              icon={<IconCpu size={16} />}
+              icon={<IconCpu size={18} />}
               tone={usageTone(cpuPct)}
               progress={Math.min(100, cpuPct)}
               progressColor={usageColor(cpuPct)}
               hint={<span className="mono">{t('lxcDetail.kpiCpuHint', { n: ct.cpus ?? 1 })}</span>}
             />
-            <KpiCard
+            <StatCell
               label={t('lxcDetail.kpiMem')}
               value={`${memPct.toFixed(1)}%`}
-              icon={<IconMemory size={16} />}
+              icon={<IconMemory size={18} />}
               tone={usageTone(memPct)}
               progress={memPct}
               progressColor={usageColor(memPct)}
@@ -1005,10 +1012,10 @@ export function LxcDetail() {
                 </span>
               }
             />
-            <KpiCard
+            <StatCell
               label={t('lxcDetail.kpiDisk')}
               value={`${diskPct.toFixed(1)}%`}
-              icon={<IconStorage size={16} />}
+              icon={<IconStorage size={18} />}
               tone={usageTone(diskPct)}
               progress={diskPct}
               progressColor={usageColor(diskPct)}
@@ -1020,13 +1027,13 @@ export function LxcDetail() {
             />
             {/* 运行时长没有「占比」可谈，因此不给 tone / progressColor ——
                 三个百分比的卡走绿→黄→红分档，这张若也上色就分不清它量的是什么 */}
-            <KpiCard
+            <StatCell
               label={t('lxcDetail.kpiUptime')}
               value={formatUptimeShort(ct.uptime)}
-              icon={<IconLayers size={16} />}
+              icon={<IconLayers size={18} />}
               hint={running ? t('lxcDetail.running') : t('lxcDetail.stopped')}
             />
-          </div>
+          </StatStrip>
 
           <div className="detail-column">
             <Card collapsible={false} className="vm-basic-info">

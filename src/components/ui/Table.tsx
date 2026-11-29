@@ -200,6 +200,10 @@ function TableBodyRowInner<T>({
         {columns.map((col) => (
           <td
             key={col.key}
+            data-label={
+              col.label ??
+              (typeof col.header === 'string' ? col.header : '')
+            }
             className={`${col.align ? `ta-${col.align}` : ''} ${
               col.mono ? 'mono' : ''
             } ${col.className ?? ''}`}
@@ -293,6 +297,8 @@ export interface TableProps<T> {
   isRowExpanded?: (row: T) => boolean;
   /** 展开行的内容（与 ``isRowExpanded`` 成对使用） */
   renderExpanded?: (row: T) => ReactNode;
+  /** 窄屏（<768px）改为卡片列表：每行一张卡，单元格显示列名 */
+  mobileCards?: boolean;
 }
 
 export function Table<T>({
@@ -319,6 +325,7 @@ export function Table<T>({
   columnMenu,
   isRowExpanded,
   renderExpanded,
+  mobileCards = false,
 }: TableProps<T>) {
   const t = useT();
   const tableRef = useRef<HTMLTableElement>(null);
@@ -508,7 +515,7 @@ export function Table<T>({
         ref={tableRef}
         className={`table ${dense ? 'table-dense' : ''} ${
           resizable ? 'table-resizable' : ''
-        }`}
+        } ${mobileCards ? 'table-cards' : ''}`}
         /* 拖过列之后改用像素宽度，让各列严格等于用户设定的值；
            minWidth 保证窄表格仍能撑满容器 */
         style={totalWidth ? { width: totalWidth, minWidth: '100%' } : undefined}

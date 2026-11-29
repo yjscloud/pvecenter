@@ -93,12 +93,12 @@ async def backup_stats(
     取完，重复打开备份页直接命中缓存。缓存带来的「刚备份完看不到」由响应里的
     ``as_of`` 说明数据时间，需要立刻刷新时带 ``?fresh=1``。
     """
-    scope = security.visible_owner(user)
+    scope = await security.visible_owners(user)
     region_admin = security.is_region_admin(user)
     # 缓存按「窗口 + 可见范围」分档：管理员共享一份；普通用户各一份 —— 归属过滤
-    # 后的结果不同，混用等于把别人的 vmid 发给下一个人。
-    viewer = str(user.get("username") or "") if scope is not None else "-"
-    key = f"backups:stats:{days}:{scope or '-'}:{viewer}"
+    # 后的结果不同，混用等于把别人的 vmid 发给下一个人。指纹里带租户，
+    # 这样账号换租户后不会命中旧租户算出来的那份统计。
+    key = f"backups:stats:{days}:{security.scope_key(user)}"
 
     async def _collect() -> Dict[str, Any]:
         computed_at = int(time.time())
@@ -127,7 +127,10 @@ async def backup_stats(
                     region_of[connection_id] = store.connection_region(connection_id)
                 return security.region_in_scope(user, region_of[connection_id])
             return (
-                ownership.vm_owner_from(owners, node, vmid, connection_id) == scope
+                ownership.sees(
+                    scope,
+                    ownership.vm_owner_from(owners, node, vmid, connection_id),
+                )
             )
 
         # 每节点的任务条数按窗口推算。原先写死 300：一周窗口下每个节点 100 条
@@ -257,6 +260,24 @@ def _effective_owner(
     return owner or marker
 
 
+def _vmid_visible(scope: Any, vm_owners: Dict[str, str], vmid: Any) -> bool:
+    """这台 VMID 在当前可见范围内是否存在（按归属表判断）。
+
+    只用于「按 vmid 查询备份」的前置校验：调用方没有节点参数，无法用
+    ``ownership.vm_owner_from`` 精确匹配，因此扫一遍归属表的
+    ``<连接>:<节点>:<vmid>`` 后缀。归属表已经是内存里的全量映射，这里不再
+    额外打数据库。
+    """
+    text = str(vmid or "")
+    if not text:
+        return False
+    for ref, owner in vm_owners.items():
+        head = str(ref).split("/", 1)[0]
+        if head.rsplit(":", 1)[-1] == text and ownership.sees(scope, owner):
+            return True
+    return False
+
+
 def _vmid_from_volid(volid: str) -> Optional[int]:
     return vmid_from_volid(volid)
 
@@ -294,7 +315,7 @@ async def _require_backup_targets(
             )
         return
 
-    owner = security.visible_owner(user)
+    owner = await security.visible_owners(user)
     if owner is None:
         return
 
@@ -324,7 +345,7 @@ async def _require_backup_targets(
     mine = {
         ref.rsplit(":", 1)[-1]
         for ref, recorded in owners.items()
-        if recorded == owner
+        if ownership.sees(owner, recorded)
     }
     intruding = [vmid for vmid in ids if str(vmid) in known and str(vmid) not in mine]
     if intruding:
@@ -367,7 +388,7 @@ async def assert_backup_access(
     * ``strict_missing=False``（通用存储卷删除）：只有能确认是备份归档时才校验，
       ISO/磁盘等其它内容不受备份隔离影响。
     """
-    scope = security.visible_owner(user)
+    scope = await security.visible_owners(user)
     if scope is None:
         return
     found, item = await _archive_at(node, storage, volid)
@@ -383,7 +404,7 @@ async def assert_backup_access(
         owner = _effective_owner(marker, vm_owners, node, vmid, _connection_scope())
 
     if not found:
-        if strict_missing and owner != scope:
+        if strict_missing and not ownership.sees(scope, owner):
             raise HTTPException(
                 status_code=403,
                 detail="无法确认该备份的归属，普通用户只能操作自己创建的备份",
@@ -391,7 +412,7 @@ async def assert_backup_access(
         return
     if not is_backup and not strict_missing:
         return
-    if owner != scope:
+    if not ownership.sees(scope, owner):
         raise HTTPException(
             status_code=403,
             detail="该备份不属于当前用户，无权操作",
@@ -433,23 +454,29 @@ async def _visible_protected(
     或自己登记的那几条。列表、解除保护、核对都走这一个入口，口径才不会漂。
     """
     records = await backupguard.list_records()
-    scope = security.visible_owner(user)
+    scope = await security.visible_owners(user)
     if scope is None:
         return None, records
     vm_owners = await ownership.guest_owners_map()
     connection_id = _connection_scope()
     return scope, [
-        r for r in records if _protected_record_owner(r, vm_owners, connection_id) == scope
+        r
+        for r in records
+        if ownership.sees(
+            scope, _protected_record_owner(r, vm_owners, connection_id)
+        )
     ]
 
 
 async def assert_protected_access(user: Dict[str, Any], record: Dict[str, Any]) -> None:
     """解除保护等变更操作的归属校验：看不见的就不该动得了。"""
-    scope = security.visible_owner(user)
+    scope = await security.visible_owners(user)
     if scope is None:
         return
     vm_owners = await ownership.guest_owners_map()
-    if _protected_record_owner(record, vm_owners, _connection_scope()) != scope:
+    if not ownership.sees(
+        scope, _protected_record_owner(record, vm_owners, _connection_scope())
+    ):
         raise HTTPException(
             status_code=403,
             detail="该受保护备份不属于当前用户，无权解除其保护",
@@ -636,9 +663,16 @@ async def list_backups(
     if node:
         await bind_node_connection(node)
     client = get_client()
-    scope = security.visible_owner(user)
+    scope = await security.visible_owners(user)
     # 无创建者标记的存量备份按虚拟机归属回落，一次取全量归属表
     vm_owners = await ownership.guest_owners_map()
+    # 按 vmid 查归档时，先确认这台机器对当前账号可见。否则跨租户 vmid 会得到
+    # 「200 + 空列表」，与「这台机器没有备份」无法区分 —— 相当于用备份接口
+    # 探测别的租户有哪些 VMID。与其他资源接口一致：不可见即 404，不确认存在。
+    if scope is not None and vmid is not None and not _vmid_visible(
+        scope, vm_owners, vmid
+    ):
+        raise HTTPException(status_code=404, detail="虚拟机不存在")
 
     if node and storage:
         targets = [(node, storage)]
@@ -732,7 +766,8 @@ async def list_backups(
                 item.get("vmid"),
                 _connection_scope(),
             )
-            if scope is not None and owner != scope:
+            # 三态判定：scope 可能是 None（管理员）/ 用户名集合（租户视角）
+            if not ownership.sees(scope, owner):
                 continue
             output.append(
                 {
@@ -1393,7 +1428,7 @@ async def verify_protected_backups(
     —— 全量告警是后台 backup_guard 定时任务的职责，不该由某个人点一下按钮
     就给所有人发通知。
     """
-    scope = security.visible_owner(user)
+    scope = await security.visible_owners(user)
     result = await backupguard.reconcile()
 
     if scope is not None:
@@ -1469,7 +1504,7 @@ async def list_backup_jobs(
     except ProxmoxError as exc:
         _raise(exc)
 
-    scope = security.visible_owner(user)
+    scope = await security.visible_owners(user)
     # 计划里 vmid 所属机器的**当前**归属优先；机器已删除 / 无主时回落到创建者标记
     vm_owners = await ownership.guest_owners_map()
     output: List[Dict[str, Any]] = []
@@ -1482,8 +1517,8 @@ async def list_backup_jobs(
             job.get("vmid"),
             _connection_scope(),
         )
-        # 用户隔离：普通用户只保留生效归属为自己的计划
-        if scope is not None and owner != scope:
+        # 用户隔离：普通用户只保留生效归属为自己的计划（三态：None / 集合 / 单值）
+        if not ownership.sees(scope, owner):
             continue
         output.append(
             {
@@ -1586,7 +1621,7 @@ async def _require_job_access(
 ) -> None:
     """计划级隔离：计划里 vmid 所属机器的**当前**归属者优先，机器已删除 / 无主时
     回落到 comment 里的创建者标记，两者都不是则拒绝。"""
-    scope = security.visible_owner(user)
+    scope = await security.visible_owners(user)
     if scope is None:
         return
     owner = _owner_of(str((job or {}).get("comment") or ""))
@@ -1599,7 +1634,7 @@ async def _require_job_access(
             job.get("vmid"),
             _connection_scope(),
         )
-    if owner != scope:
+    if not ownership.sees(scope, owner):
         raise HTTPException(
             status_code=403,
             detail=f"备份计划 {job_id} 不属于当前用户，无权操作",

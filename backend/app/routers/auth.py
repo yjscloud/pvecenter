@@ -8,6 +8,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request, Response
 
 from .. import (
+    tenants,
     captcha,
     crypto,
     emailcodes,
@@ -230,6 +231,8 @@ def _user_out(user: Dict[str, Any]) -> UserOut:
         expires_at=security.account_expires_at(user),
         # 区域管理员的可管理区域：前端据此决定建机向导里能选哪些区域
         regions=security.user_regions(user),
+        # 所属租户：租户页签 / 建组等界面要据此给出正确的默认值
+        tenant_id=security.tenant_of(user),
     )
 
 
@@ -385,6 +388,24 @@ async def login(
         )
         raise HTTPException(status_code=403, detail="账号已被禁用，请联系管理员")
 
+    # 租户停用：整租户停服。放在口令校验之后，避免用「租户是否停用」探测账号。
+    if not security.is_admin(user):
+        tenant_id = security.tenant_of(user)
+        if (
+            tenant_id != tenants.DEFAULT_TENANT_ID
+            and await tenants.status_of(tenant_id) != tenants.STATUS_ACTIVE
+        ):
+            await store.add_audit(
+                username=payload.username,
+                action="auth.login",
+                result="failed",
+                detail="所属租户已停用",
+                ip=security.client_ip(request),
+            )
+            raise HTTPException(
+                status_code=403, detail="所属租户已停用，请联系平台管理员"
+            )
+
     # 有效期：口令校验之后再判，否则「已冻结」会成为一枚账号是否存在的探测口。
     # 到期后账号保持原样（不 disable），管理员延长有效期即可恢复 —— 冻结只是
     # 一道按时间生效的开关，不需要人来改 enabled。
@@ -498,6 +519,7 @@ async def login_mfa(
         raise HTTPException(status_code=403, detail="账号未通过管理员审批")
     if not user.get("enabled", True):
         raise HTTPException(status_code=403, detail="账号已被禁用，请联系管理员")
+    await security.ensure_tenant_active(user)
     if security.is_account_expired(user):
         raise HTTPException(
             status_code=403, detail=i18n.t("error.account_frozen")
@@ -580,6 +602,18 @@ async def refresh_session(request: Request, response: Response) -> LoginResponse
         await store.revoke_refresh_token(jti)
         security.clear_session_cookies(response)
         raise HTTPException(status_code=403, detail="账号未通过管理员审批")
+    # 租户停用：不再续期，并把这次会话作废。
+    if not security.is_admin(user):
+        tenant_id = security.tenant_of(user)
+        if (
+            tenant_id != tenants.DEFAULT_TENANT_ID
+            and await tenants.status_of(tenant_id) != tenants.STATUS_ACTIVE
+        ):
+            await store.revoke_refresh_token(jti)
+            security.clear_session_cookies(response)
+            raise HTTPException(
+                status_code=403, detail="所属租户已停用，请联系平台管理员"
+            )
     # 有效期已过：刷新令牌一并作废，别让浏览器靠 refresh 无限续命。
     if security.is_account_expired(user):
         await store.revoke_refresh_token(jti)
@@ -1223,6 +1257,19 @@ async def register(payload: RegisterRequest, request: Request) -> Dict[str, Any]
     used_credential = consumed_invite or consumed or {}
     needs_approval = bool(used_credential.get("requires_approval", True))
     status = store.STATUS_PENDING if needs_approval else store.STATUS_ACTIVE
+    chosen_tenant = (
+        str(used_credential.get("tenant_id") or "").strip().lower()
+        or tenants.DEFAULT_TENANT_ID
+    )
+    try:
+        await tenants.ensure_active(chosen_tenant)
+    except ValueError as exc:
+        # 凭证指向的租户被停用 / 删除：不建号、不扣次数
+        if consumed is not None:
+            await regcodes.release(str(consumed.get("id") or ""))
+        if consumed_invite is not None:
+            await invites.release(str(consumed_invite.get("id") or ""))
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     try:
         await store.create_user(
@@ -1231,6 +1278,7 @@ async def register(payload: RegisterRequest, request: Request) -> Dict[str, Any]
             role=assigned_role,
             email=email,
             status=status,
+            tenant_id=chosen_tenant,
         )
     except Exception:
         if consumed is not None:
@@ -1273,6 +1321,7 @@ async def register(payload: RegisterRequest, request: Request) -> Dict[str, Any]
             "code_id": str((consumed or {}).get("id") or ""),
             "invite_id": str((consumed_invite or {}).get("id") or ""),
             "role": assigned_role,
+            "tenant_id": chosen_tenant,
             "quota": bool(limits),
         },
         ip=ip,
@@ -1820,6 +1869,8 @@ async def me(user: Dict[str, Any] = Depends(security.get_current_user)) -> UserO
         expires_at=security.account_expires_at(user),
         # 区域管理员的可管理区域：前端据此决定建机向导里能选哪些区域
         regions=security.user_regions(user),
+        # 所属租户：租户页签 / 建组等界面要据此给出正确的默认值
+        tenant_id=security.tenant_of(user),
     )
 
 

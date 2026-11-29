@@ -13,6 +13,8 @@
    * 面板自身的地址**一律拒绝**（哪怕它恰好出现在白名单里）；
    * 普通用户只能指向**自己名下**的虚机 / 容器 IP，或管理员在
      ``FRP_ALLOW_LOCAL_CIDRS`` 里显式放行的网段；
+   * 按网段 / 授权放行的地址若解析到**别的租户**的客户机，仍然拒绝
+     （:func:`target_crosses_tenant`，见下）；
    * 管理员不受白名单限制 —— 面板本来就是他的，挡他没有意义，但「未指定地址」
      这种明显无效的取值仍然拒绝。
 
@@ -41,7 +43,7 @@ import sys
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Set, Tuple, Union
 
-from . import store
+from . import store, tenants
 from .config import settings
 
 logger = logging.getLogger(__name__)
@@ -502,6 +504,89 @@ async def guest_ref_for_ip(username: str, ip: Any) -> str:
     return ""
 
 
+# --------------------------------------------------- 跨租户目标（纵深防御）
+async def _tenant_of(username: str) -> str:
+    """某个用户名当前所属的租户；查不到 / 读库失败按默认租户处理。
+
+    与 ``ownership._tenant_of`` 的区别：那个是归属写入时的派生值，读不到要回落
+    默认租户以免归属写不进去；这里只服务于「规则两头是不是同一个租户」的判定，
+    同样不能因为一次库抖动把写入整体挂掉，所以失败也回落。
+    """
+    try:
+        row = await store.get_user(username)
+    except Exception:  # noqa: BLE001 - 见 docstring
+        logger.debug("读取 %s 的租户失败，按默认租户处理", username, exc_info=True)
+        row = None
+    text = str((row or {}).get("tenant_id") or "").strip()
+    return text or tenants.DEFAULT_TENANT_ID
+
+
+async def target_crosses_tenant(addr: Address, username: str) -> bool:
+    """``addr`` 是否是「与 ``username`` 不同租户」的客户机地址。
+
+    普通用户的目标校验除了「自己名下」还有两个按**地址**放行的出口：管理员在
+    「用户授权」里放行的 IP / 网段，以及 ``FRP_ALLOW_LOCAL_CIDRS``。这两个出口
+    不看地址后面是哪台机器 —— 放行网段里如果恰好有别的租户的虚机，一条隧道就能
+    把对方的服务映射到公网。这里补最后一道判定：地址若解析到一台**有归属**的
+    客户机，而归属人与规则作者不在同一租户，返回 ``True``。
+
+    判定只读本地归属表（不额外问 PVE 归属），地址解析复用 :mod:`app.guestip`
+    的两级缓存。读不到 / 解析失败一律返回 ``False``：这不是主边界（主边界是
+    「只能指向自己名下的机器」），做成 fail-closed 会在 PVE 抖动时把管理员已经
+    明确放行的隧道一起断掉。
+    """
+    text = str(addr or "").strip()
+    if not text or not username:
+        return False
+
+    from . import guestip, ownership
+    from .pve import parallel
+
+    try:
+        rows, _seen = await _visible_guests()
+        if not rows:
+            return False
+        resolved = await parallel(
+            (guestip.resolve(row["_client"], row) for row in rows), limit=8
+        )
+    except Exception:  # noqa: BLE001 - 见 docstring 的 fail-open 说明
+        logger.warning("frp 跨租户判定：解析客户机地址失败，按放行处理", exc_info=True)
+        return False
+
+    author_tenant: Optional[str] = None
+    for row, ip in zip(rows, resolved):
+        if str(ip or "").strip() != text:
+            continue
+        kind = (
+            ownership.KIND_VM
+            if str(row.get("type") or "") == "qemu"
+            else ownership.KIND_CT
+        )
+        ref = ownership.vm_ref(
+            str(row.get("connection_id") or ""),
+            str(row.get("node") or ""),
+            row.get("vmid"),
+        )
+        try:
+            owner = await ownership.get_owner_for(kind, ref)
+        except Exception:  # noqa: BLE001 - 单条读不到只跳过，不阻断写入
+            logger.debug("frp 跨租户判定：读取 %s 的归属失败", ref, exc_info=True)
+            continue
+        if not owner or owner == username:
+            continue
+        if author_tenant is None:
+            author_tenant = await _tenant_of(username)
+        if await _tenant_of(owner) != author_tenant:
+            logger.info(
+                "frp 拒绝跨租户目标：user=%s target=%s owner=%s",
+                username,
+                text,
+                owner,
+            )
+            return True
+    return False
+
+
 # ------------------------------------------------- 用户授权（管理员按人放行）
 def grant_networks(entries: Iterable[Any]) -> List[Network]:
     """把管理员授权的条目（IP / 网段）转成可比较的网段列表。
@@ -603,6 +688,9 @@ async def check_target(
     管理员跳过白名单（面板本来就是他的），但未指定地址仍然拒绝；普通用户走
     完整判定（顺序见模块说明），``granted`` 是管理员在「用户授权」里单独给
     这个人放行的 IP / 网段。所有失败都抛 :class:`PolicyError`。
+
+    按放行名单通过的地址还会做一次**跨租户复核**（:func:`target_crosses_tenant`）：
+    同一个放行网段里可能装着别的租户的机器，按地址放行不能替代按归属放行。
     """
     addr = parse_ip(value)
 
@@ -639,6 +727,9 @@ async def check_target(
                 "（确有必要请管理员在「内网穿透」页面调整该限制）",
                 403,
             )
+        # 按地址放行不等于按机器放行：该地址若属于别的租户的虚机，仍然拒绝。
+        if await target_crosses_tenant(addr, username):
+            raise PolicyError("目标 IP 不可用：不能指向其它租户的机器", 403)
         return str(addr)
 
     # 落在这里的地址既不是自己的机器，也不在放行名单里。若它恰好落在面板自己

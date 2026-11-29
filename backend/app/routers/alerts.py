@@ -103,10 +103,20 @@ def _localized_history(rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
 @router.get("")
 async def get_alerts(
     q: str = Query(default="", max_length=128),
+    tenant_id: str = Query(
+        default="", max_length=64, description="按租户筛选（仅管理员生效）"
+    ),
     user: Dict[str, Any] = Depends(ALERT_VIEW),
 ) -> Dict[str, Any]:
     """告警总览。``q`` 同时匹配对象名称与规则名称（一个搜索框，不必先选字段）。"""
-    scope = security.visible_owner(user)
+    owners = await security.visible_owners(user)
+    scope = owners
+    # 管理员选了租户就收窄成该租户成员；空租户 / 不存在的租户得到空集合，
+    # alerting 的 _owner_sql 与 ownership.sees 都把空集合当「什么都看不到」
+    # （不会退化成不限制）。非管理员传参无效，仍按自身范围。
+    tenant_scope = await security.tenant_member_scope(user, tenant_id)
+    if tenant_scope is not None:
+        scope = frozenset(tenant_scope)
     # 通知通道永远是自己那一份，不做汇总
     feishu = await alerting.load_feishu(_own(user))
     email = await alerting.load_alert_email(_own(user))
@@ -138,7 +148,9 @@ async def get_alerts(
         "notify_sources": _localized_notify_sources(),
         "notify_enabled": await alerting.load_notify_sources(),
         "own_username": _own(user),
-        "is_admin": scope is None,
+        # 看「是不是管理员」而不是「范围是否被租户收窄」：管理员按租户筛选后
+        # scope 变成集合，但节点下拉、通知开关这些管理能力不该跟着消失。
+        "is_admin": owners is None,
         # 能不能改（规则 / 通道 / 模板 / 手动检测）。界面上必须据此决定「配不配
         # 得动」：新建账号的默认角色是 viewer，只有 alert.view。以前前端不看这个
         # 标志，规则编辑器照样可以点、可以加行，但保存时后端 403 —— 用户以为规则
@@ -321,7 +333,7 @@ async def save_rule_list(
     user: Dict[str, Any] = Depends(ALERT_MANAGE),
 ) -> Dict[str, Any]:
     """保存规则：只覆盖自己名下的规则，别人的规则原样保留。"""
-    scope = security.visible_owner(user)
+    scope = await security.visible_owners(user)
     saved = await alerting.save_rules_for(payload, _own(user))
     await security.audit(
         request,
@@ -395,6 +407,8 @@ async def check_now(
     user: Dict[str, Any] = Depends(ALERT_MANAGE),
 ) -> Dict[str, Any]:
     """立即检测：普通用户只检测自己的规则，管理员检测全部。"""
+    # 执行路径用单值：只评估「自己」的规则。租户共享下拿集合进去，
+    # 等于替同租户其他人跑规则并改写他们的告警状态。
     fired = await alerting.evaluate(security.visible_owner(user))
     await security.audit(
         request, user, "alert.check", "alerts", "success", "手动检测命中 " + str(len(fired)) + " 条"
@@ -407,6 +421,7 @@ async def clear_history(
     request: Request,
     user: Dict[str, Any] = Depends(ALERT_MANAGE),
 ) -> Dict[str, Any]:
+    # 同上：只清自己的历史，不能连带删掉同租户成员的审计痕迹。
     removed = await alerting.clear_history(security.visible_owner(user))
     await security.audit(
         request, user, "alert.history.clear", "alerts", "success", "清空告警历史 " + str(removed) + " 条"

@@ -1064,6 +1064,29 @@ export function PbsOverviewCard({ children }: { children?: ReactNode }) {
   }
 
   const connections = data.connections ?? [];
+  /* 租户只读视角：后端已清空容量 / 主机负载 / 任务，这里只报接入与在线状态，
+     并指路到备份列表看自己机器的归档（那边的归档数已按归属裁剪）。 */
+  if (data.scope === 'tenant') {
+    const online = connections.filter((conn) => conn.online).length;
+    return (
+      <Card className="page-block">
+        <CardHeader
+          title={t('pbs.title')}
+          subtitle={t('pbs.tenantSubtitle')}
+          icon={<IconBackup size={16} />}
+        />
+        <div className="pbs-l1">
+          <span className="fs-sm">
+            {t('pbs.tenantSummary', { total: connections.length, online })}
+          </span>
+          <Link className="btn btn-secondary btn-sm" to="/backups">
+            {t('pbs.tenantOpenBackups')}
+          </Link>
+        </div>
+        {children ? <div className="pbs-kpis">{children}</div> : null}
+      </Card>
+    );
+  }
   /* 阈值由后端下发（默认 85 / 95）；界面提示里的数字与后端判定用的是同一组 */
   const thresholds = data.thresholds ?? { warn: 85, crit: 95 };
   /* 采集时刻优先用它：后端有 20 秒缓存，用响应到达时间会显示成「刚刚」。 */

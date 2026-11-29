@@ -25,7 +25,7 @@ import { guestPath } from '../api/guests';
 import { PageShell } from '../components/Layout';
 import { useAuth } from '../hooks/useAuth';
 import { useMetricsStream } from '../hooks/useMetricsStream';
-import { Card, CardHeader, KpiCard } from '../components/ui/Card';
+import { Card, CardHeader, StatCell, StatStrip } from '../components/ui/Card';
 import { Workbench } from '../components/Workbench';
 import { Badge } from '../components/ui/Badge';
 import { Button } from '../components/ui/Button';
@@ -148,9 +148,10 @@ const WIDGET_META: WidgetMeta[] = [
     id: 'distribution',
     nameKey: 'dashboard.widget.distribution',
     span: 'half',
-    /* 统计口径只算虚拟机（summary.guests 的 vm_* 字段 → vm.view）：这张图讲的
-       是虚拟机分布，不跟着「虚拟机或容器任一类」放宽到 ct.view */
-    permissions: ['vm.view'],
+    /* 分布卡统计的是「虚拟机 + 容器」合计，所以两种查看权限任一都该看到这张卡；
+       汇总接口本身按持有情况收窄（见 routers/dashboard.py），不会因为放宽了这张卡
+       就多看到另一类机器。 */
+    permissions: ['vm.view', 'ct.view'],
   },
   {
     id: 'capacity',
@@ -655,7 +656,8 @@ export function Dashboard() {
 
   /* ---- 统计计算 ----
      台数不再由前端在整份列表上 filter：后端在算汇总时已经分好类
-     （vm_* / ct_*），这里只做展示映射。 */
+     （vm_* / ct_*），这里只做展示映射。这一份是**虚拟机**口径，供上方 KPI
+     使用；资源分布卡合并两类，另见下面的 distStats。 */
   const stats = useMemo(
     () => ({
       total: guestStats?.vms ?? 0,
@@ -665,6 +667,24 @@ export function Dashboard() {
     }),
     [guestStats],
   );
+
+  /* 资源分布：虚拟机与容器**分开统计**，但共用一张卡。
+     每类各自拆成运行中 / 已停止 / 其他，百分比一律按总台数算（各段相加 = 100%）；
+     两类分开摆是为了回答「运行中的 15 台里多少是虚拟机、多少是容器」，
+     不再只给一个合并的「运行中」。后端按 vm.view / ct.view 的持有情况收窄，
+     只有一类权限时另一类的计数天然为 0（对应行也不显示）。 */
+  const distStats = useMemo(() => {
+    const g = guestStats;
+    return {
+      total: g?.total ?? 0,
+      vmRunning: g?.vm_running ?? 0,
+      vmStopped: g?.vm_stopped ?? 0,
+      vmOther: g?.vm_other ?? 0,
+      ctRunning: g?.ct_running ?? 0,
+      ctStopped: g?.ct_stopped ?? 0,
+      ctOther: g?.ct_other ?? 0,
+    };
+  }, [guestStats]);
 
   /* 普通用户指标行的读数：**我名下**的虚拟机 + 容器一起算。
      与上面的 stats 分开是有意的 —— 那个口径只统计虚拟机，要跟「资源分布」
@@ -831,49 +851,85 @@ export function Dashboard() {
   }, [mergedNodes]);
   const hiddenNodeCount = Math.max(0, mergedNodes.length - cardNodes.length);
 
-  /* 资源分布：三个状态**始终都在**。
-     这里刻意不把 0 值过滤掉 —— 明细里少一行会让人以为「这一类不存在」，
-     而「已停止 0 台」本身也是一条有用的信息。环形图那边再单独滤掉 0 值切片
-     （0 值切片会让甜甜圈的 paddingAngle 留下一道多余的缝）。 */
-  const distribution = useMemo(
-    () => [
+  /* 资源分布：按「类型 + 状态」分段。
+     运行中的两类用不同色相（虚拟机绿 / 容器蓝），停止用两档灰，其他用橙 / 紫；
+     除「其他」外每行都固定渲染（含 0 台）—— 少一行会让人以为这一类不存在。
+     「其他」是暂停 / 挂起 / 未知这类过渡态，通常为 0，没有发生时就不占一行。
+     环形图那边再单独滤掉 0 值切片（0 值切片会让甜甜圈的 paddingAngle 多一道缝）。 */
+  const distribution = useMemo(() => {
+    const rows: Array<{
+      id: string;
+      kind: 'vm' | 'ct';
+      state: 'running' | 'stopped' | 'other';
+      value: number;
+      color: string;
+    }> = [
       {
-        id: 'running',
-        name: t('dashboard.dist.running'),
-        value: stats.running,
+        id: 'vm-running',
+        kind: 'vm',
+        state: 'running',
+        value: distStats.vmRunning,
         color: CHART_COLORS.success,
       },
       {
-        id: 'stopped',
-        name: t('dashboard.dist.stopped'),
-        value: stats.stopped,
+        id: 'ct-running',
+        kind: 'ct',
+        state: 'running',
+        value: distStats.ctRunning,
+        color: CHART_COLORS.accent,
+      },
+      {
+        id: 'vm-stopped',
+        kind: 'vm',
+        state: 'stopped',
+        value: distStats.vmStopped,
         color: CHART_COLORS.grey,
       },
       {
-        id: 'other',
-        name: t('dashboard.dist.other'),
-        value: stats.other,
+        id: 'ct-stopped',
+        kind: 'ct',
+        state: 'stopped',
+        value: distStats.ctStopped,
+        color: CHART_COLORS.greyDeep,
+      },
+      {
+        id: 'vm-other',
+        kind: 'vm',
+        state: 'other',
+        value: distStats.vmOther,
         color: CHART_COLORS.warning,
       },
-    ],
-    [stats, t],
-  );
+      {
+        id: 'ct-other',
+        kind: 'ct',
+        state: 'other',
+        value: distStats.ctOther,
+        color: CHART_COLORS.purple,
+      },
+    ];
+
+    return rows
+      .filter((row) => row.state !== 'other' || row.value > 0)
+      .map((row) => ({
+        ...row,
+        name: t('dashboard.dist.row', {
+          kind: t(
+            row.kind === 'vm'
+              ? 'dashboard.dist.kindVm'
+              : 'dashboard.dist.kindCt',
+          ),
+          state: t(`dashboard.dist.${row.state}`),
+        }),
+      }));
+  }, [distStats, t]);
 
   const donutData = useMemo(
     () => distribution.filter((d) => d.value > 0),
     [distribution],
   );
 
-  /* 分布卡下钻：把「看到某状态多少台」直接变成「去列表处理这些机器」。
-     「其他」是过渡态集合（迁移中 / 备份中 / 锁定等），列表没有对应的筛选项，
-     落到全部列表即可，用户仍能按状态自行判断。 */
-  const drillToStatus = useCallback(
-    (status?: string) => {
-      const query = status === 'running' || status === 'stopped' ? status : 'all';
-      navigate(`/vms?status=${query}`);
-    },
-    [navigate],
-  );
+  /* 分布卡不再下钻：合计数横跨虚拟机与容器，而列表页按类型分开（/vms、/lxc），
+     点「运行中 7 台」只能落到其中一半，反而像是筛掉了另一半。 */
 
   /* ---- 最近任务表格 ---- */
   const taskColumns: Array<Column<TaskInfo>> = [
@@ -1044,17 +1100,17 @@ export function Dashboard() {
       : 0;
   /* 列数跟实际张数走：写死 grid-5 的话，裁到 3 张就会三张挤在一格宽的位置、
      右边空两格（原本想避免的「整行跳一下」会以另一种形式回来） */
-  const kpiCols = `grid-${Math.min(Math.max(kpiCount, 2), 5)}`;
+  const kpiCols = Math.min(Math.max(kpiCount, 2), 5) as 2 | 3 | 4 | 5;
 
   const bodies: Record<string, ReactNode> = {
     /* ---- KPI 卡片（含集群态势，共 5 项，按权限裁剪）---- */
     kpi: kpiCount === 0 ? null : isAdmin ? (
-      <div className={`grid ${kpiCols}`}>
+      <StatStrip columns={kpiCols}>
         {canVm ? (
-          <KpiCard
+          <StatCell
             label={t('dashboard.kpi.vms')}
             value={stats.total}
-            icon={<IconVm size={16} />}
+            icon={<IconVm size={18} />}
             tone="accent"
             loading={summaryQuery.isLoading}
             hint={
@@ -1077,7 +1133,7 @@ export function Dashboard() {
             CPU / 内存 / 存储三个利用率顺延到右边。
 
             quorate 掉了在多节点集群里意味着整个集群进入只读保护。
-            直接用 KpiCard 而不是自建卡片：和左右四个指标共用同一套
+            直接用 StatCell 而不是自建卡片：和左右四个指标共用同一套
             label / value / hint 结构，视觉才不会是「五张卡里混了个异类」。
             主读数是**全机队**的三态结论（正常 / 降级 / 异常），哪一套出了
             什么问题写在 hint 里；点开还能逐套看明细。
@@ -1091,7 +1147,7 @@ export function Dashboard() {
             isAdmin && canNode，与这三张卡的查询 enabled 是同一个值）。 */}
         {loadNodes ? (
           <>
-            <KpiCard
+            <StatCell
               label={t('dashboard.kpi.posture')}
               value={
                 <span className="posture-inline">
@@ -1099,7 +1155,7 @@ export function Dashboard() {
                   {postureLabel}
                 </span>
               }
-              icon={<IconServer size={16} />}
+              icon={<IconServer size={18} />}
               /* 与左右四个指标同一套配色逻辑：正常态用 accent（蓝），降级转
                  warning（橙）、失去仲裁转 danger（红）—— CPU / 内存 / 存储
                  超阈值时也是这样变色的，保持整行读起来一致；
@@ -1107,7 +1163,6 @@ export function Dashboard() {
               tone={postureTone}
               loading={fleetQuery.isLoading}
               /* 唯一的主指标卡：进入大盘最先要回答的是「集群健康吗」 */
-              featured
               /* HA 的几种状态要说清楚是哪一种，不能一律写成「未启用」：
                  单机根本不存在 HA（显示为「未启用」会让人以为配置漏了），
                  多节点集群跑着 HA 但没托管资源，也应该读作「已启用」。
@@ -1119,10 +1174,10 @@ export function Dashboard() {
               title={t('dashboard.posture.detailTitle')}
             />
 
-            <KpiCard
+            <StatCell
               label={t('dashboard.kpi.cpu')}
               value={`${nodeStats.cpuAvg.toFixed(1)}%`}
-              icon={<IconCpu size={16} />}
+              icon={<IconCpu size={18} />}
               tone={usageTone(nodeStats.cpuAvg)}
               loading={nodesQuery.isLoading}
               progress={nodeStats.cpuAvg}
@@ -1138,10 +1193,10 @@ export function Dashboard() {
               }
             />
 
-            <KpiCard
+            <StatCell
               label={t('dashboard.kpi.mem')}
               value={`${nodeStats.memPercent.toFixed(1)}%`}
-              icon={<IconMemory size={16} />}
+              icon={<IconMemory size={18} />}
               tone={usageTone(nodeStats.memPercent)}
               loading={nodesQuery.isLoading}
               progress={nodeStats.memPercent}
@@ -1157,10 +1212,10 @@ export function Dashboard() {
         ) : null}
 
         {loadStorages ? (
-          <KpiCard
+          <StatCell
             label={t('dashboard.kpi.storage')}
             value={`${storageStats.percent.toFixed(1)}%`}
-            icon={<IconStorage size={16} />}
+            icon={<IconStorage size={18} />}
             tone={usageTone(storageStats.percent)}
             loading={storagesQuery.isLoading}
             progress={storageStats.percent}
@@ -1173,20 +1228,19 @@ export function Dashboard() {
             }
           />
         ) : null}
-      </div>
+      </StatStrip>
     ) : (
       /* 普通用户那一行：只回答「我有什么、占了多少」。
          两类机器的台数来自后端**已按归属过滤**的汇总（/dashboard/summary），
          别人的机器在那一层就被拿掉了 —— 这里不需要前端再筛一遍。 */
-      <div className={`grid ${kpiCols}`}>
+      <StatStrip columns={kpiCols}>
         {canVm ? (
-          <KpiCard
+          <StatCell
             label={t('dashboard.kpi.myVms')}
             value={myStats.vms}
-            icon={<IconVm size={16} />}
+            icon={<IconVm size={18} />}
             tone="accent"
             loading={summaryQuery.isLoading}
-            featured
             hint={
               <>
                 <span className="text-success">
@@ -1204,10 +1258,10 @@ export function Dashboard() {
         ) : null}
 
         {canCt ? (
-          <KpiCard
+          <StatCell
             label={t('dashboard.kpi.myCts')}
             value={myStats.cts}
-            icon={<IconServer size={16} />}
+            icon={<IconServer size={18} />}
             tone="accent"
             loading={summaryQuery.isLoading}
             hint={
@@ -1229,10 +1283,10 @@ export function Dashboard() {
         {/* 三张占用读数：虚拟机与容器**合在一起**算 —— 用户问的是「我这些机器
             一共占了多少」，按类型拆开反而要多看两张卡才拼得出一个数。
             CPU 按核数加权，与管理员那张宿主机口径一致。 */}
-        <KpiCard
+        <StatCell
           label={t('dashboard.kpi.cpu')}
           value={`${myStats.cpuPercent.toFixed(1)}%`}
-          icon={<IconCpu size={16} />}
+          icon={<IconCpu size={18} />}
           tone={usageTone(myStats.cpuPercent)}
           loading={myLoading}
           progress={myStats.cpuPercent}
@@ -1250,10 +1304,10 @@ export function Dashboard() {
           }
         />
 
-        <KpiCard
+        <StatCell
           label={t('dashboard.kpi.mem')}
           value={`${myStats.memPercent.toFixed(1)}%`}
-          icon={<IconMemory size={16} />}
+          icon={<IconMemory size={18} />}
           tone={usageTone(myStats.memPercent)}
           loading={myLoading}
           progress={myStats.memPercent}
@@ -1271,10 +1325,10 @@ export function Dashboard() {
             后者绝不能显示成 0.0% —— 那读起来像「磁盘是空的」，
             而事实是这个读数 PVE 给不出来。 */}
         {myStats.diskUsageKnown ? (
-          <KpiCard
+          <StatCell
             label={t('dashboard.kpi.myDisk')}
             value={`${myStats.diskPercent.toFixed(1)}%`}
-            icon={<IconStorage size={16} />}
+            icon={<IconStorage size={18} />}
             tone={usageTone(myStats.diskPercent)}
             loading={myLoading}
             progress={myStats.diskPercent}
@@ -1287,10 +1341,10 @@ export function Dashboard() {
             }
           />
         ) : (
-          <KpiCard
+          <StatCell
             label={t('dashboard.kpi.myDisk')}
             value={formatBytes(myStats.totalDisk)}
-            icon={<IconStorage size={16} />}
+            icon={<IconStorage size={18} />}
             tone="neutral"
             loading={myLoading}
             hint={
@@ -1298,7 +1352,7 @@ export function Dashboard() {
             }
           />
         )}
-      </div>
+      </StatStrip>
     ),
 
     /* 集群节点与资源分布是半边宽的，渲染时会被并成一行（见 packRows） */
@@ -1403,7 +1457,9 @@ export function Dashboard() {
          ① 环形图只能看出「占比」，看不出「几台」，明细把绝对值补上；
          ② 这张卡和左边的「集群节点」同排，节点一多左边就变高，
             卡片被拉高后光靠一个固定高度的环形图会在下方留一块空白。
-            明细行 + 可伸缩的环形图把纵向空间用满，两边高度自然对齐。 */
+            明细行 + 可伸缩的环形图把纵向空间用满，两边高度自然对齐。
+       虚拟机与容器合并统计：同一张卡回答「所有客户机」的运行状态，
+       不再分口径、也不摆页签。 */
     distribution: (
       <>
         <Card collapsible={false}>
@@ -1415,37 +1471,40 @@ export function Dashboard() {
                副标题里写明「我名下」。 */
             subtitle={
               isAdmin
-                ? t('dashboard.dist.subtitle', { n: stats.total })
-                : t('dashboard.dist.subtitleMine', { n: stats.total })
+                ? t('dashboard.dist.subtitle', { n: distStats.total })
+                : t('dashboard.dist.subtitleMine', { n: distStats.total })
             }
             icon={<IconActivity size={16} />}
           />
-          <div className="dist-body">
-            <div className="dist-chart">
-              <Suspense fallback={<ChartSkeleton height={180} />}>
-                <DonutChart
-                  data={donutData}
-                  height="100%"
-                  showLegend={false}
-                  centerLabel={t('dashboard.dist.center')}
-                  centerValue={stats.total}
-                  onDatumClick={(datum) => drillToStatus(datum.id)}
-                />
-              </Suspense>
+          {distStats.total === 0 ? (
+            <div className="dist-empty">
+              <EmptyState
+                compact
+                icon={<IconActivity size={24} />}
+                title={t('dashboard.dist.empty')}
+                description={t('dashboard.dist.emptyHint')}
+              />
             </div>
+          ) : (
+            <div className="dist-body">
+              <div className="dist-chart">
+                <Suspense fallback={<ChartSkeleton height={180} />}>
+                  <DonutChart
+                    data={donutData}
+                    height="100%"
+                    showLegend={false}
+                    centerLabel={t('dashboard.dist.center')}
+                    centerValue={distStats.total}
+                  />
+                </Suspense>
+              </div>
 
-            <ul className="dist-legend">
-              {distribution.map((row) => {
-                const pct = stats.total > 0 ? (row.value / stats.total) * 100 : 0;
-                return (
-                  <li key={row.id}>
-                    <button
-                      type="button"
-                      className="dist-item dist-item-action"
-                      onClick={() => drillToStatus(row.id)}
-                      aria-label={t('dashboard.dist.drillAria', { name: row.name })}
-                      title={t('dashboard.dist.drillTitle', { name: row.name })}
-                    >
+              <ul className="dist-legend">
+                {distribution.map((row) => {
+                  const pct =
+                    distStats.total > 0 ? (row.value / distStats.total) * 100 : 0;
+                  return (
+                    <li key={row.id} className="dist-item">
                       <span
                         className="dist-dot"
                         style={{ background: row.color }}
@@ -1460,12 +1519,12 @@ export function Dashboard() {
                           style={{ width: `${pct}%`, background: row.color }}
                         />
                       </span>
-                    </button>
-                  </li>
-                );
-              })}
-            </ul>
-          </div>
+                    </li>
+                  );
+                })}
+              </ul>
+            </div>
+          )}
         </Card>
       </>
     ),

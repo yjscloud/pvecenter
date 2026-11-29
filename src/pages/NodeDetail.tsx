@@ -14,7 +14,8 @@ import {
   CardHeader,
   InfoGrid,
   InfoRow,
-  KpiCard,
+  StatCell,
+  StatStrip,
 } from '../components/ui/Card';
 import { Badge } from '../components/ui/Badge';
 import { Button, IconButton } from '../components/ui/Button';
@@ -1678,6 +1679,16 @@ function NodeMonitorTab({ node, conn }: { node: string; conn: string }) {
       ),
     [points],
   );
+  /* 磁盘 I/O 只有虚拟机 / 容器的 RRD 有；PVE 9.2 的节点 RRD 实测只返回
+     CPU / 内存 / 网络 / 根分区 / Swap / IO wait / PSI，没有 diskread /
+     diskwrite。这张图留着只会显示「暂无数据」，有字段才渲染。 */
+  const hasDiskIo = useMemo(
+    () =>
+      points.some(
+        (p) => typeof p.diskread === 'number' || typeof p.diskwrite === 'number',
+      ),
+    [points],
+  );
 
   /* 最新一个 RRD 采样点：用于顶部实时读数卡 */
   const latest = points.length > 0 ? points[points.length - 1] : undefined;
@@ -1711,6 +1722,10 @@ function NodeMonitorTab({ node, conn }: { node: string; conn: string }) {
         />
       </div>
 
+      {!hasDiskIo && points.length > 0 ? (
+        <div className="fs-xs text-muted">{t('nodeDetail.diskIoUnsupported')}</div>
+      ) : null}
+
       {notImpl ? (
         <Notice tone="info" title={t('nodeDetail.monitorNotImplTitle')}>
           {t('nodeDetail.monitorNotImpl', { node })}
@@ -1719,8 +1734,8 @@ function NodeMonitorTab({ node, conn }: { node: string; conn: string }) {
 
       {/* 实时读数：进入监控页第一眼就能看到当前负载 */}
       {latest ? (
-        <div className="grid grid-4">
-          <KpiCard
+        <StatStrip columns={hasDiskIo ? 4 : 3}>
+          <StatCell
             label={t('nodeDetail.kpiCpu')}
             value={`${latestCpu.toFixed(1)}%`}
             tone={usageTone(latestCpu)}
@@ -1730,7 +1745,7 @@ function NodeMonitorTab({ node, conn }: { node: string; conn: string }) {
               <span className="text-secondary">{t('nodeDetail.latestSample')}</span>
             }
           />
-          <KpiCard
+          <StatCell
             label={t('nodeDetail.kpiMemUsed')}
             value={formatBytes(memUsed, 0)}
             hint={<span className="mono">/ {formatBytes(memTotal, 0)}</span>}
@@ -1738,7 +1753,7 @@ function NodeMonitorTab({ node, conn }: { node: string; conn: string }) {
             progress={latestMem}
             progressColor={usageColor(latestMem)}
           />
-          <KpiCard
+          <StatCell
             label={t('nodeDetail.kpiNet')}
             value={`${formatBytes((latest.netin ?? 0) + (latest.netout ?? 0), 0)}/s`}
             hint={
@@ -1753,27 +1768,29 @@ function NodeMonitorTab({ node, conn }: { node: string; conn: string }) {
               </>
             }
           />
-          <KpiCard
-            label={t('nodeDetail.kpiDiskIo')}
-            value={`${formatBytes(
-              (latest.diskread ?? 0) + (latest.diskwrite ?? 0),
-              0,
-            )}/s`}
-            hint={
-              <>
-                <span>
-                  {t('nodeDetail.read', { v: `${formatBytes(latest.diskread, 0)}/s` })}
-                </span>
-                <span className="text-muted">·</span>
-                <span>
-                  {t('nodeDetail.write', {
-                    v: `${formatBytes(latest.diskwrite, 0)}/s`,
-                  })}
-                </span>
-              </>
-            }
-          />
-        </div>
+          {hasDiskIo ? (
+            <StatCell
+              label={t('nodeDetail.kpiDiskIo')}
+              value={`${formatBytes(
+                (latest.diskread ?? 0) + (latest.diskwrite ?? 0),
+                0,
+              )}/s`}
+              hint={
+                <>
+                  <span>
+                    {t('nodeDetail.read', { v: `${formatBytes(latest.diskread, 0)}/s` })}
+                  </span>
+                  <span className="text-muted">·</span>
+                  <span>
+                    {t('nodeDetail.write', {
+                      v: `${formatBytes(latest.diskwrite, 0)}/s`,
+                    })}
+                  </span>
+                </>
+              }
+            />
+          ) : null}
+        </StatStrip>
       ) : null}
 
       <div className="monitor-grid">
@@ -1798,13 +1815,15 @@ function NodeMonitorTab({ node, conn }: { node: string; conn: string }) {
             error={notImpl ? undefined : rrdQuery.error}
           />
         </Card>
-        <Card>
-          <DiskIoChart
-            points={points}
-            loading={rrdQuery.isLoading}
-            error={notImpl ? undefined : rrdQuery.error}
-          />
-        </Card>
+        {hasDiskIo ? (
+          <Card>
+            <DiskIoChart
+              points={points}
+              loading={rrdQuery.isLoading}
+              error={notImpl ? undefined : rrdQuery.error}
+            />
+          </Card>
+        ) : null}
 
         {/* ---- 诊断曲线：定位瓶颈用 ---- */}
         <Card>

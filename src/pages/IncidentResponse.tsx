@@ -25,7 +25,7 @@ import {
 } from '../api/endpoints';
 import { errorMessage } from '../api/client';
 import { PageShell } from '../components/Layout';
-import { Card, CardHeader, KpiCard } from '../components/ui/Card';
+import { Card, CardHeader, StatCell, StatStrip } from '../components/ui/Card';
 import { Badge } from '../components/ui/Badge';
 import { Button } from '../components/ui/Button';
 import { Field, Input, Select, Switch, Textarea } from '../components/ui/Input';
@@ -928,36 +928,42 @@ export function IncidentResponse() {
           <span className="section-hint">{t('incident.backupSectionHint')}</span>
         </div>
 
-        <div className="grid grid-4">
-        <KpiCard
-          label={t('incident.kpi.total')}
-          value={stats.total}
-          icon={<IconStorage size={16} />}
-          tone="accent"
-          hint={t('incident.kpi.totalHint')}
-        />
-        <KpiCard
-          label={t('incident.state.missing')}
-          value={stats.missing}
-          icon={<IconAlert size={16} />}
-          tone={stats.missing ? 'danger' : 'success'}
-          hint={stats.missing ? t('incident.kpi.missingHint') : t('incident.kpi.noneMissing')}
-        />
-        <KpiCard
-          label={t('incident.state.changed')}
-          value={stats.changed}
-          icon={<IconInfo size={16} />}
-          tone={stats.changed ? 'warning' : 'success'}
-          hint={stats.changed ? t('incident.kpi.changedHint') : t('incident.kpi.metaOk')}
-        />
-        <KpiCard
-          label={t('incident.kpi.pveProtected')}
-          value={stats.pveProtected}
-          icon={<IconShield size={16} />}
-          tone="neutral"
-          hint={t('incident.kpi.pveProtectedHint')}
-        />
-      </div>
+        <StatStrip columns={4}>
+          <StatCell
+            label={t('incident.kpi.total')}
+            value={stats.total}
+            icon={<IconStorage size={18} />}
+            tone="accent"
+            hint={t('incident.kpi.totalHint')}
+          />
+          <StatCell
+            label={t('incident.state.missing')}
+            value={stats.missing}
+            icon={<IconAlert size={18} />}
+            tone={stats.missing ? 'danger' : 'success'}
+            hint={
+              stats.missing
+                ? t('incident.kpi.missingHint')
+                : t('incident.kpi.noneMissing')
+            }
+          />
+          <StatCell
+            label={t('incident.state.changed')}
+            value={stats.changed}
+            icon={<IconInfo size={18} />}
+            tone={stats.changed ? 'warning' : 'success'}
+            hint={
+              stats.changed ? t('incident.kpi.changedHint') : t('incident.kpi.metaOk')
+            }
+          />
+          <StatCell
+            label={t('incident.kpi.pveProtected')}
+            value={stats.pveProtected}
+            icon={<IconShield size={18} />}
+            tone="neutral"
+            hint={t('incident.kpi.pveProtectedHint')}
+          />
+        </StatStrip>
 
         <CollapsibleCard
           title={t('incident.immutableTitle')}

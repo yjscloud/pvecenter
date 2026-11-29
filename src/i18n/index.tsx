@@ -90,6 +90,7 @@ export type DictGroup =
   | 'security'
   | 'monitor'
   | 'settings'
+  | 'identity'
   | 'ai';
 
 type ExtraGroup = Exclude<DictGroup, 'core'>;
@@ -103,6 +104,7 @@ const ZH_LOADERS: Record<ExtraGroup, () => Promise<Dict>> = {
   security: () => import('./locales/zh-CN.security').then((m) => m.zhSecurity),
   monitor: () => import('./locales/zh-CN.monitor').then((m) => m.zhMonitor),
   settings: () => import('./locales/zh-CN.settings').then((m) => m.zhSettings),
+  identity: () => import('./locales/zh-CN.identity').then((m) => m.zhIdentity),
   ai: () => import('./locales/zh-CN.ai').then((m) => m.zhAi),
 };
 
@@ -114,6 +116,7 @@ const EN_LOADERS: Record<ExtraGroup, () => Promise<Dict>> = {
   security: () => import('./locales/en.security').then((m) => m.enSecurity),
   monitor: () => import('./locales/en.monitor').then((m) => m.enMonitor),
   settings: () => import('./locales/en.settings').then((m) => m.enSettings),
+  identity: () => import('./locales/en.identity').then((m) => m.enIdentity),
   ai: () => import('./locales/en.ai').then((m) => m.enAi),
 };
 
@@ -284,7 +287,7 @@ export function I18nProvider({ children }: { children: ReactNode }) {
   useEffect(() => {
     if (prevLangRef.current === lang) return;
     prevLangRef.current = lang;
-    (['app', 'compute', 'node', 'security', 'monitor', 'settings', 'ai', 'landing'] as DictGroup[])
+    (['app', 'compute', 'node', 'security', 'monitor', 'settings', 'identity', 'ai', 'landing'] as DictGroup[])
       .forEach((group) => void ensureDict(group));
   }, [lang]);
 

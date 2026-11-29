@@ -1,7 +1,7 @@
 {
   "name": "pvecenter-panel",
   "private": true,
-  "version": "0.6.6",
+  "version": "0.6.7",
   "type": "module",
   "engines": {
     "node": ">=22.22.0"
@@ -14,10 +14,11 @@
     "check:graph": "node scripts/check-graph.mjs",
     "check:i18n": "node scripts/check-i18n.mjs",
     "check:quota": "node scripts/check-quota-invalidation.mjs",
-    "verify": "npm run typecheck && npm run check:graph && npm run check:i18n && npm run check:quota && npm run build",
+    "verify": "npm run typecheck && npm run check:graph && npm run check:i18n && npm run check:quota && npm run build && npm run check:bundle",
     "serve:dist": "node scripts/serve-dist.mjs",
     "perf:ai": "node scripts/perf-ai.mjs",
-    "lint": "echo \"no lint configured\""
+    "lint": "echo \"no lint configured\"",
+    "check:bundle": "node scripts/check-bundle.mjs"
   },
   "dependencies": {
     "@novnc/novnc": "^1.5.0",

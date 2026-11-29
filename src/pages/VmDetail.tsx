@@ -35,7 +35,8 @@ import {
   CardHeader,
   InfoGrid,
   InfoRow,
-  KpiCard,
+  StatCell,
+  StatStrip,
 } from '../components/ui/Card';
 import { Badge, TagList } from '../components/ui/Badge';
 import { Button, IconButton } from '../components/ui/Button';
@@ -997,11 +998,11 @@ function OverviewTab({
           这三个读数是进详情页最先要看的，横排一行才好横向比较；
           原先挤在左列里竖着堆，和右列的任务表比起来一高一矮，
           底下会空出一大块。 */}
-      <div className="grid grid-3 detail-full">
-        <KpiCard
+      <StatStrip columns={3} className="detail-full">
+        <StatCell
           label={t('vmDetail.kpiCpu')}
           value={`${cpuPct.toFixed(1)}%`}
-          icon={<IconCpu size={16} />}
+          icon={<IconCpu size={18} />}
           tone={usageTone(cpuPct)}
           progress={cpuPct}
           progressColor={usageColor(cpuPct)}
@@ -1013,10 +1014,10 @@ function OverviewTab({
             </span>
           }
         />
-        <KpiCard
+        <StatCell
           label={t('vmDetail.kpiMem')}
           value={`${memPct.toFixed(1)}%`}
-          icon={<IconMemory size={16} />}
+          icon={<IconMemory size={18} />}
           tone={usageTone(memPct)}
           progress={memPct}
           progressColor={usageColor(memPct)}
@@ -1031,12 +1032,12 @@ function OverviewTab({
             maxdisk 只是分配总量，用它们算出来的百分比永远是 0%。
             探测不到时（未启用 Agent / 未运行 / 非 Linux 客户机 / 读取失败）
             退回显示分配容量，不让 KPI 空着或显示假读数。 */}
-        <KpiCard
+        <StatCell
           label={t('vmDetail.kpiDisk')}
           value={
             diskUsage ? `${diskUsage.percent.toFixed(1)}%` : formatBytes(diskTotal, 0)
           }
-          icon={<IconDisk size={16} />}
+          icon={<IconDisk size={18} />}
           tone={diskUsage ? usageTone(diskUsage.percent) : 'neutral'}
           progress={diskUsage ? diskUsage.percent : undefined}
           progressColor={diskUsage ? usageColor(diskUsage.percent) : undefined}
@@ -1056,7 +1057,7 @@ function OverviewTab({
             )
           }
         />
-      </div>
+      </StatStrip>
 
       {/* ---- 左列：基本信息 ---- */}
       <div className="detail-column">
@@ -3787,8 +3788,8 @@ function MonitorTab({
 
       {/* 实时读数：进入监控页第一眼就能看到当前负载 */}
       {latest ? (
-        <div className="grid grid-4">
-          <KpiCard
+        <StatStrip columns={4}>
+          <StatCell
             label={t('vmDetail.kpiCpu')}
             value={`${latestCpu.toFixed(1)}%`}
             tone={
@@ -3798,7 +3799,7 @@ function MonitorTab({
             progressColor={usageColor(latestCpu)}
             hint={<span className="text-secondary">{t('vmDetail.monLastSample')}</span>}
           />
-          <KpiCard
+          <StatCell
             label={t('vmDetail.monMemUsed')}
             value={formatBytes(memUsed, 0)}
             hint={<span className="mono">/ {formatBytes(memTotal, 0)}</span>}
@@ -3808,7 +3809,7 @@ function MonitorTab({
             progress={latestMem}
             progressColor={usageColor(latestMem)}
           />
-          <KpiCard
+          <StatCell
             label={t('vmDetail.monNet')}
             value={`${formatBytes((latest.netin ?? 0) + (latest.netout ?? 0), 0)}/s`}
             hint={
@@ -3823,7 +3824,7 @@ function MonitorTab({
               </>
             }
           />
-          <KpiCard
+          <StatCell
             label={t('vmDetail.monDiskIo')}
             value={`${formatBytes(
               (latest.diskread ?? 0) + (latest.diskwrite ?? 0),
@@ -3845,7 +3846,7 @@ function MonitorTab({
               </>
             }
           />
-        </div>
+        </StatStrip>
       ) : null}
 
       <div className="monitor-grid">

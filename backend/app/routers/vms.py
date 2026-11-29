@@ -18,6 +18,7 @@ from .. import (
     defaults,
     diskspec,
     guest_created,
+    guestquery,
     guestostype,
     guestguard,
     guestip,
@@ -466,6 +467,8 @@ async def collect_vms(
                     "",
                 )
                 effective = ip or manual_ip
+                # 手动备注的地址也带上（搜索要能按它命中，见 app/guestquery.py）
+                item["manual_ip"] = manual_ip
                 item["ip_pool_name"] = ippool.pool_name_for_ip(pools, effective)
 
         # 创建时间：缓存里没有的逐台读一次 config（每台一次请求 + 进程内缓存，
@@ -508,10 +511,13 @@ async def collect_vms(
                     ),
                 }
 
-    # 用户隔离：普通用户只保留自己创建的虚拟机 / 容器。
-    # 没有归属记录的存量机器同样不返回（严格隔离），管理员不受限制。
+    # 可见性：``visible_owners`` 返回「能看哪些归属人」的集合，
+    # ``None`` = 不限制（管理员）。三种身份各自的结果见 security.visible_owners：
+    # 默认租户 / 普通用户 → 只有自己；``shared`` 租户的成员与租户管理员 → 全租户；
+    # 区域管理员 → 只有自己（区域在下面按 connection_region 另外收窄）。
+    # 没有归属记录的存量机器对谁都不可见（严格隔离），管理员不受限制。
     # 虚拟机与容器是两套归属（KIND_VM / KIND_CT），按每台的 type 取对应那张表。
-    owner = security.visible_owner(user)
+    visible = await security.visible_owners(user)
     # 两类归属都取：普通用户那侧只用来**过滤**，能看全量的人那侧还要用来
     # **回填**每一行的归属人 —— 列表里得看得到「这台归谁」，才筛得出「无人认领」
     # 的机器（那种机器在按人分配的那层额度里不算任何人，是一份白送的额度）。
@@ -521,6 +527,11 @@ async def collect_vms(
     # 用它认领（VMID 在连接内唯一，见 ownership.identity_index）。
     vm_owner_index = ownership.identity_index(vm_owners)
     ct_owner_index = ownership.identity_index(ct_owners)
+    # 运维代管（P2-7）：代管人在列表里也应当看到自己代管的机器，否则「能运维」
+    # 只体现在直接拼 URL 上，列表反而找不到。两类客户机共用一张合并表 ——
+    # 代管行的 ref 与归属同格式，容器也可能留有记在 KIND_VM 下的历史行。
+    stewards = await ownership.guest_stewards_map()
+    steward_index = ownership.identity_index(stewards)
 
     def _owner_of(item: Dict[str, Any]) -> str:
         is_ct = str(item.get("type") or "qemu") == "lxc"
@@ -535,8 +546,19 @@ async def collect_vms(
         # 旧版本记录的连接前缀是 "-"（当时用的是「当前连接」）
         return index.get((conn, vmid)) or index.get(("-", vmid)) or ""
 
+    def _steward_of(item: Dict[str, Any]) -> str:
+        conn = str(item.get("connection_id") or "")
+        vmid = str(item.get("vmid") or "")
+        found = stewards.get(
+            ownership.vm_ref(conn, str(item.get("node") or ""), vmid)
+        )
+        if found:
+            return found
+        return steward_index.get((conn, vmid)) or steward_index.get(("-", vmid)) or ""
+
     region_admin = security.is_region_admin(user)
-    if owner is not None:
+    me = str(user.get("username") or "")
+    if visible is not None:
         if region_admin:
             # 区域管理员：本区域内的机器全部可见（不看归属），区域外一条不给
             result = [
@@ -545,15 +567,31 @@ async def collect_vms(
                 if security.region_in_scope(user, str(v.get("connection_region") or ""))
             ]
         else:
-            result = [v for v in result if _owner_of(v) == owner]
-    if owner is None or region_admin:
+            # ``sees`` 而不是 ``== visible``：集合永远不等于字符串，旧写法在
+            # 租户共享打开后会静默返回空列表。代管行是显式授权，可以越过
+            # 「只看得见自己」这一层（租户边界仍由写入侧保证同租户）。
+            result = [
+                v
+                for v in result
+                if ownership.sees(visible, _owner_of(v)) or _steward_of(v) == me
+            ]
+    if visible is None or region_admin or len(visible) > 1:
         # 只看得见自己机器的人不需要这个字段（回填也只是把他自己重复一遍），
         # 所以只给能看全量的人 —— 少一处「哪台归谁」的暴露面。
         # 区域管理员也算「能看全量」：他进这一页就是为了改派归属，列表里没有
         # 归属人只能凭记忆操作；单台的 /owner 接口本来就允许他读，可见范围也已
         # 按区域收窄，回填不算额外的信息面。
+        # 租户 ``shared`` / 租户管理员（``len(visible) > 1``）同理：能看到同租户
+        # 别人的机器，就必须知道每台归谁，否则列表里全是不认识的名字。
         for item in result:
             item["owner"] = _owner_of(item) or None
+    # 代管人：能看全量的人（管理员 / 区域 / 同租户共享）看得到谁在代管；
+    # 只有代管人自己那一份必须回填 —— 否则界面上的「代管」标记无从判断。
+    can_see_all_guests = visible is None or region_admin or len(visible) > 1
+    for item in result:
+        steward = _steward_of(item)
+        if steward and (can_see_all_guests or steward == me):
+            item["steward"] = steward
     # connection_region 只用于上面的范围判定，不返回给前端
     for item in result:
         item.pop("connection_region", None)
@@ -579,15 +617,32 @@ async def list_vms(
         ge=1,
         description="只返回前 N 条（默认全量，保持既有语义）；实际总数见 X-Total-Count",
     ),
+    # 分页 / 筛选参数刻意用**普通默认值**而不是 ``Query(...)``：这些接口会被
+    # 单测与脚本直接调用（不经过 FastAPI 的依赖解析），``Query`` 对象传进函数体
+    # 会在 ``split`` 处炸。范围校验放在 paginate_rows / guestquery 里做。
+    page: Optional[int] = None,
+    page_size: Optional[int] = None,
+    status: str = "",
+    tag: str = "",
+    q: str = "",
+    owner: str = "",
+    refs: str = "",
+    include_templates: bool = True,
+    sort: str = "",
+    order: str = "asc",
+    pins: str = "",
     user: Dict[str, Any] = Depends(security.require_permission("vm.view")),
 ) -> List[Dict[str, Any]]:
     """All VMs (and, with ``type=all``, containers), enriched where cheap.
 
     过滤与归属隔离都在 :func:`collect_vms` 里，导出接口共用同一份实现。
 
-    ``limit`` 是**可选**的：不传仍返回全量（第三方脚本按这个语义在用），传了才
-    截断，并用 ``X-Total-Count`` 告诉调用方总数 —— 前端据此提示「已加载 500 / 共
-    3120」。统一在这里做，而不是每个页面各切一刀。
+    返回有三种模式，按调用方给什么走什么：不给分页参数 = 全量（第三方脚本的既有
+    语义）；只给 ``limit`` = 前 N 条；给 ``page`` = 服务端分页。``X-Total-Count``
+    永远是**筛选后**的总数，前端据此算页数。
+
+    筛选/排序在归属过滤之后做（``collect_vms`` 已经保证可见范围），所以任何
+    参数组合都不会把不可见的机器捞回来。
     """
     rows = await collect_vms(
         user=user,
@@ -596,8 +651,23 @@ async def list_vms(
         guest_type=guest_type,
         lightweight=summary,
     )
+    rows = guestquery.filter_rows(
+        rows,
+        status=status,
+        tag=tag,
+        q=q,
+        owner=owner,
+        refs=[item for item in refs.split(",") if item.strip()] if refs else None,
+        include_templates=include_templates,
+    )
+    rows = guestquery.sort_rows(
+        rows,
+        sort=sort,
+        order=order,
+        pins=[item for item in pins.split(",") if item.strip()] if pins else None,
+    )
     rows = guest_summary_rows(rows) if summary else rows
-    return paginate_rows(rows, response, limit)
+    return paginate_rows(rows, response, limit, page=page, page_size=page_size)
 
 
 @router.get("/vms/{node}/{vmid}")
@@ -1407,7 +1477,7 @@ async def _assign_dhcp_ips(
 
     allocations = await ippool.allocate(
         [scopes[index] for index in targets],
-        owner_scope=security.visible_owner(user),
+        owner_scope=security.visible_owner(user),  # 写入语义：归属只能记一个人
         node=str(payload.node or ""),
         connection_id=_op_connection(),
         vmid=int(vmid),
@@ -1473,6 +1543,9 @@ async def _create_vm_core(
     # 批量入口的额度是「总量预检」，逐台的容量冲突只有到这里才知道；单台入口
     # 在前面已查过一次，这里走 60 秒缓存，不会多打一次 PVE。
     await _ensure_spec_disk_fits(payload, client)
+
+    # 主 IP 地址数额度：每台新机器按一条主地址计（口径见 app.quota.ip_usage_for）
+    await quota.enforce_ip_create(user)
 
     # --- 未单独指定 DNS 时套用面板默认 DNS -------------------------------
     # 模板机多为 DHCP，客户机的 NetworkManager 常被路由器 RA 下发的 DNS 带跑；
@@ -2278,11 +2351,16 @@ async def get_vm_owner(
     # 目录里标注了「仅管理员 / 区域管理员」（见 security.PERMISSION_ROLES）：
     # 库里可能还存着授予过普通角色的历史角色，光靠界面置灰挡不住这里
     security.ensure_permission_role(user, "vm.assign")
-    ref = ownership.vm_ref(connection_id or _op_connection(), node, vmid)
+    conn = connection_id or _op_connection()
+    ref = ownership.vm_ref(conn, node, vmid)
     return {
         "node": node,
         "vmid": vmid,
         "owner": await ownership.get_owner(ownership.KIND_VM, ref),
+        # 代管人不参与归属判定，但界面要能在同一个弹窗里显示 / 撤销他
+        "steward": await ownership.get_guest_steward(
+            ownership.KIND_VM, conn, node, vmid
+        ),
     }
 
 
@@ -2298,19 +2376,58 @@ async def set_vm_owner(
 
     用途：存量虚拟机在创建时没有记录归属，严格隔离下普通用户看不到它们，
     管理员可以用这个操作把某台机器交给某个用户。
+
+    ``role=steward`` 时只写运维代管（不改归属），用于「这台机器归 A，但日常
+    由 B 运维」的双角色场景。
     """
     security.ensure_permission_role(user, "vm.assign")
+    role = str(payload.role or "owner").strip().lower()
+    if role not in ("owner", "steward"):
+        raise HTTPException(status_code=400, detail="role 只能是 owner 或 steward")
+    conn_id = payload.connection_id or _op_connection()
+    ref = ownership.vm_ref(conn_id, node, vmid)
+    # 按类型取类别而不是写死 vm：容器被记进 KIND_VM 时额度会同时算进两组
+    # （见 VmOwnerIn.guest_type 的说明）。正常路径上前端按类型分派到 /lxc 那个
+    # 端点，这里只作兜底。
+    kind = ownership.kind_for_type(payload.guest_type)
+    current = await ownership.get_owner_row(kind, ref)
+
+    if role == "steward":
+        result = await guestguard.set_guest_steward(
+            user,
+            request,
+            kind=kind,
+            connection=conn_id,
+            node=node,
+            vmid=vmid,
+            steward=payload.steward,
+            owner_tenant=str((current or {}).get("tenant_id") or ""),
+            action_prefix="vm",
+            reason=payload.reason,
+        )
+        return {
+            "node": node,
+            "vmid": vmid,
+            "owner": (current or {}).get("username") or None,
+            **result,
+        }
+
     username = (payload.username or "").strip()
+    target: Optional[Dict[str, Any]] = None
     if username:
         target = await store.get_user(username)
         if not target:
             raise HTTPException(status_code=404, detail=f"用户 {username} 不存在")
 
-    ref = ownership.vm_ref(payload.connection_id or _op_connection(), node, vmid)
-    # 按类型取类别而不是写死 vm：容器被记进 KIND_VM 时额度会同时算进两组
-    # （见 VmOwnerIn.guest_type 的说明）。正常路径上前端按类型分派到 /lxc 那个
-    # 端点，这里只作兜底。
-    kind = ownership.kind_for_type(payload.guest_type)
+    # 租户管理员只能在本租户内改派（机器与目标人都要在本租户）。
+    # 放在写入之前：一旦 transfer_guest 跑完，机器已经换主人了再拒绝就晚了。
+    if security.is_tenant_admin(user):
+        security.ensure_can_assign_in_tenant(
+            user, (current or {}).get("tenant_id"), target
+        )
+    # 代管人不能自己把机器转走：代管只换运维权，不换归属权（P2-7 的边界）。
+    # 管理角色本身就能改派，这里只拦「以代管身份」的那条路径。
+    await guestguard.ensure_can_transfer_ownership(user, kind, conn_id, node, vmid)
     # 走归属变更的唯一入口：除了改这一行，它还要清这台机器的快照标记并作废
     # 按人分档的读缓存（见 ownership.transfer_guest 的说明）。
     result = await ownership.transfer_guest(kind, ref, username)
@@ -2334,6 +2451,8 @@ async def set_vm_owner(
         "vmid": vmid,
         "owner": username or None,
         "previous": result.get("previous") or None,
+        # 改派不改代管：把当前代管人一起带回去，界面不用再读一次
+        "steward": await ownership.get_guest_steward(kind, conn_id, node, vmid),
     }
 
 
@@ -2483,7 +2602,6 @@ async def add_vm_disk(
     await quota.enforce_grow(
         user, request, "vm", "vm.disk.add", node, vmid, add={"disk_gb": payload.size}
     )
-
     if payload.interface:
         key = payload.interface
         if not _is_disk_key(key):
@@ -2636,6 +2754,7 @@ async def resize_disk(
     # ``size`` 有两种写法：增量 ``+10G`` 直接可得；绝对值 ``80G`` 得先知道这块盘
     # 现在多大（读一次配置）。读不到就不查这一项 —— 不装作知道。
     delta = quota.disk_grow_delta(payload.size, None)
+    disk: Optional[Dict[str, Any]] = None
     if delta is None:
         try:
             config = await client.qemu_config(node, vmid) or {}
@@ -2683,6 +2802,18 @@ async def move_disk(
     user: Dict[str, Any] = Depends(security.require_permission("vm.config")),
 ) -> Dict[str, Any]:
     client = get_client()
+    try:
+        config = await client.qemu_config(node, vmid) or {}
+    except ProxmoxError:
+        config = {}
+    moved = next(
+        (
+            item
+            for item in vmconfig.parse_config_disks(config)
+            if item.get("interface") == payload.disk
+        ),
+        None,
+    )
     try:
         result = await client.qemu_move_disk(
             node, vmid, payload.disk, payload.storage, payload.delete_source
@@ -2748,6 +2879,10 @@ async def migrate_vm(
 
     # 归属记录跟着机器走：ref 的第二段是节点名，不搬的话迁移一完成这台机器在普通
     # 用户的列表里就"消失"了（人没变，只是位置变了）。迁移任务还在跑，不能等它。
+    #
+    # 这里刻意**不**做额度预检：迁移不新增机器，名下总量与归属都不变，配额那本账
+    # 一点也不该动。拿迁移当「新增」拦一次，只会在宿主机维护时挡住合理排障 ——
+    # 而真正会改变总量的克隆 / 新建 / 扩容 / 快照都已在各自入口拦过。
     moved = await migrateguard.carry_ownership(connection_id, node, target, vmid)
     task = result if isinstance(result, str) else (result or {}).get("task", "")
     await security.audit(
@@ -2974,7 +3109,7 @@ async def _require_snapshot_access(
     ``connection_id`` 是这台机器所在的连接：批量端点没有路径参数，路由级绑定
     不生效，必须由调用方逐条传入，否则同号 VMID 会拿另一套集群的归属来判。
     """
-    scope = security.visible_owner(user)
+    scope = await security.visible_owners(user)
     if scope is None:
         return
     conn = connection_id or _op_connection()
@@ -2990,7 +3125,7 @@ async def _require_snapshot_access(
         # 旧版本创建的快照没有归属记录：回落到所属机器的归属判定
         owners = await ownership.owners_map_for(kind)
         owner = ownership.vm_owner_from(owners, node, vmid, conn)
-    if owner != scope:
+    if not ownership.sees(scope, owner):
         raise HTTPException(
             status_code=403,
             detail=f"快照 {node}/{vmid}/{name} 不属于当前用户，无权访问",
@@ -3011,7 +3146,7 @@ async def _filter_snapshots(
     """
     owners = await ownership.owners_map(ownership.KIND_SNAPSHOT)
     vm_owners = await ownership.owners_map_for(kind)
-    scope = security.visible_owner(user)
+    scope = await security.visible_owners(user)
     # 区域管理员看本区域机器上的全部快照（与单条访问判定同口径）
     if security.is_region_admin(user) and security.region_in_scope(
         user, store.connection_region(_op_connection())
@@ -3025,7 +3160,7 @@ async def _filter_snapshots(
         owner = owners.get(
             ownership.snapshot_ref(_op_connection(), node, vmid, name)
         ) or vm_owner
-        if scope is not None and name != "current" and owner != scope:
+        if name != "current" and not ownership.sees(scope, owner):
             continue
         item = dict(snap)
         item["owner"] = owner
@@ -3615,7 +3750,7 @@ async def all_snapshots(
     """
     # 快照级用户隔离：创建者标记优先；无标记（旧版本创建）时按所属机器归属回落。
     # 虚拟机看 KIND_VM、容器看 KIND_CT，逐台按 type 选表。
-    scope = security.visible_owner(user)
+    scope = await security.visible_owners(user)
     # 区域管理员：当前连接属于他的区域就放开快照过滤（越区直接拒绝）；这页对他们
     # 仍只读一条连接 —— fan-out 会跨区域，边界先保持原样。
     regional = security.is_region_admin(user)
@@ -3624,8 +3759,9 @@ async def all_snapshots(
         scope = None
 
     connection = _op_connection()
-    viewer = str(user.get("username") or "") if scope is not None else "-"
-    key = f"snapshots:{connection or '-'}:{scope or '-'}:{viewer}"
+    # 分档指纹必须含租户：账号换租户后用户名不变，只按用户名分档会继续命中
+    # 旧租户的快照汇总（缓存里存的是过滤后的全量行）。
+    key = f"snapshots:{connection or '-'}:{security.scope_key(user)}"
 
     async def _collect() -> List[Dict[str, Any]]:
         # 目标连接：硬指定了就只读那一条（顶栏选中的集群）；否则**合并全部**。
@@ -3694,7 +3830,7 @@ async def all_snapshots(
                     owner = snap_owners.get(
                         ownership.snapshot_ref(conn_id, vm_node, vm.get("vmid"), name)
                     ) or vm_owner
-                    if scope is not None and owner != scope:
+                    if not ownership.sees(scope, owner):
                         continue
                     output.append(
                         {

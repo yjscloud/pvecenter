@@ -18,12 +18,17 @@
 去重 / 飞书 / 邮件 / Webhook / 恢复通知，**不进**告警规则表，界面上也不会多出
 一行让管理员填了却不起作用的规则。
 
-接收人是**用户自己**，不是管理员
---------------------------------
-额度用完的后果落在那个人身上 —— 他建不了新机器、也建不了新快照，他自己就是
-第一个该知道的人。管理员只是需要知道。因此这里逐人读通道配置
-（:func:`app.alerting.load_feishu` 等），与资源告警「各发各的」是同一套口径。
-超级管理员（``bypass``）不发：他不受额度约束，提醒他等于报一条永远不该发生的告警。
+收件人是**本人 + 组负责人 + 租户管理员**
+----------------------------------------
+额度用完的后果首先落在那个人身上 —— 他建不了新机器、也建不了新快照，他自己
+就是第一个该知道的人。但**能改额度的人不是他**：组额度 / 租户额度把人卡住时，
+放行要靠组负责人（见 :func:`app.quota.alert_recipients` 对「负责人」的取法）与
+租户管理员。只通知本人，告警就会停在「建不了机器」这一步，能动手的人一无所知。
+
+因此这里逐人读各自的通道配置（:func:`app.alerting.load_feishu` 等），与资源
+告警「各发各的」是同一套口径：同一件事、多个收件人，各走各的通道。活动状态与
+冷却仍按**被限额的人**记一条，不因收件人变多而分裂成多份。超级管理员
+（``bypass``）不发：他不受额度约束，提醒他等于报一条永远不该发生的告警。
 
 判定口径
 --------
@@ -111,7 +116,8 @@ def tightest(row: Dict[str, Any]) -> Optional[Dict[str, Any]]:
       某次枚举失败就是 ``None``，当成 0 等于报一条「内存还空着 100%」的假宽裕，
       恰好会把最该提醒的那种情况悄悄漏掉；
     * 单台封顶（``max_*``）在本模块里不比 —— 它约束的是「一台机器别开太大」，
-      超了会在下发时就被拒（见 :func:`app.quota.enforce_config`），不是「快满了」。
+      超了会在下发 / 扩容时就被拒（见 :func:`app.quota.enforce_create` /
+      :func:`app.quota.enforce_grow`），不是「快满了」。
     """
     if row.get("bypass"):
         return None
@@ -284,37 +290,16 @@ async def evaluate(owner: Optional[str] = None) -> List[Dict[str, Any]]:
         if not prev and now - await ownership.last_created(username) < GRACE_SECONDS:
             continue
 
-        # 按收件人的语言渲染：巡检是后台跑的，没有请求上下文
+        # 收件人 = 本人 + 组负责人 + 本租户管理员。额度卡住的是本人，但能改
+        # 配置的是后两类人；只通知本人，告警就只停在「建不了机器」这一步。
+        recipients = [username]
+        for extra in await quota.alert_recipients(username, row.get("tenant")):
+            if extra and extra not in recipients:
+                recipients.append(extra)
+
+        # 活动状态里的 rule_name 按**被限额的人**的语言渲染一次；投递循环里
+        # 会为每个收件人重新 pin 语言，不能等到那时候再构造 state。
         i18n.pin_language(await alerting.resolve_language(username))
-        ch = await channel_of(username)
-        title = _title(item, username)
-        text = _text(item, username)
-        ok, detail = await alerting.dispatch(
-            username,
-            ch["feishu"],
-            ch["email"],
-            title,
-            text,
-            _card(item, username, now),
-            source=alerting.SOURCE_QUOTA,
-            webhook=ch["hook"],
-            # context 供通用 Webhook 的请求体模板取用（飞书走卡片、邮件走正文）
-            context={
-                "level": "alarm",
-                "title": title,
-                "text": text,
-                "target": username,
-                "target_type": "user",
-                "metric": _what(item),
-                "value": f"{item['ratio']:.0f}",
-                "threshold": f"{THRESHOLD:.0f}",
-                "node": "",
-                "vmid": "",
-                "status": i18n.tr("已超出") if item["over"] else i18n.tr("即将用完"),
-                "ip": "",
-                "time": alerting._now_text(now),
-            },
-        )
         state = {
             "username": username,
             "rule_id": RULE_ID,
@@ -335,22 +320,65 @@ async def evaluate(owner: Optional[str] = None) -> List[Dict[str, Any]]:
             "ts": int(now),
             "notify_source": alerting.SOURCE_QUOTA,
         }
+        # 活动状态只按「被限额的人」记一条：冷却、去重与恢复判定都以他为对象；
+        # 多出来的收件人只影响「这一条投给谁」，不该把同一个事件拆成多份状态。
         await alerting.mark_active(key, state)
         active[key] = dict(state, alarm_key=key)
-        entry = {
-            **state,
-            "result": "sent" if ok else "failed",
-            "detail": detail,
-            "kind": "alarm",
-        }
-        await alerting.record(
-            entry,
-            source=alerting.SOURCE_QUOTA,
-            repeat=bool(prev),
-            channels=alerting.channel_ids(ch["feishu"], ch["email"], ch["hook"]),
-        )
-        entry["text"] = text
-        fired.append(entry)
+
+        owner_entry: Optional[Dict[str, Any]] = None
+        for who in recipients:
+            # 按收件人的语言渲染：巡检是后台跑的，没有请求上下文。标题里写的
+            # 始终是**被限额的人**，收件人一看就知道这不是自己的额度。
+            i18n.pin_language(await alerting.resolve_language(who))
+            ch = await channel_of(who)
+            title = _title(item, username)
+            text = _text(item, username)
+            ok, detail = await alerting.dispatch(
+                who,
+                ch["feishu"],
+                ch["email"],
+                title,
+                text,
+                _card(item, username, now),
+                source=alerting.SOURCE_QUOTA,
+                webhook=ch["hook"],
+                # context 供通用 Webhook 的请求体模板取用（飞书走卡片、邮件走正文）
+                context={
+                    "level": "alarm",
+                    "title": title,
+                    "text": text,
+                    "target": username,
+                    "target_type": "user",
+                    "metric": _what(item),
+                    "value": f"{item['ratio']:.0f}",
+                    "threshold": f"{THRESHOLD:.0f}",
+                    "node": "",
+                    "vmid": "",
+                    "status": i18n.tr("已超出") if item["over"] else i18n.tr("即将用完"),
+                    "ip": "",
+                    "time": alerting._now_text(now),
+                },
+            )
+            entry = {
+                **state,
+                # 历史与站内信都记在**收件人**名下：告警页按 username 过滤，
+                # 记在本人名下会让租户管理员在铃铛里看不到自己收到的那条
+                "username": who,
+                "result": "sent" if ok else "failed",
+                "detail": detail,
+                "kind": "alarm",
+            }
+            await alerting.record(
+                entry,
+                source=alerting.SOURCE_QUOTA,
+                repeat=bool(prev),
+                channels=alerting.channel_ids(ch["feishu"], ch["email"], ch["hook"]),
+            )
+            if who == username:
+                owner_entry = dict(entry, text=text)
+        # 调度器摘要只该数「本轮触发了几个人的额度」，不是「发给了几个人」
+        if owner_entry is not None:
+            fired.append(owner_entry)
 
     # ---- 回落：之前告警过、这次不再紧张 ----
     for key, row in list(active.items()):
@@ -364,47 +392,56 @@ async def evaluate(owner: Optional[str] = None) -> List[Dict[str, Any]]:
         # 否则用量在阈值线上下抖时会得到「告警 / 恢复」成对刷屏
         if not await alerting.recovery_confirmed(key, row):
             continue
-        i18n.pin_language(await alerting.resolve_language(who))
-        ch = await channel_of(who)
-        title = i18n.pick(
-            f"恢复通知：{who} 的额度已回到安全线",
-            f"Recovery: {who}'s quota is back within limits",
-        )
-        text = i18n.pick(
-            f"{who} 的额度剩余比例已回到 {THRESHOLD:.0f}% 以上，"
-            "可以正常创建与扩容了。",
-            f"{who}'s quota is back above {THRESHOLD:.0f}% remaining — "
-            "creating and resizing guests works again.",
-        )
-        ok, detail = await alerting.dispatch(
-            who,
-            ch["feishu"],
-            ch["email"],
-            title,
-            text,
-            alerting.build_recovery_card(row, None, at=now),
-            source=alerting.SOURCE_QUOTA,
-            webhook=ch["hook"],
-        )
-        await alerting.record(
-            {
-                "username": who,
-                "rule_id": row.get("rule_id"),
-                "rule_name": row.get("rule_name"),
-                "target_type": "user",
-                "target": row.get("target"),
-                "metric": row.get("metric"),
-                "value": float(row.get("value") or 0),
-                "threshold": row.get("threshold"),
-                "result": "sent" if ok else "failed",
-                "detail": detail,
-                "kind": "recovery",
-            },
-            source=alerting.SOURCE_QUOTA,
-            channels=alerting.channel_ids(ch["feishu"], ch["email"], ch["hook"]),
-        )
+        # 恢复通知的收件人按**当前**关系重算：告警期间组负责人 / 租户管理员
+        # 可能已经换人，补发给现在能处理的人比照旧名单更有用。
+        recipients = [who]
+        for extra in await quota.alert_recipients(who):
+            if extra and extra not in recipients:
+                recipients.append(extra)
+        summary_text = ""
+        for target in recipients:
+            i18n.pin_language(await alerting.resolve_language(target))
+            ch = await channel_of(target)
+            title = i18n.pick(
+                f"恢复通知：{who} 的额度已回到安全线",
+                f"Recovery: {who}'s quota is back within limits",
+            )
+            text = i18n.pick(
+                f"{who} 的额度剩余比例已回到 {THRESHOLD:.0f}% 以上，"
+                "可以正常创建与扩容了。",
+                f"{who}'s quota is back above {THRESHOLD:.0f}% remaining — "
+                "creating and resizing guests works again.",
+            )
+            if target == who:
+                summary_text = text
+            ok, detail = await alerting.dispatch(
+                target,
+                ch["feishu"],
+                ch["email"],
+                title,
+                text,
+                alerting.build_recovery_card(row, None, at=now),
+                source=alerting.SOURCE_QUOTA,
+                webhook=ch["hook"],
+            )
+            await alerting.record(
+                {
+                    "username": target,
+                    "rule_id": row.get("rule_id"),
+                    "rule_name": row.get("rule_name"),
+                    "target_type": "user",
+                    "target": row.get("target"),
+                    "metric": row.get("metric"),
+                    "value": float(row.get("value") or 0),
+                    "threshold": row.get("threshold"),
+                    "result": "sent" if ok else "failed",
+                    "detail": detail,
+                    "kind": "recovery",
+                },
+                source=alerting.SOURCE_QUOTA,
+                channels=alerting.channel_ids(ch["feishu"], ch["email"], ch["hook"]),
+            )
         await alerting.clear_active(key)
-        entry = {"kind": "recovery", "target": who, "text": text}
-        fired.append(entry)
+        fired.append({"kind": "recovery", "target": who, "text": summary_text})
 
     return fired

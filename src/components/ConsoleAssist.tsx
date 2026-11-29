@@ -24,7 +24,7 @@ import { consoleFilesApi } from '../api/endpoints';
 import type { ConsoleFileUpload, GuestType } from '../api/types';
 import { useToast } from '../hooks/useToast';
 import { useT } from '../i18n';
-import { formatBytes } from '../utils/format';
+import { formatBytes, formatDateTime } from '../utils/format';
 
 export type ConsoleAssistMode = 'clipboard' | 'files';
 
@@ -334,7 +334,7 @@ export function ConsoleAssist({
                   {t('console.fileMeta', {
                     name: result.name,
                     size: formatBytes(result.size),
-                    time: new Date(result.expires_at * 1000).toLocaleString(),
+                    time: formatDateTime(result.expires_at),
                   })}
                 </p>
                 <CommandRow

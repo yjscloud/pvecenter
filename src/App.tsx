@@ -135,7 +135,11 @@ const Certificates = lazyPage(() => import('./pages/Certificates'), 'Certificate
   'app',
   'settings',
 ]);
-const Users = lazyPage(() => import('./pages/Users'), 'Users', ['app', 'settings']);
+const Users = lazyPage(() => import('./pages/Users'), 'Users', [
+  'app',
+  'settings',
+  'identity',
+]);
 const AuditLog = lazyPage(() => import('./pages/AuditLog'), 'AuditLog', ['app', 'settings']);
 const Settings = lazyPage(() => import('./pages/Settings'), 'Settings', ['app', 'settings']);
 const Scheduler = lazyPage(() => import('./pages/Scheduler'), 'Scheduler', ['app', 'monitor']);
@@ -448,13 +452,58 @@ export function App() {
           }
         />
         <Route path="/lxc/:node/:vmid" element={<LxcDetail />} />
-        <Route path="/templates" element={<Templates />} />
-        <Route path="/nodes" element={<Nodes />} />
+        {/* 这几页原先只靠侧边栏隐藏，手输 URL 仍能进 —— 进去后接口一路 403。
+            守卫用的权限与侧边栏菜单项逐字一致（node.view / storage.view /
+            network.view / template.view），管理员带用户级权限覆盖时也同口径。 */}
+        <Route
+          path="/templates"
+          element={
+            <RequirePermission perm="template.view">
+              <Templates />
+            </RequirePermission>
+          }
+        />
+        <Route
+          path="/nodes"
+          element={
+            <RequirePermission perm="node.view">
+              <Nodes />
+            </RequirePermission>
+          }
+        />
         {/* 节点域的子页面：连接配置（静态段优先于下面的 :node） */}
-        <Route path="/nodes/connections" element={<NodesConnections />} />
-        <Route path="/nodes/:node" element={<NodeDetail />} />
-        <Route path="/storages" element={<Storages />} />
-        <Route path="/networks" element={<Networks />} />
+        <Route
+          path="/nodes/connections"
+          element={
+            <RequirePermission perm="node.view">
+              <NodesConnections />
+            </RequirePermission>
+          }
+        />
+        <Route
+          path="/nodes/:node"
+          element={
+            <RequirePermission perm="node.view">
+              <NodeDetail />
+            </RequirePermission>
+          }
+        />
+        <Route
+          path="/storages"
+          element={
+            <RequirePermission perm="storage.view">
+              <Storages />
+            </RequirePermission>
+          }
+        />
+        <Route
+          path="/networks"
+          element={
+            <RequirePermission perm="network.view">
+              <Networks />
+            </RequirePermission>
+          }
+        />
         {/* 以下页面全部按「侧边栏可见 = 路由可达」对齐。
             原先它们只靠侧边栏隐藏，手输 URL 仍能进 —— 进去后接口一路 403，
             用户只会以为面板坏了。守卫用的 permission 与侧边栏逐字一致。 */}
@@ -563,8 +612,22 @@ export function App() {
             </RequirePermission>
           }
         />
-        <Route path="/frp" element={<Frp />} />
-        <Route path="/alerts" element={<Alerts />} />
+        <Route
+          path="/frp"
+          element={
+            <RequirePermission perm="frp.view">
+              <Frp />
+            </RequirePermission>
+          }
+        />
+        <Route
+          path="/alerts"
+          element={
+            <RequirePermission perm="alert.view">
+              <Alerts />
+            </RequirePermission>
+          }
+        />
         {/* 消息中心：站内消息的完整列表 —— 顶栏铃铛的「查看全部」落在这里。
             与 /alerts 分开：下发的配置通知没有对应的「告警历史」，把它们引到
             监控告警页只会让人以为消息丢了。 */}
@@ -597,9 +660,11 @@ export function App() {
         <Route
           path="/users"
           element={
-            <RequirePermission perm="users.view">
+            <RequireAnyPermission
+              perms={['users.view', 'tenant.view', 'tenant.member.manage']}
+            >
               <Users />
-            </RequirePermission>
+            </RequireAnyPermission>
           }
         />
         <Route

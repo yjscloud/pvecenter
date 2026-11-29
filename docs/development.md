@@ -43,7 +43,7 @@ pvecenter/
 ```bash
 cd backend
 ../.venv/bin/python -m pip install -r requirements-dev.txt
-../.venv/bin/python -m pytest        # 约 1000 个用例
+../.venv/bin/python -m pytest        # 约 3200 个用例（需 MySQL 测试库）
 ```
 
 三层测试，都不需要真实 Proxmox：纯逻辑（配置拼装、权限矩阵、字段别名、批量操作的部分失败与归属校验）；模拟 Proxmox（起一个假 HTTP 服务器，验证认证头、响应解包、任务轮询、错误到状态码的映射）；接口全链路（TestClient 打通请求到响应，覆盖 RBAC、审计、防火墙三档权限、SSH 日志解析与告警、远程主机、基线判定、端口启发式、口令重置各通道）。

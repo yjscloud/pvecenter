@@ -104,17 +104,20 @@ def test_restricted_permissions_name_real_roles():
 
 
 def test_assign_is_reserved_for_admin_roles():
-    """指派归属：管理员 / 区域管理员放行，普通角色连写入都拒绝。"""
+    """指派归属：管理员 / 区域管理员 / 租户管理员放行，普通角色连写入都拒绝。"""
     for key in ("vm.assign", "ct.assign"):
         assert security.role_can_grant(key, "admin")
         assert security.role_can_grant(key, "region_admin")
+        assert security.role_can_grant(key, "tenant_admin")
         for role in ("operator", "viewer", None):
             assert not security.role_can_grant(key, role), role
             with pytest.raises(HTTPException) as rejected:
                 security.validate_permissions([key], role_id=role)
             assert rejected.value.status_code == 400
             # 文案要说清「谁能用」，而不是丢一句「权限非法」
-            assert "区域管理员生效" in str(rejected.value.detail)
+            detail = str(rejected.value.detail)
+            assert "区域管理员" in detail
+            assert "租户管理员" in detail
 
 
 def test_assignment_endpoint_guard_rejects_legacy_grants():
@@ -139,6 +142,15 @@ def test_catalog_desc_states_the_restriction():
         for group in security.PERMISSION_CATALOG
         for item in group["permissions"]
     }
-    for key in security.PERMISSION_ROLES:
+    for key, roles in security.PERMISSION_ROLES.items():
         desc = str(entries[key].get("desc") or "")
-        assert "区域管理员" in desc, f"{key} 的说明没写清适用角色：{desc}"
+        # 「仅对谁生效」必须能在说明里读到：至少写出一个非超管的适用角色名。
+        # 不写死成「区域管理员」——租户域那几项只对租户管理员生效，跟区域无关。
+        names = [
+            security.BUILTIN_ROLE_NAMES.get(role, role)
+            for role in roles
+            if role != "admin"
+        ]
+        assert any(name in desc for name in names), (
+            f"{key} 的说明没写清适用角色：{desc}"
+        )

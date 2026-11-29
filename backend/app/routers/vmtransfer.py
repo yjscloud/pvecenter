@@ -26,7 +26,15 @@ import httpx
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Request, UploadFile
 from fastapi.responses import StreamingResponse
 
-from .. import guestguard, ownership, quota, security, sshremote, store, vmtransfer
+from .. import (
+    guestguard,
+    ownership,
+    quota,
+    security,
+    sshremote,
+    store,
+    vmtransfer,
+)
 from ..pve import (
     ProxmoxError,
     check_location,
@@ -106,7 +114,7 @@ async def import_sources(
     except ProxmoxError as exc:
         _raise(exc)
 
-    owner = security.visible_owner(user)
+    owner = await security.visible_owners(user)
     if owner is not None:
         try:
             owners = await ownership.owners_map(ownership.KIND_IMPORT)
@@ -116,10 +124,16 @@ async def import_sources(
         sources = [
             item
             for item in sources
-            if owners.get(
-                ownership.import_ref(conn, str(item.get("storage") or ""), str(item.get("volume") or ""))
+            if ownership.sees(
+                owner,
+                owners.get(
+                    ownership.import_ref(
+                        conn,
+                        str(item.get("storage") or ""),
+                        str(item.get("volume") or ""),
+                    )
+                ),
             )
-            == owner
         ]
     return {"storages": storages, "sources": sources}
 

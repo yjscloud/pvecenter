@@ -1539,7 +1539,7 @@ class TestQuotaOverviewEndpoint:
 
         row = next(r for r in body["users"] if r["username"] == "ov-a")
         # 三组额度 + 三层解析后的生效值，形状与用户侧那份一致
-        assert set(row["limits"]) == {"vm", "ct", "snapshot"}
+        assert set(row["limits"]) == {"vm", "ct", "snapshot", "ip"}
         assert set(row["usage"]) == {"vm", "ct"}
         assert row["source"] in ("user", "role", "none")
         assert isinstance(row["bypass"], bool)
@@ -2470,11 +2470,12 @@ class TestUserLifecycle:
         resp = api.get("/api/users/roles", headers=auth_headers(api))
         assert resp.status_code == 200
         roles = resp.json()
-        # region_admin 也是内置角色（见 security.ROLE_PERMISSIONS），早先这条断言
-        # 只列了三个，加区域管理员之后一直红着
+        # 内置角色全集，与 security.ROLE_PERMISSIONS 一一对应：早先这条断言只列了
+        # admin/operator/viewer 三个，加 region_admin、tenant_admin 之后一直红着。
         assert {r["role"] for r in roles} == {
             "admin",
             "region_admin",
+            "tenant_admin",
             "operator",
             "viewer",
         }
@@ -5405,3 +5406,29 @@ class TestConsoleFileTransfer:
         tampered = token[:-1] + ("0" if token[-1] != "0" else "1")
         assert api.get(f"/api/console/files/{tampered}").status_code == 404
         assert api.get(f"/api/console/files/{token}").status_code == 200
+
+
+def test_vms_server_pagination_and_filters(api) -> None:
+    """P2-1：分页 / 筛选在真实路由上生效，总数是筛选后的总数。"""
+    headers = auth_headers(api)
+    resp = api.get("/api/vms?page=1&page_size=1", headers=headers)
+    assert resp.status_code == 200, resp.text
+    assert len(resp.json()) <= 1
+    assert resp.headers["X-Page"] == "1"
+    assert resp.headers["X-Page-Size"] == "1"
+    assert int(resp.headers["X-Total-Count"]) >= 1
+
+    row = resp.json()[0]
+    name = row["name"]
+    filtered = api.get(
+        f"/api/vms?page=1&page_size=50&q={name}",
+        headers=headers,
+    )
+    assert filtered.status_code == 200, filtered.text
+    assert int(filtered.headers["X-Total-Count"]) >= 1
+    assert all(name.lower() in item["name"].lower() for item in filtered.json())
+
+    # 不传分页参数时保持全量语义（第三方脚本依赖这一点）
+    full = api.get("/api/vms", headers=headers)
+    assert full.status_code == 200
+    assert len(full.json()) == int(full.headers["X-Total-Count"])

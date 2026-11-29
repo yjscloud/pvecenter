@@ -19,7 +19,7 @@ import { sshApi, sshFleetApi } from '../api/endpoints';
 import { errorMessage } from '../api/client';
 import { AskAiButton } from '../components/AskAiButton';
 import { PageShell } from '../components/Layout';
-import { Card, CardHeader, KpiCard } from '../components/ui/Card';
+import { Card, CardHeader, StatCell, StatStrip } from '../components/ui/Card';
 import { Badge, TagList } from '../components/ui/Badge';
 import { Button } from '../components/ui/Button';
 import { Field, Input, Select, type SelectOptionItem } from '../components/ui/Input';
@@ -635,27 +635,27 @@ export function SshSecurity() {
           </span>
         </div>
 
-        <div className="grid grid-4">
-          <KpiCard
+        <StatStrip columns={4}>
+          <StatCell
             label={t('ssh.kpi.failures')}
             value={formatNumber(current?.summary.failures ?? 0)}
-            tone="danger"
-            icon={<IconAlert size={15} />}
+            tone={(current?.summary.failures ?? 0) > 0 ? 'danger' : 'neutral'}
+            icon={<IconAlert size={18} />}
             hint={t('ssh.kpi.failuresHint', { hours: windowHours })}
             loading={scopeLoading}
           />
-          <KpiCard
+          <StatCell
             label={t('ssh.kpi.ips')}
             value={formatNumber(current?.summary.distinct_ips ?? 0)}
-            icon={<IconFilter size={15} />}
+            icon={<IconFilter size={18} />}
             hint={t('ssh.kpi.ipsHint', { n: current?.summary.distinct_users ?? 0 })}
             loading={scopeLoading}
           />
-          <KpiCard
+          <StatCell
             label={t('ssh.kpi.logins')}
             value={formatNumber(current?.summary.logins ?? 0)}
             tone="success"
-            icon={<IconKey size={15} />}
+            icon={<IconKey size={18} />}
             hint={
               scopeId === 'local'
                 ? t('ssh.kpi.loginsHintLocal')
@@ -663,15 +663,15 @@ export function SshSecurity() {
             }
             loading={scopeLoading}
           />
-          <KpiCard
+          <StatCell
             label={t('ssh.kpi.banned')}
             value={formatNumber(bannedNow)}
-            tone="warning"
-            icon={<IconLock size={15} />}
+            tone={bannedNow > 0 ? 'warning' : 'neutral'}
+            icon={<IconLock size={18} />}
             hint={t('ssh.kpi.bannedHint', { n: formatNumber(bannedTotal) })}
             loading={scopeLoading}
           />
-        </div>
+        </StatStrip>
 
         {current && !current.ok ? (
           <Notice tone="warning" title={t('ssh.readErrorTitle', { name: current.name })}>

@@ -18,7 +18,7 @@ from typing import Any, Dict, Optional
 import pytest
 from fastapi import HTTPException
 
-from app import guestguard, ownership, security
+from app import guestguard, ownership, security, tenants
 from app.routers import backups, console, reinstall, tasks, templates, vm_meta, vmtransfer
 
 
@@ -32,6 +32,17 @@ def fake_world(monkeypatch: pytest.MonkeyPatch) -> Dict[str, str]:
     ) -> Optional[str]:
         return owners.get(f"{node}:{vmid}")
 
+    async def _guest_owner_record(
+        kind: str, node: str, vmid: int, connection: Optional[str] = None
+    ):
+        """多租户改造后，守卫读的是「归属人 + 归属租户」。
+
+        这张假表里的机器都算默认租户的：用例里的 ALICE / BOB 也没写 tenant_id，
+        两边兜底成 ``default`` 才对得上。
+        """
+        owner = owners.get(f"{node}:{vmid}")
+        return (owner or ""), (tenants.DEFAULT_TENANT_ID if owner else "")
+
     async def _get_owner(kind: str, ref: str) -> str:
         # import 归属：ref 形如 "<conn>:<storage>:<volume>"，用后两段当键
         return owners.get(ref.rsplit(":", 2)[-2] + ":" + ref.rsplit(":", 2)[-1], "")
@@ -40,6 +51,7 @@ def fake_world(monkeypatch: pytest.MonkeyPatch) -> Dict[str, str]:
         return {f"conn-a:{key}": value for key, value in owners.items() if value}
 
     monkeypatch.setattr(guestguard, "guest_owner", _guest_owner)
+    monkeypatch.setattr(guestguard, "guest_owner_record", _guest_owner_record)
     monkeypatch.setattr(guestguard.ownership, "get_owner", _get_owner)
     monkeypatch.setattr(guestguard.ownership, "guest_owners_map", _guest_owners_map)
     monkeypatch.setattr(guestguard.store, "get_active_connection_id", lambda: "conn-a")

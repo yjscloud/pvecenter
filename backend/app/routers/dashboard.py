@@ -82,12 +82,12 @@ async def dashboard_summary(
     else:
         guest_type = "lxc"
 
-    owner = security.visible_owner(user)
-    viewer = str(user.get("username") or "") if owner is not None else "-"
-    # 与 /dashboard/top 同一套分档：用户 + 连接作用域
+    # 分档口径：连接作用域 + 可见范围指纹。指纹里**同时含租户与用户名**：
+    # 只按用户名分档时，一个账号换了租户仍会命中旧租户算出来的缓存（最长一个
+    # TTL），表现为「搬完租户还能看见原来的机器」。
     key = (
         f"dashboard:summary:{guest_type}:{requested_connection() or '-'}:"
-        f"{owner or '-'}:{viewer}"
+        f"{security.scope_key(user)}"
     )
 
     async def _build() -> Dict[str, Any]:
@@ -152,9 +152,12 @@ async def dashboard_summary(
                 "vm_running": vm_running,
                 "ct_running": running(cts),
                 "vm_stopped": vm_stopped,
+                "ct_stopped": stopped(cts),
                 # 「其余状态」（paused / suspended / unknown）：资源分布卡按
-                # 运行 / 停止 / 其他三档画环，别把暂停的机器并进「已停止」
+                # 运行 / 停止 / 其他三档画环，别把暂停的机器并进「已停止」。
+                # 虚拟机与容器各拆一份 —— 卡片要把「运行中」按类型分段。
                 "vm_other": len(qemu) - vm_running - vm_stopped,
+                "ct_other": len(cts) - running(cts) - stopped(cts),
                 "used_cores": round(used_cores, 3),
                 "total_cores": total_cores,
                 "used_mem": sum(int(g.get("mem") or 0) for g in real),
@@ -196,7 +199,7 @@ async def dashboard_top(
     # 用户隔离：普通用户只看自己名下的机器（与 /vms 列表同一套归属口径）。
     # 这个接口原先直接返回集群全量 —— 普通用户在仪表盘上就能读到别人机器的
     # 名字与占用，顺着 node/vmid 还能摸到详情接口。管理员是超管视角（owner 为 None）。
-    owner = security.visible_owner(user)
+    owner = await security.visible_owners(user)
 
     async def _build() -> Dict[str, Any]:
         pairs = _scope_pairs()
@@ -234,8 +237,10 @@ async def dashboard_top(
             running = [
                 (cid, row)
                 for cid, row in running
-                if ownership.vm_owner_from(owners, row.get("node"), row.get("vmid"), cid)
-                == owner
+                if ownership.sees(
+                    owner,
+                    ownership.vm_owner_from(owners, row.get("node"), row.get("vmid"), cid),
+                )
             ]
 
         def entry(connection_id: str, vm: Dict[str, Any]) -> Dict[str, Any]:
@@ -270,7 +275,10 @@ async def dashboard_top(
     #     那份（过滤后）会互相命中，谁先请求下一个人就读到对方的数据，隔离等于白做；
     #   * 连接作用域 —— 作用域变了统计范围就变了，不分开会把上一个作用域的结果
     #     直接喂给下一个（切回「全部集群」却还看到单集群的榜单）。
-    key = f"dashboard:top:{limit}:{requested_connection() or '-'}:{owner or '-'}"
+    key = (
+        f"dashboard:top:{limit}:{requested_connection() or '-'}:"
+        f"{security.scope_key(user)}"
+    )
     return await pvecache.cached(key, DASHBOARD_TTL, _build)
 
 

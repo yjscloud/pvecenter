@@ -28,6 +28,7 @@ from .. import (
     onboard,
     panel_url,
     quota,
+    quota_bulk,
     regcodes,
     routeguard,
     security,
@@ -37,6 +38,7 @@ from .. import (
     store,
     throttle,
     ui,
+    tenants,
 )
 from ..config import settings
 from ..pve import (
@@ -51,6 +53,7 @@ from ..pve import (
 )
 from ..schemas import (
     ConnectionConfigIn,
+    BulkQuotaIn,
     ConnectionPauseIn,
     ConnectionRegisterCodeIn,
     ConnectionRegisterIn,
@@ -262,15 +265,16 @@ async def list_connections(
 ) -> List[Dict[str, Any]]:
     """已保存的 PVE 连接（**按权限裁剪**）。
 
-    完整字段（主机地址 / 端口 / 令牌与控制台凭据的「是否已设置」/ 区域 / 暂停
-    状态 / 是否兜底）只给管理员（``settings.manage``）。连接配置说的是「面板能
-    碰哪些集群、拿什么凭据碰」，属于管理信息。
+    完整字段（主机地址 / 端口 / 令牌与控制台凭据的「是否已设置」/ 暂停状态 /
+    是否兜底）只给管理员（``settings.manage``）。连接配置说的是「面板能碰哪些
+    集群、拿什么凭据碰」，属于管理信息。
 
-    普通用户拿到的是**最小可用视图**，只有 ``id`` 与 ``name``（见
+    普通用户拿到的是**最小可用视图**，只有 ``id`` / ``name`` / ``region``（见
     ``store.public_connection_brief``）：节点列表与创建向导只需要「认得出是哪
-    台」。此前这里还跟着区域、暂停 / 配好状态与「当前连接」标记 —— 这些既不
-    参与界面必需流程，又拼出了基础设施拓扑（哪台在用、哪台停了、分在哪个机房），
-    审计项 PVE-01 因此要求收口。
+    台」，区域则是节点 / 存储 / 网络三页「区域 → 连接 → 节点」的分组标签 ——
+    不下发时普通用户只能把全部连接落进「未分区」，与管理员看到的层级不一致。
+    地址、凭据、暂停 / 配好状态与「当前连接」标记仍然只有管理员拿得到：这些
+    才真正回答「哪台在用、哪台停了、能怎么连进去」（审计项 PVE-01）。
 
     另外加了显式的权限入口：没有任何节点 / 客户机 / 建机 / 网络 / 存储 / 模板等
     需求的账号（例如只拿到 ``alert.view`` 的自定义角色）不再能读到这份清单。
@@ -1891,6 +1895,11 @@ async def post_registration_code(
     if not role:
         raise HTTPException(status_code=400, detail=f"角色 {role_id} 不存在")
     await security.ensure_can_assign_role(user, role_id)
+    tenant_id = str(payload.tenant_id or "default").strip().lower()
+    try:
+        await tenants.ensure_active(tenant_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     limits = quota.provided_limits(payload.quota)
     row = await regcodes.create_code(
         kind=kind,
@@ -1901,6 +1910,7 @@ async def post_registration_code(
         role=role_id,
         quota=limits,
         requires_approval=payload.requires_approval,
+        tenant_id=tenant_id,
     )
     await security.audit(
         request,
@@ -1913,6 +1923,7 @@ async def post_registration_code(
             "expires": row.get("expires"),
             "max_uses": row.get("max_uses"),
             "role": role_id,
+            "tenant_id": tenant_id,
             "quota": bool(limits),
             "requires_approval": payload.requires_approval,
         },
@@ -2019,6 +2030,11 @@ async def create_invite_link(
         raise HTTPException(status_code=400, detail=f"角色 {role_id} 不存在")
     # 授予链边界：不能造一个「进来就比自己权限高」的入口
     await security.ensure_can_assign_role(user, role_id)
+    tenant_id = str(payload.tenant_id or "default").strip().lower()
+    try:
+        await tenants.ensure_active(tenant_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     limits = quota.provided_limits(payload.quota)
     row = await invites.create_invite(
@@ -2029,6 +2045,7 @@ async def create_invite_link(
         max_uses=payload.max_uses,
         ttl_days=payload.ttl_days,
         quota=limits,
+        tenant_id=tenant_id,
     )
     await security.audit(
         request,
@@ -2041,6 +2058,7 @@ async def create_invite_link(
             "max_uses": row.get("max_uses"),
             "expires": row.get("expires"),
             "note": row.get("note"),
+            "tenant_id": tenant_id,
             "quota": bool(limits),
         },
     )
@@ -2596,6 +2614,39 @@ async def put_lxc_quota(
         detail={"quota": "不限制" if saved is None else saved},
     )
     return await quota.usage(user, "lxc")
+
+
+@router.post("/quota/bulk")
+async def bulk_user_quota(
+    payload: BulkQuotaIn,
+    request: Request,
+    user: Dict[str, Any] = Depends(
+        security.require_any_permission("users.manage", "tenant.quota.manage")
+    ),
+) -> Dict[str, Any]:
+    """把同一份额度应用到多个用户；逐条回报，部分失败不影响其余。
+
+    租户管理员只能操作本租户成员；跨租户按「用户不存在」处理（404 语义，
+    但批量接口不整体失败，只在该条结果里标失败）。逐条逻辑在
+    :func:`app.quota_bulk.apply_to_users` 里，与额度模板应用共用。
+    """
+    limits = payload.quota.model_dump() if payload.quota is not None else None
+    outcome = await quota_bulk.apply_to_users(payload.usernames, limits, user)
+    applied = outcome["applied"]
+
+    await security.audit(
+        request,
+        user,
+        "quota.bulk_set",
+        target=f"users/{applied}",
+        detail={
+            "count": applied,
+            "failed": len(outcome["results"]) - applied,
+            "cleared": limits is None,
+            "reason": payload.reason,
+        },
+    )
+    return outcome
 
 
 @router.get("/quota/me")

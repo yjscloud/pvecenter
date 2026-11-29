@@ -27,6 +27,7 @@ from . import (
     site,
     ssrfguard,
     store,
+    tenantprefs,
 )
 from .pve import (
     all_connection_clients,
@@ -160,13 +161,37 @@ def alarm_key(owner: str, rule_id: Any, label: str) -> str:
     return str(owner or "") + "|" + str(rule_id) + "|" + str(label)
 
 
+def _owner_sql(column: str, owner: Any) -> Tuple[str, List[Any]]:
+    """把可见范围翻译成 ``column IN (...)``；不限制时返回空条件。
+
+    ``owner`` 三态（与 ``ownership.Scope`` 同一口径）：``None`` = 不限制、
+    单个用户名（兼容老调用 / 写语义）、用户名集合（租户视角）。
+    集合为空时返回恒假条件 —— 「什么都看不到」和「不限制」必须能区分开。
+    """
+    if owner is None:
+        return "", []
+    names = (
+        [owner]
+        if isinstance(owner, str)
+        else [str(name) for name in owner if str(name)]
+    )
+    if not names:
+        return "1 = 0", []
+    marks = ", ".join("?" for _ in names)
+    return f"{column} IN ({marks})", names
+
+
 def visible_rules(
-    rules: List[Dict[str, Any]], owner: Optional[str]
+    rules: List[Dict[str, Any]], owner: Any
 ) -> List[Dict[str, Any]]:
-    """按可见范围过滤规则：``owner=None``（管理员）表示全部。"""
+    """按可见范围过滤规则：``owner=None``（管理员）表示全部。
+
+    ``owner`` 可能是集合（租户 ``shared`` / 租户管理员）：同租户成员的规则互相
+    可见。比较必须走 ``ownership.sees`` —— 集合永远不等于字符串。
+    """
     if owner is None:
         return list(rules)
-    return [rule for rule in rules if owner_of(rule) == owner]
+    return [rule for rule in rules if ownership.sees(owner, owner_of(rule))]
 
 
 class RecipientBook:
@@ -1570,17 +1595,25 @@ async def save_alert_email(raw: Dict[str, Any], owner: str = "") -> Dict[str, An
 
 
 async def resolve_email_recipients(owner: str) -> List[str]:
-    """这条告警实际该发给谁：填了收件地址就用它，否则退回账号邮箱。"""
+    """这条告警实际该发给谁：填了收件地址就用它，否则退回账号邮箱。
+
+    租户管理员可在租户设置里打开「告警抄送本租户管理员」：打开后把本租户管理
+    员的邮箱一并附上（去重）。凭据与 SMTP 发件人仍是平台级，租户不能覆盖。
+    """
     cfg = await load_alert_email(owner)
     if not cfg.get("enabled"):
         return []
     explicit = mailer.recipients_of(cfg.get("recipients"))
-    if explicit:
-        return explicit
-    if not owner:
-        return []
-    record = await store.get_user(owner) or {}
-    return mailer.recipients_of(record.get("email"))
+    targets = list(explicit)
+    if not targets and owner:
+        record = await store.get_user(owner) or {}
+        targets = mailer.recipients_of(record.get("email"))
+    if owner and await tenantprefs.notify_admins_for(owner):
+        tenant = str((await store.get_user(owner) or {}).get("tenant_id") or "")
+        for email in await tenantprefs.tenant_admin_emails(tenant):
+            if email not in targets:
+                targets.append(email)
+    return targets
 
 
 async def send_alert_email(
@@ -2342,7 +2375,7 @@ async def visible_active(owner: Optional[str] = None) -> List[Dict[str, Any]]:
     sources = await load_notify_sources()
     rows: List[Dict[str, Any]] = []
     for row in active.values():
-        if owner is not None and str(row.get("username") or "") != owner:
+        if not ownership.sees(owner, row.get("username")):
             continue
         source = str(row.get("notify_source") or "")
         if source and sources.get(source) is False:
@@ -2481,9 +2514,10 @@ async def history(
     """
     sql = "SELECT * FROM alert_history WHERE result <> ?"
     params: List[Any] = [RESULT_MUTED]
-    if owner is not None:
-        sql += " AND username = ?"
-        params.append(owner)
+    clause, owner_params = _owner_sql("username", owner)
+    if clause:
+        sql += " AND " + clause
+        params.extend(owner_params)
     keyword = str(q or "").strip()
     if keyword:
         like = "%" + _like_escape(keyword) + "%"
@@ -2514,9 +2548,10 @@ async def stream_history(
     # 与 history() 同一口径：旧版本写下的静默记录不对外输出（含导出）
     where: List[str] = ["result <> ?"]
     params: List[Any] = [RESULT_MUTED]
-    if owner is not None:
-        where.append("username = ?")
-        params.append(owner)
+    clause, owner_params = _owner_sql("username", owner)
+    if clause:
+        where.append(clause)
+        params.extend(owner_params)
     if kind:
         where.append("kind = ?")
         params.append(kind)

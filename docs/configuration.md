@@ -37,7 +37,10 @@
 | `HTTP_TIMEOUT` / `TASK_POLL_INTERVAL` | `30` / `2` | PVE 请求超时（秒）与任务状态轮询间隔（秒）。轮询是自适应的：从 0.2 秒起逐步翻倍，最长到这个值 |
 | `BATCH_CONCURRENCY` | `3` | 批量下发的并发台数（仅 `stop_on_error=0` 时生效，设 `1` 回到串行）。每台都要等 PVE 任务结束，并发能把总耗时压到接近「最慢一台 × 轮数」 |
 | `DEBUG` | `false` | 响应里带 `X-PVE-Calls` / `X-DB-Queries` 计数头，便于排性能问题；生产别开 |
-| `METRICS_HISTORY_ENABLED` / `METRICS_SAMPLE_INTERVAL` / `METRICS_RETENTION_DAYS` | `true` / `60` / `30` | 指标采样进 `metrics_history` 的开关、周期（秒）与保留天数（`0` = 永久保留）。PVE 自带的 RRD 会被滚动覆盖，面板重启或主机重装就丢 |
+| `METRICS_HISTORY_ENABLED` / `METRICS_SAMPLE_INTERVAL` / `METRICS_RETENTION_DAYS` | `true` / `60` / `7` | 指标采样进 `metrics_history` 的开关、周期（秒）与**原始层**保留天数（`0` = 永久保留）。PVE 自带的 RRD 会被滚动覆盖，面板重启或主机重装就丢。默认从 30 天降到 7 天，更长的回看走小时聚合层 |
+| `METRICS_ROLLUP_ENABLED` / `METRICS_ROLLUP_RETENTION_DAYS` | `true` / `90` | 小时聚合层（`metrics_hourly`）开关与保留天数。长区间 / 月报 / 容量预测读它；关闭即回滚到只查原始行 |
+| `METRICS_GUEST_SAMPLE_THRESHOLD` | `1000` | 客户机超过该数量后按 vmid 错峰降频采样（节点行不受影响）；`0` = 关闭 |
+| `PVE_BREAKER_FAILURES` / `PVE_BREAKER_WINDOW` / `PVE_BREAKER_COOLDOWN` | `3` / `60` / `60` | 单条 PVE 连接连续传输失败（超时 / 连不上）达到阈值后，冷却期内直接快速失败，不再让每次轮询等满 `HTTP_TIMEOUT`。4xx 不计入；任意成功立即恢复 |
 | `PC_UPDATE_MIRROR` | 空 | 一键更新的镜像前缀（直连 GitHub 失败后才用）：源码包安装拿它拼下载地址，git 安装拿它当远端拉目标 tag。不在 `.env.example` 里，用 `systemctl edit pvecenter` 写 `Environment=` |
 | `SSH_FORWARD_LOG_HOST` / `SSH_FORWARD_PROXIES` / `SSH_FORWARD_ROUTES` / `SSH_FORWARD_HAPROXY_CFG` | 空 | 入口机（haproxy + PROXY protocol）的来源 IP 还原：读哪台入口机的日志、可选覆盖与显式路由、haproxy 配置路径。详见 [frp 真实 IP 接入指南](frp-real-ip.md) |
 | `DB_HOST` / `DB_PORT` / `DB_USER` / `DB_PASSWORD` / `DB_NAME` | `127.0.0.1` / `3306` / 空 | MySQL 连接，库名必填 |
