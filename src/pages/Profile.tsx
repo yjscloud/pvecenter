@@ -9,7 +9,7 @@ import { authApi, tokensApi } from '../api/endpoints';
 import { errorMessage } from '../api/client';
 import type { ApiToken, ApiTokenCreated, TwoFactorSetup } from '../api/types';
 import { PageShell } from '../components/Layout';
-import { Card, CardHeader } from '../components/ui/Card';
+import { Card, CardHeader, StatCell, StatStrip } from '../components/ui/Card';
 import { Badge } from '../components/ui/Badge';
 import { Button, IconButton } from '../components/ui/Button';
 import { Field, Input, Select } from '../components/ui/Input';
@@ -17,14 +17,19 @@ import { Modal } from '../components/ui/Modal';
 import { ConfirmDialog } from '../components/ui/ConfirmDialog';
 import { Notice } from '../components/ui/EmptyState';
 import {
+  IconBox,
   IconCheck,
+  IconClock,
   IconCopy,
   IconEye,
   IconEyeOff,
+  IconFolder,
   IconKey,
+  IconLayers,
   IconPlus,
   IconSave,
   IconShield,
+  IconShieldCheck,
   IconTerminal,
   IconTrash,
   IconUser,
@@ -174,6 +179,16 @@ export function Profile() {
   const permsQuery = useQuery({
     queryKey: ['auth', 'my-permissions'],
     queryFn: authApi.myPermissions,
+    staleTime: 300_000,
+    retry: false,
+  });
+
+  /* ---- 我所在的租户 ----
+     不能复用 /tenants：那是个管理接口（tenant.view），普通账号会被 403，
+     而「我在哪个租户里」对每个人都该可见。 */
+  const tenantQuery = useQuery({
+    queryKey: ['auth', 'tenant'],
+    queryFn: authApi.myTenant,
     staleTime: 300_000,
     retry: false,
   });
@@ -425,6 +440,17 @@ export function Profile() {
   const tokenMeta = tokensQuery.data;
   const tokens = tokenMeta?.items ?? [];
 
+  /* ---- 租户信息与小卡片上的读数 ---- */
+  const tenant = tenantQuery.data;
+  const tenantIsDefault = (tenant?.id ?? user?.tenant_id) === 'default';
+  const tenantActive = (tenant?.status ?? 'active') === 'active';
+  const accountExpiry = user?.expires_at ?? 0;
+  const nowSec = Date.now() / 1000;
+  const expiryExpired = accountExpiry > 0 && accountExpiry <= nowSec;
+  const expiryDays =
+    accountExpiry > 0 ? Math.max(1, Math.ceil((accountExpiry - nowSec) / 86_400)) : 0;
+  const expiryUrgent = !expiryExpired && expiryDays > 0 && expiryDays <= 7;
+
   /* ------------------------------------------------------------------ 渲染 */
 
   const pwdField = (
@@ -528,15 +554,117 @@ export function Profile() {
         </div>
       </section>
 
-      {/* 四个锚点对应四个区块。第三项从写死的「API Token」换成「登录设备」：
-          API Token 已经并进「登录与安全」那一行，再留一条指回同一行的链接
-          只是把导航撑长；而独立成一行的登录设备反倒没了入口。 */}
+      {/* 锚点与下方区块一一对应：租户 → 账号 → 登录与安全 → 设备 → 权限。
+          API Token 并进「登录与安全」那一行，不再单独占一个锚点。 */}
       <nav className="profile-nav" aria-label={t('profile.navAria')}>
+        <a href="#profile-tenant">{t('profile.navTenant')}</a>
         <a href="#profile-account">{t('profile.navAccount')}</a>
         <a href="#profile-security">{t('profile.navSecurity')}</a>
         <a href="#profile-sessions">{t('profile.sessionsTitle')}</a>
         <a href="#profile-perms">{t('profile.navPerms')}</a>
       </nav>
+
+      {/* ---------------- 租户信息 ----------------
+          放在账号概要与表单区之间：先回答「我属于哪个空间、这个空间是否可用」，
+          再进入「我要改什么」。整行一条，与下方并排的两张表单卡形成层次；
+          四格读数在窄屏由 StatStrip 折成 2 列 / 1 列。 */}
+      <Card
+        collapsible={false}
+        padded={false}
+        id="profile-tenant"
+        className="profile-tenant-card"
+      >
+        <CardHeader
+          title={t('profile.tenantTitle')}
+          subtitle={t('profile.tenantSubtitle')}
+          icon={<IconFolder size={16} />}
+        />
+        {tenantQuery.isError ? (
+          <div className="profile-tenant-notice">
+            <Notice tone="warning" title={t('profile.tenantLoadFailed')}>
+              {errorMessage(tenantQuery.error)}
+            </Notice>
+          </div>
+        ) : (
+          <StatStrip
+            variant="flush"
+            columns={4}
+            label={t('profile.tenantAria')}
+          >
+            <StatCell
+              loading={tenantQuery.isLoading}
+              icon={<IconLayers size={16} />}
+              label={t('profile.tenantName')}
+              value={
+                <>
+                  {tenant?.name ?? '—'}
+                  {tenantIsDefault ? (
+                    <Badge variant="neutral" size="sm">
+                      {t('profile.tenantDefaultBadge')}
+                    </Badge>
+                  ) : null}
+                </>
+              }
+              hint={
+                tenant?.created
+                  ? t('profile.tenantOpenedAt', { date: formatDate(tenant.created) })
+                  : tenant?.description || undefined
+              }
+            />
+            <StatCell
+              loading={tenantQuery.isLoading}
+              icon={<IconBox size={16} />}
+              label={t('profile.tenantId')}
+              value={
+                <span className="mono">
+                  {tenant?.id ?? user?.tenant_id ?? '—'}
+                </span>
+              }
+              hint={t('profile.tenantIdHint')}
+            />
+            <StatCell
+              loading={tenantQuery.isLoading}
+              tone={tenantActive ? 'success' : 'danger'}
+              icon={<IconShieldCheck size={16} />}
+              label={t('profile.tenantStatus')}
+              value={
+                <Badge variant={tenantActive ? 'success' : 'danger'} dot size="sm">
+                  {tenantActive
+                    ? t('profile.tenantStatusActive')
+                    : t('profile.tenantStatusDisabled')}
+                </Badge>
+              }
+              hint={
+                tenantActive
+                  ? t('profile.tenantActiveHint')
+                  : t('profile.tenantDisabledHint')
+              }
+            />
+            <StatCell
+              loading={tenantQuery.isLoading}
+              tone={expiryExpired ? 'danger' : expiryUrgent ? 'warning' : 'accent'}
+              icon={<IconClock size={16} />}
+              label={t('profile.tenantExpiry')}
+              value={
+                !accountExpiry
+                  ? t('profile.tenantExpiryNever')
+                  : expiryExpired
+                    ? t('profile.tenantExpiryExpired', {
+                        date: formatDate(accountExpiry),
+                      })
+                    : formatDate(accountExpiry)
+              }
+              hint={
+                !accountExpiry
+                  ? t('profile.tenantExpiryNeverHint')
+                  : expiryExpired
+                    ? t('profile.tenantExpiryFrozenHint')
+                    : t('profile.tenantExpiryDays', { n: expiryDays })
+              }
+            />
+          </StatStrip>
+        )}
+      </Card>
 
       <div className="grid grid-2" id="profile-account">
         {/* ---------------- 基本信息 ---------------- */}

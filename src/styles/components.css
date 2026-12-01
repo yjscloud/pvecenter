@@ -3795,6 +3795,21 @@ button.kpi-card {
   flex-wrap: wrap;
 }
 
+/* 结果页的自动跳转倒计时：跟着汇总说明走，用强调色标出时钟，
+   一眼能看出「页面会自己走」，不用去猜是不是卡住了。 */
+.batch-redirect-hint {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: var(--font-size-sm);
+  color: var(--text-secondary);
+}
+
+.batch-redirect-hint svg {
+  flex: none;
+  color: var(--accent);
+}
+
 .bulk-detail-scroll {
   max-height: 260px;
   overflow-y: auto;
@@ -5788,18 +5803,6 @@ body.is-col-resizing * {
   flex-wrap: wrap;
 }
 
-/* 历史卡片标题右侧：搜索框 + 清空按钮。窄屏换行，别把搜索框压成一条缝 */
-.alert-hist-actions {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  flex-wrap: wrap;
-}
-
-.alert-hist-actions .input-wrap {
-  width: 240px;
-}
-
 /* 通知模板的变量：一排可点的 {token}，点一下追加到正在编辑的那一格。
    mono 字体是为了让「{target}」和正文里的中文一眼分得开。 */
 .alert-tpl-vars {
@@ -6187,51 +6190,6 @@ body.is-col-resizing * {
   line-height: 1.7;
 }
 
-/* 邮件那一行的三格：收件地址 / 间隔（秒） / 最多次数。
-   分工是「一个吃剩余宽度 + 两个封顶」，而不是三等份或三份都跟着窗口拉伸：
-
-   * 整行铺满卡片 —— 之前给过 max-width: 720px，结果卡片右半边空出一大片，
-     「右边空一块」比「输入框略宽一点」更难看（上限撤掉）；
-   * 地址那格负责吃掉多出来的宽度，它装的是若干个逗号分隔的邮箱，宽一点有用；
-   * 两个数字格封顶 200px：三四位数字放得下，宽屏上也不会跟着长成两个大框。
-
-   列数照样不交给 auto-fit —— 只剩一个字段时它会把那一格拉成横贯整行的长条。 */
-/* 邮件通道上半行：开关在左、三项设置（地址 / 间隔 / 次数）在右。
-   开关只是「开不开」加一句说明，给 240px 上限；其余宽度全给输入框 ——
-   收件地址要装下若干个邮箱，挤窄了就只能看到半行。 */
-.alc-mail-top {
-  display: grid;
-  grid-template-columns: minmax(240px, 0.8fr) minmax(0, 1.9fr);
-  gap: 10px 16px;
-  align-items: start;
-}
-
-@media (max-width: 1180px) {
-  .alc-mail-top {
-    grid-template-columns: minmax(0, 1fr);
-  }
-}
-
-.alc-mail-fields {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) 150px 150px;
-  gap: 12px;
-  align-items: start;
-}
-
-@media (max-width: 720px) {
-  .alc-mail-fields {
-    grid-template-columns: minmax(0, 1fr);
-  }
-}
-
-/* 这一行说明是长句（「告警与恢复通知、以及你下发的机器……都发到这个邮箱」）：
-   通栏会拉成横贯整屏的一条长线，眼睛得从最左扫到最右才读完。限制到 760px 左右
-   （≈60 个汉字一行），与设置页对长提示的做法一致。 */
-.alc-mail-desc {
-  max-width: 760px;
-}
-
 /* ---------------------------------------------------------------------------
    创建方式：选项卡卡片
    --------------------------------------------------------------------------- */
@@ -6345,31 +6303,10 @@ body.is-col-resizing * {
   background: var(--bg-elevated);
 }
 
-.choice-panel-title {
-  display: flex;
-  align-items: center;
-  font-size: var(--font-size-sm);
-  font-weight: 600;
-  letter-spacing: 0.02em;
-  color: var(--text-secondary);
-}
-
 @media (max-width: 640px) {
   .choice-cards {
     grid-template-columns: 1fr;
   }
-}
-
-.choice-panel-head {
-  display: flex;
-  align-items: baseline;
-  justify-content: space-between;
-  gap: 12px;
-}
-
-.choice-panel-hint {
-  font-size: var(--font-size-xs);
-  color: var(--text-muted);
 }
 
 /* 克隆源预览卡已并入 SystemTemplatePicker 的摘要卡（.os-current），
@@ -6962,6 +6899,7 @@ body.is-col-resizing * {
 #profile-account,
 #profile-security,
 #profile-tokens,
+#profile-tenant,
 #profile-perms {
   scroll-margin-top: calc(var(--topbar-height) + 12px);
 }
@@ -7054,6 +6992,34 @@ body.is-col-resizing * {
   margin-top: auto;
 }
 
+/* ---- 租户信息 ----
+   整行一条：标题栏 + 四格读数。卡片用 padded={false} 让读数条贴到下沿，
+   方角由卡片裁圆；标题栏的下边框交给读数条自己的上边框，免得出现两条线。 */
+.profile-tenant-card {
+  overflow: hidden;
+}
+
+.profile-tenant-card > .card-header {
+  margin-bottom: 0;
+  border-bottom: 0;
+}
+
+.profile-tenant-notice {
+  padding: 0 18px 18px;
+}
+
+/* 这几格是名称 / ID / 日期，不是大数字：字号收到正文级别，长租户名才有
+   地方折行，不会把一格撑成两行大字。 */
+.profile-tenant-card .stat-cell-value {
+  font-size: var(--font-size-md);
+  line-height: 1.35;
+  overflow-wrap: anywhere;
+}
+
+.profile-tenant-card .stat-cell-value .mono {
+  font-size: var(--font-size-sm);
+}
+
 /* ---- 我的权限 ---- */
 
 .perm-groups {
@@ -7105,6 +7071,10 @@ body.is-col-resizing * {
 
   .profile-hero {
     padding: 14px;
+  }
+
+  .profile-tenant-notice {
+    padding: 0 14px 14px;
   }
 
   /* 条目行在手机上改成上下排：右侧按钮与左侧长文本挤一行会互相压 */
@@ -7282,50 +7252,72 @@ body.is-col-resizing * {
    与「系统模板选择器」共用同一套列表骨架（.os-pick / .os-row / .os-chip），
    这里只做三件事：
    · 换一份列模板：圆点 / 档位图标 / 名称 / 核 / 内存 / 磁盘 / 说明 / 标记；
-   · 给四个档位分配色（同 [data-os] 的做法：一处定义，chip 与分组带同时生效）；
+   · 按调色板 token 分配色（同 [data-os] 的做法：一处定义，chip 与分组带同时生效）；
    · 窄屏塌成两行（名称一行、数字一行），表格列不再横向挤压。
    --------------------------------------------------------------------------- */
 
-/* ---- 档位色 ---- */
-.spec-pick [data-tier='basic'] {
+/* ---- 档位色 ----
+   按**调色板**而不是档位 id 上色：档位由管理员配置（可以有第五档、可以改名），
+   但颜色只是一组固定 token，深浅主题各一套。 */
+.spec-pick [data-palette='teal'] {
   --os-color: #0f766e;
   --os-tint: rgba(15, 118, 110, 0.1);
 }
 
-.spec-pick [data-tier='standard'] {
+.spec-pick [data-palette='blue'] {
   --os-color: #2f6fd0;
   --os-tint: rgba(47, 111, 208, 0.12);
 }
 
-.spec-pick [data-tier='performance'] {
+.spec-pick [data-palette='violet'] {
   --os-color: #6b4ee6;
   --os-tint: rgba(107, 78, 230, 0.11);
 }
 
-.spec-pick [data-tier='ultra'] {
+.spec-pick [data-palette='amber'] {
   --os-color: #b45309;
   --os-tint: rgba(180, 83, 9, 0.11);
 }
 
+.spec-pick [data-palette='rose'] {
+  --os-color: #be123c;
+  --os-tint: rgba(190, 18, 60, 0.1);
+}
+
+.spec-pick [data-palette='slate'] {
+  --os-color: #475569;
+  --os-tint: rgba(71, 85, 105, 0.12);
+}
+
 /* 深色下换成同色系的浅调：分组带与 chip 的文字压在深底上，用上面那组会糊成一片 */
-:root[data-theme='dark'] .spec-pick [data-tier='basic'] {
+:root[data-theme='dark'] .spec-pick [data-palette='teal'] {
   --os-color: #4fd1b5;
   --os-tint: rgba(79, 209, 181, 0.12);
 }
 
-:root[data-theme='dark'] .spec-pick [data-tier='standard'] {
+:root[data-theme='dark'] .spec-pick [data-palette='blue'] {
   --os-color: #79aaff;
   --os-tint: rgba(121, 170, 255, 0.14);
 }
 
-:root[data-theme='dark'] .spec-pick [data-tier='performance'] {
+:root[data-theme='dark'] .spec-pick [data-palette='violet'] {
   --os-color: #b3a4ff;
   --os-tint: rgba(179, 164, 255, 0.13);
 }
 
-:root[data-theme='dark'] .spec-pick [data-tier='ultra'] {
+:root[data-theme='dark'] .spec-pick [data-palette='amber'] {
   --os-color: #f0b071;
   --os-tint: rgba(240, 176, 113, 0.12);
+}
+
+:root[data-theme='dark'] .spec-pick [data-palette='rose'] {
+  --os-color: #fb7185;
+  --os-tint: rgba(251, 113, 133, 0.13);
+}
+
+:root[data-theme='dark'] .spec-pick [data-palette='slate'] {
+  --os-color: #94a3b8;
+  --os-tint: rgba(148, 163, 184, 0.14);
 }
 
 /* ---- 列模板：比模板列表多一列数字，所以自己定一份 ----
@@ -7554,6 +7546,223 @@ body.is-col-resizing * {
 }
 
 /* ---------------------------------------------------------------------------
+   规格变更：资源对照（CPU / 内存 / 系统盘）
+
+   这张对照表回答的是「这次到底改了什么」，所以方向比数值更先被看见：
+   每张卡右上角的 chip 写增减量（+2C / −1G），整卡用极淡的绿 / 橙底色与边框
+   区分增与减；系统盘从预设规格里取不到更大的盘时，目标值原地不动，chip 写
+   「不变」并在下面说明原因 —— 不把「保持」伪装成一次变更。
+
+   颜色只做辅助：chip 里的正负号与箭头图标、『当前 → 变更后』的两列数值才是
+   正文信息，色弱用户不依赖色相也能读出来。数值用 text-secondary 而不是
+   text-muted —— 11~14px 的小字在浅色底上需要 4.5:1 的对比度。
+   --------------------------------------------------------------------------- */
+.spec-diff {
+  padding: 12px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-muted);
+  border-radius: var(--radius-lg);
+}
+
+.spec-diff-title {
+  display: block;
+  font-size: var(--font-size-sm);
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.spec-diff-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+  margin-top: 10px;
+}
+
+.spec-diff-tile {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+  padding: 10px 12px 11px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-muted);
+  border-radius: var(--radius);
+}
+
+/* 增：淡绿底；减：淡橙底。边框跟着走，免得只有一小块 chip 在表达方向 */
+.spec-diff-tile.is-up {
+  background: color-mix(in srgb, var(--success) 4%, var(--bg-surface));
+  border-color: color-mix(in srgb, var(--success) 26%, var(--border-muted));
+}
+
+.spec-diff-tile.is-down {
+  background: color-mix(in srgb, var(--warning) 4%, var(--bg-surface));
+  border-color: color-mix(in srgb, var(--warning) 30%, var(--border-muted));
+}
+
+.spec-diff-tile-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 8px;
+}
+
+.spec-diff-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  font-size: var(--font-size-xs);
+  font-weight: 500;
+  color: var(--text-secondary);
+  white-space: nowrap;
+}
+
+.spec-diff-label svg {
+  flex: none;
+  color: var(--text-muted);
+}
+
+.spec-diff-chip {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 3px;
+  padding: 1px 7px;
+  border-radius: var(--radius-pill);
+  background: var(--bg-hover);
+  color: var(--text-secondary);
+  font-size: 11px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  line-height: 18px;
+  white-space: nowrap;
+}
+
+.spec-diff-tile.is-up .spec-diff-chip {
+  background: var(--success-dim);
+  color: var(--text-primary);
+}
+
+.spec-diff-tile.is-up .spec-diff-chip svg {
+  color: var(--success);
+}
+
+.spec-diff-tile.is-down .spec-diff-chip {
+  background: var(--warning-dim);
+  color: var(--text-primary);
+}
+
+.spec-diff-tile.is-down .spec-diff-chip svg {
+  color: var(--warning);
+}
+
+/* 底部对齐：两列数字字号不同，靠基线对齐才像一条水平线 */
+.spec-diff-move {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+}
+
+.spec-diff-cell {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+}
+
+.spec-diff-num {
+  color: var(--text-secondary);
+  font-size: 14px;
+  font-variant-numeric: tabular-nums;
+  font-weight: 500;
+  letter-spacing: -0.01em;
+  white-space: nowrap;
+}
+
+.spec-diff-num.is-to {
+  color: var(--text-primary);
+  font-size: 18px;
+  font-weight: 600;
+}
+
+.spec-diff-cap {
+  color: var(--text-secondary);
+  font-size: 10.5px;
+  letter-spacing: 0.01em;
+  line-height: 1.3;
+}
+
+.spec-diff-sep {
+  flex: none;
+  color: var(--text-muted);
+  font-size: 12px;
+  line-height: 1;
+}
+
+.spec-diff-tile.is-up .spec-diff-sep {
+  color: var(--success);
+}
+
+.spec-diff-tile.is-down .spec-diff-sep {
+  color: var(--warning);
+}
+
+.spec-diff-note {
+  color: var(--text-secondary);
+  font-size: 11.5px;
+  line-height: 1.45;
+}
+
+/* 批量卡片的标签区：方向台数可能有两三枚，放不下就换行，不挤压标签 */
+.spec-diff-chips {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 4px;
+  margin-left: auto;
+}
+
+/* 卡外说明：批量只有系统盘这一条规则，放面板底部，三张卡才等高 */
+.spec-diff-foot {
+  margin: 8px 0 0;
+  color: var(--text-secondary);
+  font-size: 11.5px;
+  line-height: 1.45;
+}
+
+/* chip 的方向色与单台一致；rule 用于「只增不减」这类规则说明 */
+.spec-diff-chip.is-up {
+  background: var(--success-dim);
+  color: var(--text-primary);
+}
+
+.spec-diff-chip.is-down {
+  background: var(--warning-dim);
+  color: var(--text-primary);
+}
+
+.spec-diff-chip.is-rule {
+  background: var(--accent-dim);
+  color: var(--text-primary);
+}
+
+/* 批量卡片的 chip 比单台多，三列到 820 以下就会挤，提前切单列 */
+@media (max-width: 820px) {
+  .spec-diff.is-bulk .spec-diff-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+/* 手机上三列会挤成三根窄条，纵向排开更好读 */
+@media (max-width: 620px) {
+  .spec-diff-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+/* ---------------------------------------------------------------------------
    滚动区（ui/ScrollArea）：悬停才现身的自绘滚动条
 
    为什么不用原生滚动条：Windows 是常驻的 15px 灰条、macOS 只有滚动时才浮出来，
@@ -7643,17 +7852,16 @@ body.is-col-resizing * {
 
 /* 资源规格列表用滚动区装：条数一多（「添加常用规格」一次进 12 条）就把整页顶得
    很长，下面的「添加规格」按钮要翻好几屏才够得到。这里给个高度上限，滚只发生在
-   列表内部（overscroll-behavior: contain 防止滚到底再把整页带走）。 */
+   列表内部（overscroll-behavior: contain 防止滚到底再把整页带走）。
+   行现在是一条 40px 左右的表格行（原来是一张张卡片），同样的高度能看到更多条。 */
 .spec-edit-list {
-  /* 300px ≈ 两张卡片，640px 上限约 4 张；矮屏按 52vh 收，别把「添加」按钮挤出视野 */
-  max-height: clamp(300px, 52vh, 640px);
+  /* 320px ≈ 7 行，640px 上限约 14 行；矮屏按 52vh 收，别把按钮挤出视野 */
+  max-height: clamp(320px, 52vh, 640px);
 }
 
 .spec-edit-list .scrollarea-view {
   display: flex;
   flex-direction: column;
-  gap: 12px;
-  padding-bottom: 2px;
 }
 
 /* 窄屏：卡片竖着堆、一屏只放得下一两张，再套一层内滚动会变成「滚中滚」，
@@ -7669,48 +7877,578 @@ body.is-col-resizing * {
 }
 
 /* ---------------------------------------------------------------------------
-   资源规格编辑行（设置 → 资源规格）
-   一行一个规格：头部是预览徽标 + 删除，下面是名称 / 适用 / 核 / 内存 / 磁盘 / 说明
+   资源规格面板（设置 → 资源规格）
+
+   两块内容（档位 / 规格）共用一套「小标题 + 条数 + 右侧工具 + 一行说明」的头部，
+   表格用同一份列宽模板，表头与数据行严格对齐。桌面一行一个对象；窄屏表头收起，
+   行内换成多行网格并补上小号字段名。
    --------------------------------------------------------------------------- */
 
-.spec-row {
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-  padding: 12px 14px;
-  background: var(--bg-surface);
-  border: 1px solid var(--border);
-  border-radius: var(--radius);
+.spec-panel .card-header {
+  padding-bottom: 10px;
+  margin-bottom: 12px;
 }
 
-.spec-row-head {
+.spec-block + .spec-block {
+  margin-top: 16px;
+  padding-top: 14px;
+  border-top: 1px solid var(--border-muted);
+}
+
+.spec-block-head {
   display: flex;
   align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+  flex-wrap: wrap;
+  min-height: 28px;
+}
+
+.spec-block-title {
+  display: flex;
+  align-items: baseline;
   gap: 8px;
+  flex-wrap: wrap;
   min-width: 0;
 }
 
-.spec-row-spacer {
-  flex: 1;
+.spec-block-name {
+  margin: 0;
+  font-size: var(--font-size-sm);
+  font-weight: 600;
 }
 
-.spec-row-grid {
+/* 条数：一眼看到「这一块有多少」，不用逐行数 */
+.spec-block-count {
+  padding: 0 6px;
+  font-size: 11px;
+  line-height: 16px;
+  color: var(--text-muted);
+  background: var(--bg-elevated);
+  border-radius: var(--radius-pill);
+  font-variant-numeric: tabular-nums;
+}
+
+.spec-block-hint {
+  font-size: var(--font-size-xs);
+  color: var(--text-muted);
+}
+
+.spec-block-tools {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+/* 规则说明独占一行小字：不跟标题抢宽度，也不占一整块留白 */
+.spec-block-note {
+  margin: 6px 0 0;
+  font-size: var(--font-size-xs);
+  line-height: 1.55;
+  color: var(--text-muted);
+}
+
+/* 表头与数据行共用同一份列宽，上下严格对齐。
+   最后一列必须写死：表头和行是两个独立的 grid，`auto` 会各算各的（表头里只有
+   文字、行里是三个图标按钮），一列对不上后面全歪。 */
+.tier-head,
+.tier-row {
   display: grid;
   grid-template-columns:
-    minmax(150px, 1.3fr) minmax(150px, 1.1fr) 88px 108px 108px
-    minmax(150px, 1.3fr);
-  gap: 10px;
+    14px minmax(110px, 1fr) 58px 72px 72px 112px 148px 40px 132px;
+  align-items: center;
+  gap: 6px;
 }
 
-@media (max-width: 1100px) {
-  .spec-row-grid {
-    grid-template-columns: repeat(3, minmax(0, 1fr));
+.tier-head {
+  padding-bottom: 6px;
+  font-size: 11px;
+  color: var(--text-muted);
+  border-bottom: 1px solid var(--border);
+}
+
+.tier-head > span:nth-last-child(2) {
+  text-align: center;
+}
+
+.tier-head > span:last-child {
+  text-align: right;
+}
+
+.tier-row {
+  padding: 4px 0;
+  border-bottom: 1px dashed var(--border);
+}
+
+.tier-row.is-last {
+  border-bottom: none;
+}
+
+.tier-order {
+  text-align: center;
+  color: var(--text-muted);
+  font-size: var(--font-size-xs);
+  font-variant-numeric: tabular-nums;
+}
+
+.tier-cell {
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-end;
+  gap: 2px;
+  min-width: 0;
+}
+
+/* Input 的 className 落在内层 input；宽度交给网格列，外壳吃满即可 */
+.tier-cell .field,
+.spec-cell .field {
+  width: 100%;
+  margin: 0;
+}
+
+.tier-cell .input-wrap,
+.tier-cell .input,
+.spec-cell .input-wrap,
+.spec-cell .input {
+  width: 100%;
+}
+
+/* 表格里的控件压到 30px：整行 40px 左右，信息密度高但点击区域仍够用 */
+.tier-row .input-wrap,
+.spec-row .input-wrap {
+  height: 30px;
+  padding: 0 8px;
+}
+
+.tier-row .select,
+.spec-row .select {
+  height: 30px;
+  padding-left: 8px;
+}
+
+/* 桌面有表头，字段名不重复显示；窄屏隐藏表头后再露出来 */
+.tier-mini-label,
+.spec-mini-label {
+  display: none;
+  font-size: 10px;
+  line-height: 1.3;
+  color: var(--text-muted);
+}
+
+.tier-cell-swatches,
+.tier-cell-icons {
+  justify-content: center;
+}
+
+.tier-palette-row,
+.tier-icon-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 3px;
+}
+
+.tier-swatch {
+  width: 16px;
+  height: 16px;
+  padding: 0;
+  background: var(--tier-color);
+  border: 2px solid transparent;
+  border-radius: 50%;
+  cursor: pointer;
+}
+
+.tier-swatch[data-palette='teal'],
+.spec-tier-chip[data-palette='teal'] {
+  --tier-color: #0f766e;
+}
+
+.tier-swatch[data-palette='blue'],
+.spec-tier-chip[data-palette='blue'] {
+  --tier-color: #2f6fd0;
+}
+
+.tier-swatch[data-palette='violet'],
+.spec-tier-chip[data-palette='violet'] {
+  --tier-color: #6b4ee6;
+}
+
+.tier-swatch[data-palette='amber'],
+.spec-tier-chip[data-palette='amber'] {
+  --tier-color: #b45309;
+}
+
+.tier-swatch[data-palette='rose'],
+.spec-tier-chip[data-palette='rose'] {
+  --tier-color: #be123c;
+}
+
+.tier-swatch[data-palette='slate'],
+.spec-tier-chip[data-palette='slate'] {
+  --tier-color: #475569;
+}
+
+.tier-swatch.is-on {
+  border-color: var(--text-primary);
+  box-shadow: 0 0 0 2px var(--bg-surface);
+}
+
+.tier-swatch:disabled {
+  cursor: default;
+  opacity: 0.6;
+}
+
+.tier-icon-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  color: var(--text-muted);
+  background: var(--bg-surface);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  cursor: pointer;
+}
+
+.tier-icon-btn.is-on {
+  color: var(--accent);
+  border-color: var(--accent);
+}
+
+.tier-icon-btn:disabled {
+  cursor: default;
+  opacity: 0.6;
+}
+
+.tier-row-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 2px;
+  flex-wrap: wrap;
+}
+
+/* 「本档 N 条」：填满操作列左边原本的大片空白，也顺手把分布预览的作用接过来 */
+.tier-count {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 30px;
+  height: 20px;
+  padding: 0 6px;
+  justify-self: center;
+  font-size: 11px;
+  color: var(--text-secondary);
+  background: var(--bg-base);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-pill);
+  font-variant-numeric: tabular-nums;
+}
+
+.tier-count.is-empty {
+  color: var(--text-muted);
+  border-style: dashed;
+  opacity: 0.6;
+}
+
+/* 说明与校验共用同一个位置：报错时不会把下面的内容顶下去 */
+.spec-helper {
+  margin: 6px 0 0;
+  font-size: var(--font-size-xs);
+  line-height: 1.5;
+  color: var(--text-muted);
+}
+
+.spec-helper.is-error {
+  color: var(--danger);
+}
+
+/* 窄屏（以及窗口不够宽时）：表头收起，行压成两段 ——
+   「名称 + 条数 + 操作 / 核·内存·磁盘 + 配色 + 图标」，上限用小号标签补字段名。
+   断点取 1200：再窄卡片就放不下 9 列，宁可早点换布局也不让输入框挤成一条。 */
+@media (max-width: 1200px) {
+  .tier-head {
+    display: none;
+  }
+
+  .tier-row {
+    /* 配色列给 128px：六个色点排一行不折行；图标列 = 条数 + 操作两列 */
+    grid-template-columns:
+      16px minmax(0, 1fr) minmax(0, 1fr) minmax(0, 1fr) 128px 40px 132px;
+    grid-template-areas:
+      'order name   name   name   name   count  actions'
+      '.     cores  memory disk   swatch icons  icons';
+    gap: 6px 8px;
+    padding: 8px 0;
+  }
+
+  .tier-order {
+    grid-area: order;
+    align-self: start;
+    padding-top: 2px;
+  }
+
+  .tier-cell-name {
+    grid-area: name;
+  }
+
+  .tier-cell-cores {
+    grid-area: cores;
+  }
+
+  .tier-cell-memory {
+    grid-area: memory;
+  }
+
+  .tier-cell-disk {
+    grid-area: disk;
+  }
+
+  /* 配色与图标这一行不放文字标签：色点和图标本身就能说明是什么，
+     省下的高度让一屏能多看两档 */
+  .tier-cell-swatches {
+    grid-area: swatch;
+    flex-direction: row;
+    align-items: center;
+    justify-content: flex-start;
+  }
+
+  .tier-cell-icons {
+    grid-area: icons;
+    flex-direction: row;
+    align-items: center;
+    justify-content: flex-end;
+  }
+
+  .tier-cell-swatches .tier-mini-label,
+  .tier-cell-icons .tier-mini-label {
+    display: none;
+  }
+
+  .tier-cell-swatches,
+  .tier-cell-icons {
+    border-left: 1px solid var(--border-muted);
+    padding-left: 12px;
+  }
+
+  .tier-row-actions {
+    grid-area: actions;
+    justify-content: flex-end;
+  }
+
+  .tier-count {
+    grid-area: count;
+    justify-self: center;
+  }
+
+  .tier-mini-label,
+  .spec-mini-label {
+    display: block;
+  }
+}
+
+/* 手机：一行放不下「名称 + 条数 + 操作」，回到四段式，三个上限仍并排 */
+@media (max-width: 640px) {
+  .tier-row {
+    grid-template-columns: 16px repeat(3, minmax(0, 1fr));
+    grid-template-areas:
+      'order name     name     name'
+      '.     cores    memory   disk'
+      '.     swatch   swatch   icons'
+      '.     actions  actions  count';
+  }
+
+  .tier-cell-swatches,
+  .tier-cell-icons {
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 2px;
+    border-left: none;
+    padding-left: 0;
+  }
+
+  .tier-cell-swatches .tier-mini-label,
+  .tier-cell-icons .tier-mini-label {
+    display: block;
+  }
+
+  .tier-count {
+    justify-self: end;
+  }
+}
+
+/* ---------------------------------------------------------------------------
+   资源规格（设置 → 资源规格）
+
+   表头 + 网格行：# / 档位 / 名称 / 适用 / 核 / 内存 / 磁盘 / 说明 / 删除。
+   档位标记由当前档位配置实时算出，改上限时这里会跟着变。
+   --------------------------------------------------------------------------- */
+
+.spec-table {
+  margin-top: 8px;
+}
+
+.spec-head,
+.spec-row {
+  display: grid;
+  grid-template-columns:
+    20px 88px minmax(140px, 1.3fr) 92px 60px 72px 72px minmax(110px, 1fr) 30px;
+  align-items: center;
+  gap: 6px;
+  /* 给滚动区那根悬浮条留出余量，删除按钮不会被滑块压住 */
+  padding-right: 8px;
+}
+
+.spec-head {
+  padding-bottom: 6px;
+  font-size: 11px;
+  color: var(--text-muted);
+  border-bottom: 1px solid var(--border);
+}
+
+.spec-head > span:last-child {
+  text-align: right;
+}
+
+.spec-row {
+  padding-top: 5px;
+  padding-bottom: 5px;
+  border-bottom: 1px dashed var(--border);
+}
+
+.spec-row:last-child {
+  border-bottom: none;
+}
+
+.spec-index {
+  font-size: var(--font-size-xs);
+  color: var(--text-muted);
+  text-align: center;
+  font-variant-numeric: tabular-nums;
+}
+
+.spec-cell {
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-end;
+  gap: 2px;
+  min-width: 0;
+}
+
+/* 数字列居中 + 等宽数字：上下几行扫过去能直接比大小 */
+.spec-cell-num .input {
+  text-align: center;
+  font-variant-numeric: tabular-nums;
+}
+
+/* 档位标记：圆点用档位配色，名称过长时省略 */
+.spec-tier-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  height: 20px;
+  padding: 0 7px;
+  font-size: 11px;
+  color: var(--text-secondary);
+  background: var(--bg-base);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-pill);
+}
+
+.spec-tier-chip::before {
+  content: '';
+  flex: none;
+  width: 6px;
+  height: 6px;
+  background: var(--tier-color, var(--text-muted));
+  border-radius: 50%;
+}
+
+.spec-tier-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* 六种档位配色，与 TIER_PALETTES 一致 */
+.spec-row-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+}
+
+.spec-row-actions .btn-icon-only {
+  width: 26px;
+  height: 26px;
+}
+
+/* 窄屏：表头收起，一行拆成两段 ——
+   「档位 + 名称 / 适用 + 核 + 内存 + 磁盘 + 说明」，字段名用小号标签补回来。
+   手机（≤640）再拆成三段，避免五个输入框挤成一条。 */
+@media (max-width: 1080px) {
+  .spec-head {
+    display: none;
+  }
+
+  .spec-row {
+    grid-template-columns: 20px repeat(5, minmax(0, 1fr)) 30px;
+    grid-template-areas:
+      'index tier  name   name   name   name   actions'
+      'index kind  cores  memory disk   desc   desc';
+    gap: 6px 8px;
+    padding: 8px 8px 8px 0;
+  }
+
+  .spec-index {
+    grid-area: index;
+    align-self: start;
+    padding-top: 14px;
+  }
+
+  .spec-cell-name {
+    grid-area: name;
+  }
+
+  .spec-cell-tier {
+    grid-area: tier;
+  }
+
+  .spec-cell-kind {
+    grid-area: kind;
+  }
+
+  .spec-cell-cores {
+    grid-area: cores;
+  }
+
+  .spec-cell-memory {
+    grid-area: memory;
+  }
+
+  .spec-cell-disk {
+    grid-area: disk;
+  }
+
+  .spec-cell-desc {
+    grid-area: desc;
+  }
+
+  .spec-row-actions {
+    grid-area: actions;
+    align-self: start;
+    padding-top: 14px;
   }
 }
 
 @media (max-width: 640px) {
-  .spec-row-grid {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
+  .spec-row {
+    grid-template-columns: 20px repeat(4, minmax(0, 1fr)) 30px;
+    grid-template-areas:
+      'index name   name   name   name  actions'
+      'index tier   tier   kind   kind  kind'
+      'index cores  memory disk   desc  desc';
   }
 }
 
@@ -7893,11 +8631,13 @@ body.is-col-resizing * {
   color: var(--text-secondary);
 }
 
+/* 卡片标题统一 600 / --font-size-md：历史、当前告警、推送来源与三条投递通道
+   用同一档字重，页签之间切换时标题不会忽粗忽细。 */
 .page-alerts .card.page-block .card-title {
-  font-weight: var(--font-weight-medium);
+  font-weight: var(--font-weight-semibold);
 }
 
-/* 概览是唯一焦点卡：标题保持 600，配顶部 2px 品牌线 */
+/* 概览是唯一带顶部品牌线的焦点卡；字重与其它卡一致，只靠这条线区分主次 */
 .page-alerts .card.alert-active .card-title {
   font-weight: var(--font-weight-semibold);
 }
@@ -8221,6 +8961,370 @@ body.is-col-resizing * {
   outline: 2px solid var(--accent);
   outline-offset: 2px;
   border-radius: 2px;
+}
+
+/* ---- 告警子页面的公共视觉 ----
+   页签内容里有多张卡，.page 的 flex gap 只作用到 .tab-panel 这一层，
+   所以在这里补一层纵向间距，卡片之间才不会贴在一起。 */
+.page-alerts .tab-panel {
+  display: flex;
+  flex-direction: column;
+  gap: var(--page-gap, 16px);
+}
+
+/* ---------------------------------------------------------------------------
+   告警页视觉规范（历史 / 通知渠道共用）
+   ---------------------------------------------------------------------------
+   两个页签切换时不该有「换了一个产品」的感觉，因此统一以下六件事：
+
+   1) 字体层级
+      页面标题沿用 PageShell；卡片标题 15px / 600；卡片副标题 13px / 1.6；
+      正文与表格 13px；辅助说明 12px。所有卡片标题同重，不再有「有的 500、
+      有的 600」。
+   2) 颜色语义
+      accent = 导航 / 主操作；danger = 正在告警 / 发送失败；warning = 已停用 /
+      配置不完整；success = 健康 / 已恢复；neutral = 未配置 / 已结案。
+      状态一律「圆点 + 文案」的 Badge，不用纯色块表达。
+   3) 卡片
+      统一 .alert-card：同一圆角、同一描边、同一标题栏分隔线；页签内卡片
+      间距 16px。
+   4) 状态带
+      渠道卡在标题栏下统一放一条 .alert-card-status 状态带，徽章不再挤在
+      标题栏右侧，和历史的投递状态读法一致。
+   5) 间距与响应式
+      组件间距 16 / 12 / 8 三档；表单桌面两列、900px 以下单列；统计条
+      1180px 折两列、560px 以下单列。
+   6) 导航
+      统计条是「结论 → 去处」：渠道页四格整格可点，滚动到对应配置卡并
+      短暂描边。推送来源这类纯布尔开关用紧凑多列格，不占满一屏。
+   --------------------------------------------------------------------------- */
+
+.page-alerts .alert-card {
+  border-radius: var(--radius-lg);
+}
+
+/* 统计条的四格是「结论 → 去处」：整格可点，滚到对应配置卡并短暂描边。
+   scroll-margin 让卡片标题不会被固定顶栏盖住。 */
+.page-alerts .alert-card[id] {
+  scroll-margin-top: calc(var(--topbar-height) + 16px);
+}
+
+.page-alerts .alert-card.is-jump-target {
+  animation: alert-card-jump 1.6s ease-out;
+}
+
+@keyframes alert-card-jump {
+  0%,
+  30% {
+    box-shadow: 0 0 0 2px var(--accent), var(--glow-accent);
+  }
+
+  100% {
+    box-shadow: 0 0 0 2px transparent;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .page-alerts .alert-card.is-jump-target {
+    animation: none;
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+  }
+}
+
+/* 可点统计格右上角的下箭头：轻提示，悬停 / 聚焦时变 accent */
+.alert-kpi-jump {
+  cursor: pointer;
+}
+
+.alert-kpi-jump-icon {
+  position: absolute;
+  top: 12px;
+  right: 12px;
+  display: inline-flex;
+  color: var(--text-muted);
+  opacity: 0.4;
+  transition: opacity var(--transition-fast), color var(--transition-fast),
+    transform var(--transition-fast);
+}
+
+.alert-kpi-jump:hover .alert-kpi-jump-icon,
+.alert-kpi-jump:focus-within .alert-kpi-jump-icon {
+  opacity: 1;
+  color: var(--accent);
+  transform: translateY(2px);
+}
+
+.page-alerts .alert-card .card-header {
+  align-items: flex-start;
+  gap: 16px;
+}
+
+.page-alerts .alert-card .card-subtitle {
+  margin-top: 3px;
+  line-height: 1.6;
+  max-width: 78ch;
+}
+
+/* 渠道卡状态带：与标题栏同宽，徽章之间 6px，窄屏自动换行 */
+.alert-card-status {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 16px;
+  padding: 8px 10px;
+  border-radius: var(--radius);
+  background: var(--bg-hover);
+}
+
+/* 推送来源开关：默认两列、宽屏三列的紧凑开关格。
+   10 个来源排成一列时这张卡会占掉大半屏，而它们只是「发不发」的布尔开关；
+   两列后仍是同一组配置，但高度减半。 */
+.page-alerts .alert-switch-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+
+@media (min-width: 1280px) {
+  .page-alerts .alert-switch-grid {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 600px) {
+  .page-alerts .alert-switch-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+/* 设置行统一「文案在左、开关在右」；Switch 组件本身是开关在前，
+   这里用 row-reverse 调换视觉顺序，读屏顺序不变。 */
+.page-alerts .alert-switch-grid .switch-field,
+.page-alerts .alert-switch-row .switch-field {
+  flex-direction: row-reverse;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+}
+
+.page-alerts .alert-switch-grid .switch-field {
+  padding: 10px 12px;
+  border: 1px solid var(--border-muted);
+  border-radius: var(--radius);
+  background: var(--bg-surface);
+  transition: background-color var(--transition-fast), border-color var(--transition-fast);
+}
+
+.page-alerts .alert-switch-grid .switch-field:hover {
+  background: var(--bg-hover);
+  border-color: var(--border);
+}
+
+.page-alerts .alert-switch-grid .switch-content,
+.page-alerts .alert-switch-row .switch-content {
+  flex: 1 1 auto;
+}
+
+.page-alerts .alert-switch-grid .switch-label,
+.page-alerts .alert-switch-row .switch-label {
+  font-size: var(--font-size-sm);
+  font-weight: var(--font-weight-medium);
+}
+
+.page-alerts .alert-switch-grid .switch-hint,
+.page-alerts .alert-switch-row .switch-hint {
+  color: var(--text-secondary);
+}
+
+/* 格子只有一行的宽度，长说明最多两行，免得一行文字把整格撑高 */
+.page-alerts .alert-switch-grid .switch-hint {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+  line-height: 1.45;
+}
+
+/* 开关下方的动态说明（例如邮件「当前实际收件人」） */
+.page-alerts .alert-switch-note {
+  margin-top: 6px;
+  font-size: var(--font-size-xs);
+  line-height: 1.5;
+  color: var(--text-secondary);
+}
+
+/* 通道卡里的单条开关（通用 Webhook / 邮件）：一条浅底设置行，
+   与推送来源列表保持同一种开关读法 */
+.page-alerts .alert-switch-row {
+  margin-bottom: 16px;
+  padding: 12px 14px;
+  border: 1px solid var(--border-muted);
+  border-radius: var(--radius);
+  background: var(--bg-hover);
+}
+
+/* 渠道表单：桌面两列、移动端一列。字段多一行也不会把输入框压成窄条 */
+.page-alerts .alert-form-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 16px 20px;
+}
+
+.page-alerts .alert-form-grid > .field-span-2 {
+  grid-column: 1 / -1;
+}
+
+@media (max-width: 900px) {
+  .page-alerts .alert-form-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+/* 历史表工具栏：筛选与搜索放在标题栏下方，与卡片标题栏分工明确 */
+.alert-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-bottom: 12px;
+}
+
+/* flex 尺寸挂在 .field 上：.input-wrap 是 .field 这个纵向 flex 的子项，
+   直接给它 flex-basis 会被当成「纵向高度」压扁成 26px 左右。 */
+.alert-toolbar .field {
+  flex: 0 1 auto;
+  min-width: 0;
+}
+
+.alert-toolbar .input-wrap {
+  flex: none;
+  width: 260px;
+}
+
+.alert-toolbar .alert-toolbar-select {
+  max-width: 180px;
+}
+
+.alert-toolbar-spacer {
+  flex: 1 1 auto;
+}
+
+@media (max-width: 600px) {
+  .alert-toolbar .field {
+    flex: 1 1 100%;
+    width: 100%;
+  }
+
+  .alert-toolbar .input-wrap {
+    width: 100%;
+  }
+
+  .alert-toolbar .alert-toolbar-select {
+    max-width: none;
+    width: 100%;
+  }
+
+  .alert-toolbar-spacer {
+    display: none;
+  }
+
+  /* 换行后「清空历史」单独一行，靠右对齐收尾 */
+  .alert-toolbar .alert-danger-action {
+    margin-left: auto;
+  }
+}
+
+/* 当前告警「全部正常」：不再是一行灰字，给一个带成功色的轻量空状态 */
+.alert-clear {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 16px;
+  border: 1px dashed var(--border);
+  border-radius: var(--radius);
+  background: var(--bg-hover);
+}
+
+.alert-clear-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  width: 38px;
+  height: 38px;
+  border-radius: 50%;
+  background: var(--success-dim);
+  color: var(--success);
+}
+
+.alert-clear-title {
+  font-size: var(--font-size-sm);
+  font-weight: var(--font-weight-semibold);
+  color: var(--text-primary);
+}
+
+.alert-clear-hint {
+  margin-top: 2px;
+  font-size: var(--font-size-xs);
+  color: var(--text-secondary);
+}
+
+/* 通知渠道 / 消息模板卡的标题栏操作区：徽章 + 测试 + 保存。
+   渠道卡比较窄时允许换行，按钮始终右对齐。 */
+.alert-channel-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.alert-channel-card .card-header-actions {
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  flex-shrink: 1;
+  max-width: 100%;
+}
+
+/* 渠道卡 / 规则卡的标题栏：窄屏时让操作区整体换到标题下方，而不是挤出卡片。
+   标题块保持可收缩，操作区最多占满一行。 */
+.alert-channel-card .card-header,
+.page-alerts .alert-rules-card .card-header {
+  flex-wrap: wrap;
+}
+
+.page-alerts .alert-rules-card .card-header-actions {
+  flex-shrink: 1;
+  max-width: 100%;
+}
+
+/* 租户筛选仍在生效的提示条（只在切到非历史页签时出现） */
+.alert-scope-strip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 8px 12px 8px 14px;
+  border: 1px solid color-mix(in srgb, var(--accent) 30%, var(--border));
+  border-radius: var(--radius);
+  background: var(--accent-dim);
+  font-size: var(--font-size-sm);
+  color: var(--text-secondary);
+}
+
+/* 规则卡里的规模说明 + 未保存提醒 */
+.alert-rules-summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  margin-bottom: 10px;
+  font-size: var(--font-size-sm);
+  color: var(--text-secondary);
 }
 
 /* 11) 窄屏规则表：8 列横滚改成一条规则一张卡。

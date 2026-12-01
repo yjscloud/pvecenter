@@ -198,4 +198,188 @@ class TestPersistence:
     def test_saved_json_is_readable(self, fake_store) -> None:
         asyncio.run(specs.save_specs([{"name": "中文名", "kind": "vm"}]))
         raw = json.loads(fake_store.values[specs.SPECS_KEY])
-        assert raw[0]["name"] == "中文名"
+        assert raw["version"] == 2
+        assert raw["specs"][0]["name"] == "中文名"
+        assert raw["tiers"] == specs.DEFAULT_TIERS
+
+
+def _legacy_tier(cores: int, memory: int) -> str:
+    """升级前前端 ``tierOf`` 的逐字复刻，用来卡住「默认档位不改变分组」。"""
+    if cores <= 2 and memory / 1024 <= 2:
+        return "basic"
+    if cores <= 4:
+        return "standard"
+    if cores <= 16:
+        return "performance"
+    return "ultra"
+
+
+def _assign_tier(cores: int, memory: int, tiers, disk: int = 0) -> str:
+    """与前后端一致的上限级联：命中第一个都不超上限的档位。"""
+    for tier in tiers:
+        if tier["max_cores"] is not None and cores > tier["max_cores"]:
+            continue
+        if tier["max_memory"] is not None and memory > tier["max_memory"]:
+            continue
+        if tier.get("max_disk") is not None and disk > tier["max_disk"]:
+            continue
+        return tier["id"]
+    return tiers[-1]["id"]
+
+
+class TestTiers:
+    def test_defaults_reproduce_legacy_grouping(self) -> None:
+        """默认档位必须与升级前的写死逻辑给出完全相同的分组。"""
+        for item in specs.DEFAULT_SPECS:
+            assert _assign_tier(
+                item["cores"], item["memory"], specs.DEFAULT_TIERS
+            ) == _legacy_tier(item["cores"], item["memory"]), item["name"]
+
+    def test_known_boundary_cases(self) -> None:
+        assert _assign_tier(16, 65536, specs.DEFAULT_TIERS) == "performance"
+        assert _assign_tier(32, 65536, specs.DEFAULT_TIERS) == "ultra"
+        assert _assign_tier(1, 4096, specs.DEFAULT_TIERS) == "standard"
+
+    def test_rejects_empty_and_garbage(self) -> None:
+        for raw in (None, [], "nope", {"a": 1}):
+            with pytest.raises(specs.TierConfigError):
+                specs.normalise_tiers(raw)
+
+    def test_rejects_non_increasing_caps(self) -> None:
+        with pytest.raises(specs.TierConfigError):
+            specs.normalise_tiers(
+                [
+                    {"id": "a", "max_cores": 4},
+                    {"id": "b", "max_cores": 4},
+                    {"id": "c"},
+                ]
+            )
+
+    def test_requires_caps_except_last(self) -> None:
+        with pytest.raises(specs.TierConfigError):
+            specs.normalise_tiers([{"id": "a", "max_cores": None}, {"id": "b"}])
+
+    def test_rejects_duplicate_and_bad_ids(self) -> None:
+        with pytest.raises(specs.TierConfigError):
+            specs.normalise_tiers(
+                [{"id": "a", "max_cores": 2}, {"id": "a", "max_cores": 4}, {"id": "b"}]
+            )
+        with pytest.raises(specs.TierConfigError):
+            specs.normalise_tiers(
+                [{"id": "A B", "max_cores": 2}, {"id": "b"}]
+            )
+
+    def test_last_tier_is_forced_to_catch_all(self) -> None:
+        tiers = specs.normalise_tiers(
+            [
+                {"id": "a", "max_cores": 2, "max_disk": 40},
+                {
+                    "id": "b",
+                    "max_cores": 4,
+                    "max_memory": 8192,
+                    "max_disk": 200,
+                },
+            ]
+        )
+        assert tiers[-1]["max_cores"] is None
+        assert tiers[-1]["max_memory"] is None
+        assert tiers[-1]["max_disk"] is None
+
+    def test_disk_cap_is_optional_and_parsed(self) -> None:
+        tiers = specs.normalise_tiers(
+            [
+                {"id": "a", "max_cores": 2, "max_disk": 40},
+                {"id": "b"},
+            ]
+        )
+        assert tiers[0]["max_disk"] == 40
+        assert tiers[1]["max_disk"] is None
+
+    def test_rejects_bad_disk_cap(self) -> None:
+        for value in ("abc", 0.5, specs.MAX_DISK + 1):
+            with pytest.raises(specs.TierConfigError):
+                specs.normalise_tiers(
+                    [{"id": "a", "max_cores": 2, "max_disk": value}, {"id": "b"}]
+                )
+
+    def test_disk_cap_changes_grouping(self) -> None:
+        tiers = specs.normalise_tiers(
+            [
+                {"id": "small", "max_cores": 2, "max_memory": 2048, "max_disk": 40},
+                {"id": "rest"},
+            ]
+        )
+        assert _assign_tier(2, 2048, tiers, disk=40) == "small"
+        assert _assign_tier(2, 2048, tiers, disk=500) == "rest"
+
+    def test_unknown_palette_and_icon_fall_back(self) -> None:
+        tiers = specs.normalise_tiers(
+            [
+                {"id": "a", "max_cores": 2, "palette": "neon", "icon": "rocket"},
+                {"id": "b"},
+            ]
+        )
+        assert tiers[0]["palette"] in specs.TIER_PALETTES
+        assert tiers[0]["icon"] in specs.TIER_ICONS
+
+    def test_caps_the_count(self) -> None:
+        raw = [{"id": f"t{i}", "max_cores": i + 1} for i in range(specs.MAX_TIERS + 3)]
+        with pytest.raises(specs.TierConfigError):
+            specs.normalise_tiers(raw)
+
+    def test_optional_label(self) -> None:
+        tiers = specs.normalise_tiers([{"id": "a", "label": "  ", "max_cores": 2}, {"id": "b"}])
+        assert tiers[0]["label"] == ""
+
+
+class TestTierPersistence:
+    def test_legacy_array_gets_default_tiers(self, fake_store) -> None:
+        fake_store.values[specs.SPECS_KEY] = json.dumps(
+            [{"id": "x", "name": "旧格式", "cores": 2, "memory": 2048, "disk": 20}]
+        )
+        cfg = asyncio.run(specs.load_config())
+        assert [s["name"] for s in cfg["specs"]] == ["旧格式"]
+        assert cfg["tiers"] == specs.DEFAULT_TIERS
+
+    def test_broken_tiers_fall_back_but_keep_specs(self, fake_store) -> None:
+        fake_store.values[specs.SPECS_KEY] = json.dumps(
+            {
+                "version": 2,
+                "specs": [{"id": "x", "name": "还在", "cores": 2,
+                           "memory": 2048, "disk": 20}],
+                "tiers": [],
+            }
+        )
+        cfg = asyncio.run(specs.load_config())
+        assert [s["name"] for s in cfg["specs"]] == ["还在"]
+        assert cfg["tiers"] == specs.DEFAULT_TIERS
+
+    def test_round_trip_with_custom_tiers(self) -> None:
+        tiers = [
+            {"id": "small", "label": "小", "max_cores": 2, "max_memory": None},
+            {"id": "big", "label": "大"},
+        ]
+        asyncio.run(
+            specs.save_config(
+                [{"name": "迷你", "cores": 1, "memory": 512, "disk": 20}], tiers
+            )
+        )
+        cfg = asyncio.run(specs.load_config())
+        assert cfg["specs"][0]["name"] == "迷你"
+        assert [t["id"] for t in cfg["tiers"]] == ["small", "big"]
+        assert cfg["tiers"][0]["palette"] in specs.TIER_PALETTES
+
+    def test_saving_specs_alone_keeps_tiers(self) -> None:
+        tiers = [
+            {"id": "small", "label": "小", "max_cores": 2},
+            {"id": "big", "label": "大"},
+        ]
+        asyncio.run(specs.save_config([{"name": "A"}], tiers))
+        asyncio.run(specs.save_specs([{"name": "B"}]))
+        cfg = asyncio.run(specs.load_config())
+        assert cfg["specs"][0]["name"] == "B"
+        assert [t["id"] for t in cfg["tiers"]] == ["small", "big"]
+
+    def test_empty_specs_are_respected(self) -> None:
+        asyncio.run(specs.save_config([], None))
+        assert asyncio.run(specs.load_config())["specs"] == []

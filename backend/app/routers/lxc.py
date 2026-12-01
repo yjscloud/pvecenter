@@ -44,6 +44,7 @@ from .. import (
     prefs,
     quota,
     security,
+    spec_change,
     storagecaps,
     store,
     vmconfig,
@@ -59,6 +60,7 @@ from ..pve import (
 )
 from ..schemas import (
     GuestPasswordRequest,
+    GuestSpecChangeRequest,
     LxcAddMount,
     LxcAddNetwork,
     LxcBatchCreateRequest,
@@ -1366,6 +1368,44 @@ async def resize_container_disk(
         detail={"size": payload.size},
     )
     return {"task": task}
+
+
+@router.get("/lxc/{node}/{vmid}/spec")
+async def get_container_spec(
+    node: str,
+    vmid: int,
+    user: Dict[str, Any] = Depends(security.require_permission("ct.config")),
+) -> Dict[str, Any]:
+    """容器规格变更弹窗的现状读数（当前核数 / 内存 / rootfs + 命中的预设规格）。"""
+    return await spec_change.describe(get_client(), "lxc", node, vmid)
+
+
+@router.post("/lxc/{node}/{vmid}/spec")
+async def change_container_spec(
+    node: str,
+    vmid: int,
+    payload: GuestSpecChangeRequest,
+    request: Request,
+    user: Dict[str, Any] = Depends(security.require_permission("ct.config")),
+) -> Dict[str, Any]:
+    """改容器规格：核数 / 内存 / rootfs。
+
+    容器没有 sockets，也没有内存气球；核数与内存由 PVE 在线热更新，不需要
+    重启。磁盘同样只增不减，预设规格的盘比当前小就保持原盘。
+    """
+    return await spec_change.apply_change(
+        get_client(),
+        user,
+        request,
+        kind="lxc",
+        node=node,
+        vmid=vmid,
+        cores=payload.cores,
+        memory_mb=payload.memory_mb,
+        disk_gb=payload.disk_gb,
+        spec_id=payload.spec_id,
+        restart_after=payload.restart_after,
+    )
 
 
 @router.post("/lxc/{node}/{vmid}/move")

@@ -87,6 +87,15 @@ const Containers = lazyPage(() => import('./pages/Containers'), 'Containers', [
   'app',
   'compute',
 ]);
+/* 创建页与列表页是同一份创建逻辑，只是从弹窗换成了整页（见 pages/VmCreate） */
+const VmCreate = lazyPage(() => import('./pages/VmCreate'), 'VmCreate', [
+  'app',
+  'compute',
+]);
+const LxcCreate = lazyPage(() => import('./pages/LxcCreate'), 'LxcCreate', [
+  'app',
+  'compute',
+]);
 const VmDetail = lazyPage(() => import('./pages/VmDetail'), 'VmDetail', ['app', 'compute']);
 const LxcDetail = lazyPage(() => import('./pages/LxcDetail'), 'LxcDetail', ['app', 'compute']);
 const Templates = lazyPage(() => import('./pages/Templates'), 'Templates', ['app', 'compute']);
@@ -428,16 +437,24 @@ export function App() {
         <Route path="/dashboard" element={<Dashboard />} />
         {/* 个人中心：所有登录用户可用（改邮箱、改密码） */}
         <Route path="/profile" element={<Profile />} />
-        {/* 没有单独的 /deploy 页：快速部署是创建弹窗里的一个模式，
-            见 components/QuickDeployForm.tsx。旧书签 / 收藏仍会指到这里，
-            转去虚拟机列表（「创建虚拟机」默认就是快速模式），不给 404。 */}
-        <Route path="/deploy" element={<Navigate to="/vms" replace />} />
+        {/* 没有单独的 /deploy 页：快速部署是创建页里的一个模式（见 pages/VmCreate）。
+            旧书签 / 收藏仍会指到这里，直接带到创建页 —— 那正是它原本要去的地方。 */}
+        <Route path="/deploy" element={<Navigate to="/vms/new" replace />} />
         {/* 虚拟机与容器是两套页面、也是两套权限：虚拟机要 vm.view，容器要 ct.view */}
         <Route
           path="/vms"
           element={
             <RequirePermission perm="vm.view">
               <VirtualMachines />
+            </RequirePermission>
+          }
+        />
+        {/* 创建是独立页面：权限按 create 收（view 不等于能建） */}
+        <Route
+          path="/vms/new"
+          element={
+            <RequirePermission perm="vm.create">
+              <VmCreate />
             </RequirePermission>
           }
         />
@@ -448,6 +465,14 @@ export function App() {
           element={
             <RequirePermission perm="ct.view">
               <Containers />
+            </RequirePermission>
+          }
+        />
+        <Route
+          path="/lxc/new"
+          element={
+            <RequirePermission perm="ct.create">
+              <LxcCreate />
             </RequirePermission>
           }
         />

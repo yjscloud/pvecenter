@@ -6,7 +6,7 @@ import logging
 import secrets
 import ssl as ssl_module
 import time
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple, Union
 from urllib.parse import quote, urlencode
 
 from fastapi import APIRouter, Depends, File, HTTPException, Query, Request, UploadFile
@@ -1721,24 +1721,48 @@ async def put_vm_defaults(
 # 所以那条只要求登录；写留在这里 —— ``/api/config/*`` 整组 ``settings.manage``。
 @router.put("/config/specs")
 async def put_specs(
-    payload: List[Dict[str, Any]],
     request: Request,
+    payload: Union[List[Dict[str, Any]], Dict[str, Any]],
     user: Dict[str, Any] = Depends(security.require_permission("settings.manage")),
 ) -> Dict[str, Any]:
-    """整份覆盖保存（前端本地编辑完一次性提交，与 IP 池同一契约）。
+    """整份覆盖保存规格与档位（前端本地编辑完一次性提交，与 IP 池同一契约）。
 
-    不合法的条目会被逐条丢掉而不是整份拒绝（见 :func:`app.specs.normalise`），
-    返回值就是真正落库的那份，前端据此回显。
+    请求体两种形态都收：
+
+    * ``[ ... ]``：只有规格（老前端），**档位保持不变**；
+    * ``{"specs": [...], "tiers": [...]}``：一起保存，缺 ``tiers`` 时同样保留。
+
+    规格里不合法的条目逐条丢弃（见 :func:`app.specs.normalise`）；档位结构不
+    合法则整份拒绝并返回 400（见 :func:`app.specs.normalise_tiers`）—— 丢掉
+    中间一档会让边界悄悄平移，不能静默接受。返回值是真正落库的那份。
     """
-    saved = await specs.save_specs(payload)
+    if isinstance(payload, dict):
+        spec_items = payload.get("specs")
+        if spec_items is None:
+            spec_items = await specs.list_specs()
+        tier_items = payload.get("tiers") if "tiers" in payload else None
+    else:
+        spec_items = payload
+        tier_items = None
+
+    try:
+        saved = await specs.save_config(spec_items, tier_items)
+    except specs.TierConfigError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
     await security.audit(
         request,
         user,
         "config.specs",
         target="resource-specs",
-        detail={"count": len(saved), "names": [s["name"] for s in saved][:8]},
+        detail={
+            "count": len(saved["specs"]),
+            "names": [s["name"] for s in saved["specs"]][:8],
+            "tier_count": len(saved["tiers"]),
+            "tiers": [t["label"] or t["id"] for t in saved["tiers"]],
+        },
     )
-    return {"specs": saved}
+    return saved
 
 
 # ============================================================ 登录验证方式

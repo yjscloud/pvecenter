@@ -644,6 +644,14 @@ export const zhNode = {
     '这些主机能连上，但读不到节点指标与虚拟机/模板列表（Proxmox 对无权限的读取返回空结果，而不是报错）：',
   'nodes.limitedConnsTailAdmin': '。请到「连接配置」子页面对该连接使用「修复权限」。',
   'nodes.limitedConnsTailUser': '。请联系管理员处理。',
+  /* 顶栏「集群作用域」聚焦一套集群时，节点页只读那一条连接。不明说的话，
+     「明明接了三套、这里只剩一台」会被读成连接丢了。 */
+  'nodes.scopeFilteredTitle': '当前只显示「{name}」的节点',
+  'nodes.scopeFilteredBody':
+    '顶栏的「集群作用域」正聚焦在这条连接上，节点列表因此只读取它。另外 {n} 个连接（共 {nodes} 台节点）没有被显示 —— 它们并没有掉线。',
+  'nodes.scopeFilteredBodyShort':
+    '顶栏的「集群作用域」正聚焦在这条连接上，节点列表因此只读取它。另外 {n} 个连接没有被显示 —— 它们并没有掉线。',
+  'nodes.scopeFilteredAction': '查看全部集群',
   'nodes.searchPlaceholder': '搜索节点名、来源主机…',
   'nodes.searchAria': '搜索节点',
   'nodes.filterConnAria': '按来源 PVE 集群筛选',

@@ -22,7 +22,7 @@
    连列表都读不到时才保留「待确认」。这条兜底来自一个真实投诉：普通用户批量建了
    两台机器，机器都在列表里跑着，结果页却报「待确认」并配了一条红色进度条。
     ========================================================================== */
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import type {
   BadgeVariant,
   BatchCreateItemResult,
@@ -34,10 +34,16 @@ import { lxcApi, vmsApi } from '../api/endpoints';
 import { TaskWaitError, waitForTask } from '../hooks/useTaskRunner';
 import { useT, type MessageKey } from '../i18n';
 import { classifyTaskExit, taskFailureHint } from '../utils/status';
+import type { CreateResultRow } from '../utils/createResult';
 import { Notice } from './ui/EmptyState';
 import { Button } from './ui/Button';
 import { Badge } from './ui/Badge';
 import { ProgressBar } from './ui/ProgressBar';
+import { IconClock } from './Icons';
+
+/* 全部落定后停留几秒再回列表：逐台结果要给人看清，1 秒只够看到最后一行闪一下。
+   停留期间在汇总条里显示倒计时，用户知道页面会自己走，不会以为卡住了。 */
+const AUTO_REDIRECT_SECONDS = 5;
 
 type Phase = 'running' | 'done' | 'warning' | 'failed' | 'skipped' | 'unknown';
 
@@ -69,6 +75,14 @@ export interface BatchCreateProgressProps {
   connectionId?: string;
   /** 用户点「完成」：父组件负责关闭向导 / 刷新列表 */
   onClose: () => void;
+  /**
+   * 每一台都有了结论（成功 / 警告 / 失败 / 跳过 / 待确认）后回调一次。
+   *
+   * 创建页据此跳回列表，并把逐台结果作为提示卡带到列表顶上 —— 用户建完 20 台
+   * 想看的下一件事是「它们长什么样」，而不是继续盯着这张进度表。这里仍然
+   * 先留一小段时间再回调，好让最后一台的结果与「全部完成」被看见。
+   */
+  onSettled?: (rows: CreateResultRow[]) => void;
 }
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -131,8 +145,14 @@ export function BatchCreateProgress({
   response,
   connectionId,
   onClose,
+  onSettled,
 }: BatchCreateProgressProps) {
   const t = useT();
+  /* 倒计时剩余秒数；null = 这批还没落定 / 父组件不要求自动跳转 */
+  const [redirectIn, setRedirectIn] = useState<number | null>(null);
+  /* 落定那一刻的逐台结论：倒计时期间 rows 还可能被回查结果补齐，跳转要用最新的 */
+  const settledItemsRef = useRef<CreateResultRow[]>([]);
+  const onSettledRef = useRef(onSettled);
   const [rows, setRows] = useState<Row[]>(() =>
     response.results.map((item) => {
       /* 跳过 ≠ 失败：前序失败后 stop_on_error 只是「没执行」，不能混进失败数 */
@@ -314,6 +334,48 @@ export function BatchCreateProgress({
   }
 
   const pct = rows.length ? (finished / rows.length) * 100 : 100;
+  /* 结果页落定后跳去哪个列表：批量里 type 是统一的，取第一台即可 */
+  const isLxcBatch = response.results[0]?.type === 'lxc';
+
+  /* ---- 全部落定 → 先显示倒计时，再交回父组件（创建页据此跳回列表） ----
+     留 5 秒给人看清逐台结论；期间汇总条里显示「N 秒后自动跳转…」。只在首次
+     落定时触发（重试会产出新的 response，那时组件会重新挂载）。
+
+     ``onSettled`` 走 ref：父组件每次渲染都会传一个新的内联函数，直接进依赖会
+     让倒计时在父组件重渲染时被重启，跳转时间一拖再拖。 */
+  const firedRef = useRef(false);
+  useEffect(() => {
+    onSettledRef.current = onSettled;
+  }, [onSettled]);
+
+  useEffect(() => {
+    if (!onSettled || !allDone) return;
+    /* 走到这里 rows 里已经没有 running，阶段就是最终结论 */
+    settledItemsRef.current = rows.map((row) => ({
+      node: row.node,
+      vmid: row.vmid,
+      name: row.name,
+      phase: row.phase as CreateResultRow['phase'],
+      note: row.note ?? row.disk_note,
+    }));
+    if (firedRef.current) return;
+    firedRef.current = true;
+    setRedirectIn(AUTO_REDIRECT_SECONDS);
+  }, [allDone, onSettled, rows]);
+
+  /* 每秒走一格，归零时交回父组件。定时器挂 cleanup 是安全的：秒数在 state 里，
+     effect 会按新值重排；与「只排一次」的 firedRef 不是同一类问题。 */
+  useEffect(() => {
+    if (redirectIn === null) return;
+    if (redirectIn <= 0) {
+      onSettledRef.current?.(settledItemsRef.current);
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      setRedirectIn((value) => (value === null ? value : value - 1));
+    }, 1_000);
+    return () => window.clearTimeout(timer);
+  }, [redirectIn]);
 
   return (
     <div className="wizard-body">
@@ -348,6 +410,19 @@ export function BatchCreateProgress({
               {t('batchCreate.pendingHint')}
             </div>
           )}
+          {allDone && redirectIn !== null && redirectIn > 0 ? (
+            <div className="batch-redirect-hint" role="status" aria-live="polite">
+              <IconClock size={14} />
+              <span>
+                {t(
+                  isLxcBatch
+                    ? 'batchCreate.autoRedirectLxc'
+                    : 'batchCreate.autoRedirectVm',
+                  { n: redirectIn },
+                )}
+              </span>
+            </div>
+          ) : null}
         </div>
       </Notice>
 

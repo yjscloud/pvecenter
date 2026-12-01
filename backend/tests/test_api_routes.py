@@ -920,6 +920,48 @@ class TestWriteRoutes:
         assert calls[-1][2] == vmid
         assert calls[-1][3] == "qemu"
 
+    def test_clone_create_adds_extra_disks_after_clone(self, api) -> None:
+        """克隆路径的额外数据盘要真的写进 PVE 配置（快速部署的「存储」区块）。
+
+        克隆只复制模板自带的磁盘，请求里的 disks 是额外盘：必须在克隆完成后
+        另行分配槽位并下发，否则界面上加了盘、机器上却没有。
+        """
+        import test_pve_client as mock_mod
+
+        mock_mod.REQUESTS.clear()
+        payload = {
+            "node": "pve1",
+            "name": "clone-with-data",
+            "clone_from": {
+                "node": "pve1",
+                "vmid": 9000,
+                "full": False,
+                "disk_size": 20,
+            },
+            "networks": [{"bridge": "vmbr0", "model": "virtio"}],
+            "disks": [
+                {"storage": "local-lvm", "size": 100, "interface": "scsi1"},
+                {"storage": "local-lvm", "size": 200, "interface": "scsi2"},
+            ],
+        }
+        resp = api.post("/api/vms", json=payload, headers=auth_headers(api))
+        assert resp.status_code == 200, resp.text
+
+        bodies = [
+            b
+            for m, p, b, _ in mock_mod.REQUESTS
+            if m == "POST" and p == "/api2/json/nodes/pve1/qemu/105/config"
+        ]
+        extra = next(
+            (b for b in bodies if any(k.startswith("scsi") for k in b)), None
+        )
+        assert extra is not None, bodies
+        # local-lvm 是 lvmthin：只支持 raw，不拼 format=，容量按 GB 写成 storage:size
+        assert sorted(v for k, v in extra.items() if k.startswith("scsi")) == [
+            "local-lvm:100",
+            "local-lvm:200",
+        ]
+
     def test_batch_create_vms_returns_per_item_results(self, api) -> None:
         """一次下发 3 台：逐台结果、VMID 不重复、每台都有 PVE 任务。"""
         base = {
@@ -1203,6 +1245,85 @@ class TestWriteRoutes:
             "/api/vms/pve1/100/config", json={}, headers=auth_headers(api)
         )
         assert resp.status_code == 400
+
+
+# ------------------------------------------------- 规格变更（核 / 内存 / 系统盘）
+class TestGuestSpecChange:
+    """单台改规格：GET 给现状，POST 串行改配置 → 扩盘。
+
+    mock 里 VM 100 是 4C / 4G / scsi0 32G、运行中，所以改到 2C / 2G / 64G
+    正好覆盖「降核降内存 + 扩盘 + 需要重启」三件事。
+    """
+
+    CONFIG_PATH = "/api2/json/nodes/pve1/qemu/100/config"
+    RESIZE_PATH = "/api2/json/nodes/pve1/qemu/100/resize"
+    UPID_CONFIG = "UPID:pve1:0000B1B7:00C3D4EA:65F00006:qmconfig:100:root@pam:"
+    UPID_RESIZE = "UPID:pve1:0000B1B8:00C3D4EB:65F00007:qmresize:100:root@pam:"
+
+    def test_get_reports_current_spec(self, api) -> None:
+        resp = api.get("/api/vms/pve1/100/spec", headers=auth_headers(api))
+        assert resp.status_code == 200, resp.text
+        body = resp.json()
+        assert body["current"] == {
+            "cores": 4,
+            "sockets": 1,
+            "memory_mb": 4096,
+            "disk_gb": 32,
+            "disk": "scsi0",
+        }
+        assert body["system_disk"]["interface"] == "scsi0"
+        assert body["running"] is True
+        assert body["template"] is False
+
+    def test_post_changes_config_then_resizes(
+        self, api, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import test_pve_client as mock_mod
+
+        monkeypatch.setitem(
+            mock_mod.ROUTES, ("POST", self.CONFIG_PATH), lambda: self.UPID_CONFIG
+        )
+        monkeypatch.setitem(
+            mock_mod.ROUTES, ("PUT", self.RESIZE_PATH), lambda: self.UPID_RESIZE
+        )
+        before = len(mock_mod.REQUESTS)
+
+        resp = api.post(
+            "/api/vms/pve1/100/spec",
+            json={"cores": 2, "memory_mb": 2048, "disk_gb": 64},
+            headers=auth_headers(api),
+        )
+        assert resp.status_code == 200, resp.text
+        body = resp.json()
+        assert body["task"] == self.UPID_RESIZE
+        assert [step["kind"] for step in body["steps"]] == ["config", "disk"]
+        assert body["applied"] == {"cores": 2, "memory_mb": 2048, "disk_gb": 64}
+        # 运行中的虚拟机：配置写入后要重启才生效
+        assert "reboot_required" in {w["code"] for w in body["warnings"]}
+
+        sent = [
+            (method, path, body_)
+            for method, path, body_, _ in mock_mod.REQUESTS[before:]
+        ]
+        config_body = next(
+            b for m, p, b in sent if m == "POST" and p == self.CONFIG_PATH
+        )
+        assert config_body["cores"] == 2
+        assert config_body["memory"] == 2048
+        resize_body = next(
+            b for m, p, b in sent if m == "PUT" and p == self.RESIZE_PATH
+        )
+        assert resize_body == {"disk": "scsi0", "size": "64G"}
+
+    def test_post_rejects_disk_shrink(self, api) -> None:
+        resp = api.post(
+            "/api/vms/pve1/100/spec",
+            json={"disk_gb": 16},
+            headers=auth_headers(api),
+        )
+        assert resp.status_code == 400
+        assert "不能缩小" in resp.json()["detail"]
+
 
 
 # ------------------------------------------------------- 硬件增删（磁盘 / 网卡）
@@ -2407,6 +2528,52 @@ class TestRbac:
         ):
             assert api.get(path, headers=ops).status_code == 200, path
 
+    def test_spec_tiers_round_trip_and_validation(self, api) -> None:
+        """档位与规格一起保存；结构错误整份拒绝，旧客户端发裸数组仍可用。"""
+        admin = auth_headers(api)
+        body = {
+            "specs": [
+                {"id": "s1", "name": "小", "cores": 1, "memory": 1024, "disk": 20}
+            ],
+            "tiers": [
+                {"id": "small", "label": "小", "max_cores": 2},
+                {"id": "big", "label": "大"},
+            ],
+        }
+        saved = api.put("/api/config/specs", json=body, headers=admin)
+        assert saved.status_code == 200, saved.text
+        assert [t["id"] for t in saved.json()["tiers"]] == ["small", "big"]
+
+        got = api.get("/api/runtime/specs", headers=admin)
+        assert got.status_code == 200
+        assert got.json()["specs"][0]["name"] == "小"
+        assert [t["label"] for t in got.json()["tiers"]] == ["小", "大"]
+
+        # 上限非递增：整份拒绝，不能让边界悄悄平移
+        bad = api.put(
+            "/api/config/specs",
+            json={
+                "specs": [],
+                "tiers": [
+                    {"id": "a", "max_cores": 4},
+                    {"id": "b", "max_cores": 4},
+                    {"id": "c"},
+                ],
+            },
+            headers=admin,
+        )
+        assert bad.status_code == 400
+
+        # 老前端继续发裸数组：只改规格，档位保留
+        legacy = api.put(
+            "/api/config/specs",
+            json=[{"id": "s2", "name": "新", "cores": 2, "memory": 2048, "disk": 40}],
+            headers=admin,
+        )
+        assert legacy.status_code == 200
+        assert legacy.json()["specs"][0]["name"] == "新"
+        assert [t["id"] for t in legacy.json()["tiers"]] == ["small", "big"]
+
     def test_config_group_anonymous_whitelist_is_minimal(self, api) -> None:
         """匿名白名单只有「登录页 / 官网渲染素材」，其余一律 401。
 
@@ -3107,6 +3274,116 @@ class TestRegistrationApproval:
         login = self._login(api, "op1")
         assert login.status_code == 200, login.text
         assert login.json()["user"]["role"] == "operator"
+
+    def test_approve_writes_selected_tenant_to_registration_record(self, api) -> None:
+        """审批人选的租户要写回归属，不能只改状态、让账号留在注册时的默认租户。"""
+        admin = auth_headers(api)
+        created = api.post(
+            "/api/tenants", json={"id": "approveacme", "name": "Acme"}, headers=admin
+        )
+        assert created.status_code in (200, 201), created.text
+        assert self._register(api, "tenantpick").status_code == 201
+
+        approved = api.post(
+            "/api/users/tenantpick/approve",
+            json={"role": "viewer", "tenant_id": "approveacme"},
+            headers=admin,
+        )
+        assert approved.status_code == 200, approved.text
+        assert approved.json()["status"] == "active"
+        assert approved.json()["tenant_id"] == "approveacme"
+
+        # 从用户详情和登录后的身份里都能看到同一个归属
+        detail = api.get("/api/users/tenantpick", headers=admin)
+        assert detail.json()["tenant_id"] == "approveacme"
+        login = self._login(api, "tenantpick")
+        assert login.status_code == 200, login.text
+        assert login.json()["user"]["tenant_id"] == "approveacme"
+
+    def test_approve_requires_tenant_selection(self, api) -> None:
+        """界面上没选租户时后端也要挡住，不能静默落回 default。"""
+        assert self._register(api, "notenant").status_code == 201
+        denied = api.post(
+            "/api/users/notenant/approve",
+            json={"role": "viewer", "tenant_id": ""},
+            headers=auth_headers(api),
+        )
+        assert denied.status_code == 400, denied.text
+        assert "租户" in denied.json()["detail"]
+
+        pending = api.get("/api/users/notenant", headers=auth_headers(api))
+        assert pending.json()["status"] == "pending"
+
+    def test_approve_rejects_unknown_tenant(self, api) -> None:
+        assert self._register(api, "badtenant").status_code == 201
+        denied = api.post(
+            "/api/users/badtenant/approve",
+            json={"role": "viewer", "tenant_id": "nope"},
+            headers=auth_headers(api),
+        )
+        assert denied.status_code == 400, denied.text
+        assert "租户" in denied.json()["detail"]
+
+        pending = api.get("/api/users/badtenant", headers=auth_headers(api))
+        assert pending.json()["status"] == "pending"
+
+    def test_tenant_admin_cannot_move_approval_to_other_tenant(self, api) -> None:
+        """租户管理员能批本租户的申请，但不能借审批把人迁到别的租户。"""
+        admin = auth_headers(api)
+        for tid in ("approvehome", "approveaway"):
+            created = api.post(
+                "/api/tenants", json={"id": tid, "name": tid}, headers=admin
+            )
+            assert created.status_code in (200, 201), created.text
+        boss = api.post(
+            "/api/users",
+            json={
+                "username": "approveboss",
+                "password": "Unit-Test-Pa55word",
+                "role": "tenant_admin",
+                "tenant_id": "approvehome",
+            },
+            headers=admin,
+        )
+        assert boss.status_code in (200, 201), boss.text
+        boss_login = self._login(api, "approveboss")
+        assert boss_login.status_code == 200, boss_login.text
+        boss_headers = {
+            "Authorization": f"Bearer {boss_login.json()['access_token']}"
+        }
+
+        api.post(
+            "/api/users",
+            json={
+                "username": "approvehomeboy",
+                "password": "Unit-Test-Pa55word",
+                "role": "viewer",
+                "tenant_id": "approvehome",
+            },
+            headers=admin,
+        )
+        reset = api.put(
+            "/api/users/approvehomeboy", json={"status": "pending"}, headers=admin
+        )
+        assert reset.status_code == 200, reset.text
+
+        denied = api.post(
+            "/api/users/approvehomeboy/approve",
+            json={"role": "viewer", "tenant_id": "approveaway"},
+            headers=boss_headers,
+        )
+        assert denied.status_code == 403, denied.text
+        still = api.get("/api/users/approvehomeboy", headers=admin)
+        assert still.json()["status"] == "pending"
+        assert still.json()["tenant_id"] == "approvehome"
+
+        allowed = api.post(
+            "/api/users/approvehomeboy/approve",
+            json={"role": "viewer", "tenant_id": "approvehome"},
+            headers=boss_headers,
+        )
+        assert allowed.status_code == 200, allowed.text
+        assert allowed.json()["tenant_id"] == "approvehome"
 
     def test_approve_with_custom_permissions_overrides_role(self, api) -> None:
         assert self._register(api, "limited").status_code == 201

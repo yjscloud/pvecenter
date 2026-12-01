@@ -104,6 +104,34 @@ class TestTenantRead:
         assert api.get("/api/tenants/other", headers=headers).status_code == 404
         assert api.get("/api/tenants/default", headers=headers).status_code == 404
 
+    def test_my_tenant_readable_without_tenant_view(self, api) -> None:
+        """个人中心的「我所在的租户」不依赖 ``tenant.view``。
+
+        普通账号读 ``/tenants`` 是 403，但「我在哪个租户里」属于它自己的事实。
+        接口只按登录身份返回，不接受任何入参，也不夹带管理面字段。
+        """
+        admin = auth_headers(api)
+        assert _create_tenant(api, admin, "acme", name="Acme Lab").status_code == 200
+        assert (
+            _create_user(api, admin, "alice", tenant_id="acme").status_code == 200
+        )
+        headers = _login(api, "alice")
+
+        assert api.get("/api/tenants", headers=headers).status_code == 403
+
+        mine = api.get("/api/auth/tenant", headers=headers)
+        assert mine.status_code == 200, mine.text
+        body = mine.json()
+        assert body["id"] == "acme"
+        assert body["name"] == "Acme Lab"
+        assert body["status"] == "active"
+        assert "member_count" not in body
+
+        # 带上别人的 id 也不会串租户：入参不参与判定
+        other = api.get("/api/auth/tenant?tenant_id=default", headers=headers)
+        assert other.status_code == 200
+        assert other.json()["id"] == "acme"
+
 
 class TestTenantWrite:
     def test_create_requires_admin(self, api) -> None:

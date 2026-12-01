@@ -655,6 +655,14 @@ export const enNode: Partial<Record<MessageKey, string>> = {
   'nodes.limitedConnsTailAdmin':
     '. Use "Repair permissions" for that connection on the "Connections" subpage.',
   'nodes.limitedConnsTailUser': '. Ask an administrator to handle it.',
+  /* The top-bar cluster scope narrows this page to one connection; say so,
+     otherwise "three clusters configured, one node listed" reads as data loss. */
+  'nodes.scopeFilteredTitle': 'Node list limited to "{name}"',
+  'nodes.scopeFilteredBody':
+    'The cluster scope in the top bar is focused on this connection, so the node list reads only it. {n} other connection(s) ({nodes} nodes) are not shown — they are not offline.',
+  'nodes.scopeFilteredBodyShort':
+    'The cluster scope in the top bar is focused on this connection, so the node list reads only it. {n} other connection(s) are not shown — they are not offline.',
+  'nodes.scopeFilteredAction': 'Show all clusters',
   'nodes.searchPlaceholder': 'Search node name or source host…',
   'nodes.searchAria': 'Search nodes',
   'nodes.filterConnAria': 'Filter by source PVE cluster',

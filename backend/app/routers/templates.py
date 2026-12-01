@@ -147,6 +147,18 @@ _EMPTY_TEMPLATE_META: Dict[str, Any] = {
 }
 
 
+def _forget_template_caches() -> None:
+    """作废「模板元信息」与「克隆前系统盘容量」两份缓存。
+
+    两份都按 ``(连接, 节点, VMID)`` 记账，而 VMID 是会被回收的：模板重建、
+    同号新模板、系统盘扩容之后，旧值若还留着，界面就会按**上一块盘**的容量
+    显示（「20G 的模板显示 200G」正是这类陈旧值的典型表现）。模板变更是低频
+    操作，整段作废的代价可以忽略。
+    """
+    pvecache.invalidate("templates:meta:")
+    pvecache.invalidate("vms:template-rootfs:")
+
+
 async def _template_meta(
     client: Any, kind: str, node: str, vmid: int, cid: str
 ) -> Dict[str, Any]:
@@ -763,6 +775,9 @@ async def build_template_from_image(
         request, user, "template.build", target=f"{payload.node}/{vmid}",
         detail={"image": payload.image, "name": payload.name},
     )
+    # 新模板的 ostype / 存储 / 系统盘容量都是刚读过的旧值（同号重建时尤其明显）：
+    # 不清这份缓存，界面会在 5 分钟内继续按上一块盘的容量显示。
+    _forget_template_caches()
 
     return {
         "vmid": vmid,
@@ -844,6 +859,8 @@ async def convert_vm_to_template(
     await security.audit(
         request, user, "template.convert", target=f"{payload.node}/{payload.vmid}"
     )
+    # 转换前这台机器不是模板，元信息缓存里可能还是一份空值 / 旧盘容量
+    _forget_template_caches()
 
     return {
         "vmid": payload.vmid,

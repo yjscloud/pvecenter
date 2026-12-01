@@ -72,6 +72,20 @@ export interface NicSegmentFieldsProps {
   forceDhcp?: boolean;
   /** 地址由池按台分配（批量主网卡）：不渲染地址输入框 */
   hideAddress?: boolean;
+  /**
+   * 即使不渲染地址输入框，也照常从池里预填第一个空闲地址。
+   *
+   * 快速部署用：用户看不到 / 改不了 IP，但提交需要一条具体地址；
+   * 批量主网卡不能开 —— 那里每台要拿不同的地址，单个 ip 没有意义。
+   */
+  autoAssignAddress?: boolean;
+  /**
+   * 静态模式下列出**全部可用网段**（不只当前网桥上的）。
+   *
+   * 快速部署不单独选网桥：网段自带网桥 / VLAN，选了就把网卡对齐过去。
+   * 默认关着 —— 自定义部署先选网桥再筛网段，行为保持不变。
+   */
+  allSegments?: boolean;
   /** 静态地址的校验错误 */
   ipError?: string;
   disabled?: boolean;
@@ -82,6 +96,37 @@ export interface NicSegmentFieldsProps {
    * 之类「IP 列表只是覆盖项」的场景应当关掉，否则会把用户明确的静态设置改掉。
    */
   autoFallbackDhcp?: boolean;
+  /**
+   * 只跑自动选择、不渲染任何控件。
+   *
+   * 组件仍然挂着，池清单到达后自动挑网段、预填空闲地址、没池时退回 DHCP；
+   * 界面只显示结果摘要。
+   */
+  autoOnly?: boolean;
+  /**
+   * 池存在但全部没有空闲地址时也退回 DHCP。
+   *
+   * 快速部署是「不让用户手调」的：静态却挑不出地址时，只能由系统改走 DHCP；
+   * 自定义配置默认关着 —— 那里用户可以自己换池 / 手填地址。
+   */
+  autoFallbackDhcpOnFull?: boolean;
+  /**
+   * 「IP 获取方式」的呈现形式。
+   *
+   * 默认 `segmented`：两档紧凑分段控件，自定义向导里一行要放好几个字段，
+   * 占位越少越好。`cards` 是给快速部署用的：那里这块就是主决定，卡片能带上
+   * 「地址从哪来」一句说明，不至于让用户对着「静态 / DHCP」两个词猜。
+   */
+  modeVariant?: 'segmented' | 'cards';
+  /** 卡片形态下每一档的说明（key 与 ipMode 对应） */
+  modeHints?: Partial<Record<IpMode, string>>;
+  /**
+   * 静态模式里网段下拉下方的说明。
+   *
+   * 只覆盖静态分支：DHCP 那句讲的是「按二审网络对齐 + 服务器下发」，套到
+   * 静态上会自相矛盾（快速部署原先就是这么显示）。不传则维持原文案。
+   */
+  staticHint?: string;
 }
 
 export function NicSegmentFields({
@@ -95,9 +140,16 @@ export function NicSegmentFields({
   showPool = true,
   forceDhcp = false,
   hideAddress = false,
+  autoAssignAddress = false,
+  allSegments = false,
   ipError,
   disabled = false,
   autoFallbackDhcp = true,
+  autoOnly = false,
+  autoFallbackDhcpOnFull = false,
+  modeVariant = 'segmented',
+  modeHints,
+  staticHint,
 }: NicSegmentFieldsProps) {
   const t = useT();
 
@@ -129,10 +181,14 @@ export function NicSegmentFields({
     [pools, node, connection],
   );
 
+  /* 静态可选的网段：allSegments（快速部署）时不按当前网桥过滤 —— 选网段
+     会把网桥 / VLAN 一起带过去；自定义部署仍按当前网桥筛。 */
+  const staticPools = allSegments ? segmentPools : usablePools;
+
   const poolOptions = useMemo(
     () => [
       { label: t('quickDeploy.selectPool'), value: '' },
-      ...usablePools.map((p) => ({
+      ...staticPools.map((p) => ({
         /* 池标了自己的 VLAN 就一并显示：同一个网桥下可能挂着好几个 VLAN 网段，
            只写「名称 · 子网」的话，两个池看起来像重复的 */
         label: `${t('quickDeploy.poolOption', {
@@ -143,7 +199,7 @@ export function NicSegmentFields({
         value: p.id,
       })),
     ],
-    [usablePools, t],
+    [staticPools, t],
   );
 
   /* 网段下拉只列真实网段：DHCP 的目的是「从某个网段拿地址」，摆一个「跟随网桥
@@ -251,7 +307,7 @@ export function NicSegmentFields({
     const switched = target.id !== value.poolId;
     if (switched) patch.poolId = target.id;
 
-    if (!hideAddress) {
+    if (!hideAddress || autoAssignAddress) {
       /* 换网段：旧地址属于上一个网段，必须一起换掉（新网段没有空闲地址就留空，
          由第 4 条退回 DHCP）；没换网段时只在地址还空着的时候预填一个，用户手填
          的地址与网关一律不覆盖。 */
@@ -280,13 +336,29 @@ export function NicSegmentFields({
     emit,
   ]);
 
-  /* --- 4. 一个可用网段都没有（没配 IP 池 / 池已满）：静态无从选起，退回 DHCP，
-     而不是让用户对着空下拉框找原因。用户手动选过静态就不再干预。 --- */
+  /* --- 4. 没有可用网段（没配 IP 池 / 池已满）：静态无从选起，退回 DHCP，
+     而不是让用户对着空下拉框找原因。用户手动选过静态就不再干预。
+     「池存在但全满」只在 autoFallbackDhcpOnFull（快速部署）时也退回。 --- */
+  const noFreePool =
+    usablePools.length > 0 &&
+    !usablePools.some((pool) => pool.free_count > 0);
   useEffect(() => {
     if (!ready || !autoFallbackDhcp || modeTouchedRef.current) return;
-    if (value.ipMode !== 'static' || usablePools.length > 0) return;
+    if (value.ipMode !== 'static') return;
+    if (usablePools.length > 0 && !(autoFallbackDhcpOnFull && noFreePool)) return;
     emit({ ipMode: 'dhcp' });
-  }, [ready, autoFallbackDhcp, value.ipMode, usablePools, emit]);
+  }, [
+    ready,
+    autoFallbackDhcp,
+    autoFallbackDhcpOnFull,
+    noFreePool,
+    value.ipMode,
+    usablePools,
+    emit,
+  ]);
+
+  /* 自动模式下不渲染控件，但上面的 effect 一个都不能少 */
+  if (autoOnly) return null;
 
   return (
     <>
@@ -298,6 +370,42 @@ export function NicSegmentFields({
             <div className="flex items-center gap-8 flex-wrap">
               <Badge variant="info">DHCP</Badge>
               <span className="fs-sm text-muted">{t('quickDeploy.batchDhcpOnly')}</span>
+            </div>
+          ) : modeVariant === 'cards' ? (
+            <div
+              className="nic-mode-cards"
+              role="radiogroup"
+              aria-label={t('quickDeploy.labelIpMode')}
+            >
+              {(
+                [
+                  { value: 'static', label: t('quickDeploy.ipModeStatic') },
+                  { value: 'dhcp', label: 'DHCP' },
+                ] as Array<{ value: IpMode; label: string }>
+              ).map((option) => {
+                const active = value.ipMode === option.value;
+                return (
+                  <button
+                    key={option.value}
+                    type="button"
+                    role="radio"
+                    aria-checked={active}
+                    disabled={disabled}
+                    className={`nic-mode-card${active ? ' is-active' : ''}`}
+                    onClick={() => pickMode(option.value)}
+                  >
+                    <span className="nic-mode-card-head">
+                      <span className="nic-mode-radio" aria-hidden="true" />
+                      <span className="nic-mode-card-title">{option.label}</span>
+                    </span>
+                    {modeHints?.[option.value] ? (
+                      <span className="nic-mode-card-desc">
+                        {modeHints[option.value]}
+                      </span>
+                    ) : null}
+                  </button>
+                );
+              })}
             </div>
           ) : (
             <SegmentedControl<IpMode>
@@ -324,7 +432,7 @@ export function NicSegmentFields({
                 /* 池记着它属于哪个二层网络（网桥 + VLAN）：选中后把这两项一起带上，
                    省得用户再对一遍 —— 对不上的池本来也选不到（见 usablePools）。
                    地址随之清空，交给下面的自动预填按新网段重新取。 */
-                const picked = usablePools.find((p) => p.id === e.target.value);
+                const picked = staticPools.find((p) => p.id === e.target.value);
                 emit({
                   poolId: e.target.value,
                   ip: '',
@@ -332,7 +440,13 @@ export function NicSegmentFields({
                 });
               }}
               options={poolOptions}
-              hint={poolError || t('quickDeploy.poolHint')}
+              hint={
+                poolError ||
+                staticHint ||
+                (allSegments
+                  ? t('quickDeploy.segmentHint')
+                  : t('quickDeploy.poolHint'))
+              }
             />
           ) : null}
           {hideAddress ? null : (

@@ -744,6 +744,7 @@ ZH_EN: Dict[str, str] = {
     "电源操作": "Power operations",
     "控制台": "Console",
     "修改配置": "Change configuration",
+    "自定义规格": "Custom specs",
     "快照": "Snapshots",
     "备份": "Backups",
     "克隆": "Clone",
@@ -768,6 +769,10 @@ ZH_EN: Dict[str, str] = {
     "打开 VNC 控制台": "Open the VNC console",
     "改 CPU / 内存 / 磁盘 / 网卡 / 迁移":
         "Change CPU / memory / disks / NICs, migrate",
+    "变更规格时自行填写核数 / 内存 / 磁盘，而不只从预设规格里挑。需要同时具备「修改配置」；只勾这一项不会让用户获得变更入口。":
+        "Enter cores / memory / disk yourself when changing a spec instead of picking a preset only. Requires \u201cChange configuration\u201d; this permission alone does not grant access.",
+    "变更规格时自行填写核数 / 内存 / rootfs，而不只从预设规格里挑。需要同时具备「修改配置」；只勾这一项不会让用户获得变更入口。":
+        "Enter cores / memory / rootfs yourself when changing a spec instead of picking a preset only. Requires \u201cChange configuration\u201d; this permission alone does not grant access.",
     "创建 / 回滚 / 删除快照": "Create / roll back / delete snapshots",
     "备份与恢复": "Back up and restore",
     "从模板或虚拟机克隆": "Clone from a template or a virtual machine",

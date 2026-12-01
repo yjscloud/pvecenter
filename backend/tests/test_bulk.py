@@ -250,6 +250,13 @@ class TestValidateAction:
         with pytest.raises(HTTPException):
             bulk.validate_action("tag", BulkParams(tags="x", tag_mode="merge"))
 
+    def test_spec_change_requires_a_target(self) -> None:
+        with pytest.raises(HTTPException) as exc:
+            bulk.validate_action("spec_change", BulkParams())
+        assert "预设规格" in exc.value.detail
+        bulk.validate_action("spec_change", BulkParams(spec_id="spec-1c2g"))
+        bulk.validate_action("spec_change", BulkParams(cores=2))
+
 
 # --------------------------------------------------------------- 权限映射
 class TestPermissionMapping:
@@ -264,6 +271,8 @@ class TestPermissionMapping:
         assert bulk.permission_for("snapshot_restore", "lxc") == "ct.snapshot"
         assert bulk.permission_for("tag", "qemu") == "vm.config"
         assert bulk.permission_for("tag", "lxc") == "ct.config"
+        assert bulk.permission_for("spec_change", "qemu") == "vm.config"
+        assert bulk.permission_for("spec_change", "lxc") == "ct.config"
         # 迁移是独立权限点（与「修改配置」分开）
         assert bulk.permission_for("migrate", "qemu") == "vm.migrate"
         assert bulk.permission_for("migrate", "lxc") == "ct.migrate"

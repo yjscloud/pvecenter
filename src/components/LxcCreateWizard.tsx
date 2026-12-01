@@ -1,5 +1,5 @@
 /* ==========================================================================
-   pvecenter — 创建 LXC 容器向导
+   pvecenter — 创建 LXC 容器（独立整页）
    ==========================================================================
 
 与虚拟机向导刻意**分开**（而不是在 VmCreateWizard 里加分支）：两者的必填项
@@ -7,14 +7,14 @@
 初始化靠「root 口令 + SSH 公钥」而不是 cloud-init。硬塞进一个向导会让双方都
 冒出一堆条件渲染，改哪边都容易碰坏另一边。
 
-流程：基本信息 → 资源 → 网络与初始化 → 后台任务执行。
+原先这是盖在列表上的三步弹窗，现在铺成独立页面（路由 /lxc/new）：三个分区
+一次展开、右侧实时汇总、提交时统一校验并定位第一处错误。
 
-同一个弹窗里还有一个「快速部署」模式（QuickDeployForm）：选规格 → 选位置 →
-起名即可下发，适合标准容器。两者用一个开关切换 —— 入口只有一个，用户不必
-先想清楚「我该进哪个页面」。
+同一个页面里还有一个「快速部署」模式（QuickDeployForm）：选规格 → 选位置 →
+起名即可下发，适合标准容器。
 */
 
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   configApi,
@@ -27,13 +27,27 @@ import {
 import { errorMessage } from '../api/client';
 import { getGlobalScope } from '../api/scope';
 import { checkGuestSpec, remainingSummary } from '../utils/quotaSpec';
-import { Modal } from './ui/Modal';
+import {
+  CreateFlowTrail,
+  CreateKindTabs,
+  CreateModeCards,
+  CreateModeNote,
+  CreatePageShell,
+  CreateSectionHead,
+  CreateValidationSummary,
+  EMPTY_MODE_DRAFT,
+  mergeDraft,
+  filledDraftCount,
+  scrollToFirstError,
+  useCreateSectionTracker,
+  useTransientNote,
+  type CreateModeDraft,
+} from './CreatePageLayout';
 import { Button } from './ui/Button';
 import {
   Checkbox,
   Field,
   Input,
-  SegmentedControl,
   Select,
   Switch,
   Textarea,
@@ -41,22 +55,28 @@ import {
 import { Notice } from './ui/EmptyState';
 import { Spinner } from './ui/Spinner';
 import { NodePicker } from './NodePicker';
-import { QuickDeployForm } from './QuickDeployForm';
+import { QuickDeployForm, QUICK_SECTION_IDS } from './QuickDeployForm';
+import { QuotaAvailability } from './QuotaAvailability';
 import { SystemTemplatePicker } from './SystemTemplatePicker';
 import { NicSegmentFields, type IpMode, type SegmentValue } from './NicSegmentFields';
 import { ctTemplatePickItems } from '../utils/templatePick';
+import type { CreateResultPayload } from '../utils/createResult';
 import { useAuth } from '../hooks/useAuth';
 import { useToast } from '../hooks/useToast';
 import { useNodeStorages } from '../hooks/useNodeStorages';
 import { useNodeBridges } from '../hooks/useNodeBridges';
 import { useTaskRunner } from '../hooks/useTaskRunner';
 import { useT, type TFunc } from '../i18n';
+import { IconBox, IconSparkle, IconVm, IconWrench } from './Icons';
 import type { LxcCreateNetwork, LxcCreateRequest } from '../api/types';
 
 type StepIndex = 0 | 1 | 2;
 
-/** 两种下单方式：快速（选规格）与自定义（逐步填写） */
+/** 两种下单方式：快速（选规格）与自定义（逐项填写） */
 type CreateMode = 'quick' | 'custom';
+
+/* 分区 DOM id：导航跳转与错误定位共用 */
+const SECTION_IDS = ['lxc-create-basic', 'lxc-create-resource', 'lxc-create-network'] as const;
 
 interface FormState {
   node: string;
@@ -149,9 +169,13 @@ function validate(step: StepIndex, f: FormState, t: TFunc): Errors {
 }
 
 export interface LxcCreateWizardProps {
+  /** 页面挂载中即开始取数；保留这个开关是为了让关闭后能停掉请求 */
   open: boolean;
   onClose: () => void;
-  onCreated?: (vmid: number) => void;
+  /** 第二参数是所在节点，第三是主机名：创建成功后页面据此回报到列表顶上 */
+  onCreated?: (vmid: number, node?: string, name?: string) => void;
+  /** 批量下发逐台落定后回调：页面据此跳回列表并带上结果提示卡 */
+  onBatchFinished?: (payload: CreateResultPayload) => void;
   /**
    * 「模板 → 系统模板」卡片点「创建容器」进来时预选的模板 volid。
    * 只在**打开那一刻**生效：之后表单完全归用户，不会覆盖他的改动。
@@ -164,19 +188,26 @@ export interface LxcCreateWizardProps {
   initialNode?: string;
   /** 模板所在的 PVE 连接：与节点同理，不指定就会落到「当前连接」上 */
   initialConnection?: string;
+  /** 首屏模式：从虚拟机页带着 ?mode= 切过来时沿用，默认交给下面的自动判断 */
+  initialMode?: CreateMode;
+  /** 切到虚拟机创建：把当前模式带过去，落地页少一次重新选择 */
+  onSwitchKind?: (kind: 'qemu' | 'lxc', mode: CreateMode) => void;
 }
 
 export function LxcCreateWizard({
   open,
   onClose,
   onCreated,
+  onBatchFinished,
   initialTemplate,
   initialNode,
   initialConnection,
+  initialMode,
+  onSwitchKind,
 }: LxcCreateWizardProps) {
   const t = useT();
   const toast = useToast();
-  const { isAdmin } = useAuth();
+  const { isAdmin, hasPermission } = useAuth();
   const runner = useTaskRunner();
   const queryClient = useQueryClient();
 
@@ -198,7 +229,6 @@ export function LxcCreateWizard({
     [t],
   );
 
-  const [step, setStep] = useState<StepIndex>(0);
   const [form, setForm] = useState<FormState>(INITIAL);
   const [errors, setErrors] = useState<Errors>({});
   const [submitting, setSubmitting] = useState(false);
@@ -217,50 +247,24 @@ export function LxcCreateWizard({
   const [targetConn, setTargetConn] = useState('');
 
   /**
-   * 快速部署 / 自定义部署。默认选快速 —— 绝大多数创建都是「标准机器」；
-   * 管理员还没定义任何规格时退回自定义（否则一进来就是个空的选择区）。
-   * 用户手动切过之后，就不再被自动改回去。
+   * 快速部署 / 自定义配置。默认快速：选规格、选位置、起名即可下单；需要
+   * 自定义 rootfs / 网段 / 特性时再切到自定义。管理员一个规格都没定义时
+   * 退回自定义 —— 否则一进来是个空的选择区。
+   * 用户手动切过之后，就不再被自动判断改回去。
    */
-  const [mode, setMode] = useState<CreateMode>('quick');
-  const modeTouchedRef = useRef(false);
-  /** 用户主动切换：记下来，别再被「有没有规格」的自动判断覆盖 */
-  const pickMode = (next: CreateMode) => {
-    modeTouchedRef.current = true;
-    setMode(next);
-  };
+  const [mode, setMode] = useState<CreateMode>(initialMode ?? 'quick');
+  /* 带着 ?mode= 切过来算「已经选过」，别再被规格表的自动判断改回去 */
+  const modeTouchedRef = useRef(Boolean(initialMode));
 
-  const update = <K extends keyof FormState>(key: K, value: FormState[K]) =>
-    setForm((prev) => ({ ...prev, [key]: value }));
+  /* 两种模式互传的那几项（名称 / 标签 / 位置），与虚拟机向导同一套做法 */
+  const quickDraftRef = useRef<CreateModeDraft>(EMPTY_MODE_DRAFT);
+  const [quickSeed, setQuickSeed] = useState<CreateModeDraft>(EMPTY_MODE_DRAFT);
+  const [modeNote, notifyModeNote] = useTransientNote();
+  const onQuickDraft = useCallback((next: CreateModeDraft) => {
+    quickDraftRef.current = next;
+  }, []);
 
-  /* 每次打开都从干净状态开始 */
-  useEffect(() => {
-    if (!open) return;
-    setStep(0);
-    /* 从系统模板卡片进来时带上了目标节点与模板（见 props 注释）。
-       三个值必须一起落：只给模板不给节点，选中的 volid 不在当前节点的模板
-       列表里，下拉会显示成空值 —— 看着像预选失败。 */
-    setForm({
-      ...INITIAL,
-      ...(initialNode ? { node: initialNode } : {}),
-      ...(initialTemplate ? { ostemplate: initialTemplate } : {}),
-    });
-    if (initialConnection) setTargetConn(initialConnection);
-    setErrors({});
-    setMode('quick');
-    modeTouchedRef.current = false;
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [open]);
-
-  /* ---- 基础数据 ---- */
-  const connectionsQuery = useQuery({
-    queryKey: ['connections'],
-    queryFn: connectionsApi.list,
-    enabled: open,
-    staleTime: 60_000,
-  });
-
-  /* 规格表：只为「默认用哪种模式」而读。表单自己也读同一份，react-query 缓存
-     共用，不会多一次请求 */
+  /* 规格表：只为「默认用哪种模式」而读，快速部署自己也用同一份缓存 */
   const specsQuery = useQuery({
     queryKey: ['config', 'specs'],
     queryFn: configApi.getSpecs,
@@ -276,6 +280,39 @@ export function LxcCreateWizard({
     );
     setMode(usable.length > 0 ? 'quick' : 'custom');
   }, [open, specsQuery.data]);
+
+  const update = <K extends keyof FormState>(key: K, value: FormState[K]) =>
+    setForm((prev) => ({ ...prev, [key]: value }));
+
+  /* 每次打开都从干净状态开始 */
+  useEffect(() => {
+    if (!open) return;
+    /* 从系统模板卡片进来时带上了目标节点与模板（见 props 注释）。
+       三个值必须一起落：只给模板不给节点，选中的 volid 不在当前节点的模板
+       列表里，下拉会显示成空值 —— 看着像预选失败。 */
+    setForm({
+      ...INITIAL,
+      ...(initialNode ? { node: initialNode } : {}),
+      ...(initialTemplate ? { ostemplate: initialTemplate } : {}),
+    });
+    if (initialConnection) setTargetConn(initialConnection);
+    setErrors({});
+    setMode('quick');
+    modeTouchedRef.current = false;
+    /* 上一次留下的草稿与切换提示不能跨次生效 */
+    quickDraftRef.current = EMPTY_MODE_DRAFT;
+    setQuickSeed(EMPTY_MODE_DRAFT);
+    notifyModeNote(null);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open]);
+
+  /* ---- 基础数据 ---- */
+  const connectionsQuery = useQuery({
+    queryKey: ['connections'],
+    queryFn: connectionsApi.list,
+    enabled: open,
+    staleTime: 60_000,
+  });
 
   /* 区域 / 机房：先选区域把目标主机与节点收窄到一个机房内（与虚拟机向导一致） */
   const [region, setRegion] = useState('');
@@ -297,6 +334,58 @@ export function LxcCreateWizard({
     if (!region) return list;
     return list.filter((c) => (c.region ?? '').trim() === region);
   }, [connectionsQuery.data, region]);
+
+  /**
+   * 切换创建方式：把两边同名的那几项（名称 / 标签 / 位置）带过去，并给一句
+   * 「带过去几项」的行内提示（与虚拟机向导同一套规则：刚填完的那边为准，
+   * 没填的字段不抹掉另一边已有的内容）。
+   */
+  const pickMode = (next: CreateMode) => {
+    if (next === mode) return;
+    modeTouchedRef.current = true;
+    if (next === 'custom') {
+      const { next: merged, carried } = mergeDraft(quickDraftRef.current, {
+        name: form.name,
+        tags: form.tags,
+        targetConn,
+        region,
+        node: form.node,
+      });
+      if (carried > 0) {
+        setForm((prev) => ({
+          ...prev,
+          name: merged.name,
+          tags: merged.tags,
+          node: merged.node,
+        }));
+        setTargetConn(merged.targetConn);
+        setRegion(merged.region);
+        /* 主机若也跟着换了，上面的节点会被「换主机就清节点」那个效果抹掉 ——
+           旧节点属于旧主机，带过去本来也不成立，交给新主机的自动填充更稳妥。 */
+      }
+      notifyModeNote(
+        carried > 0
+          ? t('guestCreate.modeCarried', { count: carried })
+          : t('guestCreate.modeToCustom'),
+      );
+    } else {
+      const seed: CreateModeDraft = {
+        name: form.name,
+        tags: form.tags,
+        targetConn,
+        region,
+        node: form.node,
+      };
+      setQuickSeed(seed);
+      const carried = filledDraftCount(seed);
+      notifyModeNote(
+        carried > 0
+          ? t('guestCreate.modeCarried', { count: carried })
+          : t('guestCreate.modeToQuick'),
+      );
+    }
+    setMode(next);
+  };
 
   const connectionOptions = useMemo(
     () =>
@@ -443,6 +532,33 @@ export function LxcCreateWizard({
     { count: t('quota.unitItem'), cores: t('quota.unitCore') },
   );
 
+  /* 额度压成一行（与虚拟机创建页同一套写法）：台数 + 名下资源额度 + 读取失败 */
+  const quotaParts = useMemo(() => {
+    const parts: string[] = [];
+    if (quota?.limited) {
+      parts.push(
+        quota.can_create
+          ? t('lxcWizard.quotaRemaining', { n: quota.remaining ?? 0 })
+          : isAdmin
+            ? t('lxcWizard.quotaUsedUp', {
+                quota: quota.quota ?? 0,
+                used: quota.used,
+              })
+            : `${t('lxcWizard.quotaExhausted')} ${t('quota.askAdmin')}`,
+      );
+    }
+    if (mySummary) {
+      parts.push(
+        t('lxcWizard.quotaSpecRemaining', { summary: mySummary }) +
+          (quotaOver.length ? ` ${t('lxcWizard.quotaSpecOver')}` : ''),
+      );
+    }
+    if (quota?.count_error) {
+      parts.push(t('lxcWizard.quotaCountError', { err: quota.count_error }));
+    }
+    return parts;
+  }, [quota, mySummary, quotaOver.length, isAdmin, t]);
+
   /* 额度用尽时直接禁掉最后一步：让用户先看到原因，而不是点完再被拒 */
   const blocked = Boolean(quota && !quota.can_create) || quotaOver.length > 0;
 
@@ -498,17 +614,19 @@ export function LxcCreateWizard({
     [bridges.options, t],
   );
 
-  /* ---- 步骤导航 ---- */
-  const goNext = () => {
-    const e = validate(step, form, t);
-    setErrors(e);
-    if (Object.keys(e).length > 0) return;
-    if (step < 2) setStep((s) => (s + 1) as StepIndex);
-  };
+  /* 一次校验全部分区后，把第一处标红的字段带到眼前 */
+  useEffect(() => {
+    if (Object.keys(errors).length === 0) return;
+    scrollToFirstError();
+  }, [errors]);
 
-  const goPrev = () => {
-    if (step > 0) setStep((s) => (s - 1) as StepIndex);
-  };
+  /** 跳到某个分区（流程轨迹与校验定位共用） */
+  const scrollToSection = useCallback((id: string) => {
+    document.getElementById(id)?.scrollIntoView({
+      behavior: 'smooth',
+      block: 'start',
+    });
+  }, []);
 
   /* ---- 提交 ---- */
   const submit = async () => {
@@ -577,7 +695,7 @@ export function LxcCreateWizard({
         node: form.node,
         invalidate: [['vms'], ['lxc'], ['cluster'], ['quota']],
       });
-      onCreated?.(created.vmid);
+      onCreated?.(created.vmid, form.node, payload.name);
       void queryClient.invalidateQueries({ queryKey: ['vms'] });
       /* 刚建出来一台，名下用量变了：额度胶囊带 30 秒 staleTime，
          不主动作废就会挂着创建前的已用数。 */
@@ -590,191 +708,292 @@ export function LxcCreateWizard({
     }
   };
 
-  return (
-    <Modal
-      open={open}
-      onClose={onClose}
-      title={t('lxcWizard.title')}
-      description={t('lxcWizard.desc')}
-      size="lg"
-      footer={
-        /* 快速模式自带提交按钮（在表单末尾），这里不再重复一套 footer */
-        mode === 'quick' ? undefined : (
-        <div className="wizard-footer">
-          {/* 左侧放进度：底部只有两个按钮时整条 footer 会显得很空，
-              而「第几步 / 共几步」正是向导里最该一直看得见的信息 */}
-          <span className="wizard-footer-step">
-            {t('lxcWizard.footerStep', {
-              n: step + 1,
-              total: steps.length,
-              label: steps[step],
-            })}
-          </span>
-          <div className="wizard-footer-actions">
-            <Button
-              variant="secondary"
-              onClick={step === 0 ? onClose : goPrev}
-              disabled={submitting}
-            >
-              {step === 0 ? t('common.cancel') : t('lxcWizard.prev')}
-            </Button>
-            {step < 2 ? (
-              <Button variant="primary" onClick={goNext}>
-                {t('lxcWizard.next')}
-              </Button>
-            ) : (
-              <Button
-                variant="primary"
-                onClick={submit}
-                loading={submitting}
-                disabled={blocked}
-                /* 被挡住的原因有两种，出口也不同：额度超限要说清是「规格太大」，
-                   全局用尽则分身份说（管理员去设置里改，普通用户找管理员） */
-                title={
-                  blocked
-                    ? quotaOver.length
-                      ? t('lxcWizard.quotaSpecOver')
-                      : isAdmin
-                        ? t('lxcWizard.quotaExhausted')
-                        : t('quota.askAdmin')
-                    : undefined
-                }
-              >
-                {t('lxcWizard.create')}
-              </Button>
-            )}
-          </div>
-        </div>
-        )
-      }
-    >
-      {/* ---- 快速 / 自定义：入口只有一个，不必先想清楚该进哪个页面 ---- */}
-      <div className="flex items-center gap-12 flex-wrap mb-16">
-        <SegmentedControl<CreateMode>
-          value={mode}
-          onChange={pickMode}
-          ariaLabel={t('lxcWizard.modeAria')}
-          options={[
-            { label: t('lxcWizard.modeQuick'), value: 'quick' },
-            { label: t('lxcWizard.modeCustom'), value: 'custom' },
-          ]}
-        />
-        <span className="fs-sm text-muted">
-          {mode === 'quick'
-            ? t('lxcWizard.modeQuickHint')
-            : t('lxcWizard.modeCustomHint', { steps: steps.join(' → ') })}
-        </span>
-      </div>
+  const errorCount = Object.keys(errors).length;
 
+  /* 流程轨迹：快速 4 段、自定义 3 段，切模式时整条换掉 */
+  const customSteps = useMemo(
+    () => [
+      { id: SECTION_IDS[0], label: steps[0] },
+      { id: SECTION_IDS[1], label: steps[1] },
+      { id: SECTION_IDS[2], label: steps[2] },
+    ],
+    [steps],
+  );
+
+  const quickSteps = useMemo(
+    () => [
+      { id: QUICK_SECTION_IDS[0], label: t('quickDeploy.sectionNameLogin') },
+      { id: QUICK_SECTION_IDS[1], label: t('quickDeploy.sectionLocation') },
+      { id: QUICK_SECTION_IDS[2], label: t('quickDeploy.sectionSpecImage') },
+      { id: QUICK_SECTION_IDS[3], label: t('quickDeploy.sectionNetwork') },
+    ],
+    [t],
+  );
+
+  const flowSteps = mode === 'quick' ? quickSteps : customSteps;
+  const flowIds = useMemo(() => flowSteps.map((step) => step.id), [flowSteps]);
+  const activeSection = useCreateSectionTracker(flowIds);
+
+  /* 被挡住的原因有两种，出口也不同：额度超限要说清是「规格太大」，
+     全局用尽则分身份说（管理员去设置里改，普通用户找管理员） */
+  const blockedHint = blocked
+    ? quotaOver.length
+      ? t('lxcWizard.quotaSpecOver')
+      : isAdmin
+        ? t('lxcWizard.quotaExhausted')
+        : t('quota.askAdmin')
+    : undefined;
+
+  /* 清单只放「下单前最该确认的」几行，完整配置留在表单本身 */
+  const templateName =
+    templatePickItems.find((item) => item.value === form.ostemplate)?.name ??
+    t('guestCreate.notChosen');
+  const connLabel =
+    connectionOptions.find((item) => item.value === targetConn)?.label ?? '—';
+  const staticIp =
+    form.ipMode === 'static' && form.ip.trim() ? form.ip.trim() : 'DHCP';
+  const setupOn = Boolean(
+    form.password || form.sshKeys.trim() || form.nameserver.trim(),
+  );
+
+  const briefSummary = (
+    <div className="summary-list">
+      {/* 配置清单开头先看额度：本次这台容器占多少、下单后还剩多少 */}
+      <QuotaAvailability
+        quota={quotaQuery.data}
+        group={myGroup}
+        countUnit={t('quota.unitItem')}
+        specOver={quotaOver.length > 0}
+        loading={quotaQuery.isLoading || myQuotaQuery.isLoading}
+        order={{
+          count: 1,
+          cores: form.cores || null,
+          memory_mb: form.memory || null,
+          disk_gb: form.rootfs || null,
+        }}
+      />
+      <div className="summary-group">
+        <div className="summary-group-title">{t('guestCreate.briefBasic')}</div>
+        <SummaryRow label={t('lxcWizard.fieldName')} value={form.name || '—'} />
+        <SummaryRow label="VMID" value={form.vmid || '—'} mono />
+        <SummaryRow label={t('lxcWizard.fieldConn')} value={connLabel} />
+        <SummaryRow label={t('lxcWizard.fieldNode')} value={form.node || '—'} mono />
+      </div>
+      <div className="summary-group">
+        <div className="summary-group-title">{t('guestCreate.briefSpec')}</div>
+        <SummaryRow label={t('guestCreate.briefTemplate')} value={templateName} />
+        <SummaryRow
+          label={t('lxcWizard.fieldStorage')}
+          value={form.storage || '—'}
+          mono
+        />
+        <SummaryRow
+          label="rootfs"
+          value={t('guestCreate.briefDiskValue', { size: form.rootfs })}
+          mono
+        />
+        <SummaryRow
+          label={t('lxcWizard.fieldMemory')}
+          value={t('guestCreate.briefMemory', {
+            mem: form.memory,
+            swap: form.swap,
+          })}
+          mono
+        />
+        <SummaryRow
+          label={t('lxcWizard.fieldCores')}
+          value={String(form.cores)}
+          mono
+        />
+      </div>
+      <div className="summary-group">
+        <div className="summary-group-title">{t('guestCreate.briefNetwork')}</div>
+        <SummaryRow label={t('lxcWizard.fieldBridge')} value={form.bridge || '—'} mono />
+        <SummaryRow
+          label={t('guestCreate.briefAddress')}
+          value={staticIp}
+          mono
+        />
+        <SummaryRow
+          label={t('guestCreate.briefInit')}
+          value={setupOn ? t('guestCreate.initOn') : t('guestCreate.initOff')}
+        />
+      </div>
+    </div>
+  );
+
+  /* 右栏操作区：创建 / 取消（窄屏底部条复用同一份节点）。
+     校验汇总条放在清单底部（见 summaryFoot），不跟着按钮进底部条。 */
+  const pageActions =
+    mode === 'quick' ? undefined : (
+      <>
+        <Button
+          variant="primary"
+          onClick={submit}
+          loading={submitting}
+          disabled={blocked}
+          title={blockedHint}
+        >
+          {t('lxcWizard.create')}
+        </Button>
+        <Button variant="secondary" onClick={onClose} disabled={submitting}>
+          {t('common.cancel')}
+        </Button>
+      </>
+    );
+
+  const summaryFoot =
+    mode === 'quick' ? undefined : (
+      <CreateValidationSummary
+        count={errorCount}
+        message={t('guestCreate.errCount', { count: errorCount })}
+        hint={t('guestCreate.summaryHint')}
+        jumpLabel={t('guestCreate.checkJump')}
+        onJump={scrollToFirstError}
+      />
+    );
+
+  /* 快速模式自带下单摘要与按钮，侧栏改成「三级选择怎么做」的说明 +
+     切到自定义的入口 —— 两栏都不会空着，也不重复一套按钮。 */
+  return (
+    <CreatePageShell
+      icon={<IconBox size={22} />}
+      title={t('lxcWizard.title')}
+      description={t('lxcWizard.pageDesc')}
+      backLabel={t('guestCreate.back')}
+      onBack={onClose}
+      kindSwitch={
+        onSwitchKind ? (
+          <CreateKindTabs<'qemu' | 'lxc'>
+            label={t('guestCreate.kindLabel')}
+            value="lxc"
+            ariaLabel={t('guestCreate.kindAria')}
+            onChange={(kind) => onSwitchKind(kind, mode)}
+            options={[
+              {
+                value: 'qemu',
+                label: t('guestCreate.kindVm'),
+                tag: 'QEMU',
+                icon: <IconVm size={13} />,
+                disabled: !hasPermission('vm.create'),
+                disabledHint: t('guestCreate.kindNoPerm', {
+                  kind: t('guestCreate.kindVm'),
+                }),
+              },
+              {
+                value: 'lxc',
+                label: t('guestCreate.kindLxc'),
+                tag: 'LXC',
+                icon: <IconBox size={13} />,
+              },
+            ]}
+          />
+        ) : undefined
+      }
+      modeLabel={t('guestCreate.modeLabel')}
+      modeSwitch={
+        <>
+          <CreateModeCards<CreateMode>
+            value={mode}
+            onChange={pickMode}
+            ariaLabel={t('lxcWizard.modeAria')}
+            options={[
+              {
+                value: 'quick',
+                label: t('lxcWizard.modeQuick'),
+                desc: t('lxcWizard.modeQuickHint'),
+                badge: t('guestCreate.modeRecommended'),
+                icon: <IconSparkle size={16} />,
+                points: [
+                  t('lxcWizard.modeQuickPoint1'),
+                  t('lxcWizard.modeQuickPoint2'),
+                  t('lxcWizard.modeQuickPoint3'),
+                ],
+              },
+              {
+                value: 'custom',
+                label: t('lxcWizard.modeCustom'),
+                desc: t('lxcWizard.modeCustomDesc'),
+                icon: <IconWrench size={16} />,
+                points: [
+                  t('lxcWizard.modeCustomPoint1'),
+                  t('lxcWizard.modeCustomPoint2'),
+                  t('lxcWizard.modeCustomPoint3'),
+                ],
+              },
+            ]}
+          />
+          <CreateModeNote note={modeNote} />
+        </>
+      }
+      flowLabel={t('guestCreate.pathLabel')}
+      flowMeta={t('guestCreate.pathCount', { count: flowSteps.length })}
+      flow={
+        <CreateFlowTrail
+          steps={flowSteps}
+          activeId={activeSection}
+          onJump={scrollToSection}
+          ariaLabel={t('lxcWizard.stepsAria')}
+        />
+      }
+      summaryTitle={
+        mode === 'quick'
+          ? t('guestCreate.orderSummaryTitle')
+          : t('guestCreate.summaryTitle')
+      }
+      summaryBadge={mode === 'quick' ? null : t('guestCreate.lxcBadge')}
+      summary={mode === 'quick' ? undefined : briefSummary}
+      summaryFoot={summaryFoot}
+      actions={pageActions}
+    >
       {mode === 'quick' ? (
-        /* 快速模式自带提交按钮（在表单末尾），所以上面的 footer 让位 */
+        /* 快速模式自带提交按钮（在表单末尾），右栏不再重复一套 */
         <QuickDeployForm
           open={open}
           kind="lxc"
           onCreated={onCreated}
+          onBatchFinished={onBatchFinished}
           onClose={onClose}
           onSwitchToCustom={() => pickMode('custom')}
+          draft={quickSeed}
+          onDraftChange={onQuickDraft}
         />
       ) : (
-        <>
-      {/* ---- 步骤条 ---- */}
-      <div className="wizard-steps" role="list" aria-label={t('lxcWizard.stepsAria')}>
-        {steps.map((label, i) => (
-          <div
-            key={label}
-            role="listitem"
-            className={`wizard-step ${i === step ? 'is-active' : ''} ${
-              i < step ? 'is-done' : ''
-            }`}
-          >
-            <span className="wizard-step-num" aria-hidden="true">
-              {i + 1}
-            </span>
-            <span className="wizard-step-label">{label}</span>
-            {i < steps.length - 1 ? (
-              <span className={`wizard-connector ${i < step ? 'is-done' : ''}`} aria-hidden="true" />
-            ) : null}
-          </div>
-        ))}
-      </div>
+        <div className="create-surface">
+        {/* ================= 分区 1：基本信息 ================= */}
+        <div className="wizard-section create-section" id={SECTION_IDS[0]}>
+          <CreateSectionHead index={1} title={t('lxcWizard.stepBasic')} />
 
-      <div className="wizard-body">
-        {/* ================= 第 1 步：基本信息 ================= */}
-        {step === 0 ? (
-          <div className="wizard-section">
-            {/* 容器额度：只在管理员设了额度时出现，没设就是不限 */}
-            {quota?.limited ? (
-              <Notice
-                tone={quota.can_create ? 'info' : 'warning'}
-                title={
-                  quota.can_create
-                    ? t('lxcWizard.quotaRemaining', { n: quota.remaining ?? 0 })
-                    : t('lxcWizard.quotaExhausted')
-                }
-              >
-                {/* 用尽时的「总量 / 已用」只给管理员（同虚拟机向导） */}
-                {quota.can_create
-                  ? t('lxcWizard.quotaUsed', {
-                      quota: quota.quota ?? 0,
-                      used: quota.used,
-                    })
-                  : isAdmin
-                    ? t('lxcWizard.quotaUsedUp', {
-                        quota: quota.quota ?? 0,
-                        used: quota.used,
-                      })
-                    : t('quota.askAdmin')}
-                {/* 与虚拟机额度分开记账：说清楚，免得管理员以为被虚拟机占掉了 */}
-                {t('lxcWizard.quotaIndependent')}
-                {quota.count_error ? (
-                  <>
-                    {t('lxcWizard.quotaCountError', { err: quota.count_error })}
-                  </>
-                ) : null}
-              </Notice>
-            ) : null}
+          {quotaParts.length > 0 ? (
+            <p className={`create-quota${blocked ? ' is-warn' : ''}`}>
+              {quotaParts.join(' · ')}
+            </p>
+          ) : null}
 
-            {/* 按人分配的额度：与上面那份「全局台数上限」是两层，这里报的是「我名下」 */}
-            {mySummary ? (
-              <Notice tone={quotaOver.length ? 'warning' : 'info'}>
-                {t('lxcWizard.quotaSpecRemaining', { summary: mySummary })}
-                {quotaOver.length ? ` ${t('lxcWizard.quotaSpecOver')}` : ''}
-              </Notice>
-            ) : null}
-
-            <div className="wizard-section-title">{t('lxcWizard.sectionNodeName')}</div>
-            <div className="form-grid">
-              {/* 限宽必须包在外层：给 Select 传 style 只会缩窄内层输入框，
-                  箭头（相对外层容器定位）会飘到框外 */}
+          <div className="create-sub">
+            <div className="create-sub-head">
+              <h3 className="create-sub-title">{t('lxcWizard.sectionNodeName')}</h3>
+            </div>
+            <div className="create-row-3">
               {regionOptions.length > 1 ? (
-                <div className="field-compact">
-                  <Select
-                    label={t('vmCreate.fieldRegion')}
-                    value={region}
-                    onChange={(e) => setRegion(e.target.value)}
-                    options={regionOptions}
-                    hint={t('vmCreate.fieldRegionHint')}
-                  />
-                </div>
-              ) : null}
-              <div className="field-compact">
                 <Select
-                  label={t('lxcWizard.fieldConn')}
-                  value={targetConn}
-                  onChange={(e) => setTargetConn(e.target.value)}
-                  options={connectionOptions}
-                  hint={t('lxcWizard.fieldConnHint')}
+                  label={t('vmCreate.fieldRegion')}
+                  value={region}
+                  onChange={(e) => setRegion(e.target.value)}
+                  options={regionOptions}
                 />
-              </div>
+              ) : null}
+              <Select
+                label={t('lxcWizard.fieldConn')}
+                value={targetConn}
+                onChange={(e) => setTargetConn(e.target.value)}
+                options={connectionOptions}
+              />
               <Field
                 label={t('lxcWizard.fieldNode')}
                 required
                 error={errors.node}
-                hint={
-                  nodesQuery.isError
-                    ? errorMessage(nodesQuery.error)
-                    : t('lxcWizard.fieldNodeHint')
-                }
+                hint={nodesQuery.isError ? errorMessage(nodesQuery.error) : undefined}
               >
                 <NodePicker
                   nodes={nodesQuery.data ?? []}
@@ -783,6 +1002,8 @@ export function LxcCreateWizard({
                   loading={nodesQuery.isLoading}
                 />
               </Field>
+            </div>
+            <div className="create-row-3">
               <Input
                 label={t('lxcWizard.fieldName')}
                 required
@@ -806,8 +1027,12 @@ export function LxcCreateWizard({
                 onChange={(e) => update('password', e.target.value)}
               />
             </div>
+          </div>
 
-            <div className="wizard-section-title">{t('lxcWizard.sectionTemplate')}</div>
+          <div className="create-sub">
+            <div className="create-sub-head">
+              <h3 className="create-sub-title">{t('lxcWizard.sectionTemplate')}</h3>
+            </div>
             {templatesQuery.isLoading ? (
               <div className="flex items-center gap-8 fs-sm text-muted">
                 <Spinner size={16} label={t('lxcWizard.templatesLoading')} />
@@ -842,13 +1067,17 @@ export function LxcCreateWizard({
               />
             </Field>
           </div>
-        ) : null}
+        </div>
 
-        {/* ================= 第 2 步：资源 ================= */}
-        {step === 1 ? (
-          <div className="wizard-section">
-            <div className="wizard-section-title">{t('lxcWizard.sectionDisk')}</div>
-            <div className="form-grid">
+        {/* ================= 分区 2：资源 ================= */}
+        <div className="wizard-section create-section" id={SECTION_IDS[1]}>
+          <CreateSectionHead index={2} title={t('lxcWizard.stepResource')} />
+
+          <div className="create-sub">
+            <div className="create-sub-head">
+              <h3 className="create-sub-title">{t('lxcWizard.sectionDisk')}</h3>
+            </div>
+            <div className="create-field-grid">
               <Select
                 label={t('lxcWizard.fieldStorage')}
                 required
@@ -869,9 +1098,22 @@ export function LxcCreateWizard({
                 error={errors.rootfs}
               />
             </div>
+          </div>
 
-            <div className="wizard-section-title">{t('lxcWizard.sectionCompute')}</div>
-            <div className="form-grid">
+          <div className="create-sub">
+            <div className="create-sub-head">
+              <h3 className="create-sub-title">{t('lxcWizard.sectionCompute')}</h3>
+            </div>
+            <div className="create-row-3-compact">
+              <Input
+                label={t('lxcWizard.fieldCores')}
+                type="number"
+                min={1}
+                max={128}
+                value={form.cores}
+                onChange={(e) => update('cores', Number(e.target.value) || 0)}
+                error={errors.cores}
+              />
               <Input
                 label={t('lxcWizard.fieldMemory')}
                 type="number"
@@ -890,52 +1132,49 @@ export function LxcCreateWizard({
                 onChange={(e) => update('swap', Number(e.target.value) || 0)}
                 error={errors.swap}
               />
-              <Input
-                label={t('lxcWizard.fieldCores')}
-                type="number"
-                min={1}
-                max={128}
-                value={form.cores}
-                onChange={(e) => update('cores', Number(e.target.value) || 0)}
-                error={errors.cores}
-              />
             </div>
+          </div>
 
-            <div className="wizard-section-title">{t('lxcWizard.sectionAttrs')}</div>
+          <div className="create-sub">
+            <div className="create-sub-head">
+              <h3 className="create-sub-title">{t('lxcWizard.sectionAttrs')}</h3>
+            </div>
             <Switch
               checked={form.unprivileged}
               onChange={(v) => update('unprivileged', v)}
               label={t('lxcWizard.unprivileged')}
               hint={t('lxcWizard.unprivilegedHint')}
             />
-            <div className="mt-8">
-              <div className="field-label">{t('lxcWizard.features')}</div>
-              <div className="flex flex-col gap-4 mt-4">
-                {featureOptions.map((opt) => (
-                  <Checkbox
-                    key={opt.value}
-                    label={opt.label}
-                    checked={form.features.includes(opt.value)}
-                    onChange={(e) =>
-                      update(
-                        'features',
-                        e.target.checked
-                          ? [...form.features, opt.value]
-                          : form.features.filter((f) => f !== opt.value),
-                      )
-                    }
-                  />
-                ))}
-              </div>
+            <div className="create-check-group">
+              <span className="field-label">{t('lxcWizard.features')}</span>
+              {featureOptions.map((opt) => (
+                <Checkbox
+                  key={opt.value}
+                  label={opt.label}
+                  checked={form.features.includes(opt.value)}
+                  onChange={(e) =>
+                    update(
+                      'features',
+                      e.target.checked
+                        ? [...form.features, opt.value]
+                        : form.features.filter((f) => f !== opt.value),
+                    )
+                  }
+                />
+              ))}
             </div>
           </div>
-        ) : null}
+        </div>
 
-        {/* ================= 第 3 步：网络与初始化 ================= */}
-        {step === 2 ? (
-          <div className="wizard-section">
-            <div className="wizard-section-title">{t('lxcWizard.sectionNetwork')}</div>
-            <div className="form-grid">
+        {/* ================= 分区 3：网络与初始化 ================= */}
+        <div className="wizard-section create-section" id={SECTION_IDS[2]}>
+          <CreateSectionHead index={3} title={t('lxcWizard.stepNetwork')} />
+
+          <div className="create-sub">
+            <div className="create-sub-head">
+              <h3 className="create-sub-title">{t('lxcWizard.sectionNetwork')}</h3>
+            </div>
+            <div className="create-row-3-compact">
               <Select
                 label={t('lxcWizard.fieldBridge')}
                 required
@@ -990,8 +1229,12 @@ export function LxcCreateWizard({
               label={t('lxcWizard.enableFirewall')}
               hint={t('lxcWizard.enableFirewallHint')}
             />
+          </div>
 
-            <div className="wizard-section-title">{t('lxcWizard.sectionInit')}</div>
+          <div className="create-sub">
+            <div className="create-sub-head">
+              <h3 className="create-sub-title">{t('lxcWizard.sectionInit')}</h3>
+            </div>
             <Notice tone="info" title={t('lxcWizard.noCloudInitTitle')}>
               {t('lxcWizard.noCloudInitPre')}
               <code> /root/.ssh/authorized_keys</code>
@@ -1008,18 +1251,20 @@ export function LxcCreateWizard({
                 onChange={(e) => update('sshKeys', e.target.value)}
               />
             </Field>
-            <Input
-              label="DNS"
-              hint={t('lxcWizard.fieldDnsHint')}
-              value={form.nameserver}
-              onChange={(e) => update('nameserver', e.target.value)}
-            />
-            <Input
-              label={t('lxcWizard.fieldTags')}
-              hint={t('lxcWizard.fieldTagsHint')}
-              value={form.tags}
-              onChange={(e) => update('tags', e.target.value)}
-            />
+            <div className="create-field-grid">
+              <Input
+                label="DNS"
+                hint={t('lxcWizard.fieldDnsHint')}
+                value={form.nameserver}
+                onChange={(e) => update('nameserver', e.target.value)}
+              />
+              <Input
+                label={t('lxcWizard.fieldTags')}
+                hint={t('lxcWizard.fieldTagsHint')}
+                value={form.tags}
+                onChange={(e) => update('tags', e.target.value)}
+              />
+            </div>
             <Field label={t('lxcWizard.fieldDescription')}>
               <Textarea
                 rows={2}
@@ -1027,28 +1272,46 @@ export function LxcCreateWizard({
                 onChange={(e) => update('description', e.target.value)}
               />
             </Field>
-
-            <Switch
-              checked={form.startOnBoot}
-              onChange={(v) => update('startOnBoot', v)}
-              label={t('lxcWizard.startOnBoot')}
-            />
-            <Switch
-              checked={form.start}
-              onChange={(v) => update('start', v)}
-              label={t('lxcWizard.startNow')}
-            />
           </div>
-        ) : null}
-      </div>
 
-      <div className="mt-16 flex items-center gap-8">
-        <span className="fs-sm text-muted">
-          {t('lxcWizard.footerProgress', { n: step + 1, total: steps.length })}
-        </span>
-      </div>
-        </>
+          <div className="create-sub">
+            <div className="create-sub-head">
+              <h3 className="create-sub-title">{t('lxcWizard.sectionStart')}</h3>
+            </div>
+            <div className="create-switch-row">
+              <Switch
+                checked={form.startOnBoot}
+                onChange={(v) => update('startOnBoot', v)}
+                label={t('lxcWizard.startOnBoot')}
+              />
+              <Switch
+                checked={form.start}
+                onChange={(v) => update('start', v)}
+                label={t('lxcWizard.startNow')}
+              />
+            </div>
+          </div>
+        </div>
+        </div>
       )}
-    </Modal>
+    </CreatePageShell>
+  );
+}
+
+/* 汇总行：与虚拟机创建页同一个写法（键在左、值在右，等宽字体可选） */
+function SummaryRow({
+  label,
+  value,
+  mono = false,
+}: {
+  label: string;
+  value: string;
+  mono?: boolean;
+}) {
+  return (
+    <div className="desc-item">
+      <span className="desc-label">{label}</span>
+      <span className={`desc-value ${mono ? 'mono' : ''}`}>{value}</span>
+    </div>
   );
 }

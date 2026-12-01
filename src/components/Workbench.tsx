@@ -321,7 +321,7 @@ export function Workbench() {
         label: t('wb.action.createVm'),
         hint: t('wb.action.createVmHint'),
         key: 'c',
-        to: '/vms?new=1',
+        to: '/vms/new',
         icon: <IconPlus size={15} />,
       });
     }

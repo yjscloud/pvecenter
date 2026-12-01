@@ -16,10 +16,19 @@
    ========================================================================== */
 
 import { useEffect, useRef, useState } from 'react';
-import type { KeyboardEvent as ReactKeyboardEvent } from 'react';
+import type {
+  KeyboardEvent as ReactKeyboardEvent,
+  ReactNode,
+} from 'react';
 import type { NodeInfo } from '../api/types';
-import { toPercent, usageColor } from '../utils/format';
-import { IconCheck, IconChevronDown } from './Icons';
+import { formatBytes, toPercent, usageColor } from '../utils/format';
+import {
+  IconCheck,
+  IconChevronDown,
+  IconCpu,
+  IconMemory,
+  IconStorage,
+} from './Icons';
 import { Badge } from './ui/Badge';
 import { useT } from '../i18n';
 
@@ -35,6 +44,36 @@ function usageOf(node: NodeInfo) {
 
 function pctText(percent: number, offline: boolean) {
   return offline ? '—' : `${percent.toFixed(0)}%`;
+}
+
+/**
+ * 「这台节点还剩多少」：百分比与绝对值一起算好。
+ *
+ * 只给百分比回答不了「够不够用」，所以内存 / 磁盘另外带上可用字节数 ——
+ * 悬浮提示里直接说「可用 6.2 GB / 16 GB」，比 45% 好懂得多。
+ * 读不到总量的指标返回 null（不再假装是 0%）。
+ */
+function freeUsageOf(node: NodeInfo) {
+  const ratioFree = (used: number, total?: number) =>
+    total && total > 0
+      ? Math.round(Math.max(0, Math.min(100, 100 - (used / total) * 100)))
+      : null;
+  const bytesLeft = (used?: number, total?: number) =>
+    total && total > 0 ? Math.max(0, total - (used ?? 0)) : null;
+  return {
+    offline: node.status !== 'online',
+    cpu:
+      typeof node.cpu === 'number'
+        ? Math.round(Math.max(0, Math.min(100, (1 - Math.min(1, Math.max(0, node.cpu))) * 100)))
+        : null,
+    mem: ratioFree(node.mem ?? 0, node.maxmem),
+    disk: ratioFree(node.disk ?? 0, node.maxdisk),
+    memFree: bytesLeft(node.mem, node.maxmem),
+    diskFree: bytesLeft(node.disk, node.maxdisk),
+    memTotal: node.maxmem ?? null,
+    diskTotal: node.maxdisk ?? null,
+    cores: node.maxcpu ?? null,
+  };
 }
 
 /** 下拉项里的一条指标：名称 + 百分比（不显示总量之类，只看用了多少） */
@@ -64,6 +103,8 @@ export function NodePicker({
   loading = false,
   disabled = false,
   emptyHint,
+  recommendedValue,
+  freeUsage = false,
 }: {
   nodes: NodeInfo[];
   value: string;
@@ -71,6 +112,23 @@ export function NodePicker({
   loading?: boolean;
   disabled?: boolean;
   emptyHint?: string;
+  /**
+   * 由资源空闲度算出的推荐节点。
+   *
+   * 只加一个「推荐」标记，不替用户选中 —— 下拉里的排序、可选项与原来完全一致，
+   * 用户想换哪台都行。快速部署在选定集群后会默认落到这台（见 QuickDeployForm），
+   * 这里把「为什么是它」标出来。
+   */
+  recommendedValue?: string;
+  /**
+   * 触发器里的三条读数按**空闲**口径显示（默认是按使用率）。
+   *
+   * 挑节点时真正要回答的是「这台还剩多少」，快速部署的节点框旁边本来就该直接
+   * 摆着这三个数；而虚拟机 / 容器向导沿用「负载 / 内存 / 磁盘」的使用率口径，
+   * 两边不互相牵动。用 ``freeUsage`` 而不是第二个组件：下拉面板、键盘交互、
+   * 离线判断都只有一份实现。
+   */
+  freeUsage?: boolean;
 }) {
   const t = useT();
   const [open, setOpen] = useState(false);
@@ -98,6 +156,65 @@ export function NodePicker({
 
   const selected = nodes.find((n) => n.node === value) ?? null;
   const selectedUsage = selected ? usageOf(selected) : null;
+
+  /* ---- 触发器里的「剩余资源」读数 ----
+     三枚「图标 + 剩余百分比」，最紧的一项加粗、其余压成次级色：一眼先落在
+     瓶颈上。悬浮提示补上绝对值（可用 GB / 总量），回答「具体还剩多少」。
+     磁盘用圆筒（IconStorage）而不是 IconDisk：后者 12px 下缩成「圆圈 + 斜线」，
+     看着像放大镜。 */
+  const free = selected && freeUsage ? freeUsageOf(selected) : null;
+  const freeItems: Array<{
+    key: string;
+    free: number;
+    icon: ReactNode;
+    title: string;
+  }> = [];
+  if (free && !free.offline) {
+    if (free.cpu !== null) {
+      freeItems.push({
+        key: 'cpu',
+        free: free.cpu,
+        icon: <IconCpu size={12} />,
+        title: t('nodePicker.freeCpuTitle', {
+          cores: free.cores ?? '—',
+          free: free.cpu,
+          used: 100 - free.cpu,
+        }),
+      });
+    }
+    if (free.mem !== null) {
+      freeItems.push({
+        key: 'mem',
+        free: free.mem,
+        icon: <IconMemory size={12} />,
+        title: t('nodePicker.freeMemTitle', {
+          free: formatBytes(free.memFree),
+          total: formatBytes(free.memTotal),
+          percent: free.mem,
+        }),
+      });
+    }
+    if (free.disk !== null) {
+      freeItems.push({
+        key: 'disk',
+        free: free.disk,
+        icon: <IconStorage size={12} />,
+        title: t('nodePicker.freeDiskTitle', {
+          free: formatBytes(free.diskFree),
+          total: formatBytes(free.diskTotal),
+          percent: free.disk,
+        }),
+      });
+    }
+  }
+  /* 最紧的那一项（剩余最少的）—— 只给它加粗，其余保持次级色 */
+  const tightKey = freeItems.length
+    ? freeItems.reduce((a, b) => (b.free < a.free ? b : a)).key
+    : '';
+  /* 剩余量阈值：<10% 红、<25% 黄，其余中性。按「剩余」定阈值，
+     避免 45% 剩余就被染成告警色。 */
+  const freeTone = (percent: number) =>
+    percent < 10 ? 'is-low' : percent < 25 ? 'is-warn' : '';
 
   const firstUsable = () => {
     const index = nodes.findIndex((n) => n.status === 'online');
@@ -150,19 +267,56 @@ export function NodePicker({
         {selected && selectedUsage ? (
           <>
             <span className="node-select-name truncate">{selected.node}</span>
-            <span className="node-select-inline">
-              <span>
-                {t('nodePicker.load')}{' '}
-                {pctText(selectedUsage.cpu, selectedUsage.offline)}
-              </span>
-              <span>
-                {t('nodePicker.mem')}{' '}
-                {pctText(selectedUsage.mem, selectedUsage.offline)}
-              </span>
-              <span>
-                {t('nodePicker.disk')}{' '}
-                {pctText(selectedUsage.disk, selectedUsage.offline)}
-              </span>
+            {recommendedValue === selected.node ? (
+              <Badge variant="accent" size="sm">
+                {t('nodePicker.recommended')}
+              </Badge>
+            ) : null}
+            <span
+              className="node-select-inline"
+              aria-label={
+                freeUsage ? t('nodePicker.freeResources') : undefined
+              }
+            >
+              {freeUsage ? (
+                <>
+                  {free?.offline ? (
+                    <span className="node-select-offline">
+                      {t('nodePicker.offline')}
+                    </span>
+                  ) : (
+                    freeItems.map((item) => (
+                      <span
+                        key={item.key}
+                        className={
+                          'node-select-free' +
+                          (item.key === tightKey ? ' is-tight' : '') +
+                          (freeTone(item.free) ? ` ${freeTone(item.free)}` : '')
+                        }
+                        title={item.title}
+                      >
+                        {item.icon}
+                        <b>{item.free}%</b>
+                      </span>
+                    ))
+                  )}
+                </>
+              ) : (
+                <>
+                  <span>
+                    {t('nodePicker.load')}{' '}
+                    {pctText(selectedUsage.cpu, selectedUsage.offline)}
+                  </span>
+                  <span>
+                    {t('nodePicker.mem')}{' '}
+                    {pctText(selectedUsage.mem, selectedUsage.offline)}
+                  </span>
+                  <span>
+                    {t('nodePicker.disk')}{' '}
+                    {pctText(selectedUsage.disk, selectedUsage.offline)}
+                  </span>
+                </>
+              )}
             </span>
           </>
         ) : (
@@ -211,6 +365,11 @@ export function NodePicker({
                     <span className="node-select-option-name truncate">
                       {node.node}
                     </span>
+                    {node.node === recommendedValue ? (
+                      <Badge variant="accent" size="sm">
+                        {t('nodePicker.recommended')}
+                      </Badge>
+                    ) : null}
                     <span className="node-select-option-spacer" />
                     {isSelected ? (
                       <IconCheck size={14} className="node-select-check" />

@@ -73,6 +73,7 @@ import {
   IconConsole,
 } from '../components/Icons';
 import { LxcMoreMenu } from '../components/LxcMoreMenu';
+import { SpecChangeDialog } from '../components/SpecChangeDialog';
 import {
   formatBytes,
   formatDateTime,
@@ -169,6 +170,8 @@ export function LxcDetail() {
     setSearchParams(params, { replace: true });
   };
   const [pending, setPending] = useState(false);
+  /* 规格变更：核数 / 内存 / rootfs（与「硬件」页的挂载点扩容分开） */
+  const [specOpen, setSpecOpen] = useState(false);
 
   /* 容器是独立的一套权限（ct.*），与虚拟机的 vm.* 不通用 */
   const canPower = hasPermission('ct.power');
@@ -883,6 +886,17 @@ export function LxcDetail() {
           >
             <IconEdit size={16} />
           </IconButton>
+          {/* 规格变更：容器没有模板态之外的额外限制；模板自己不能改 */}
+          {canConfig && !ct.template ? (
+            <Button
+              variant="secondary"
+              icon={<IconCpu size={15} />}
+              disabled={busy}
+              onClick={() => setSpecOpen(true)}
+            >
+              {t('specChange.action')}
+            </Button>
+          ) : null}
           {running ? (
             <>
               <Button
@@ -1387,6 +1401,17 @@ export function LxcDetail() {
         />
       ) : null}
       </div>
+
+      {/* ---- 规格变更 ---- */}
+      <SpecChangeDialog
+        open={specOpen}
+        onClose={() => setSpecOpen(false)}
+        kind="lxc"
+        node={node}
+        vmid={ctId}
+        name={ct.name || `CT ${ctId}`}
+        onDone={invalidate}
+      />
 
       {/* ---- 编辑配置 ---- */}
       <Modal

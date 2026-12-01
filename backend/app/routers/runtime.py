@@ -61,12 +61,13 @@ async def get_vm_defaults(
 async def get_specs(
     user: Dict[str, Any] = Depends(security.get_current_user),
 ) -> Dict[str, Any]:
-    """当前生效的资源规格（下单页的规格卡片）。
+    """当前生效的资源规格与档位（下单页的规格卡片与分组带）。
 
     「几核几 G 多大盘」本来就是给下单的人挑的，不给它读就没法下单；写入
-    （整份覆盖）在 ``PUT /api/config/specs``。
+    （整份覆盖）在 ``PUT /api/config/specs``。``tiers`` 是加法字段：老前端
+    忽略它也能照常渲染平铺列表。
     """
-    return {"specs": await specs.list_specs()}
+    return await specs.load_config()
 
 
 @router.get("/specs/presets")

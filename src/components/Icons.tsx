@@ -213,6 +213,12 @@ export const IconPlus = (p: IconProps) => (
   </Icon>
 );
 
+export const IconMinus = (p: IconProps) => (
+  <Icon {...p}>
+    <path d="M5 12h14" />
+  </Icon>
+);
+
 export const IconRefresh = (p: IconProps) => (
   <Icon {...p}>
     <path d="M20.5 11A8.5 8.5 0 0 0 5.6 6.2L3.5 8" />
@@ -430,6 +436,20 @@ export const IconDownload = (p: IconProps) => (
     <path d="m7.5 11 4.5 5 4.5-5M12 16V3.5" />
   </Icon>
 );
+
+/** 方向箭头：只用于「增减」这类数值变化，不参与导航 */
+export const IconArrowUp = (p: IconProps) => (
+  <Icon {...p}>
+    <path d="M12 19V5M6 11l6-6 6 6" />
+  </Icon>
+);
+
+export const IconArrowDown = (p: IconProps) => (
+  <Icon {...p}>
+    <path d="M12 5v14M6 13l6 6 6-6" />
+  </Icon>
+);
+
 
 export const IconCopy = (p: IconProps) => (
   <Icon {...p}>

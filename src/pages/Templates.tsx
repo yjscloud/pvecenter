@@ -54,9 +54,9 @@ import {
   IconChevronDown,
   IconFilter,
 } from '../components/Icons';
-import { LxcCreateWizard } from '../components/LxcCreateWizard';
 import { OsLogo } from '../components/OsLogo';
 import { formatBytes, formatUptime, formatUptimeShort, parseTags } from '../utils/format';
+import { vmTemplateDiskText } from '../utils/templatePick';
 import { isTaskSuccess, ostypeLabel } from '../utils/status'
 import {
   groupTagged,
@@ -116,8 +116,14 @@ export function Templates() {
   const [cloneTarget, setCloneTarget] = useState<TemplateItem | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<TemplateItem | null>(null);
   const [convertOpen, setConvertOpen] = useState(false);
-  /* 用系统模板新建容器：非 null 就打开容器向导并预选这个模板 */
-  const [ctPreset, setCtPreset] = useState<CtSystemTemplate | null>(null);
+  /* 用系统模板新建容器：带着「模板 + 节点 + 连接」跳到容器创建页（/lxc/new）。
+     模板是节点级资源，三个值必须一起给 —— 少了连接或节点，选中的 volid 不在
+     当前节点的模板列表里，下拉会显示成空值。 */
+  const goCreateCt = (tpl: CtSystemTemplate) => {
+    const params = new URLSearchParams({ template: tpl.volid, node: tpl.node });
+    if (tpl.connection_id) params.set('connection', String(tpl.connection_id));
+    navigate(`/lxc/new?${params.toString()}`);
+  };
   const [busy, setBusy] = useState(false);
   const [tab, setTab] = useState<TemplateTab>('qemu');
   const [view, setView] = useState<ViewMode>('cards');
@@ -409,7 +415,7 @@ export function Templates() {
               size="sm"
               variant="ghost"
               disabled={!canCreateCt}
-              onClick={() => setCtPreset(tpl)}
+              onClick={() => goCreateCt(tpl)}
             >
               {t('templates.ctCreate')}
             </Button>
@@ -476,7 +482,9 @@ export function Templates() {
         key: 'disk',
         header: t('templates.colDisk'),
         width: 100,
-        render: (tpl) => formatBytes(tpl.maxdisk, 0),
+        /* 系统盘容量与创建向导同源（rootfs_gb，读不到才退回 maxdisk）：
+           以前这里只读 maxdisk，同一个模板在模板页与下发页会出现两个数。 */
+        render: (tpl) => vmTemplateDiskText(tpl),
       },
       {
         key: 'tags',
@@ -831,7 +839,7 @@ export function Templates() {
                                 template={tpl}
                                 family={group.family}
                                 canCreate={canCreateCt}
-                                onCreate={() => setCtPreset(tpl)}
+                                onCreate={() => goCreateCt(tpl)}
                               />
                             ))}
                           </div>
@@ -961,20 +969,8 @@ export function Templates() {
       />
 
       {/* ---- 用系统模板新建容器 ----
-          复用容器创建向导，只把「节点 + 模板」预选好。模板是节点级资源，
-          三个值必须一起给：少了连接或节点，选中的 volid 不在当前节点的模板
-          列表里，下拉会显示成空值。 */}
-      <LxcCreateWizard
-        open={ctPreset !== null}
-        onClose={() => setCtPreset(null)}
-        initialTemplate={ctPreset?.volid}
-        initialNode={ctPreset?.node}
-        initialConnection={ctPreset?.connection_id}
-        onCreated={() => {
-          invalidate();
-          setCtPreset(null);
-        }}
-      />
+          入口在卡片 / 表格行上（goCreateCt），跳去 /lxc/new 并预选节点与模板；
+          模板页本身不再挂创建向导。 */}
 
       {/* ---- 删除 ---- */}
       <ConfirmDialog
@@ -1217,7 +1213,7 @@ function TemplateCard({
         <div className="tpl-spec">
           <span className="tpl-spec-label">{t('templates.colDisk')}</span>
           <span className="tpl-spec-value">
-            {formatBytes(template.maxdisk, 0)}
+            {vmTemplateDiskText(template)}
           </span>
         </div>
       </div>

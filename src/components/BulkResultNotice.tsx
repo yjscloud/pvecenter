@@ -44,6 +44,7 @@ const ACTION_LABEL_KEYS: Record<string, MessageKey> = {
   snapshot_restore: 'bulk.snapshot_restore',
   snapshot_delete: 'bulk.snapshot_delete',
   assign: 'bulk.assign',
+  spec_change: 'bulk.spec_change',
 };
 
 /** 动作对应的词条键；未知动作回退到「未知」，免得把 key 露在界面上 */

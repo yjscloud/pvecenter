@@ -37,6 +37,7 @@ from . import (
     quarantine_store,
     quota,
     security,
+    spec_change,
     storagecaps,
     store,
     vm_scope,
@@ -67,6 +68,7 @@ ACTION_PERMISSION: Dict[str, str] = {
     "snapshot": "vm.snapshot",
     "snapshot_restore": "vm.snapshot",
     "assign": "vm.assign",
+    "spec_change": "vm.config",
 }
 
 # action -> 需要的权限（**容器**侧）。与上面逐项对应：容器是独立的一套权限，
@@ -80,6 +82,7 @@ ACTION_PERMISSION_CT: Dict[str, str] = {
     "snapshot": "ct.snapshot",
     "snapshot_restore": "ct.snapshot",
     "assign": "ct.assign",
+    "spec_change": "ct.config",
 }
 
 
@@ -105,6 +108,7 @@ ACTION_LABELS: Dict[str, str] = {
     "snapshot": "创建快照",
     "snapshot_restore": "还原快照",
     "assign": "指派归属 / 设置代管",
+    "spec_change": "变更规格",
 }
 
 
@@ -244,6 +248,18 @@ def validate_action(action: str, params: BulkParams) -> None:
         if params.balloon > 0 and params.balloon < 128:
             raise HTTPException(
                 status_code=400, detail="内存气球至少 128 MB，或填 0 关闭气球驱动"
+            )
+
+    if action == "spec_change":
+        if (
+            not params.spec_id
+            and params.cores is None
+            and params.memory_mb is None
+            and params.disk_gb is None
+        ):
+            raise HTTPException(
+                status_code=400,
+                detail="批量变更规格需要选择一个预设规格，或至少填一项核数 / 内存 / 磁盘",
             )
 
 
@@ -418,6 +434,28 @@ async def _run_one(
                 raise ProxmoxError(f"{vmid} 是容器，容器不支持内存气球", 400)
             result = await client.qemu_set_config(node, vmid, {"balloon": params.balloon})
 
+        elif action == "spec_change":
+            # 与单台接口共用同一条执行路径：读配置 → 预检 → 额度 → 改配置 →
+            # 扩盘 →（可选）重启。批量里额度与审计都由本函数逐台记录，
+            # executor 那边不再写第二份审计（否则一次批量 N 台就是 2N 条）。
+            changed = await spec_change.apply_change(
+                client,
+                user,
+                request,
+                kind="vm" if gtype == "qemu" else "lxc",
+                node=node,
+                vmid=vmid,
+                cores=params.cores,
+                memory_mb=params.memory_mb,
+                disk_gb=params.disk_gb,
+                spec_id=params.spec_id,
+                restart_after=params.restart_after,
+                record_audit=False,
+            )
+            result = changed
+            item["warnings"] = changed.get("warnings") or []
+            item["applied"] = changed.get("applied")
+
         elif action == "migrate":
             # 目标节点必须与这台机器同属一个 PVE 集群：批量选择可能横跨多条连接，
             # 用户在下拉里选的节点对某些机器并不在同一个集群里 —— 逐台判、逐台报错，
@@ -563,6 +601,15 @@ async def _run_one(
                     "previous_steward": item.get("previous_steward") or None,
                     "reason": (params.reason or "").strip() or None}
                    if action == "assign" and assign_role(params) == "steward" else {}),
+                # 批量改规格：记下目标（预设规格或自定义值）与逐台警告
+                **({"spec_id": params.spec_id or None,
+                    "cores": params.cores,
+                    "memory_mb": params.memory_mb,
+                    "disk_gb": params.disk_gb,
+                    "restart_after": bool(params.restart_after),
+                    "applied": item.get("applied"),
+                    "warnings": item.get("warnings") or None}
+                   if action == "spec_change" else {}),
             },
         )
 
@@ -621,6 +668,26 @@ async def run_bulk(
             status_code=403,
             detail=f"没有执行「{ACTION_LABELS.get(action, action)}」的权限",
         )
+
+    # 自定义规格（不带预设）多要一道独立权限。两类权限都没有就整批提前拒，
+    # 免得 N 台各自跑一遍再逐条 403；只有一类时由执行器按目标类型逐台判。
+    if (
+        action == "spec_change"
+        and not payload.params.spec_id
+        and any(
+            value is not None
+            for value in (
+                payload.params.cores,
+                payload.params.memory_mb,
+                payload.params.disk_gb,
+            )
+        )
+        and not any(
+            security.has_user_permission(user, perm)
+            for perm in ("vm.config.custom", "ct.config.custom")
+        )
+    ):
+        raise HTTPException(status_code=403, detail="没有自定义变更规格的权限")
 
     # 指派 / 代管：与单机接口同一道门槛。vm.assign / ct.assign 在权限目录里只发给
     # 管理员 / 区域管理员，但库里可能留着「授予过普通角色」的历史角色，光靠界面挡不住。

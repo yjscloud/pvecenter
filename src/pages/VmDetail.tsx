@@ -86,6 +86,7 @@ import {
 } from '../components/Icons';
 /* 详情页的「更多操作」：克隆 / 转模板 / 迁移 / 指派归属 / 重置口令 / 导出镜像 / 删除 */
 import { VmMoreMenu } from '../components/VmMoreMenu';
+import { SpecChangeDialog } from '../components/SpecChangeDialog';
 import {
   formatBytes,
   formatDateTime,
@@ -228,6 +229,8 @@ export function VmDetail() {
   const [renameOpen, setRenameOpen] = useState(false);
   const [renameValue, setRenameValue] = useState('');
   const [renaming, setRenaming] = useState(false);
+  /* 规格变更：改核数 / 内存 / 系统盘（与「硬件」页的单盘 / 单网卡编辑分开） */
+  const [specOpen, setSpecOpen] = useState(false);
 
   const setTab = (next: TabKey) => {
     const params = new URLSearchParams(searchParams);
@@ -754,6 +757,18 @@ export function VmDetail() {
           >
             <IconRefresh size={16} />
           </IconButton>
+          {/* 规格变更：改核数 / 内存 / 系统盘。模板与只读账号不摆 —— 后端
+              同样会按 vm.config 与模板状态拒绝 */}
+          {canConfig && !vm.template ? (
+            <Button
+              variant="secondary"
+              icon={<IconCpu size={15} />}
+              onClick={() => setSpecOpen(true)}
+              disabled={noWrite}
+            >
+              {t('specChange.action')}
+            </Button>
+          ) : null}
           {/* 低频操作（克隆 / 转模板 / 迁移 / 归属 / 重置口令 / 导出 / 删除）
               收进「更多操作」：它们都该在「看清这台机器之后」才动手，但常驻在
               标题栏只会把开机 / 关机 / 控制台这几个主操作挤散。
@@ -840,6 +855,20 @@ export function VmDetail() {
 
         {tab === 'config' ? <ConfigTab node={node} vmid={vmid} vm={vm} /> : null}
       </div>
+
+      {/* ---- 规格变更 ---- */}
+      <SpecChangeDialog
+        open={specOpen}
+        onClose={() => setSpecOpen(false)}
+        kind="qemu"
+        node={node}
+        vmid={vmid}
+        name={vm.name || `VM ${vmid}`}
+        onDone={() => {
+          void vmQuery.refetch();
+          invalidate();
+        }}
+      />
 
       {/* ---- 改名 ---- */}
       <Modal

@@ -35,6 +35,7 @@ from ..schemas import (
     LoginMfaRequest,
     LoginRequest,
     LoginResponse,
+    MyTenantOut,
     PasswordChange,
     ProfileUpdate,
     RegisterEmailCodeIn,
@@ -1853,6 +1854,40 @@ async def step_up(
         "expires_at": until,
         "message": f"已确认身份，{window} 分钟内无需重复验证",
     }
+
+
+@router.get("/tenant", response_model=MyTenantOut)
+async def my_tenant(
+    user: Dict[str, Any] = Depends(security.get_current_user),
+) -> MyTenantOut:
+    """当前账号所属租户的摘要（个人中心「租户信息」）。
+
+    普通账号没有 ``tenant.view``，但「我在哪个租户里」属于它自己的事实，不该
+    被管理面的权限挡住。这里只按 ``security.tenant_of(user)`` 读当前边界，
+    不接受任何入参，因此不会变成跨租户的读接口。
+    """
+    tenant_id = security.tenant_of(user)
+    found = await tenants.get_tenant(tenant_id)
+    if found is None:
+        # 默认行被手工删掉 / 历史数据缺失：按内置默认租户兜底。个人中心不该
+        # 因为一行元数据缺失就整块空白。
+        return MyTenantOut(
+            id=tenant_id,
+            name=(
+                tenants.DEFAULT_TENANT_NAME
+                if tenant_id == tenants.DEFAULT_TENANT_ID
+                else tenant_id
+            ),
+            status=tenants.STATUS_ACTIVE,
+        )
+    return MyTenantOut(
+        id=str(found.get("id") or tenant_id),
+        name=str(found.get("name") or tenant_id),
+        description=str(found.get("description") or ""),
+        status=str(found.get("status") or tenants.STATUS_ACTIVE),
+        created=float(found.get("created") or 0),
+        updated=float(found.get("updated") or 0),
+    )
 
 
 @router.get("/me", response_model=UserOut)

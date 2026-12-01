@@ -932,7 +932,7 @@ export interface SecurityPosture {
 }
 
 /**
- * 资源规格（套餐）：管理员在设置页定义「几核 / 几 G 内存 / 多大盘」，
+ * 资源规格（预设规格）：管理员在设置页定义「几核 / 几 G 内存 / 多大盘」，
  * 用户在下单页直接挑一个，不用自己算资源。
  *
  * 规格只是**一组数字**：创建时被翻译成 `cores` / `memory` / 磁盘大小交给既有的
@@ -952,6 +952,127 @@ export interface ResourceSpec {
   disk: number;
   description?: string;
 }
+
+/** 档位配色：枚举而非自由色值，深色主题只需为这几个 token 各配一套浅调 */
+export type SpecTierPalette =
+  | 'teal'
+  | 'blue'
+  | 'violet'
+  | 'amber'
+  | 'rose'
+  | 'slate';
+
+/** 档位图标：同样是枚举，未知值由前端回退 */
+export type SpecTierIcon =
+  | 'layers'
+  | 'server'
+  | 'cpu'
+  | 'sparkle'
+  | 'database'
+  | 'cloud';
+
+/**
+ * 档位（下单页的分组带）。
+ *
+ * 分配规则是**上限级联**：从第一档往下看，核数、内存与磁盘都不超过上限就归它；
+ * 最后一档 `max_cores` 必为 `null`，接住所有规格。`label` 为空时回退到
+ * `specPicker.tier.*` 的内置文案，非默认 id 则直接显示 id。
+ */
+export interface SpecTier {
+  id: string;
+  label: string;
+  max_cores: number | null;
+  max_memory: number | null;
+  /** 磁盘上限（GB）；null = 不限。默认不限，只有管理员显式设置才参与分组 */
+  max_disk: number | null;
+  palette: SpecTierPalette;
+  icon: SpecTierIcon;
+}
+
+/** 规格与档位一起读写：一次请求拿到下单页需要的全部配置 */
+export interface SpecPlanConfig {
+  specs: ResourceSpec[];
+  tiers: SpecTier[];
+}
+
+/* ---------------------------------------------------------------------------
+   规格变更（改核 / 改内存 / 扩系统盘）
+   --------------------------------------------------------------------------- */
+
+/** 变更弹窗里的「当前」读数 */
+export interface GuestSpecCurrent {
+  /** 总核数（虚拟机是 cores × sockets） */
+  cores: number;
+  sockets: number;
+  memory_mb: number;
+  /** 系统盘容量；读不到时为 null */
+  disk_gb: number | null;
+  /** 系统盘配置键（scsi0 / rootfs …） */
+  disk: string | null;
+}
+
+export interface GuestSpecDiskInfo {
+  interface: string;
+  storage: string;
+  size: string;
+  gb: number | null;
+}
+
+/** `GET /vms|/lxc/{node}/{vmid}/spec` */
+export interface GuestSpecInfo {
+  node: string;
+  vmid: number;
+  type: 'qemu' | 'lxc';
+  current: GuestSpecCurrent;
+  system_disk: GuestSpecDiskInfo | null;
+  /** 当前规格正好等于某个预设规格时给出它的 id */
+  matched_spec_id: string | null;
+  template: boolean;
+  running: boolean;
+  /** PVE 上的 lock（backup / migrate …）：非空时不能改规格 */
+  lock: string | null;
+}
+
+export interface SpecChangeRequest {
+  /** 预设规格 id；与下面三项二选一，同时给时以预设规格为准 */
+  spec_id?: string;
+  cores?: number;
+  memory_mb?: number;
+  disk_gb?: number;
+  /** 变更后立即重启（停机的机器则是启动） */
+  restart_after?: boolean;
+}
+
+/** 变更过程中的一步：改配置 / 扩盘 / 重启 */
+export interface SpecChangeStep {
+  kind: 'config' | 'disk' | 'power';
+  task: string | null;
+  action?: string;
+}
+
+/** 变更提示：code 决定文案，其余字段是给文案用的数字 */
+export interface SpecChangeWarning {
+  code: string;
+  [key: string]: string | number | null | undefined;
+}
+
+export interface SpecChangeResult {
+  node: string;
+  vmid: number;
+  type: 'qemu' | 'lxc';
+  task: string | null;
+  steps: SpecChangeStep[];
+  applied: {
+    cores: number;
+    memory_mb: number;
+    disk_gb: number | null;
+  };
+  warnings: SpecChangeWarning[];
+  /** 前半段已生效、后半段失败时为 true（当前实现直接抛错，保留字段给批量结果） */
+  partial: boolean;
+  restarted: boolean;
+}
+
 
 /* ---------------------------------------------------------------------------
    硬件健康
@@ -2074,7 +2195,9 @@ export type BulkAction =
    */
   | 'snapshot_delete'
   /** 指派归属（管理员）：一台一次改归属，整批只失效一次缓存 */
-  | 'assign';
+  | 'assign'
+  /** 批量变更规格：核数 / 内存 / 系统盘（磁盘只增不减） */
+  | 'spec_change';
 
 /** 一台目标机器。type 能带就带，省掉后端一次探测请求。 */
 export interface BulkTarget {
@@ -2116,6 +2239,13 @@ export interface BulkParams {
   steward?: string;
   /** assign：变更理由 / 工单号，只进审计 */
   reason?: string;
+  /** spec_change：预设规格 id（优先） */
+  spec_id?: string;
+  cores?: number;
+  memory_mb?: number;
+  disk_gb?: number;
+  /** spec_change：变更后立即重启（虚拟机核数 / 内存需重启生效） */
+  restart_after?: boolean;
 }
 
 export interface BulkRequest {
@@ -6910,6 +7040,23 @@ export interface TenantOut {
   created: number;
   updated: number;
   created_by: string;
+}
+
+/**
+ * 「我所在的租户」摘要（GET /auth/tenant）。
+ *
+ * 与 {@link TenantOut} 的区别是刻意不给管理面字段：普通账号没有 `tenant.view`，
+ * 个人中心只需要边界本身的名称、状态与开通时间。
+ */
+export interface MyTenant {
+  id: string;
+  name: string;
+  description: string;
+  status: TenantStatus;
+  /** 开通时间（Unix 秒）；0 = 旧库缺行，展示为「—」 */
+  created: number;
+  /** 最近更新时间（Unix 秒）；0 = 从未更新 */
+  updated: number;
 }
 
 /** 租户级行为开关（白名单，见 app/tenantprefs） */

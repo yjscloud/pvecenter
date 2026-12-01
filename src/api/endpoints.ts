@@ -55,6 +55,7 @@ import type {
   FleetStatus,
   PermissionGroup,
   RoleOut,
+  MyTenant,
   TenantOut,
   TenantQuotaReport,
   TenantSettings,
@@ -79,6 +80,11 @@ import type {
   SecurityPosture,
   VmQuotaInfo,
   ResourceSpec,
+  SpecPlanConfig,
+  SpecTier,
+  GuestSpecInfo,
+  SpecChangeRequest,
+  SpecChangeResult,
   VmMetaEntry,
   VmMetaListResult,
   ExportJob,
@@ -387,6 +393,13 @@ export const authApi = {
       '/auth/logout-all',
     ),
   me: () => get<UserInfo>('/auth/me'),
+  /**
+   * 当前账号所属租户的摘要（个人中心「租户信息」）。
+   *
+   * 单独一条而不是复用 `/tenants`：普通账号没有 `tenant.view`，租户列表对
+   * 他们一律 403，但「我在哪个租户里」是每个人自己的事实。
+   */
+  myTenant: () => get<MyTenant>('/auth/tenant'),
   /** 修改自己的个人信息（邮箱） */
   updateProfile: (body: ProfileUpdateInput) => put<UserInfo>('/auth/me', body),
   /**
@@ -505,14 +518,15 @@ export const configApi = {
   /** 整份保存（与 IP 池同一契约）：漏传的字段会被写回默认值，所以要传全 */
   saveVmDefaults: (body: VmDefaults) => put<VmDefaults>('/config/vm-defaults', body),
   /**
-   * 资源规格（套餐）。管理员在设置页维护、下单页读取：
+   * 资源规格（预设规格）与档位。管理员在设置页维护、下单页读取：
    * **读走 `/runtime/specs`**（只要求登录，下单的人得能挑），
    * 保存是整份覆盖（与 IP 池同一契约），需要 settings.manage，
-   * 不合法的条目会被后端逐条丢弃，返回值才是真正落库的那份。
+   * 不合法的规格条目会被后端逐条丢弃、档位结构不合法则整份拒绝，
+   * 返回值才是真正落库的那份。
    */
-  getSpecs: () => get<{ specs: ResourceSpec[] }>('/runtime/specs'),
-  saveSpecs: (specs: ResourceSpec[]) =>
-    put<{ specs: ResourceSpec[] }>('/config/specs', specs),
+  getSpecs: () => get<SpecPlanConfig>('/runtime/specs'),
+  saveSpecs: (body: { specs: ResourceSpec[]; tiers: SpecTier[] }) =>
+    put<SpecPlanConfig>('/config/specs', body),
   /**
    * 内置的一组常用规格（只读）。`getSpecs` 给的是「当前生效的配置」——老部署里早已
    * 存了自己的那套，内置表就读不到了；设置页的「添加常用规格」用它兜住这批部署。
@@ -746,6 +760,15 @@ export const nodesApi = {
    * react-query 会传入查询上下文对象，`scoped` 会安全忽略非字符串入参。
    */
   list: (connectionId?: unknown) => get<NodeInfo[]>('/nodes', scoped(connectionId)),
+  /**
+   * **全部连接**合并后的节点清单，显式忽略顶栏「集群作用域」。
+   *
+   * 连接配置页逐条回答的是「这台主机接进来后到底看到了几个节点」：按作用域
+   * 收窄时，另外几台会显示成「无节点」—— 那读起来是「连接坏了」，而不是
+   * 「你现在只看一套集群」。所以这里发一个空的 ``X-PVE-Scope``：拦截器
+   * 见状不再补上顶栏那份（见 api/scope.ts），后端按「未指定 = 合并全部」处理。
+   */
+  listAll: () => get<NodeInfo[]>('/nodes', { headers: { 'X-PVE-Scope': '' } }),
   status: (node: string, connectionId?: string) =>
     get<NodeStatus>(`/nodes/${node}/status`, scoped(connectionId)),
   rrddata: (node: string, timeframe: RrdTimeframe = 'hour', connectionId?: string) =>
@@ -1196,6 +1219,12 @@ export const vmsApi = {
     post<TaskResponse>(`/vms/${node}/${vmid}/template`, undefined, scoped(connectionId)),
   resize: (node: string, vmid: number, body: VmResizeRequest) =>
     post<TaskResponse>(`/vms/${node}/${vmid}/resize`, body),
+  /** 规格变更弹窗的现状读数（核数 / 内存 / 系统盘 / 命中的预设规格） */
+  getSpec: (node: string, vmid: number) =>
+    get<GuestSpecInfo>(`/vms/${node}/${vmid}/spec`),
+  /** 改规格：预设规格或自定义值，核数 / 内存 / 系统盘一次提交 */
+  changeSpec: (node: string, vmid: number, body: SpecChangeRequest) =>
+    post<SpecChangeResult>(`/vms/${node}/${vmid}/spec`, body),
   /** 新增一块磁盘；槽位与 format= 都由后端按存储类型决定 */
   addDisk: (node: string, vmid: number, body: VmAddDiskRequest) =>
     post<VmHardwareResult>(`/vms/${node}/${vmid}/hardware/disk`, body),
@@ -1467,6 +1496,12 @@ export const lxcApi = {
   /** 扩容 rootfs / mpN。容器只支持增容 */
   resize: (node: string, vmid: number, body: LxcResizeRequest) =>
     post<TaskResponse>(`/lxc/${node}/${vmid}/resize`, body),
+  /** 规格变更弹窗的现状读数（核数 / 内存 / rootfs / 命中的预设规格） */
+  getSpec: (node: string, vmid: number) =>
+    get<GuestSpecInfo>(`/lxc/${node}/${vmid}/spec`),
+  /** 改规格：预设规格或自定义值。容器核数 / 内存在线生效 */
+  changeSpec: (node: string, vmid: number, body: SpecChangeRequest) =>
+    post<SpecChangeResult>(`/lxc/${node}/${vmid}/spec`, body),
   /** 把 rootfs / mpN 迁到别的存储 */
   moveVolume: (node: string, vmid: number, body: LxcMoveRequest) =>
     post<TaskResponse>(`/lxc/${node}/${vmid}/move`, body),
@@ -1923,13 +1958,15 @@ export const usersApi = {
    * （它们不归任何区域管理员管）。
    */
   regions: () => get<string[]>('/users/regions'),
-  /** 审批通过注册申请，同时定下角色与权限 */
+  /** 审批通过注册申请，同时定下角色、权限与所属租户 */
   approve: (
     username: string,
     body: {
       role: string;
       permissions?: string[] | null;
       set_permissions?: boolean;
+      /** 审批人确认的归属租户；空串由后端明确拒绝 */
+      tenant_id?: string;
     },
   ) => post<UserOut>(`/users/${username}/approve`, body),
   /** 拒绝注册申请（账号保留，状态置为 rejected） */

@@ -3,7 +3,7 @@
    ==========================================================================
 
    唯一来源是后端 ``backend/app/security.py`` 里的 ``PERMISSION_CATALOG``
-   （18 个域、57 个键）。这里手写一份而不是运行时拉取，理由是：
+   （18 个域、59 个键）。这里手写一份而不是运行时拉取，理由是：
 
    * 权限判定散在几十个组件里，写的又是**裸字符串** —— 拼错一个（``vm.powers``）
      前后端都是静默失败（后端 403、前端按钮不显示），是最难查的一类问题。
@@ -33,6 +33,7 @@ export const PERMISSION_KEYS = [
   'ct.backup',
   'ct.clone',
   'ct.config',
+  'ct.config.custom',
   'ct.console',
   'ct.create',
   'ct.delete',
@@ -75,6 +76,7 @@ export const PERMISSION_KEYS = [
   'vm.backup',
   'vm.clone',
   'vm.config',
+  'vm.config.custom',
   'vm.console',
   'vm.create',
   'vm.delete',

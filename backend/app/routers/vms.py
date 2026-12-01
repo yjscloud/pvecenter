@@ -36,6 +36,7 @@ from .. import (
     quota,
     security,
     sshremote,
+    spec_change,
     store,
     vmconfig,
 )
@@ -66,6 +67,7 @@ from ..schemas import (
     CloneRequest,
     CloudInitSpec,
     GuestPasswordRequest,
+    GuestSpecChangeRequest,
     IpConfigRequest,
     MigrateRequest,
     MoveDiskRequest,
@@ -1343,9 +1345,8 @@ async def create_vm(
     # 放在最前面，别等做完 DNS / VMID / 存储探测才告诉人家不行。
     await quota.enforce_for_create(user, request, "vm")
     # --- 资源额度（按所有者分配）：核数 / 内存 / 磁盘 ---
-    # 从模板克隆（clone_from）时磁盘随来源机器，请求体里通常没有 disks —— 交给
-    # source 去读数里取，别当成 0。规格给了系统盘目标容量时以它为准：实际下发
-    # 的就是那个容量（扩容后），按模板盘算会漏掉差额。
+    # 克隆时磁盘随来源机器，磁盘总量要把「系统盘目标容量 + 额外数据盘」一起算，
+    # 只算一边会漏掉整块盘（见 _requested_disk_gb）。
     await quota.enforce_create(
         user,
         request,
@@ -1353,11 +1354,7 @@ async def create_vm(
         spec={
             "cores": payload.cores * payload.sockets,
             "memory_mb": payload.memory,
-            "disk_gb": (
-                payload.clone_from.disk_size
-                if payload.clone_from and payload.clone_from.disk_size
-                else (sum(disk.size for disk in payload.disks) or None)
-            ),
+            "disk_gb": _requested_disk_gb(payload),
         },
         source=(payload.clone_from.node, payload.clone_from.vmid)
         if payload.clone_from
@@ -1783,7 +1780,7 @@ async def create_vms_batch(
         {
             "cores": item.cores * item.sockets,
             "memory_mb": item.memory,
-            "disk_gb": sum(disk.size for disk in item.disks) or None,
+            "disk_gb": _requested_disk_gb(item),
         }
         for item in payload.items
     ]
@@ -1822,12 +1819,25 @@ def _audit_detail(fields: Dict[str, Any]) -> str:
     )
 
 
+def _requested_disk_gb(payload: VmCreateRequest) -> Optional[int]:
+    """本次创建实际会占用的磁盘总量（GB），供额度预检使用。
+
+    克隆时模板自带系统盘，``clone.disk_size`` 是要求扩到多少；``disks`` 里的是
+    **额外数据盘**（克隆完成后另行分配）。只算其中一边，额度就会少算一整块盘：
+    只算 ``disks`` 会漏掉系统盘，只算 ``disk_size`` 会漏掉数据盘。
+    非克隆路径的 ``disks`` 就是全部磁盘，沿用求和。
+    """
+    extra = sum(int(disk.size or 0) for disk in payload.disks)
+    if payload.clone_from:
+        return (int(payload.clone_from.disk_size or 0) + extra) or None
+    return extra or None
+
+
 async def _resize_cloned_rootfs(
     client: Any,
     node: str,
     vmid: int,
     target_gb: int,
-    interface_hint: str = "",
     linked_clone: bool = False,
 ) -> Tuple[str, bool]:
     """克隆完成后把系统盘扩到 ``target_gb``（只增不减），返回 (说明, 是否达成)。
@@ -1842,8 +1852,8 @@ async def _resize_cloned_rootfs(
       如实标成「未达成」，别让用户以为规格生效了；
     * **失败不抛**：机器已经建好了，为一次扩容回滚整个创建更糟 —— 把原因
       如实回给调用方（前端提示），机器仍可用；
-    * **挑系统盘**：优先用调用方给的 ``interface_hint``，其次按 boot order /
-      盘位判定（见 :func:`diskspec.boot_disk_entry`），不再假定第一块就是系统盘；
+    * **挑系统盘**：按 boot order / 盘位判定（见
+      :func:`diskspec.boot_disk_entry`），不假定第一块就是系统盘；
     * **读回校验**：resize 在 PVE 侧是任务，接口返回成功不等于卷已长大；
       不读回就无法区分「扩了」与「看起来扩了」。
     """
@@ -1857,10 +1867,7 @@ async def _resize_cloned_rootfs(
     disks = vmconfig.parse_config_disks(config)
     if not disks:
         return "系统盘未扩容：未找到磁盘", False
-    disk = next(
-        (d for d in disks if interface_hint and d.get("interface") == interface_hint),
-        None,
-    ) or diskspec.boot_disk_entry(config) or disks[0]
+    disk = diskspec.boot_disk_entry(config) or disks[0]
     current = vmconfig.disk_size_to_gb(str(disk.get("size") or ""))
     if current is not None and current > target_gb:
         logger.warning(
@@ -2062,16 +2069,56 @@ async def _create_from_clone(
     disk_ok = True
     disk_gb = 0
     if clone.disk_size:
-        hint = str(payload.disks[0].interface or "") if payload.disks else ""
+        # 系统盘按 boot order / 盘位判定（见 _resize_cloned_rootfs）。克隆路径里
+        # payload.disks 是额外数据盘，不能拿它当系统盘，否则扩容会打到数据盘上。
         disk_note, disk_ok = await _resize_cloned_rootfs(
             client,
             target_node,
             vmid,
             int(clone.disk_size),
-            hint,
             linked_clone=not bool(clone.full),
         )
         disk_gb = int(clone.disk_size)
+
+    # ---- 额外数据盘 ----
+    # 克隆只复制模板自带的磁盘；请求里的 disks 是用户在「存储」区块加的额外盘，
+    # 克隆完成后按存储类型逐个分配。槽位由后端挑第一个空闲的 scsiN —— 模板可能
+    # 已经占了 scsi0 / scsi1，前端硬编码槽号会撞键。
+    if payload.disks:
+        storage_types = await _storage_type_map(target_node)
+        try:
+            layout = await client.qemu_config(target_node, vmid) or {}
+        except ProxmoxError:
+            layout = dict(current_config)
+        allocation: Dict[str, str] = {}
+        try:
+            for disk in payload.disks:
+                key = vmconfig.next_free_key(
+                    "scsi", {**layout, **allocation}, 31
+                )
+                allocation[key] = vmconfig.format_disk_config(
+                    disk, storage_types.get(disk.storage, "")
+                )
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=409,
+                detail=f"虚拟机 {vmid} 已创建，但附加数据盘失败：{exc}",
+            ) from exc
+        try:
+            await client.qemu_set_config(target_node, vmid, allocation)
+        except ProxmoxError as exc:
+            await security.audit(
+                request,
+                user,
+                "vm.disk.add",
+                target=f"{target_node}/{vmid}",
+                result="failed",
+                detail=exc.message,
+            )
+            raise HTTPException(
+                status_code=207,
+                detail=f"虚拟机 {vmid} 已克隆，但附加数据盘失败：{exc.message}",
+            ) from exc
 
     # 克隆完成、覆盖配置已应用后按需自动开机（best-effort，失败不影响克隆结果）。
     started = False
@@ -2336,6 +2383,12 @@ async def delete_vm(
     # 读数缓存里还留着这台机器，主动作废掉 —— 否则删除后的几秒内
     # 「我的额度」仍旧显示旧用量，看起来就像额度没恢复。
     quota.invalidate()
+    # 模板元信息（系统盘容量 / 磁盘所在存储）按 vmid 缓存 5 分钟：模板被删掉后
+    # 同号重建（PVE 会把最小空闲 VMID 分给新机器），旧值会贴到新模板上 —— 那时
+    # 界面上就会出现「20G 的模板显示 200G」。这里顺手清掉，代价只是下一次列表
+    # 多读几次 config。
+    pvecache.invalidate("templates:meta:")
+    pvecache.invalidate("vms:template-rootfs:")
     return {"task": task}
 
 
@@ -2790,7 +2843,53 @@ async def resize_disk(
         request, user, "vm.disk.resize", target=f"{node}/{vmid}/{payload.disk}",
         detail={"size": payload.size},
     )
+    # 扩容会改变系统盘容量：模板元信息与克隆前容量校验都是按 vmid 缓存的，
+    # 不清就会继续用扩容前的数字（模板页 / 下发摘要显示的容量对不上）。
+    pvecache.invalidate("templates:meta:")
+    pvecache.invalidate("vms:template-rootfs:")
     return {"task": task}
+
+
+@router.get("/vms/{node}/{vmid}/spec")
+async def get_vm_spec(
+    node: str,
+    vmid: int,
+    user: Dict[str, Any] = Depends(security.require_permission("vm.config")),
+) -> Dict[str, Any]:
+    """规格变更弹窗的现状读数（当前核数 / 内存 / 系统盘 + 命中的预设规格）。
+
+    只给「能改配置」的人看：它暴露系统盘容量与是否模板，属于改配的输入，
+    不是只读视角需要的东西。
+    """
+    return await spec_change.describe(get_client(), "vm", node, vmid)
+
+
+@router.post("/vms/{node}/{vmid}/spec")
+async def change_vm_spec(
+    node: str,
+    vmid: int,
+    payload: GuestSpecChangeRequest,
+    request: Request,
+    user: Dict[str, Any] = Depends(security.require_permission("vm.config")),
+) -> Dict[str, Any]:
+    """改虚拟机规格：核数 / 内存 / 系统盘，一次额度预检、串行执行。
+
+    磁盘只增不减；预设规格的盘比当前小就保持原盘（只改核数与内存）。返回最后一个
+    任务的 UPID，前面几步的 UPID 在 ``steps`` 里 —— 任务队列里能逐条核对。
+    """
+    return await spec_change.apply_change(
+        get_client(),
+        user,
+        request,
+        kind="vm",
+        node=node,
+        vmid=vmid,
+        cores=payload.cores,
+        memory_mb=payload.memory_mb,
+        disk_gb=payload.disk_gb,
+        spec_id=payload.spec_id,
+        restart_after=payload.restart_after,
+    )
 
 
 @router.post("/vms/{node}/{vmid}/move")

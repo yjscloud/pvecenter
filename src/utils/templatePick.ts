@@ -55,6 +55,14 @@ export interface TemplatePickItem {
    * `null` = 读不到（节点离线 / 模板刚删）—— 按「未知」放行，由后端再判一次。
    */
   minDiskGb?: number | null;
+  /**
+   * 排序用的容量（字节）：虚拟机模板取系统盘，容器模板取模板文件大小。
+   *
+   * 快捷卡按它从大到小排；未知（`null`）排在最后。与卡片上显示的那一列
+   * （虚拟机 `metaText` 的磁盘、容器 `sizeText` 的大小）同源，不会出现
+   * 「看着 20G 却排在 100G 前面」。
+   */
+  capacityBytes?: number | null;
   /** 搜索时额外匹配的文本（VMID / 节点 / 存储 / volid） */
   keywords?: string;
   /** 行尾标签，如 `VMID 9000` */
@@ -64,8 +72,7 @@ export interface TemplatePickItem {
 }
 
 /** 虚拟机模板（`TemplateItem` 里选择器用得到的那部分） */
-export interface VmTemplateLike {
-  node: string;
+export interface VmTemplateLike {  node: string;
   vmid: number;
   name: string;
   /** 所属连接：多台 PVE 上节点名与 VMID 都可能重复，必须参与唯一标识 */
@@ -80,6 +87,25 @@ export interface VmTemplateLike {
   rootfs_gb?: number | null;
   /** 模板磁盘所在的存储名；跨节点克隆的判定依据（见 clonePlacement） */
   storages?: string[];
+}
+
+/**
+ * 模板系统盘的展示文本。
+ *
+ * **一处口径**：模板页、克隆源列表、下单摘要都走这里 —— 后端解析出的
+ * `rootfs_gb`（模板 config 里系统盘那条的 `size=`）优先，读不到才退回
+ * `maxdisk`。以前模板页自己用 `formatBytes(maxdisk)`、向导用 `${rootfs_gb}G`，
+ * 同一个模板在两张页面上会给出两个数（20G / 200G），正是这次要修的不一致。
+ */
+export function vmTemplateDiskText(tpl: {
+  rootfs_gb?: number | null;
+  maxdisk?: number | null;
+}): string {
+  const gb = tpl.rootfs_gb;
+  if (typeof gb === 'number' && Number.isFinite(gb) && gb > 0) {
+    return `${Math.round(gb)} GB`;
+  }
+  return tpl.maxdisk ? formatBytes(tpl.maxdisk, 0) : '—';
 }
 
 /** 容器系统模板（`LxcTemplateItem` / `CtSystemTemplate` 的共同部分） */
@@ -176,17 +202,18 @@ export function vmTemplatePickItems(
       cores: tpl.maxcpu,
       vmid: tpl.vmid,
       sizeText: tpl.maxmem ? formatBytes(tpl.maxmem, 0) : '—',
-      // 系统盘优先用后端解析出的整数 GB：`maxdisk` 是字节、还可能把数据盘算进去。
-      metaText: tpl.rootfs_gb
-        ? `${tpl.rootfs_gb}G`
-        : tpl.maxdisk
-          ? formatBytes(tpl.maxdisk, 0)
-          : '—',
+      // 系统盘容量：与模板页共用 vmTemplateDiskText，两张页面不会给出两个数
+      metaText: vmTemplateDiskText(tpl),
       /* 规格容量校验用的下限：后端没给 rootfs_gb 时按 maxdisk 向上取整兜底，
          两者都没有就是 null（不拦）。 */
       minDiskGb:
         tpl.rootfs_gb ??
         (tpl.maxdisk ? Math.ceil(tpl.maxdisk / 1024 ** 3) : null),
+      /* 快捷卡排序口径：系统盘 GB 优先，读不到时用 maxdisk 字节兜底 */
+      capacityBytes:
+        typeof tpl.rootfs_gb === 'number'
+          ? tpl.rootfs_gb * 1024 ** 3
+          : (tpl.maxdisk ?? null),
       keywords: `${tpl.vmid} ${tpl.node} ${tpl.name}`,
       tags: [`VMID ${tpl.vmid}`],
       note: crossNode
@@ -282,6 +309,8 @@ export function ctTemplatePickItems(
     node: tpl.node,
     sizeText: tpl.size ? formatBytes(tpl.size, 0) : '—',
     metaText: tpl.storage,
+    /* 容器没有「系统盘容量」这一说，按模板文件大小排（卡片上显示的也是它） */
+    capacityBytes: tpl.size ?? null,
     keywords: `${tpl.volid} ${tpl.storage} ${tpl.node || ''}`,
   }));
 }

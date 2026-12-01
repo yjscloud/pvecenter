@@ -51,6 +51,7 @@ TOTP_SETUP_ALLOWED_PATHS = frozenset(
         "/api/auth/2fa/setup",
         "/api/auth/2fa/enable",
         "/api/auth/me",
+        "/api/auth/tenant",
         "/api/auth/my-permissions",
         "/api/auth/logout",
         "/api/auth/refresh",
@@ -146,6 +147,10 @@ ROLE_PERMISSIONS["region_admin"] = [
     *ROLE_PERMISSIONS["operator"],
     "vm.assign",
     "ct.assign",
+    # 自定义规格：拆分权限前，界面就是按「超管 / 区域管理员」放行自定义模式的，
+    # 这里保持同一默认，避免升级后区域管理员的能力回退。
+    "vm.config.custom",
+    "ct.config.custom",
 ]
 
 # 租户管理员：本租户内的管理员。
@@ -214,6 +219,12 @@ PERMISSION_CATALOG: List[Dict[str, Any]] = [
             {"key": "vm.console", "label": "控制台", "desc": "打开 VNC 控制台"},
             {"key": "vm.config", "label": "修改配置", "desc": "改 CPU / 内存 / 磁盘 / 网卡等配置"},
             {
+                "key": "vm.config.custom",
+                "label": "自定义规格",
+                "desc": "变更规格时自行填写核数 / 内存 / 磁盘，而不只从预设规格里挑。"
+                "需要同时具备「修改配置」；只勾这一项不会让用户获得变更入口。",
+            },
+            {
                 "key": "vm.migrate",
                 "label": "迁移",
                 "desc": "在节点之间迁移虚拟机（在线或离线）。原先与「修改配置」共用 vm.config，"
@@ -257,6 +268,12 @@ PERMISSION_CATALOG: List[Dict[str, Any]] = [
             {"key": "ct.power", "label": "电源操作", "desc": "开机 / 关机 / 重启 / 挂起"},
             {"key": "ct.console", "label": "控制台", "desc": "打开容器控制台（VNC / 终端）"},
             {"key": "ct.config", "label": "修改配置", "desc": "改 CPU / 内存 / 磁盘 / 网卡 / 挂载点等配置"},
+            {
+                "key": "ct.config.custom",
+                "label": "自定义规格",
+                "desc": "变更规格时自行填写核数 / 内存 / rootfs，而不只从预设规格里挑。"
+                "需要同时具备「修改配置」；只勾这一项不会让用户获得变更入口。",
+            },
             {
                 "key": "ct.migrate",
                 "label": "迁移",
@@ -616,6 +633,12 @@ _BUILTIN_ROLE_ROUNDS: List[Tuple[str, Dict[str, List[str]]]] = [
         "roles_builtin_migrate_split",
         {"operator": ["vm.migrate", "ct.migrate"]},
     ),
+    (
+        # 第三轮：自定义规格从「修改配置」里分出独立权限。区域管理员原本就能用
+        # 自定义模式（旧界面按角色硬编码），拆分后要补上，否则升级即回退。
+        "roles_builtin_custom_spec_split",
+        {"region_admin": ["vm.config.custom", "ct.config.custom"]},
+    ),
 ]
 
 # 内置角色的**权限回收**轮次（与上面的增量合并分开记标记）。
@@ -790,6 +813,24 @@ def effective_permissions(user: Dict[str, Any]) -> List[str]:
 
 def has_user_permission(user: Dict[str, Any], permission: str) -> bool:
     return _has(effective_permissions(user), permission)
+
+
+def require_user_permission(user: Dict[str, Any], permission: str) -> None:
+    """非 dependency 场景的权限断言（按请求体分支、执行器内部）。
+
+    与 :func:`require_permission` 同一套文案与状态码；只是这里拿不到 FastAPI 的
+    ``Depends``（例如「只有填了自定义值才需要这个权限」），所以在调用点显式判。
+    """
+    if has_user_permission(user, permission):
+        return
+    raise HTTPException(
+        status_code=status.HTTP_403_FORBIDDEN,
+        detail=i18n.t(
+            "error.permission_denied_role",
+            permission=permission,
+            role=str((user or {}).get("role") or ""),
+        ),
+    )
 
 
 def permission_keys() -> set:

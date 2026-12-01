@@ -1231,10 +1231,12 @@ export function Users() {
         existingUsers={users}
       />
 
-      {/* ---- 审批通过：分角色 + 可选自定义权限 ---- */}
+      {/* ---- 审批通过：确认归属租户 + 分角色 + 可选自定义权限 ---- */}
       <ApprovalDialog
         user={approveTarget}
         roleOptions={roleOptions}
+        tenants={tenants}
+        canChangeTenant={isAdmin}
         onClose={() => setApproveTarget(null)}
         onDone={() => {
           setApproveTarget(null);
@@ -2562,11 +2564,17 @@ function UserEditor({
 function ApprovalDialog({
   user,
   roleOptions,
+  tenants,
+  canChangeTenant,
   onClose,
   onDone,
 }: {
   user: UserOut | null;
   roleOptions: Array<{ label: string; value: string }>;
+  /** 审批人可选的租户；租户管理员只能拿到自己那一个 */
+  tenants: TenantOut[];
+  /** 只有超管能在审批时改归属（与后端 PUT /users 同口径） */
+  canChangeTenant: boolean;
   onClose: () => void;
   onDone: () => void;
 }) {
@@ -2577,6 +2585,9 @@ function ApprovalDialog({
   const open = Boolean(user);
 
   const [role, setRole] = useState<string>('viewer');
+  /* 审批时确认的归属：默认带出注册时写入的租户，审批人可以改（超管） */
+  const [tenantId, setTenantId] = useState('');
+  const [errors, setErrors] = useState<Record<string, string>>({});
   const [perms, setPerms] = useState<string[]>([]);
   const [useOverride, setUseOverride] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -2594,13 +2605,27 @@ function ApprovalDialog({
     [rolesQuery.data, role],
   );
 
-  /* 每次打开都从「跟随角色」重新起步，避免上一次的勾选残留到这一次 */
+  /* 每次打开都从「跟随角色 + 注册时的租户」重新起步，避免上一次的选择残留 */
   useEffect(() => {
     if (!open) return;
     setRole(user?.role || 'viewer');
+    setTenantId(user?.tenant_id || '');
+    setErrors({});
     setUseOverride(false);
     setPerms([]);
   }, [open, user]);
+
+  /* 租户管理员列表里没有租户条目时（没 tenant.view），也要让下拉有一项可选：
+     申请人与当前审批人同租户，这条兜底值就是后端会写回的租户。 */
+  const tenantOptions =
+    tenants.length > 0
+      ? tenants.map((item) => ({
+          label: `${item.name || item.id}（${item.id}）`,
+          value: item.id,
+        }))
+      : tenantId
+        ? [{ label: tenantId, value: tenantId }]
+        : [];
 
   useEffect(() => {
     if (useOverride) return;
@@ -2609,13 +2634,20 @@ function ApprovalDialog({
 
   const submit = async () => {
     if (!user) return;
+    /* 租户是这条注册记录的归属，必须明确选中：后端也会把空串挡下来 */
+    if (!tenantId.trim()) {
+      setErrors({ tenant: t('users.approveTenantRequired') });
+      return;
+    }
+    setErrors({});
     setBusy(true);
     try {
       await usersApi.approve(user.username, {
         role,
         /* 超管固定全权限，覆盖没有意义；顺手清掉历史覆盖 */
-          permissions: role === 'admin' ? null : useOverride ? perms : null,
+        permissions: role === 'admin' ? null : useOverride ? perms : null,
         set_permissions: true,
+        tenant_id: tenantId.trim(),
       });
       toast.success(
         t('users.approvedToast', { name: user.username }),
@@ -2674,6 +2706,31 @@ function ApprovalDialog({
             disabled
             readOnly
             mono
+          />
+        </Field>
+
+        {/* 归属租户：审批时一并确认并写回注册记录。租户管理员看不到别人的
+            租户，下拉虽然只读，值仍是申请人的归属，后端据此放行。 */}
+        <Field
+          label={t('users.fieldTenant')}
+          required
+          hint={
+            canChangeTenant
+              ? t('users.approveTenantHint')
+              : t('users.approveTenantLockedHint')
+          }
+          error={errors.tenant}
+        >
+          <Select
+            value={tenantId}
+            onChange={(e) => {
+              setTenantId(e.target.value);
+              if (e.target.value) setErrors({});
+            }}
+            options={tenantOptions}
+            placeholder={t('users.approveTenantPlaceholder')}
+            disabled={!canChangeTenant}
+            error={errors.tenant}
           />
         </Field>
 

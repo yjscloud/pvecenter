@@ -1,9 +1,16 @@
 /* ==========================================================================
-   pvecenter — 创建虚拟机向导（4 步 + 确认）
+   pvecenter — 创建虚拟机（独立整页）
 
-   同一个弹窗里还有「快速部署」模式（QuickDeployForm）：选规格 → 选位置 → 起名
-   即可下发，适合标准机器；NUMA / PCI 直通 / 多网卡多磁盘这些仍走本向导。
-   两者用一个开关切换 —— 入口只有一个（列表页的「创建虚拟机」）。
+   原先这是盖在列表上的六步弹窗。弹窗里一屏只放得下一步，用户改完后面的配置
+   想回头核对前面的名称 / 节点，就得来来回回翻；确认页又只能看到摘要，改一项
+   要退回好几步。现在改成独立页面（路由 /vms/new）：
+
+     · 所有配置分区一次性铺开，页头的步骤轨迹标出当前段、点一下即可跳转；
+     · 右栏「配置清单」随表单实时更新，创建 / 取消固定在清单下方；
+     · 提交时一次校验全部分区，标红错误并滚到第一处。
+
+   同一个页面里还有「快速部署」模式（QuickDeployForm）：选规格 → 选位置 → 起名
+   即可下发，适合标准机器；NUMA / PCI 直通 / 多网卡多磁盘这些仍走自定义分区。
    ========================================================================== */
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
@@ -23,13 +30,27 @@ import { checkGuestSpec, remainingSummary } from '../utils/quotaSpec';
 import { invalidateQuota } from '../hooks/quotaCache';
 import { errorMessage } from '../api/client';
 import { getGlobalScope } from '../api/scope';
-import { Modal } from './ui/Modal';
+import {
+  CreateFlowTrail,
+  CreateKindTabs,
+  CreateModeCards,
+  CreateModeNote,
+  CreatePageShell,
+  CreateSectionHead,
+  CreateValidationSummary,
+  EMPTY_MODE_DRAFT,
+  mergeDraft,
+  filledDraftCount,
+  scrollToFirstError,
+  useCreateSectionTracker,
+  useTransientNote,
+  type CreateModeDraft,
+} from './CreatePageLayout';
 import { Button, IconButton } from './ui/Button';
 import {
   Checkbox,
   Field,
   Input,
-  SegmentedControl,
   Select,
   Switch,
   Textarea,
@@ -37,7 +58,8 @@ import {
 import { Notice } from './ui/EmptyState';
 import { Badge } from './ui/Badge';
 import { NodePicker } from './NodePicker';
-import { QuickDeployForm } from './QuickDeployForm';
+import { QuickDeployForm, QUICK_SECTION_IDS } from './QuickDeployForm';
+import { QuotaAvailability } from './QuotaAvailability';
 import { SystemTemplatePicker } from './SystemTemplatePicker';
 import {
   clonePlacement,
@@ -49,10 +71,14 @@ import { isPathDisabled, SSH_SECURITY_NAV_PATH } from './Sidebar';
 import {
   IconPlus,
   IconTrash,
+  IconCpu,
   IconCheck,
-  IconAlert,
   IconTemplate,
   IconDisk,
+  IconVm,
+  IconBox,
+  IconSparkle,
+  IconWrench,
 } from './Icons';
 import { useAuth } from '../hooks/useAuth';
 import { useToast } from '../hooks/useToast';
@@ -75,8 +101,9 @@ import {
   isWindowsOstype,
   ostypeLabel,
 } from '../utils/status'
-import { useT, type MessageKey, type TFunc } from '../i18n';
+import { useT, type TFunc } from '../i18n';
 import { formatBytes } from '../utils/format';
+import type { CreateResultPayload } from '../utils/createResult';
 import type {
   CloudInitConfig,
   NumaNodeSpec,
@@ -87,25 +114,29 @@ import type {
 } from '../api/types';
 
 /* ---------------------------------------------------------------------------
-   步骤定义
+   分区定义
    --------------------------------------------------------------------------- */
 
-/* 步骤标题。第 CI_STEP 项在渲染时会被客户机系统的初始化工具名覆盖（Cloud-Init /
-   Cloudbase-Init），这里放「初始化」只是兜底，免得覆盖逻辑漏掉时标题空着 */
-const STEP_KEYS: MessageKey[] = [
-  'vmCreate.stepBasic',
-  'vmCreate.stepMode',
-  'vmCreate.stepSystem',
-  'vmCreate.stepDisks',
-  'vmCreate.stepInit',
-  'vmCreate.stepConfirm',
-];
-
-/* 第 5 步（初始化）在 STEP_KEYS 里的下标。它的标题要随客户机系统变，步骤条与确认页
-   共用这个下标，避免各处硬编码 4。 */
+/* 第 5 个分区（初始化）的下标。它的标题要随客户机系统变（Cloud-Init /
+   Cloudbase-Init），校验与分区序号共用这个下标，避免各处硬编码 4。 */
 const CI_STEP = 4;
 
-type StepIndex = 0 | 1 | 2 | 3 | 4 | 5;
+/* 每个分区在页面里的 DOM id。分区导航、错误定位都按这个前缀找元素 ——
+   抽成常量而不是在各处拼字符串，改名字时只会漏一处。
+
+   没有「确认」分区：右栏的配置清单本来就是逐项汇总，末尾再复述一遍整张单子
+   只是让页面多滚一屏，用户反而要来回对照两份「摘要」。 */
+const SECTION_PREFIX = 'vm-create-';
+
+const SECTION_IDS = [
+  `${SECTION_PREFIX}basic`,
+  `${SECTION_PREFIX}mode`,
+  `${SECTION_PREFIX}system`,
+  `${SECTION_PREFIX}disks`,
+  `${SECTION_PREFIX}init`,
+] as const;
+
+type StepIndex = 0 | 1 | 2 | 3 | 4;
 
 /** 两种下单方式：快速（选规格）与自定义（逐步填写） */
 type CreateMode = 'quick' | 'custom';
@@ -493,15 +524,30 @@ function validateStep(
    --------------------------------------------------------------------------- */
 
 export interface VmCreateWizardProps {
+  /** 页面挂载中即开始取数；保留这个开关是为了让关闭后能停掉请求 */
   open: boolean;
   onClose: () => void;
-  onCreated?: (vmid: number) => void;
+  /** 第二参数是所在节点，第三是机器名：创建成功后页面据此回报到列表顶上 */
+  onCreated?: (vmid: number, node?: string, name?: string) => void;
+  /** 批量下发逐台落定后回调：页面据此跳回列表并带上结果提示卡 */
+  onBatchFinished?: (payload: CreateResultPayload) => void;
+  /** 首屏模式：从容器页带着 ?mode= 切过来时沿用，默认交给下面的自动判断 */
+  initialMode?: CreateMode;
+  /** 切到容器创建：把当前模式带过去，落地页少一次重新选择 */
+  onSwitchKind?: (kind: 'qemu' | 'lxc', mode: CreateMode) => void;
 }
 
-export function VmCreateWizard({ open, onClose, onCreated }: VmCreateWizardProps) {
+export function VmCreateWizard({
+  open,
+  onClose,
+  onCreated,
+  onBatchFinished,
+  initialMode,
+  onSwitchKind,
+}: VmCreateWizardProps) {
   const t = useT();
   const toast = useToast();
-  const { isAdmin } = useAuth();
+  const { isAdmin, hasPermission } = useAuth();
   const queryClient = useQueryClient();
 
   /* 「SSH 安全」入口被面板级开关关掉时，Cloud-Init 那一步的「接入安全管控」整个
@@ -511,7 +557,6 @@ export function VmCreateWizard({ open, onClose, onCreated }: VmCreateWizardProps
   const navDisabled = useUiPrefs().nav_disabled;
   const sshNavOff = isPathDisabled(SSH_SECURITY_NAV_PATH, navDisabled);
 
-  const [step, setStep] = useState<StepIndex>(0);
   const [form, setForm] = useState<FormState>(initialState);
   const [errors, setErrors] = useState<Errors>({});
   const [submitting, setSubmitting] = useState(false);
@@ -519,20 +564,28 @@ export function VmCreateWizard({ open, onClose, onCreated }: VmCreateWizardProps
   const [targetConn, setTargetConn] = useState('');
 
   /**
-   * 快速部署 / 自定义部署。默认选快速 —— 绝大多数创建都是「标准机器」；
-   * 管理员还没定义任何规格时退回自定义（否则一进来就是个空的选择区）。
-   * 用户手动切过之后，就不再被自动改回去。
+   * 快速部署 / 自定义配置。默认快速：绝大多数创建是「标准机器」，选规格、
+   * 选位置、起名即可下单；需要调 NUMA / 多网卡 / Cloud-Init 的再切到自定义。
+   * 管理员一个规格都没定义时退回自定义 —— 否则一进来是个空的选择区。
+   * 用户手动切过之后，就不再被自动判断改回去。
    */
-  const [mode, setMode] = useState<CreateMode>('quick');
-  const modeTouchedRef = useRef(false);
-  /** 用户主动切换：记下来，别再被「有没有规格」的自动判断覆盖 */
-  const pickMode = (next: CreateMode) => {
-    modeTouchedRef.current = true;
-    setMode(next);
-  };
+  const [mode, setMode] = useState<CreateMode>(initialMode ?? 'quick');
+  /* 从别的创建页带着模式过来（?mode=）也算「用户已经选过」：不要再被规格表
+     的自动判断改回去，否则切过来看到的是另一个模式。 */
+  const modeTouchedRef = useRef(Boolean(initialMode));
 
-  /* 规格表：只为「默认用哪种模式」而读。表单自己也读同一份，react-query 缓存
-     共用，不会多一次请求 */
+  /* 两种模式互传的那几项（名称 / 标签 / 位置）。快速部署每次改动写进 ref，
+     切换时才读；从自定义切回快速时，把当前值作为 seed 交下去（见 pickMode）。 */
+  const quickDraftRef = useRef<CreateModeDraft>(EMPTY_MODE_DRAFT);
+  const [quickSeed, setQuickSeed] = useState<CreateModeDraft>(EMPTY_MODE_DRAFT);
+  const [modeNote, notifyModeNote] = useTransientNote();
+  const onQuickDraft = useCallback((next: CreateModeDraft) => {
+    /* 只写 ref：这是随每次按键来的值，进 state 会让整张单子跟着重渲染 */
+    quickDraftRef.current = next;
+  }, []);
+
+  /* 规格表：只为「默认用哪种模式」而读。快速部署自己也读同一份，react-query
+     缓存共用，不会多一次请求 */
   const specsQuery = useQuery({
     queryKey: ['config', 'specs'],
     queryFn: configApi.getSpecs,
@@ -580,6 +633,63 @@ export function VmCreateWizard({ open, onClose, onCreated }: VmCreateWizardProps
     if (!region) return list;
     return list.filter((c) => (c.region ?? '').trim() === region);
   }, [connectionsQuery.data, region]);
+
+  /**
+   * 切换创建方式：把两边同名的那几项（名称 / 标签 / 位置）带过去，并给一句
+   * 「带过去几项」的行内提示。
+   *
+   * 两条方向的处理不同：切到自定义时目标表单是常驻的 state，直接并进去；切回
+   * 快速时那个组件会重新挂载，把当前值作为初值交下去即可。两处都只搬非空值 ——
+   * 刚填完的那边为准，没填的字段不抹掉另一边已有的内容。
+   * 点当前已选的那张卡不算切换，什么都不做。
+   */
+  const pickMode = (next: CreateMode) => {
+    if (next === mode) return;
+    modeTouchedRef.current = true;
+    if (next === 'custom') {
+      const { next: merged, carried } = mergeDraft(quickDraftRef.current, {
+        name: form.name,
+        tags: form.tags,
+        targetConn,
+        region,
+        node: form.node,
+      });
+      if (carried > 0) {
+        setForm((prev) => ({
+          ...prev,
+          name: merged.name,
+          tags: merged.tags,
+          node: merged.node,
+        }));
+        setTargetConn(merged.targetConn);
+        setRegion(merged.region);
+        /* 主机若也跟着换了，上面的节点会被「换主机就清节点」那个效果抹掉 ——
+           旧节点属于旧主机，带过去本来也不成立，交给新主机的自动填充更稳妥。 */
+      }
+      notifyModeNote(
+        carried > 0
+          ? t('guestCreate.modeCarried', { count: carried })
+          : t('guestCreate.modeToCustom'),
+      );
+    } else {
+      const seed: CreateModeDraft = {
+        name: form.name,
+        tags: form.tags,
+        targetConn,
+        region,
+        node: form.node,
+      };
+      setQuickSeed(seed);
+      /* 快速表单一挂载就会重置这些字段，能带过去的项数就是自定义这边填了几项 */
+      const carried = filledDraftCount(seed);
+      notifyModeNote(
+        carried > 0
+          ? t('guestCreate.modeCarried', { count: carried })
+          : t('guestCreate.modeToQuick'),
+      );
+    }
+    setMode(next);
+  };
 
   /* 面板配置的默认 DNS（服务端设置），用于预填 DNS 输入框 */
   const vmDefaultsQuery = useQuery({
@@ -690,13 +800,16 @@ export function VmCreateWizard({ open, onClose, onCreated }: VmCreateWizardProps
   /* ---- 打开/关闭时初始化：始终回到默认值
      （创建方式 = 从模板克隆，克隆方式 = 链接克隆）---- */
   useEffect(() => {
-    setStep(0);
     setForm(initialState);
     setErrors({});
     setTargetConn('');
     setMode('quick');
     modeTouchedRef.current = false;
-  }, [open]);
+    /* 上一次留下的草稿与提示不能跨次生效：新开一张单子就是干净的一张 */
+    quickDraftRef.current = EMPTY_MODE_DRAFT;
+    setQuickSeed(EMPTY_MODE_DRAFT);
+    notifyModeNote(null);
+  }, [open, notifyModeNote]);
 
   /* 预填面板默认 DNS：每次打开只填一次，用户自己写的值不会被覆盖。
      留空也不会导致机器没有 DNS —— 后端在写入时仍会套用这个默认值。 */
@@ -978,7 +1091,7 @@ export function VmCreateWizard({ open, onClose, onCreated }: VmCreateWizardProps
   /* ---- 客户机初始化工具：Cloud-Init / Cloudbase-Init ----
      Windows 上跑的**不是** cloud-init（官方版装不上 Windows 原生系统，换成
      Cloudbase-Init），所以名字与默认值都得按系统分流。派生值在这里算一次，
-     步骤条 / 表单 / 确认页共用，免得某处漏改又冒出「Windows 的 cloud-init」。 */
+     步骤条 / 表单 / 右栏摘要共用，免得某处漏改又冒出「Windows 的 cloud-init」。 */
   const windowsGuest = isWindowsOstype(form.ostype);
   const ciName = initAgentName(form.ostype);
 
@@ -989,10 +1102,24 @@ export function VmCreateWizard({ open, onClose, onCreated }: VmCreateWizardProps
   /* 启动顺序留空时后端会按「磁盘 → 光驱 → 网卡」自动设置（见
      backend/app/vmconfig.py 的 boot 注释：光驱必须进名单，否则空盘时引导不起来）。 */
 
-  /* 网卡是否填了静态 IP（确认页用它区分「Windows 不会自动下发 IP」） */
-  const netHasStaticIp = hasStaticIpOnNics(form);
   /* 实际是否下发初始化配置：与提交、校验共用 initActive，只有一处判据 */
   const ciActive = initActive(form);
+
+  /** 跳到某个分区（导航与校验失败定位共用） */
+  const scrollToSection = useCallback((id: string) => {
+    document.getElementById(id)?.scrollIntoView({
+      behavior: 'smooth',
+      block: 'start',
+    });
+  }, []);
+
+  /* 一次校验全部分区后，错误分散在整页各处：把第一处标红的字段带到眼前，
+     比只说「有 N 处需要修正」有用得多。只在 errors 变化（提交 / 切换）时跑，
+     输入过程中不会把页面拽走。 */
+  useEffect(() => {
+    if (Object.keys(errors).length === 0) return;
+    scrollToFirstError();
+  }, [errors]);
 
   /* 切换操作系统：换了体系（Windows ↔ Linux）就复位初始化开关与默认用户名，
      并把 virtio 的磁盘 / 网卡换成 SATA / E1000（Windows 认不出 virtio 硬件，
@@ -1010,24 +1137,6 @@ export function VmCreateWizard({ open, onClose, onCreated }: VmCreateWizardProps
       if (nowWindows) applyWindowsCompat(next);
       return next;
     });
-  };
-
-  /* ---- 步骤导航 ---- */
-  const goNext = () => {
-    const e = validateStep(t, step, form, takenVmids);
-    setErrors(e);
-    if (Object.keys(e).length > 0) {
-      toast.warning(
-        t('vmCreate.toastCheckForm'),
-        t('vmCreate.toastCheckFormHint'),
-      );
-      return;
-    }
-    if (step < 5) setStep((s) => (s + 1) as StepIndex);
-  };
-
-  const goPrev = () => {
-    if (step > 0) setStep((s) => (s - 1) as StepIndex);
   };
 
   /* ---- 提交 ---- */
@@ -1051,18 +1160,18 @@ export function VmCreateWizard({ open, onClose, onCreated }: VmCreateWizardProps
 
     /* 「从模板克隆」但选中的模板已经不在列表里（模板被删 / 换了主机）：
        此时 cloneFrom 是一段失效的引用，若继续往下走会掉进「全新安装」分支，
-       悄悄建出一台空盘机器 —— 宁可退回上一步让用户重选。 */
+       悄悄建出一台空盘机器 —— 宁可退回「创建方式」让用户重选。 */
     if (form.mode === 'clone' && !selectedCloneSource) {
       toast.error(
         t('vmCreate.cloneSourceEmptyTitle'),
         t('templatePicker.vmEmptyHint'),
       );
-      setStep(1);
+      scrollToSection(SECTION_IDS[1]);
       return;
     }
 
     // 全新创建：IP 在网卡上配置，折叠进初始化下发；克隆：用初始化步骤里的 IP 列表。
-    // ciActive（实际是否下发）在组件体里算好了 —— 确认页显示的就是同一个值。
+    // ciActive（实际是否下发）在组件体里算好了 —— 右栏摘要显示的就是同一个值。
     const netIpConfigs = form.networks.map((n) => {
       /* 静态但地址空着（池子没配 / 用户清空了）：退回 DHCP 而不是提交一个
          空 ip，否则 PVE 会写出一行 `ip=` 的 cloud-init 配置，机器起来没地址。 */
@@ -1239,7 +1348,7 @@ export function VmCreateWizard({ open, onClose, onCreated }: VmCreateWizardProps
       void queryClient.invalidateQueries({ queryKey: ['guests'] });
       void queryClient.invalidateQueries({ queryKey: ['storages'] });
       invalidateQuota(queryClient);
-      onCreated?.(result.vmid ?? Number(form.vmid));
+      onCreated?.(result.vmid ?? Number(form.vmid), form.node, payload.name);
       onClose();
     } catch (err) {
       toast.error(t('vmCreate.toastCreateFailed'), errorMessage(err));
@@ -1437,195 +1546,337 @@ export function VmCreateWizard({ open, onClose, onCreated }: VmCreateWizardProps
     [form.disks],
   );
 
-  /* ---- 当前步骤错误数量 ---- */
-  const currentErrors = Object.keys(errors).length;
+  /* ---- 当前错误数量（右栏校验汇总用） ---- */
+  const errorCount = Object.keys(errors).length;
 
-  return (
-    <Modal
-      open={open}
-      onClose={onClose}
-      title={t('vmCreate.modalTitle')}
-      description={t('vmCreate.modalDesc')}
-      size="lg"
-      closeOnOverlay={false}
-      footer={
-        /* 快速模式自带提交按钮（在表单末尾），这里不再重复一套 footer */
-        mode === 'quick' ? undefined : (
-        <>
-          <div className="flex-1">
-            {currentErrors > 0 ? (
-              <span className="fs-sm text-danger flex items-center gap-6">
-                <IconAlert size={14} />
-                {t('vmCreate.errorsCount', { count: currentErrors })}
-              </span>
-            ) : null}
-          </div>
-          <Button
-            variant="secondary"
-            onClick={step === 0 ? onClose : goPrev}
-            disabled={submitting}
-          >
-            {step === 0 ? t('common.cancel') : t('vmCreate.prev')}
-          </Button>
-          {step < 5 ? (
-            <Button variant="primary" onClick={goNext}>
-              {t('vmCreate.next')}
-            </Button>
-          ) : (
-            <Button
-              variant="primary"
-              onClick={submit}
-              loading={submitting}
-              disabled={
-                (quotaQuery.data ? !quotaQuery.data.can_create : false) ||
-                quotaOver.length > 0
-              }
-              title={
-                quotaOver.length
-                  ? t('vmCreate.quotaSpecOver')
-                  : quotaQuery.data && !quotaQuery.data.can_create
-                    ? isAdmin
-                      ? t('vmCreate.quotaUsedUp')
-                      : t('quota.askAdmin')
-                    : undefined
-              }
-            >
-              {t('vmCreate.submit')}
-            </Button>
-          )}
-        </>
-        )
-      }
-    >
-      {/* ---- 快速 / 自定义：入口只有一个（列表页的「创建虚拟机」）---- */}
-      <div className="flex items-center gap-12 flex-wrap mb-16">
-        <SegmentedControl<CreateMode>
-          value={mode}
-          onChange={pickMode}
-          ariaLabel={t('vmCreate.modeAria')}
-          options={[
-            { label: t('vmCreate.modeQuick'), value: 'quick' },
-            { label: t('vmCreate.modeCustom'), value: 'custom' },
-          ]}
+  /* 高级设置里有错时要自动展开，否则校验定位滚到一个收起的 <details> 上，
+     用户只会看见它安静地合着 */
+  const advancedError = Object.keys(errors).some(
+    (key) => key === 'numaAffinity' || key.startsWith('numa-'),
+  );
+
+  /* 高级设置：折叠标题的 NUMA 状态、卡片里的「当前配置」和节点计数都取自这里。
+     只数真正会下发的节点（cpus 为空的空行不算）。 */
+  const numaBoundCount = form.numaNodes.filter((node) => node.cpus.trim()).length;
+
+  /* 流程轨迹：快速 4 段、自定义 5 段，切模式时整条换掉。
+     初始化那段的标题随客户机系统变（Cloud-Init / Cloudbase-Init），直接复用 ciName，
+     免得轨迹上写着 cloud-init、正文里却是 Cloudbase-Init。 */
+  const customSteps = useMemo(
+    () => [
+      { id: SECTION_IDS[0], label: t('vmCreate.stepBasic') },
+      { id: SECTION_IDS[1], label: t('vmCreate.stepMode') },
+      { id: SECTION_IDS[2], label: t('vmCreate.stepSystem') },
+      { id: SECTION_IDS[3], label: t('vmCreate.stepDisks') },
+      { id: SECTION_IDS[4], label: ciName },
+    ],
+    [t, ciName],
+  );
+
+  const quickSteps = useMemo(
+    () => [
+      { id: QUICK_SECTION_IDS[0], label: t('quickDeploy.sectionNameLogin') },
+      { id: QUICK_SECTION_IDS[1], label: t('quickDeploy.sectionLocation') },
+      { id: QUICK_SECTION_IDS[2], label: t('quickDeploy.sectionSpecImage') },
+      { id: QUICK_SECTION_IDS[3], label: t('quickDeploy.sectionNetwork') },
+    ],
+    [t],
+  );
+
+  const flowSteps = mode === 'quick' ? quickSteps : customSteps;
+  const flowIds = useMemo(() => flowSteps.map((step) => step.id), [flowSteps]);
+  const activeSection = useCreateSectionTracker(flowIds);
+
+  /* 额度用尽：创建按钮禁掉，原因写在 title 上（与列表页同一套说法） */
+  const quotaBlocked = Boolean(
+    (quotaQuery.data ? !quotaQuery.data.can_create : false) ||
+      quotaOver.length > 0,
+  );
+  const quotaBlockedHint = quotaOver.length
+    ? t('vmCreate.quotaSpecOver')
+    : quotaQuery.data && !quotaQuery.data.can_create
+      ? isAdmin
+        ? t('vmCreate.quotaUsedUp')
+        : t('quota.askAdmin')
+      : undefined;
+
+  /* 额度提示压成一行：全局台数 + 名下资源额度 + 读取失败，能并的都并。
+     两块 Notice 叠在一起会把分区 1 的首屏占掉一半，而这只是背景信息。 */
+  const quotaParts = useMemo(() => {
+    const parts: string[] = [];
+    const q = quotaQuery.data;
+    if (q?.limited) {
+      parts.push(
+        q.can_create
+          ? t('vmCreate.quotaRemaining', { count: q.remaining })
+          : isAdmin
+            ? t('vmCreate.quotaSummaryFull', {
+                quota: q.quota,
+                used: q.used,
+              })
+            : `${t('vmCreate.quotaUsedUp')} ${t('quota.askAdmin')}`,
+      );
+    }
+    if (mySummary) {
+      parts.push(
+        t('vmCreate.quotaSpecRemaining', { summary: mySummary }) +
+          (quotaOver.length ? ` ${t('vmCreate.quotaSpecOver')}` : ''),
+      );
+    }
+    if (q?.count_error) {
+      parts.push(t('vmCreate.quotaCountError', { count: q.count_error }));
+    }
+    return parts;
+  }, [quotaQuery.data, mySummary, quotaOver.length, isAdmin, t]);
+
+  /* 右栏清单：下单前最该确认的几行，也是全页唯一的一份摘要 —— 表单末尾不再
+     重复一份同样的「确认」分区。逐字复述整份表单会把侧栏撑成第二条滚动条，
+     反而没人读。 */
+  const briefSummary = (
+    <div className="summary-list">
+      {/* 配置清单开头先看额度：本次这台机器占多少、下单后还剩多少 */}
+      <QuotaAvailability
+        quota={quotaQuery.data}
+        group={myGroup}
+        countUnit={t('quota.unitGuest')}
+        specOver={quotaOver.length > 0}
+        loading={quotaQuery.isLoading || myQuotaQuery.isLoading}
+        order={{
+          count: 1,
+          cores: (form.cores || 0) * (form.sockets || 1),
+          memory_mb: form.memory || null,
+          disk_gb: diskTotal ? diskTotal / 1024 ** 3 : null,
+        }}
+      />
+      <div className="summary-group">
+        <div className="summary-group-title">{t('guestCreate.briefBasic')}</div>
+        <SummaryRow label={t('common.name')} value={form.name || '—'} />
+        <SummaryRow label="VMID" value={form.vmid || '—'} mono />
+        <SummaryRow
+          label={t('vmCreate.confirmTargetConn')}
+          value={targetConnLabel || '—'}
         />
-        <span className="fs-sm text-muted">
-          {mode === 'quick'
-            ? t('vmCreate.modeQuickHint')
-            : t('vmCreate.modeCustomHint')}
-        </span>
+        <SummaryRow label={t('common.node')} value={form.node || '—'} mono />
       </div>
+      <div className="summary-group">
+        <div className="summary-group-title">{t('guestCreate.briefSpec')}</div>
+        <SummaryRow
+          label={t('guestCreate.briefMode')}
+          value={
+            form.mode === 'clone'
+              ? t('vmCreate.cloneFromTemplate')
+              : t('vmCreate.installFresh')
+          }
+        />
+        <SummaryRow
+          label="CPU"
+          value={t('vmCreate.confirmCpuSummary', {
+            cpu: form.cpuType,
+            cores: form.cores,
+            sockets: form.sockets,
+          })}
+          mono
+        />
+        <SummaryRow
+          label={t('vmCreate.confirmMemory')}
+          value={`${form.memory} MB`}
+          mono
+        />
+        <SummaryRow
+          label={t('vmCreate.confirmOstype')}
+          value={ostypeLabel(form.ostype, t)}
+        />
+      </div>
+      <div className="summary-group">
+        <div className="summary-group-title">{t('guestCreate.briefStorage')}</div>
+        <SummaryRow
+          label={t('vmCreate.stepDisks')}
+          value={t('guestCreate.briefDisks', {
+            count: form.disks.length,
+            total: formatBytes(diskTotal),
+          })}
+        />
+        <SummaryRow
+          label={t('guestCreate.briefNics')}
+          value={t('guestCreate.briefNicsValue', { count: form.networks.length })}
+        />
+        <SummaryRow
+          label={ciName}
+          value={ciActive ? t('vmCreate.ciEnabled') : t('vmCreate.ciDisabled')}
+        />
+      </div>
+    </div>
+  );
 
+  /* 右栏操作区：创建 / 取消。桌面放清单下方，窄屏由外壳再钉一条底部操作条，
+     两处是同一份节点，不会各点各的。校验汇总条留在清单里（见 summaryFoot）——
+     窄屏底部条只放两个按钮，塞一条红字进去会把按钮挤没。 */
+  const pageActions =
+    mode === 'quick' ? undefined : (
+      <>
+        <Button
+          variant="primary"
+          onClick={submit}
+          loading={submitting}
+          disabled={quotaBlocked}
+          title={quotaBlockedHint}
+        >
+          {t('vmCreate.submit')}
+        </Button>
+        <Button variant="secondary" onClick={onClose} disabled={submitting}>
+          {t('common.cancel')}
+        </Button>
+      </>
+    );
+
+  /* 清单底部：提交说明 + 校验汇总（有错误时才出现） */
+  const summaryFoot =
+    mode === 'quick' ? undefined : (
+      <CreateValidationSummary
+        count={errorCount}
+        message={t('vmCreate.errorsCount', { count: errorCount })}
+        hint={t('guestCreate.summaryHint')}
+        jumpLabel={t('guestCreate.checkJump')}
+        onJump={scrollToFirstError}
+      />
+    );
+
+  /* 快速模式自带下单摘要与按钮，侧栏改成「三级选择怎么做」的说明 +
+     切到自定义的入口 —— 两栏都不会空着，也不重复一套按钮。 */
+  return (
+    <CreatePageShell
+      icon={<IconVm size={22} />}
+      title={t('vmCreate.modalTitle')}
+      description={t('vmCreate.pageDesc')}
+      backLabel={t('guestCreate.back')}
+      onBack={onClose}
+      kindSwitch={
+        onSwitchKind ? (
+          <CreateKindTabs<'qemu' | 'lxc'>
+            label={t('guestCreate.kindLabel')}
+            value="qemu"
+            ariaLabel={t('guestCreate.kindAria')}
+            onChange={(kind) => onSwitchKind(kind, mode)}
+            options={[
+              {
+                value: 'qemu',
+                label: t('guestCreate.kindVm'),
+                tag: 'QEMU',
+                icon: <IconVm size={13} />,
+              },
+              {
+                value: 'lxc',
+                label: t('guestCreate.kindLxc'),
+                tag: 'LXC',
+                icon: <IconBox size={13} />,
+                disabled: !hasPermission('ct.create'),
+                disabledHint: t('guestCreate.kindNoPerm', {
+                  kind: t('guestCreate.kindLxc'),
+                }),
+              },
+            ]}
+          />
+        ) : undefined
+      }
+      modeLabel={t('guestCreate.modeLabel')}
+      modeSwitch={
+        <>
+          <CreateModeCards<CreateMode>
+            value={mode}
+            onChange={pickMode}
+            ariaLabel={t('vmCreate.modeAria')}
+            options={[
+              {
+                value: 'quick',
+                label: t('vmCreate.modeQuick'),
+                desc: t('vmCreate.modeQuickHint'),
+                badge: t('guestCreate.modeRecommended'),
+                icon: <IconSparkle size={16} />,
+                points: [
+                  t('vmCreate.modeQuickPoint1'),
+                  t('vmCreate.modeQuickPoint2'),
+                  t('vmCreate.modeQuickPoint3'),
+                ],
+              },
+              {
+                value: 'custom',
+                label: t('vmCreate.modeCustom'),
+                desc: t('vmCreate.modeCustomHint'),
+                icon: <IconWrench size={16} />,
+                points: [
+                  t('vmCreate.modeCustomPoint1'),
+                  t('vmCreate.modeCustomPoint2'),
+                  t('vmCreate.modeCustomPoint3'),
+                ],
+              },
+            ]}
+          />
+          <CreateModeNote note={modeNote} />
+        </>
+      }
+      flowLabel={t('guestCreate.pathLabel')}
+      flowMeta={t('guestCreate.pathCount', { count: flowSteps.length })}
+      flow={
+        <CreateFlowTrail
+          steps={flowSteps}
+          activeId={activeSection}
+          onJump={scrollToSection}
+          ariaLabel={t('vmCreate.stepsAria')}
+        />
+      }
+      summaryTitle={
+        mode === 'quick'
+          ? t('guestCreate.orderSummaryTitle')
+          : t('guestCreate.summaryTitle')
+      }
+      summaryBadge={mode === 'quick' ? null : t('guestCreate.vmBadge')}
+      summary={mode === 'quick' ? undefined : briefSummary}
+      summaryFoot={summaryFoot}
+      actions={pageActions}
+    >
       {mode === 'quick' ? (
-        /* 快速模式自带提交按钮（在表单末尾），所以上面的 footer 让位 */
+        /* 快速模式自带提交按钮（在表单末尾），右栏不再重复一套 */
         <QuickDeployForm
           open={open}
           kind="qemu"
           onCreated={onCreated}
+          onBatchFinished={onBatchFinished}
           onClose={onClose}
           onSwitchToCustom={() => pickMode('custom')}
+          draft={quickSeed}
+          onDraftChange={onQuickDraft}
         />
       ) : (
-        <>
-      {/* ---- 步骤条 ---- */}
-      <div
-        className="wizard-steps"
-        role="list"
-        aria-label={t('vmCreate.stepsAria')}
-      >
-        {STEP_KEYS.map((key, i) => (
-          <div
-            key={key}
-            role="listitem"
-            className={`wizard-step ${i === step ? 'is-active' : ''} ${
-              i < step ? 'is-done' : ''
-            }`}
-          >
-            <span className="wizard-step-num" aria-hidden="true">
-              {i < step ? <IconCheck size={12} /> : i + 1}
-            </span>
-            <span className="wizard-step-label">
-              {i === CI_STEP ? ciName : t(key)}
-            </span>
-            {i < STEP_KEYS.length - 1 ? (
-              <span
-                className={`wizard-connector ${i < step ? 'is-done' : ''}`}
-                aria-hidden="true"
-              />
-            ) : null}
-          </div>
-        ))}
-      </div>
+        <div className="create-surface">
+        {/* ================= 分区 1：基本信息 ================= */}
+        <div className="wizard-section create-section" id={SECTION_IDS[0]}>
+          <CreateSectionHead index={1} title={t('vmCreate.stepBasic')} />
 
-      <div className="wizard-body">
-        {/* ================= 第 1 步：基本信息 ================= */}
-        {step === 0 ? (
-          <div className="wizard-section">
-            {/* 可下发数量：只在管理员设了配额时出现，没设就是不限 */}
-            {quotaQuery.data?.limited ? (
-              <Notice
-                tone={quotaQuery.data.can_create ? 'info' : 'warning'}
-                title={
-                  quotaQuery.data.can_create
-                    ? t('vmCreate.quotaRemaining', {
-                        count: quotaQuery.data.remaining,
-                      })
-                    : t('vmCreate.quotaUsedUp')
-                }
-              >
-                {/* 用尽时的「总量 / 已用」只给管理员：普通用户改不了那份设置，
-                    数字对他没有出口，只需要知道去找谁 */}
-                {quotaQuery.data.can_create
-                  ? t('vmCreate.quotaSummaryOk', {
-                      quota: quotaQuery.data.quota,
-                      used: quotaQuery.data.used,
-                    })
-                  : isAdmin
-                    ? t('vmCreate.quotaSummaryFull', {
-                        quota: quotaQuery.data.quota,
-                        used: quotaQuery.data.used,
-                      })
-                    : t('quota.askAdmin')}
-                {quotaQuery.data.count_error ? (
-                  <>
-                    {t('vmCreate.quotaCountError', {
-                      count: quotaQuery.data.count_error,
-                    })}
-                  </>
-                ) : null}
-              </Notice>
-            ) : null}
+          {quotaParts.length > 0 ? (
+            <p className={`create-quota${quotaBlocked ? ' is-warn' : ''}`}>
+              {quotaParts.join(' · ')}
+            </p>
+          ) : null}
 
-            {/* 按人分配的额度：与上面那份「全局台数上限」是两层，这里报的是「我名下」 */}
-            {mySummary ? (
-              <Notice tone={quotaOver.length ? 'warning' : 'info'}>
-                {t('vmCreate.quotaSpecRemaining', { summary: mySummary })}
-                {quotaOver.length ? ` ${t('vmCreate.quotaSpecOver')}` : ''}
-              </Notice>
-            ) : null}
-
-            <div className="form-grid">
-              {/* 限宽必须包在外层：给 Select 传 style 只会缩窄内层输入框，
-                  箭头（相对外层容器定位）会飘到框外 */}
+          <div className="create-sub">
+            <div className="create-sub-head">
+              <h3 className="create-sub-title">{t('vmCreate.subPlacement')}</h3>
+            </div>
+            <div className="create-row-3">
               {regionOptions.length > 1 ? (
-                <div className="field-compact">
-                  <Select
-                    label={t('vmCreate.fieldRegion')}
-                    value={region}
-                    onChange={(e) => setRegion(e.target.value)}
-                    options={regionOptions}
-                    hint={t('vmCreate.fieldRegionHint')}
-                  />
-                </div>
-              ) : null}
-              <div className="field-compact">
                 <Select
-                  label={t('vmCreate.fieldTargetConn')}
-                  value={targetConn}
-                  onChange={(e) => setTargetConn(e.target.value)}
-                  options={connectionOptions}
-                  hint={t('vmCreate.fieldTargetConnHint')}
+                  label={t('vmCreate.fieldRegion')}
+                  value={region}
+                  onChange={(e) => setRegion(e.target.value)}
+                  options={regionOptions}
                 />
-              </div>
+              ) : null}
+              <Select
+                label={t('vmCreate.fieldTargetConn')}
+                value={targetConn}
+                onChange={(e) => setTargetConn(e.target.value)}
+                options={connectionOptions}
+              />
               <Field
                 label={t('common.node')}
                 required
@@ -1635,11 +1886,7 @@ export function VmCreateWizard({ open, onClose, onCreated }: VmCreateWizardProps
                     ? t('vmCreate.nodesLoadFailed')
                     : undefined)
                 }
-                hint={
-                  nodesQuery.isError
-                    ? errorMessage(nodesQuery.error)
-                    : t('vmCreate.fieldNodeHint')
-                }
+                hint={nodesQuery.isError ? errorMessage(nodesQuery.error) : undefined}
               >
                 <NodePicker
                   nodes={nodesQuery.data ?? []}
@@ -1648,6 +1895,14 @@ export function VmCreateWizard({ open, onClose, onCreated }: VmCreateWizardProps
                   loading={nodesQuery.isLoading}
                 />
               </Field>
+            </div>
+          </div>
+
+          <div className="create-sub">
+            <div className="create-sub-head">
+              <h3 className="create-sub-title">{t('vmCreate.subIdentity')}</h3>
+            </div>
+            <div className="create-row-3">
               <Input
                 label={t('vmCreate.fieldName')}
                 required
@@ -1670,7 +1925,7 @@ export function VmCreateWizard({ open, onClose, onCreated }: VmCreateWizardProps
                         conn: targetConnLabel,
                         vmid: nextIdQuery.data.vmid,
                       })
-                    : t('vmCreate.vmidHint')
+                    : undefined
                 }
               />
               <Input
@@ -1680,21 +1935,19 @@ export function VmCreateWizard({ open, onClose, onCreated }: VmCreateWizardProps
                 placeholder={t('vmCreate.fieldTagsPlaceholder')}
               />
             </div>
-
             <Textarea
               label={t('common.description')}
               value={form.description}
               onChange={(e) => update('description', e.target.value)}
               placeholder={t('vmCreate.fieldDescPlaceholder')}
-              rows={3}
+              rows={2}
             />
           </div>
-        ) : null}
+        </div>
 
-        {/* ================= 第 2 步：创建方式 ================= */}
-        {step === 1 ? (
-          <div className="wizard-section">
-            <div className="wizard-section-title">{t('vmCreate.stepMode')}</div>
+        {/* ================= 分区 2：创建方式 ================= */}
+        <div className="wizard-section create-section" id={SECTION_IDS[1]}>
+          <CreateSectionHead index={2} title={t('vmCreate.stepMode')} />
             <div
               className="choice-cards"
               role="radiogroup"
@@ -1750,9 +2003,8 @@ export function VmCreateWizard({ open, onClose, onCreated }: VmCreateWizardProps
 
             {form.mode === 'clone' ? (
               <div className="choice-panel">
-                <div className="choice-panel-head">
-                  <span className="choice-panel-title">{t('vmCreate.cloneParams')}</span>
-                  <span className="choice-panel-hint">{t('vmCreate.cloneParamsHint')}</span>
+                <div className="create-sub-head">
+                  <h3 className="create-sub-title">{t('vmCreate.cloneParams')}</h3>
                 </div>
 
                 {/* 克隆源：模板少时直接平铺，多时给出可滚动列表（搜索 / 分类 / 分组），
@@ -1800,38 +2052,42 @@ export function VmCreateWizard({ open, onClose, onCreated }: VmCreateWizardProps
                   </Notice>
                 ) : null}
 
-                <Select
-                  label={t('vmCreate.cloneStorage')}
-                  value={form.cloneStorage}
-                  onChange={(e) => update('cloneStorage', e.target.value)}
-                  options={storageOptions}
-                  disabled={!form.cloneFull}
-                  hint={
-                    form.cloneFull
-                      ? t('vmCreate.cloneStorageHintFull')
-                      : t('vmCreate.cloneStorageHintLinked')
-                  }
-                />
+                {/* 目标存储与接入网桥并排：两者都是「这台克隆体落在哪儿」的选择，
+                    一行两格比各占一整行短一半，也不至于把克隆方式挤下去 */}
+                <div className="create-field-grid">
+                  <Select
+                    label={t('vmCreate.cloneStorage')}
+                    value={form.cloneStorage}
+                    onChange={(e) => update('cloneStorage', e.target.value)}
+                    options={storageOptions}
+                    disabled={!form.cloneFull}
+                    hint={
+                      form.cloneFull
+                        ? t('vmCreate.cloneStorageHintFull')
+                        : t('vmCreate.cloneStorageHintLinked')
+                    }
+                  />
 
-                {/* 接入网桥：克隆体默认沿用模板的网卡。要换网络（模板在 A 网、
-                    新机器要进 B 网）时在这里选 —— 只替换 bridge 一段，MAC 与
-                    VLAN 不变。地址是静态还是 DHCP 都能选，二者共用同一块网卡。 */}
-                <Select
-                  label={t('vmCreate.cloneBridge')}
-                  value={form.cloneBridge}
-                  onChange={(e) => update('cloneBridge', e.target.value)}
-                  options={[
-                    { label: t('vmCreate.cloneBridgeKeep'), value: '' },
-                    ...(bridges.options.length
-                      ? bridges.options
-                      : [{ label: 'vmbr0', value: 'vmbr0' }]),
-                  ]}
-                  hint={
-                    bridges.isError
-                      ? t('vmCreate.nicBridgeLoadFailed')
-                      : t('vmCreate.cloneBridgeHint')
-                  }
-                />
+                  {/* 接入网桥：克隆体默认沿用模板的网卡。要换网络（模板在 A 网、
+                      新机器要进 B 网）时在这里选 —— 只替换 bridge 一段，MAC 与
+                      VLAN 不变。地址是静态还是 DHCP 都能选，二者共用同一块网卡。 */}
+                  <Select
+                    label={t('vmCreate.cloneBridge')}
+                    value={form.cloneBridge}
+                    onChange={(e) => update('cloneBridge', e.target.value)}
+                    options={[
+                      { label: t('vmCreate.cloneBridgeKeep'), value: '' },
+                      ...(bridges.options.length
+                        ? bridges.options
+                        : [{ label: 'vmbr0', value: 'vmbr0' }]),
+                    ]}
+                    hint={
+                      bridges.isError
+                        ? t('vmCreate.nicBridgeLoadFailed')
+                        : t('vmCreate.cloneBridgeHint')
+                    }
+                  />
+                </div>
 
                 <Field label={t('vmCreate.cloneMethod')}>
                   <div className="clone-methods">
@@ -1892,7 +2148,6 @@ export function VmCreateWizard({ open, onClose, onCreated }: VmCreateWizardProps
                   checked={form.cloneStart}
                   onChange={(v) => update('cloneStart', v)}
                   label={t('vmCreate.cloneStart')}
-                  hint={t('vmCreate.cloneStartHint')}
                 />
               </div>
             ) : (
@@ -1903,13 +2158,16 @@ export function VmCreateWizard({ open, onClose, onCreated }: VmCreateWizardProps
               </div>
             )}
           </div>
-        ) : null}
 
-        {/* ================= 第 3 步：系统配置 ================= */}
-        {step === 2 ? (
-          <div className="wizard-section">
-            <div className="wizard-section-title">{t('vmCreate.secOsFirmware')}</div>
-            <div className="form-grid">
+        {/* ================= 分区 3：系统配置 ================= */}
+        <div className="wizard-section create-section" id={SECTION_IDS[2]}>
+          <CreateSectionHead index={3} title={t('vmCreate.stepSystem')} />
+
+          <div className="create-sub">
+            <div className="create-sub-head">
+              <h3 className="create-sub-title">{t('vmCreate.subSystem')}</h3>
+            </div>
+            <div className="create-row-4">
               <Select
                 label={t('vmCreate.fieldOstype')}
                 value={form.ostype}
@@ -1918,7 +2176,6 @@ export function VmCreateWizard({ open, onClose, onCreated }: VmCreateWizardProps
                   label: o.label,
                   value: o.value,
                 }))}
-                hint={t('vmCreate.fieldOstypeHint')}
               />
               <Select
                 label="BIOS"
@@ -1949,6 +2206,7 @@ export function VmCreateWizard({ open, onClose, onCreated }: VmCreateWizardProps
                 }))}
               />
             </div>
+          </div>
 
             {/* 固件三件套（OVMF / EFI 变量盘 / q35）要配套，缺一个就起不来。
                 后端只在「请求了 EFI 盘或 TPM」时才自动校准，所以这里要主动提醒。 */}
@@ -1963,306 +2221,429 @@ export function VmCreateWizard({ open, onClose, onCreated }: VmCreateWizardProps
               </Notice>
             ) : null}
 
-            {/* --- 高级硬件：EFI 变量盘与虚拟 TPM（Windows 11 必需）--- */}
-            <div className="wizard-section-title mt-8">
-              {t('vmCreate.secFirmwareExt')}
-            </div>
-            <Notice tone="info" title={t('vmCreate.win11NoticeTitle')}>
-              {t('vmCreate.win11NoticeBody')}
-            </Notice>
-
-            <div className="flex items-center gap-8 flex-wrap mt-16">
-              <Button
-                variant="secondary"
-                size="sm"
-                icon={<IconCheck size={14} />}
-                onClick={applyWindows11Preset}
-              >
-                {t('vmCreate.applyWin11')}
-              </Button>
-              <span className="fs-sm text-muted">
-                {t('vmCreate.applyWin11Hint')}
-              </span>
-            </div>
-
-            <div className="form-grid mt-16">
-              <Switch
-                checked={form.efiEnabled}
-                onChange={(v) => update('efiEnabled', v)}
-                label={t('vmCreate.fieldEfi')}
-                hint={t('vmCreate.fieldEfiHint')}
-              />
-              {form.efiEnabled ? (
-                <>
-                  <Select
-                    label={t('vmCreate.fieldEfiStorage')}
-                    required
-                    value={form.efiStorage}
-                    onChange={(e) => update('efiStorage', e.target.value)}
-                    options={storageOptions}
-                    error={errors.efiStorage}
-                  />
-                  <Select
-                    label={t('vmCreate.fieldEfiFormat')}
-                    value={form.efiType}
-                    onChange={(e) => update('efiType', e.target.value)}
-                    options={efiTypeOptions(t).map((o) => ({
-                      label: o.label,
-                      value: o.value,
-                    }))}
-                    hint={t('vmCreate.fieldEfiFormatHint')}
-                  />
-                  <div className="mt-8">
-                    <Checkbox
-                      checked={form.efiPreEnrolled}
-                      onChange={(e) => update('efiPreEnrolled', e.target.checked)}
-                      label={t('vmCreate.fieldEfiKeys')}
-                    />
-                  </div>
-                </>
-              ) : null}
-
-              <Switch
-                checked={form.tpmEnabled}
-                onChange={(v) => update('tpmEnabled', v)}
-                label={t('vmCreate.fieldTpm')}
-                hint={t('vmCreate.fieldTpmHint')}
-              />
-              {form.tpmEnabled ? (
-                <>
-                  <Select
-                    label={t('vmCreate.fieldTpmStorage')}
-                    required
-                    value={form.tpmStorage}
-                    onChange={(e) => update('tpmStorage', e.target.value)}
-                    options={storageOptions}
-                    error={errors.tpmStorage}
-                  />
-                  <Select
-                    label={t('vmCreate.fieldTpmVersion')}
-                    value={form.tpmVersion}
-                    onChange={(e) => update('tpmVersion', e.target.value)}
-                    options={tpmVersionOptions(t).map((o) => ({
-                      label: o.label,
-                      value: o.value,
-                    }))}
-                  />
-                </>
-              ) : null}
-            </div>
-
-            <div className="wizard-section-title mt-8">{t('vmCreate.secCpuMem')}</div>
-            <div className="form-grid">
-              <Select
-                label={t('vmDetail.hwCpuType')}
-                value={form.cpuType}
-                onChange={(e) => update('cpuType', e.target.value)}
-                options={cpuTypeOptions(t).map((o) => ({
-                  label: o.label,
-                  value: o.value,
-                }))}
-                hint={t('vmCreate.fieldCpuTypeHint')}
-              />
-              <Input
-                label={t('vmDetail.cfgCores')}
-                type="number"
-                min={1}
-                max={128}
-                value={form.cores}
-                onChange={(e) => update('cores', Number(e.target.value) || 0)}
-                error={errors.cores}
-                hint={t('vmCreate.totalVcpu', { count: form.cores * form.sockets })}
-              />
-              <Input
-                label={t('vmDetail.hwSockets')}
-                type="number"
-                min={1}
-                max={4}
-                value={form.sockets}
-                onChange={(e) => update('sockets', Number(e.target.value) || 0)}
-                error={errors.sockets}
-              />
-              <Input
-                label={t('vmDetail.cfgMemory')}
-                type="number"
-                min={512}
-                step={512}
-                value={form.memory}
-                onChange={(e) => update('memory', Number(e.target.value) || 0)}
-                error={errors.memory}
-                hint={t('vmCreate.approxSize', {
-                  size: formatBytes(form.memory * 1024 ** 2),
-                })}
-              />
-              {/* 气球：PVE 没这个键时按整份内存算，宿主机收不回空闲内存。
-                  留空保持原行为，填了才有回收空间。 */}
-              <Input
-                label={t('vmCreate.fieldBalloon')}
-                type="number"
-                min={0}
-                step={256}
-                value={form.balloon}
-                onChange={(e) => update('balloon', e.target.value)}
-                error={errors.balloon}
-                hint={t('vmCreate.fieldBalloonHint')}
-              />
-            </div>
-
-            {/* --- 高级硬件：NUMA 绑定与 CPU 亲和性 --- */}
-            <div className="wizard-section-title mt-8">{t('vmCreate.secNuma')}</div>
-            <Notice tone="info" title={t('vmCreate.numaWhenTitle')}>
-              {t('vmCreate.numaWhenBody')}
-            </Notice>
-
-            <div className="form-grid mt-16">
-              <Switch
-                checked={form.numaEnabled}
-                onChange={(v) => update('numaEnabled', v)}
-                label={t('vmCreate.fieldNuma')}
-                hint={t('vmCreate.fieldNumaHint')}
-              />
-              <Input
-                label={t('vmCreate.fieldAffinity')}
-                value={form.numaAffinity}
-                onChange={(e) => update('numaAffinity', e.target.value)}
-                placeholder={t('vmDetail.affinityPlaceholder')}
-                mono
-                error={errors.numaAffinity}
-                hint={t('vmCreate.fieldAffinityHint')}
-              />
-            </div>
-
-            <div className="mt-16">
-              <div className="flex items-center justify-between">
-                <span className="fs-sm fw-500">{t('vmCreate.numaBind')}</span>
-                <Button
-                  variant="secondary"
-                  size="sm"
-                  icon={<IconPlus size={14} />}
-                  onClick={addNumaNode}
-                >
-                  {t('vmCreate.numaAddNode')}
-                </Button>
+            <div className="create-sub">
+              <div className="create-sub-head">
+                <h3 className="create-sub-title">{t('vmCreate.secFirmwareExt')}</h3>
+                <span className="create-sub-action">
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    icon={<IconCheck size={14} />}
+                    onClick={applyWindows11Preset}
+                  >
+                    {t('vmCreate.applyWin11')}
+                  </Button>
+                </span>
               </div>
 
-              {form.numaNodes.length === 0 ? (
-                <div className="fs-sm text-muted mt-8">
-                  {t('vmCreate.numaNoNodes')}
+              {/* 两块并列的开关卡：各自的依赖项收在自己卡里。原先开关与字段分成
+                  两段竖排，看不出「哪个存储池属于 EFI、哪个属于 TPM」，也把
+                  一行能放下的东西叠成了四段。 */}
+              <div className="create-option-grid">
+                <div className={`create-option${form.efiEnabled ? ' is-on' : ''}`}>
+                  <Switch
+                    checked={form.efiEnabled}
+                    onChange={(v) => update('efiEnabled', v)}
+                    label={t('vmCreate.fieldEfi')}
+                    hint={t('vmCreate.fieldEfiHint')}
+                  />
+                  {form.efiEnabled ? (
+                    <div className="create-option-body">
+                      <Select
+                        label={t('vmCreate.fieldEfiStorage')}
+                        required
+                        value={form.efiStorage}
+                        onChange={(e) => update('efiStorage', e.target.value)}
+                        options={storageOptions}
+                        error={errors.efiStorage}
+                      />
+                      <Select
+                        label={t('vmCreate.fieldEfiFormat')}
+                        value={form.efiType}
+                        onChange={(e) => update('efiType', e.target.value)}
+                        options={efiTypeOptions(t).map((o) => ({
+                          label: o.label,
+                          value: o.value,
+                        }))}
+                        hint={t('vmCreate.fieldEfiFormatHint')}
+                      />
+                      <Checkbox
+                        checked={form.efiPreEnrolled}
+                        onChange={(e) => update('efiPreEnrolled', e.target.checked)}
+                        label={t('vmCreate.fieldEfiKeys')}
+                      />
+                    </div>
+                  ) : null}
                 </div>
-              ) : (
-                <div className="dyn-list">
-                  {form.numaNodes.map((node, i) => (
-                    <div className="dyn-item" key={node.key}>
-                      <div className="dyn-item-fields">
-                        <div className="form-grid-2">
-                          <Input
-                            label={t('vmCreate.numaCpus', { index: i + 1 })}
-                            required
-                            value={node.cpus}
-                            onChange={(e) =>
-                              patchNumaNode(node.key, { cpus: e.target.value })
-                            }
-                            placeholder={t('vmCreate.numaCpusPlaceholder')}
-                            mono
-                            error={errors[`numa-cpus-${i}`]}
-                          />
-                          <Input
-                            label={t('vmDetail.cfgMemory')}
-                            value={node.memory}
-                            onChange={(e) =>
-                              patchNumaNode(node.key, { memory: e.target.value })
-                            }
-                            placeholder={t('vmCreate.numaMemoryPlaceholder')}
-                            error={errors[`numa-memory-${i}`]}
-                          />
-                          <Input
-                            label={t('vmCreate.numaHostnodes')}
-                            value={node.hostnodes}
-                            onChange={(e) =>
-                              patchNumaNode(node.key, { hostnodes: e.target.value })
-                            }
-                            placeholder={t('vmCreate.numaHostnodesPlaceholder')}
-                            mono
-                            error={errors[`numa-hostnodes-${i}`]}
-                            hint={t('vmCreate.numaHostnodesHint')}
-                          />
-                          <Select
-                            label={t('vmCreate.numaPolicy')}
-                            value={node.policy}
-                            onChange={(e) =>
-                              patchNumaNode(node.key, { policy: e.target.value })
-                            }
-                            options={[
-                              { label: t('vmCreate.numaPolicyNone'), value: '' },
-                              ...numaPolicyOptions(t).map((o) => ({
-                                label: o.label,
-                                value: o.value,
-                              })),
-                            ]}
-                            disabled={!node.hostnodes.trim()}
-                            hint={
-                              node.hostnodes.trim()
-                                ? undefined
-                                : t('vmCreate.numaPolicyNeedHost')
-                            }
+
+                <div className={`create-option${form.tpmEnabled ? ' is-on' : ''}`}>
+                  <Switch
+                    checked={form.tpmEnabled}
+                    onChange={(v) => update('tpmEnabled', v)}
+                    label={t('vmCreate.fieldTpm')}
+                    hint={t('vmCreate.fieldTpmHint')}
+                  />
+                  {form.tpmEnabled ? (
+                    <div className="create-option-body">
+                      <Select
+                        label={t('vmCreate.fieldTpmStorage')}
+                        required
+                        value={form.tpmStorage}
+                        onChange={(e) => update('tpmStorage', e.target.value)}
+                        options={storageOptions}
+                        error={errors.tpmStorage}
+                      />
+                      <Select
+                        label={t('vmCreate.fieldTpmVersion')}
+                        value={form.tpmVersion}
+                        onChange={(e) => update('tpmVersion', e.target.value)}
+                        options={tpmVersionOptions(t).map((o) => ({
+                          label: o.label,
+                          value: o.value,
+                        }))}
+                      />
+                    </div>
+                  ) : null}
+                </div>
+              </div>
+            </div>
+
+            <div className="create-sub">
+              <div className="create-sub-head">
+                <h3 className="create-sub-title">{t('vmCreate.secCpuMem')}</h3>
+              </div>
+              <div className="create-row-5">
+                <Select
+                  label={t('vmDetail.hwCpuType')}
+                  value={form.cpuType}
+                  onChange={(e) => update('cpuType', e.target.value)}
+                  options={cpuTypeOptions(t).map((o) => ({
+                    label: o.label,
+                    value: o.value,
+                  }))}
+                  hint={t('vmCreate.fieldCpuTypeHint')}
+                />
+                <Input
+                  label={t('vmDetail.cfgCores')}
+                  type="number"
+                  min={1}
+                  max={128}
+                  value={form.cores}
+                  onChange={(e) => update('cores', Number(e.target.value) || 0)}
+                  error={errors.cores}
+                  hint={t('vmCreate.totalVcpu', { count: form.cores * form.sockets })}
+                />
+                <Input
+                  label={t('vmDetail.hwSockets')}
+                  type="number"
+                  min={1}
+                  max={4}
+                  value={form.sockets}
+                  onChange={(e) => update('sockets', Number(e.target.value) || 0)}
+                  error={errors.sockets}
+                />
+                <Input
+                  label={t('vmDetail.cfgMemory')}
+                  type="number"
+                  min={512}
+                  step={512}
+                  value={form.memory}
+                  onChange={(e) => update('memory', Number(e.target.value) || 0)}
+                  error={errors.memory}
+                  hint={t('vmCreate.approxSize', {
+                    size: formatBytes(form.memory * 1024 ** 2),
+                  })}
+                />
+                {/* 气球：PVE 没这个键时按整份内存算，宿主机收不回空闲内存。
+                    留空保持原行为，填了才有回收空间。 */}
+                <Input
+                  label={t('vmCreate.fieldBalloon')}
+                  type="number"
+                  min={0}
+                  step={256}
+                  value={form.balloon}
+                  onChange={(e) => update('balloon', e.target.value)}
+                  error={errors.balloon}
+                  hint={t('vmCreate.fieldBalloonHint')}
+                />
+              </div>
+            </div>
+
+            {/* 高级硬件：NUMA 绑定、启动顺序。默认收起 —— 这些是少数派配置，
+                常驻会把「系统 / 固件 / CPU 内存」三组压得太长；校验失败时自动展开。 */}
+            <details className="create-advanced" open={advancedError || undefined}>
+              <summary>
+                {t('vmCreate.subAdvanced')}
+                {form.numaEnabled ? (
+                  <span className="create-advanced-state">
+                    {t('vmCreate.numaOnBadge')}
+                  </span>
+                ) : null}
+              </summary>
+              <div className="create-advanced-body">
+                <div className="create-sub">
+                  <div className="create-sub-head">
+                    <h3 className="create-sub-title">{t('vmCreate.secNuma')}</h3>
+                  </div>
+
+                  {/* NUMA 卡：图标 + 标题 / 说明 + 右侧开关，下面一条拓扑预览。
+                      状态由图标底色、描边和「已启用」文字三处同时表达，
+                      拓扑条直接读表单里的节点，不用回头核对下面填了什么。 */}
+                  <div className={`numa-card ${form.numaEnabled ? 'is-on' : ''}`}>
+                    <div className="numa-card-head">
+                      <span className="numa-card-icon" aria-hidden="true">
+                        <IconCpu size={17} />
+                      </span>
+                      <div className="numa-card-text">
+                        <div className="numa-card-top">
+                          <p className="numa-card-title">
+                            {t('vmCreate.fieldNuma')}
+                            <span className="numa-card-key">numa = 1</span>
+                            <span
+                              className={`numa-card-state ${
+                                form.numaEnabled ? 'is-on' : ''
+                              }`}
+                            >
+                              {form.numaEnabled
+                                ? t('vmCreate.numaStateOn')
+                                : t('vmCreate.numaStateOff')}
+                            </span>
+                          </p>
+                          <Switch
+                            checked={form.numaEnabled}
+                            onChange={(v) => update('numaEnabled', v)}
+                            ariaLabel={t('vmCreate.fieldNuma')}
                           />
                         </div>
-                      </div>
-                      <div className="dyn-item-remove">
-                        <IconButton
-                          label={t('vmCreate.numaRemoveNode', { index: i + 1 })}
-                          variant="danger"
-                          onClick={() => removeNumaNode(node.key)}
-                        >
-                          <IconTrash size={15} />
-                        </IconButton>
+                        <p className="numa-card-desc">{t('vmCreate.numaSwitchDesc')}</p>
+                        {!form.numaEnabled && numaBoundCount > 0 ? (
+                          <p className="numa-card-note">{t('vmCreate.numaNodesKeepOn')}</p>
+                        ) : null}
                       </div>
                     </div>
-                  ))}
+
+                    <div className="numa-topo">
+                      {form.numaNodes.length === 0 && !form.numaEnabled ? (
+                        <p className="numa-topo-empty">{t('vmCreate.numaTopoOff')}</p>
+                      ) : form.numaNodes.length === 0 ? (
+                        <div className="numa-node">
+                          <span className="numa-node-label">
+                            {t('vmCreate.numaTopoAuto')}
+                          </span>
+                          <span className="numa-node-cpus">
+                            <span className="numa-cpu">
+                              {t('vmCreate.numaTopoAutoCpus', {
+                                count: form.cores * form.sockets,
+                              })}
+                            </span>
+                          </span>
+                          <span className="numa-node-meta">
+                            {t('vmCreate.numaTopoAutoMeta')}
+                          </span>
+                        </div>
+                      ) : (
+                        form.numaNodes.map((node, i) => (
+                          <div className="numa-node" key={node.key}>
+                            <span className="numa-node-label">
+                              {t('vmCreate.numaTopoNode', { index: i + 1 })}
+                            </span>
+                            <span className="numa-node-cpus">
+                              {node.cpus.trim() ? (
+                                node.cpus
+                                  .split(/[,\s]+/)
+                                  .filter(Boolean)
+                                  .map((seg, j) => (
+                                    <span className="numa-cpu" key={`${seg}-${j}`}>
+                                      {seg}
+                                    </span>
+                                  ))
+                              ) : (
+                                <span className="numa-cpu is-empty">—</span>
+                              )}
+                            </span>
+                            <span className="numa-node-meta">
+                              {node.memory.trim() || node.hostnodes.trim()
+                                ? [
+                                    node.memory.trim() && `${node.memory.trim()} MB`,
+                                    node.hostnodes.trim() &&
+                                      t('vmCreate.numaTopoHost', {
+                                        hostnodes: node.hostnodes.trim(),
+                                      }),
+                                  ]
+                                    .filter(Boolean)
+                                    .join(' · ')
+                                : t('vmCreate.numaTopoNodeAuto')}
+                            </span>
+                          </div>
+                        ))
+                      )}
+                    </div>
+                  </div>
+
+                  <div className="create-field-grid">
+                    <Input
+                      label={t('vmCreate.fieldAffinity')}
+                      value={form.numaAffinity}
+                      onChange={(e) => update('numaAffinity', e.target.value)}
+                      placeholder={t('vmDetail.affinityPlaceholder')}
+                      mono
+                      error={errors.numaAffinity}
+                      hint={t('vmCreate.fieldAffinityHint')}
+                    />
+                  </div>
+
+                  <div className="create-sub-head">
+                    <span className="create-sub-title">{t('vmCreate.numaBind')}</span>
+                    <span className="create-sub-action">
+                      {numaBoundCount > 0 ? (
+                        <span className="create-sub-note">
+                          {t('vmCreate.numaBoundCount', { count: numaBoundCount })}
+                        </span>
+                      ) : null}
+                      <Button
+                        variant="secondary"
+                        size="sm"
+                        icon={<IconPlus size={14} />}
+                        onClick={addNumaNode}
+                      >
+                        {t('vmCreate.numaAddNode')}
+                      </Button>
+                    </span>
+                  </div>
+
+                  {form.numaNodes.length === 0 ? (
+                    <p className="create-empty">{t('vmCreate.numaNoNodes')}</p>
+                  ) : (
+                    <div className="dyn-list">
+                      {form.numaNodes.map((node, i) => (
+                        <div className="dyn-item" key={node.key}>
+                          <div className="dyn-item-fields">
+                            <div className="form-grid-2">
+                              <Input
+                                label={t('vmCreate.numaCpus', { index: i + 1 })}
+                                required
+                                value={node.cpus}
+                                onChange={(e) =>
+                                  patchNumaNode(node.key, { cpus: e.target.value })
+                                }
+                                placeholder={t('vmCreate.numaCpusPlaceholder')}
+                                mono
+                                error={errors[`numa-cpus-${i}`]}
+                              />
+                              <Input
+                                label={t('vmDetail.cfgMemory')}
+                                value={node.memory}
+                                onChange={(e) =>
+                                  patchNumaNode(node.key, { memory: e.target.value })
+                                }
+                                placeholder={t('vmCreate.numaMemoryPlaceholder')}
+                                error={errors[`numa-memory-${i}`]}
+                              />
+                              <Input
+                                label={t('vmCreate.numaHostnodes')}
+                                value={node.hostnodes}
+                                onChange={(e) =>
+                                  patchNumaNode(node.key, { hostnodes: e.target.value })
+                                }
+                                placeholder={t('vmCreate.numaHostnodesPlaceholder')}
+                                mono
+                                error={errors[`numa-hostnodes-${i}`]}
+                                hint={t('vmCreate.numaHostnodesHint')}
+                              />
+                              <Select
+                                label={t('vmCreate.numaPolicy')}
+                                value={node.policy}
+                                onChange={(e) =>
+                                  patchNumaNode(node.key, { policy: e.target.value })
+                                }
+                                options={[
+                                  { label: t('vmCreate.numaPolicyNone'), value: '' },
+                                  ...numaPolicyOptions(t).map((o) => ({
+                                    label: o.label,
+                                    value: o.value,
+                                  })),
+                                ]}
+                                disabled={!node.hostnodes.trim()}
+                                hint={
+                                  node.hostnodes.trim()
+                                    ? undefined
+                                    : t('vmCreate.numaPolicyNeedHost')
+                                }
+                              />
+                            </div>
+                          </div>
+                          <div className="dyn-item-remove">
+                            <IconButton
+                              label={t('vmCreate.numaRemoveNode', { index: i + 1 })}
+                              variant="danger"
+                              onClick={() => removeNumaNode(node.key)}
+                            >
+                              <IconTrash size={15} />
+                            </IconButton>
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  )}
                 </div>
-              )}
-            </div>
 
-            <div className="wizard-section-title mt-8">{t('vmCreate.secBoot')}</div>
-            <div className="form-grid">
-              <Input
-                label={t('vmDetail.hwBoot')}
-                value={form.bootOrder}
-                onChange={(e) => update('bootOrder', e.target.value)}
-                placeholder={t('vmCreate.bootPlaceholderAuto')}
-                hint={t('vmCreate.bootHintFull')}
-              />
-            </div>
-            <Switch
-              checked={form.startOnBoot}
-              onChange={(v) => update('startOnBoot', v)}
-              label={t('vmCreate.fieldStartOnBoot')}
-              hint={t('vmCreate.fieldStartOnBootHint')}
-            />
+                <div className="create-sub">
+                  <div className="create-sub-head">
+                    <h3 className="create-sub-title">{t('vmCreate.secBoot')}</h3>
+                  </div>
+                  <div className="create-boot-row">
+                    <Input
+                      label={t('vmDetail.hwBoot')}
+                      value={form.bootOrder}
+                      onChange={(e) => update('bootOrder', e.target.value)}
+                      placeholder={t('vmCreate.bootPlaceholderAuto')}
+                      hint={t('vmCreate.bootHintFull')}
+                      mono
+                    />
+                    {/* 开关收进卡片，与左边的启动顺序同一行；开启时卡边变蓝，
+                        不用读文字也能看出 onboot 已经打开 */}
+                    <div
+                      className={`create-toggle-tile ${
+                        form.startOnBoot ? 'is-on' : ''
+                      }`}
+                    >
+                      <Switch
+                        checked={form.startOnBoot}
+                        onChange={(v) => update('startOnBoot', v)}
+                        label={t('vmCreate.fieldStartOnBoot')}
+                        hint={t('vmCreate.fieldStartOnBootHint')}
+                      />
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </details>
           </div>
-        ) : null}
 
-        {/* ================= 第 4 步：磁盘与网络 ================= */}
-        {step === 3 ? (
-          <div className="wizard-section">
+        {/* ================= 分区 4：磁盘与网络 ================= */}
+        <div className="wizard-section create-section" id={SECTION_IDS[3]}>
+          <CreateSectionHead index={4} title={t('vmCreate.stepDisks')} />
             {form.mode === 'clone' ? (
               <Notice tone="info" title={t('vmCreate.cloneDisksNoticeTitle')}>
                 {t('vmCreate.cloneDisksNoticeBody')}
               </Notice>
             ) : (
               <>
-                {/* --- 磁盘 --- */}
-                <div className="wizard-section-title">
-                  {t('vmCreate.secDisks')}
+                <div className="create-sub-head">
+                  <h3 className="create-sub-title">{t('vmCreate.secDisks')}</h3>
                   {errors.disks ? (
-                    <span className="fs-xs text-danger">{errors.disks}</span>
+                    <span className="create-sub-note is-error">{errors.disks}</span>
+                  ) : diskTotal > 0 ? (
+                    <span className="create-sub-note">
+                      {t('vmCreate.diskTotal', { size: formatBytes(diskTotal) })}
+                    </span>
                   ) : null}
                 </div>
                 <div className="dyn-list">
                   {form.disks.map((disk, i) => (
                     <div className="dyn-item" key={disk.key}>
                       <div className="dyn-item-fields">
-                        <div className="form-grid-2">
+                        <div className="create-dyn-row-4">
                           <Select
                             label={t('vmCreate.diskStorage', { index: i + 1 })}
                             required
@@ -2339,13 +2720,14 @@ export function VmCreateWizard({ open, onClose, onCreated }: VmCreateWizardProps
                   {t('vmCreate.diskAdd')}
                 </Button>
 
-                {/* --- 网卡 --- */}
-                <div className="wizard-section-title mt-8">{t('vmCreate.secNetwork')}</div>
+                <div className="create-sub-head">
+                  <h3 className="create-sub-title">{t('vmCreate.secNetwork')}</h3>
+                </div>
                 <div className="dyn-list">
                   {form.networks.map((net, i) => (
                     <div className="dyn-item" key={net.key}>
                       <div className="dyn-item-fields">
-                        <div className="form-grid-2">
+                        <div className="create-dyn-row-5">
                           <Select
                             label={t('vmCreate.nicBridge', { index: i + 1 })}
                             required
@@ -2400,7 +2782,6 @@ export function VmCreateWizard({ open, onClose, onCreated }: VmCreateWizardProps
                             value={net.rate}
                             onChange={(e) => patchNet(net.key, { rate: e.target.value })}
                             placeholder={t('vmCreate.nicRatePlaceholder')}
-                            hint={t('vmCreate.nicRateHint')}
                             mono
                           />
                         </div>
@@ -2459,18 +2840,10 @@ export function VmCreateWizard({ open, onClose, onCreated }: VmCreateWizardProps
                   {t('vmDetail.addNic')}
                 </Button>
 
-                <Notice tone="info" title={t('vmCreate.netGuideTitle')}>
-                  {t('vmCreate.netGuideBody')}
-                  <br />· {t('vmCreate.netGuideDhcp')}
-                  <br />· {t('vmCreate.netGuideStatic')}
-                  <br />· {t('vmCreate.netGuideCi', { agent: ciName })}
-                  {windowsGuest
-                    ? t('vmCreate.netGuideCiWin')
-                    : t('vmCreate.netGuideCiLinux')}
-                </Notice>
-
                 {/* --- ISO --- */}
-                <div className="wizard-section-title mt-8">{t('vmCreate.secIso')}</div>
+                <div className="create-sub-head">
+                  <h3 className="create-sub-title">{t('vmCreate.secIso')}</h3>
+                </div>
                 <Select
                   label={t('vmCreate.fieldIso')}
                   value={form.iso}
@@ -2490,20 +2863,13 @@ export function VmCreateWizard({ open, onClose, onCreated }: VmCreateWizardProps
                         : undefined
                   }
                 />
-
-                {diskTotal > 0 ? (
-                  <Notice tone="info">
-                    {t('vmCreate.diskTotal', { size: formatBytes(diskTotal) })}
-                  </Notice>
-                ) : null}
               </>
             )}
           </div>
-        ) : null}
 
-        {/* ================= 第 5 步：初始化（Cloud-Init / Cloudbase-Init） ================= */}
-        {step === CI_STEP ? (
-          <div className="wizard-section">
+        {/* ================= 分区 5：初始化（Cloud-Init / Cloudbase-Init） ================= */}
+        <div className="wizard-section create-section" id={SECTION_IDS[4]}>
+          <CreateSectionHead index={5} title={ciName} />
             <Switch
               checked={form.ciEnabled}
               onChange={(v) => update('ciEnabled', v)}
@@ -2523,7 +2889,7 @@ export function VmCreateWizard({ open, onClose, onCreated }: VmCreateWizardProps
               </Notice>
             ) : (
               <>
-                <div className="form-grid-2">
+                <div className="create-field-grid">
                   <Input
                     label={t('vmCreate.ciUser')}
                     required
@@ -2591,18 +2957,13 @@ export function VmCreateWizard({ open, onClose, onCreated }: VmCreateWizardProps
                   }
                 />
 
-                <div className="wizard-section-title">{t('vmCreate.secNetConfig')}</div>
+                <div className="create-sub-head">
+                  <h3 className="create-sub-title">{t('vmCreate.secNetConfig')}</h3>
+                </div>
                 {form.mode === 'new' ? (
                   <Notice tone="info">{t('vmCreate.ciNetworkNotice')}</Notice>
                 ) : (
                   <>
-                    <Notice tone="info" title={t('vmCreate.netGuideTitle')}>
-                      {t('vmCreate.netGuideBody')}
-                      <br />
-                      {t('vmCreate.netGuideDhcp')}
-                      <br />
-                      {t('vmCreate.netGuideStatic')}
-                    </Notice>
                     <div className="dyn-list">
                       {form.ciIps.map((row, i) => (
                     <div className="dyn-item" key={row.key}>
@@ -2669,235 +3030,10 @@ export function VmCreateWizard({ open, onClose, onCreated }: VmCreateWizardProps
               </>
             )}
           </div>
-        ) : null}
 
-        {/* ================= 第 6 步：确认 ================= */}
-        {step === 5 ? (
-          <div className="wizard-section">
-            <Notice tone="info" title={t('vmCreate.confirmTitle')}>
-              {t('vmCreate.confirmBody')}
-            </Notice>
-
-            <div className="summary-list">
-              <div className="summary-group">
-                <div className="summary-group-title">{t('vmCreate.stepBasic')}</div>
-                <SummaryRow label={t('common.name')} value={form.name || '—'} />
-                <SummaryRow label="VMID" value={form.vmid || '—'} mono />
-                <SummaryRow
-                  label={t('vmCreate.confirmTargetConn')}
-                  value={targetConnLabel}
-                  mono
-                />
-                <SummaryRow label={t('common.node')} value={form.node || '—'} mono />
-                <SummaryRow label={t('vmCreate.fieldTags')} value={form.tags || '—'} />
-                <SummaryRow
-                  label={t('common.description')}
-                  value={form.description || '—'}
-                />
-              </div>
-
-              <div className="summary-group">
-                <div className="summary-group-title">{t('vmCreate.stepSystem')}</div>
-                <SummaryRow
-                  label={t('vmCreate.confirmOstype')}
-                  value={ostypeLabel(form.ostype, t)}
-                />
-                <SummaryRow label="BIOS" value={form.bios} mono />
-                <SummaryRow
-                  label={t('vmDetail.hwMachine')}
-                  value={form.machine || t('vmDetail.machineDefault')}
-                  mono
-                />
-                <SummaryRow label={t('vmDetail.hwScsihw')} value={form.scsihw} mono />
-                <SummaryRow
-                  label="CPU"
-                  value={t('vmCreate.confirmCpuSummary', {
-                    cpu: form.cpuType,
-                    cores: form.cores,
-                    sockets: form.sockets,
-                  })}
-                  mono
-                />
-                <SummaryRow
-                  label={t('vmCreate.confirmMemory')}
-                  value={`${form.memory} MB (${formatBytes(form.memory * 1024 ** 2)})`}
-                  mono
-                />
-                <SummaryRow
-                  label={t('vmDetail.hwBoot')}
-                  value={form.bootOrder || t('vmCreate.bootAuto')}
-                  mono
-                />
-                <SummaryRow
-                  label={t('vmDetail.onboot')}
-                  value={form.startOnBoot ? t('common.yes') : t('common.no')}
-                />
-              </div>
-
-              <div className="summary-group">
-                <div className="summary-group-title">
-                  {form.mode === 'clone'
-                    ? t('vmCreate.confirmCloneSource')
-                    : t('vmCreate.stepDisks')}
-                </div>
-                {form.mode === 'clone' ? (
-                  <>
-                    <SummaryRow
-                      label={t('templatePicker.vmLabel')}
-                      value={
-                        selectedCloneSource
-                          ? `${selectedCloneSource.name || selectedCloneSource.vmid} @ ${selectedCloneSource.node}`
-                          : '—'
-                      }
-                    />
-                    <SummaryRow
-                      label={t('vmCreate.cloneMethod')}
-                      value={
-                        form.cloneFull
-                          ? t('vmCreate.cloneFull')
-                          : t('vmCreate.cloneLinked')
-                      }
-                    />
-                    <SummaryRow
-                      label={t('vmCreate.confirmCloneStorage')}
-                      value={form.cloneStorage || t('vmCreate.cloneStorageInherit')}
-                      mono
-                    />
-                    <SummaryRow
-                      label={t('vmCreate.confirmCloneStart')}
-                      value={form.cloneStart ? t('common.yes') : t('common.no')}
-                    />
-                  </>
-                ) : (
-                  <>
-                    {form.disks.map((d, i) => (
-                      <SummaryRow
-                        key={d.key}
-                        label={t('vmCreate.confirmDisk', { index: i + 1 })}
-                        value={`${d.storage || '?'} · ${d.size} GB · ${d.interface} · ${d.format}`}
-                        mono
-                      />
-                    ))}
-                    {form.networks.map((n, i) => (
-                      <SummaryRow
-                        key={n.key}
-                        label={t('vmCreate.confirmNic', { index: i + 1 })}
-                        value={`${n.bridge || '?'} · ${n.model}${
-                          n.vlan_tag ? ` · VLAN ${n.vlan_tag}` : ''
-                        }${
-                          n.firewall ? t('vmCreate.confirmNicFirewall') : ''
-                        }                        ${
-                          n.ipMode === 'static' && n.ip.trim()
-                            ? t('vmCreate.confirmNicIp', { ip: n.ip }) +
-                              (n.gateway
-                                ? t('vmCreate.confirmNicGateway', {
-                                    gateway: n.gateway,
-                                  })
-                                : '')
-                            : ' · DHCP'
-                        }`}
-                        mono
-                      />
-                    ))}
-                    <SummaryRow
-                      label="ISO"
-                      value={form.iso || t('vmCreate.isoNotMounted')}
-                      mono
-                    />
-                  </>
-                )}
-              </div>
-
-              <div className="summary-group">
-                {/* 名字随系统变；状态用 ciActive（实际会不会下发）而不是开关本身 ——
-                    网卡填了静态 IP 时开关可能是关的，但配置确实下发了。 */}
-                <div className="summary-group-title">{ciName}</div>
-                {ciActive ? (
-                  <>
-                    <SummaryRow
-                      label={t('vmCreate.confirmCiStatus')}
-                      value={t('vmCreate.ciEnabled')}
-                    />
-                    <SummaryRow
-                      label={t('vmCreate.confirmCiUser')}
-                      value={form.ciUser || '—'}
-                      mono
-                    />
-                    <SummaryRow
-                      label={t('vmCreate.ciPassword')}
-                      value={
-                        form.ciPassword
-                          ? t('vmCreate.ciPasswordSet')
-                          : t('vmCreate.ciPasswordUnset')
-                      }
-                    />
-                    <SummaryRow
-                      label={t('vmCreate.ciSshKeys')}
-                      value={
-                        form.ciSshKeys
-                          ? t('vmCreate.ciSshKeysCount', {
-                              count: form.ciSshKeys
-                                .split('\n')
-                                .filter(Boolean).length,
-                            })
-                          : t('vmCreate.ciPasswordUnset')
-                      }
-                    />
-                    <SummaryRow
-                      label="DNS"
-                      value={
-                        form.ciDns ||
-                        vmDefaultsQuery.data?.dns ||
-                        t('vmCreate.ciDnsInherit')
-                      }
-                      mono
-                    />
-                    {(form.mode === 'new' ? form.networks : form.ciIps).map((r: any, i) => (
-                      <SummaryRow
-                        key={r.key}
-                        label={`IP ${i + 1}`}
-                        value={`${
-                          r.ipMode === 'static' && (r.ip || '').trim()
-                            ? r.ip.trim()
-                            : 'dhcp'
-                        }${
-                          r.ipMode === 'static' && r.gateway
-                            ? t('vmCreate.ciRouteGateway', { gateway: r.gateway })
-                            : ''
-                        }`}
-                        mono
-                      />
-                    ))}
-                  </>
-                ) : (
-                  <SummaryRow
-                    label={t('vmCreate.confirmCiStatus')}
-                    value={
-                      windowsGuest && netHasStaticIp
-                        ? t('vmCreate.ciDisabledWin')
-                        : t('vmCreate.ciDisabled')
-                    }
-                  />
-                )}
-              </div>
-            </div>
-          </div>
-        ) : null}
       </div>
-
-      {/* 底部提示 */}
-      <div className="mt-16 flex items-center gap-8">
-        <Badge variant="neutral" size="sm">
-          {t('vmCreate.footerSteps', {
-            current: step + 1,
-            total: STEP_KEYS.length,
-          })}
-        </Badge>
-        <span className="fs-sm text-muted">{t('vmCreate.footerRequired')}</span>
-      </div>
-        </>
       )}
-    </Modal>
+    </CreatePageShell>
   );
 }
 

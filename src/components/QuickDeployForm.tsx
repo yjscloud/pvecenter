@@ -6,8 +6,21 @@
    PCI 直通 / 多网卡多磁盘的机器。做成两个入口后，用户得先想清楚「我该进哪个
    页面」—— 而这个问题本身就不该存在。
 
-   现在它内嵌在「创建虚拟机」与「创建容器」的同一个弹窗里，顶部一个
-   「快速部署 / 自定义部署」开关切换，入口只有一个。
+   现在它内嵌在「新建虚拟机」（/vms/new）与「新建容器」（/lxc/new）的同一个
+   页面里，顶部一个「快速部署 / 自定义配置」开关切换，入口只有一个。两者共用
+   同一张连续纸面（.create-surface）与同一套分区标题，不再各自成卡片。
+
+   部署位置是**三级联动**：区域 / 机房 → 目标 PVE 集群 → 节点。选定集群后按
+   各节点的内存 / CPU / 磁盘空闲度打分，自动落到较宽裕的一台；用户手动选过
+   之后不再覆盖（见下面的推荐与 pickNode）。位置收在**一行摘要 + 可展开**里，
+   网络由系统自动选地址、只显示只读摘要；镜像之后紧跟一块「存储」（可选的
+   额外数据盘，见 ExtraDiskSection），登录信息独立成块再放其后
+   （用户名随系统确定，密码在此设置）；完整克隆的开关放在镜像区标题栏右上角，
+   打开后存储下拉直接出现在镜像下方，不再有「高级选项」折叠。
+
+   规格默认选中推荐档并收成一行摘要，点「更换」才展开三张卡（推荐档 + 前后
+   各一档），「查看全部」再打开完整选择器；镜像未选时先给四张快捷卡，选中后
+   收成摘要卡。镜像**不沿用上次的选择**：每次打开都是未选状态，由用户自己确认。
 
    顺序按运维的实际填写习惯排：**先起名，再选规格与位置，最后选镜像与网络**。
    规格由管理员在「设置 → 资源规格」里定义，用户不必自己算核数与内存。
@@ -32,7 +45,8 @@
    「创建虚拟机」或「创建容器」。
    ========================================================================== */
 
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useId, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   configApi,
@@ -48,22 +62,41 @@ import { errorMessage } from '../api/client';
 import { invalidateQuota } from '../hooks/quotaCache';
 import { getGlobalScope } from '../api/scope';
 import { checkGuestSpec, remainingSummary, type QuotaViolation } from '../utils/quotaSpec';
-import { Card, CardHeader } from './ui/Card';
 import { Button, IconButton } from './ui/Button';
 import { Field, Input, Select, Switch } from './ui/Input';
 import { Notice } from './ui/EmptyState';
 import { Spinner } from './ui/Spinner';
 import { NodePicker } from './NodePicker';
+import { CreateSectionHead, useCreateAsideSlots, type CreateModeDraft } from './CreatePageLayout';
+import { QuotaAvailability } from './QuotaAvailability';
 import { SystemTemplatePicker } from './SystemTemplatePicker';
+import { SpecPicker, specTierGlyph } from './SpecPicker';
+import {
+  ExtraDiskSection,
+  diskStorageMissing,
+  extraDiskInvalid,
+  type ExtraDisk,
+} from './ExtraDiskSection';
 import {
   clonePlacement,
   ctTemplatePickItems,
   elsewhereTemplatesHint,
   vmTemplatePickItems,
-  type TemplatePickItem,
 } from '../utils/templatePick';
 import { isPathDisabled, SSH_SECURITY_NAV_PATH } from './Sidebar';
-import { IconCloud, IconPlus, IconTrash } from './Icons';
+import {
+  IconCheck,
+  IconCloud,
+  IconCpu,
+  IconEye,
+  IconEyeOff,
+  IconKey,
+  IconLayers,
+  IconMinus,
+  IconNetwork,
+  IconPlus,
+  IconStorage,
+} from './Icons';
 import { OsLogo } from './OsLogo';
 import { osFamilyLabel, templateFamily } from '../utils/osFamily';
 import { useNodeBridges } from '../hooks/useNodeBridges';
@@ -72,43 +105,40 @@ import { useUiPrefs } from '../hooks/useUiPrefs';
 import { useAuth } from '../hooks/useAuth';
 import { useNodeStorages } from '../hooks/useNodeStorages';
 import { useT, type MessageKey } from '../i18n';
+import { DEFAULT_TIERS, tierOf } from '../utils/specTier';
 import { formatBytes, normalizeSizeText } from '../utils/format';
-import { parseVlan, vlanInvalid } from '../utils/vlan';
+import { parseVlan } from '../utils/vlan';
 import { BatchCreateProgress } from './BatchCreateProgress';
+import type { CreateResultPayload } from '../utils/createResult';
 import { NicSegmentFields, type IpMode } from './NicSegmentFields';
-import { SpecPicker } from './SpecPicker';
 import type {
   BatchCreateResponse,
   LxcCreateRequest,
+  NodeInfo,
   VmCreateRequest,
 } from '../api/types';
 
 /** 客户机类型：与向导的 kind 对齐（qemu = 虚拟机，lxc = 容器） */
 export type QuickDeployKind = 'qemu' | 'lxc';
 
+/**
+ * 快速部署各分区的 DOM id。
+ *
+ * 创建页的吸顶导航按这些 id 跳转、校验失败按 .field-error 定位；抽成常量与
+ * 渲染处共用，改名时不会漏掉导航那一半。导出给向导拼 navItems。
+ */
+export const QUICK_SECTION_IDS = [
+  'qd-name',
+  'qd-location',
+  'qd-config',
+  'qd-network',
+] as const;
+
 /** GB → MB（规格里存 MB，界面上说 GB） */
 const gb = (mb: number) => Math.round(mb / 1024);
 
-/* 上次用过的那一档规格：只记在本机（机房里的机器很杂，同一套规格不会到处通用），
-   用于「推荐」标记 —— 不替用户选中，只在他犹豫时给一个默认答案。
-   localStorage 在隐私模式下会抛，读写都包一层：记不住也不能影响下单。 */
-const LAST_SPEC_KEY = 'pvecenter:last-spec';
-
-function readLastSpec(kind: QuickDeployKind): string {
-  try {
-    return localStorage.getItem(`${LAST_SPEC_KEY}:${kind}`) ?? '';
-  } catch {
-    return '';
-  }
-}
-
-function writeLastSpec(kind: QuickDeployKind, specId: string) {
-  try {
-    localStorage.setItem(`${LAST_SPEC_KEY}:${kind}`, specId);
-  } catch {
-    /* 忽略 */
-  }
-}
+/** 首屏铺几张规格卡：再多就换行成一片，找起来反而累（完整列表走「查看更多规格」） */
+const DEFAULT_SPEC_CARDS = 6;
 
 /**
  * 越界维度 → 界面词条。
@@ -175,29 +205,49 @@ function expandName(pattern: string, base: string, index: number): string {
 }
 
 export interface QuickDeployFormProps {
-  /** 弹窗是否打开：关闭时停掉所有取数，打开时把表单重置为干净状态 */
+  /** 创建页是否处于激活状态：关闭时停掉所有取数，激活时把表单重置为干净状态 */
   open: boolean;
   /** 由外层向导决定，本组件不再自选类型 */
   kind: QuickDeployKind;
-  /** 创建成功（拿得到 VMID 时带上） */
-  onCreated?: (vmid: number) => void;
-  /** 取消 / 关闭弹窗 */
+  /** 创建成功（拿得到 VMID 时带上；第二参数是落点节点，第三是机器名，第四是
+   *  「建成了但有警告」的说明，供列表页的结果卡如实标注） */
+  onCreated?: (vmid: number, node?: string, name?: string, warn?: string) => void;
+  /**
+   * 批量下发的每一台都落定后回调一次。创建页据此跳回列表，并把逐台结果作为
+   * 提示卡带过去（见 BatchCreateProgress.onSettled）。
+   */
+  onBatchFinished?: (payload: CreateResultPayload) => void;
+  /** 取消 / 返回列表 */
   onClose: () => void;
-  /** 切到同弹窗里的自定义向导 */
+  /** 没有可用规格时，提示里引导到同页的自定义配置（摘要里不再放这个入口） */
   onSwitchToCustom: () => void;
+  /**
+   * 从自定义配置切过来时，那边已经填好的同一批字段（名称 / 标签 / 位置）。
+   * 只在**打开那一刻**当初值用，之后表单完全归用户。
+   */
+  draft?: CreateModeDraft;
+  /**
+   * 用户在本表单里改了上面那批字段。外层只把它记进 ref（不进 state），
+   * 切到自定义配置时据此回填 —— 所以这里不要求调用方做防抖。
+   */
+  onDraftChange?: (draft: CreateModeDraft) => void;
 }
 
 export function QuickDeployForm({
   open,
   kind,
   onCreated,
+  onBatchFinished,
   onClose,
   onSwitchToCustom,
+  draft,
+  onDraftChange,
 }: QuickDeployFormProps) {
   const t = useT();
   const toast = useToast();
   const queryClient = useQueryClient();
   const { hasPermission, isAdmin } = useAuth();
+  const asideSlots = useCreateAsideSlots();
   const isVm = kind === 'qemu';
   /* 建机权限随类型走：虚拟机 vm.create、容器 ct.create */
   const canCreate = hasPermission(isVm ? 'vm.create' : 'ct.create');
@@ -212,6 +262,9 @@ export function QuickDeployForm({
   const [tags, setTags] = useState('');
   const [specId, setSpecId] = useState('');
   const [targetConn, setTargetConn] = useState('');
+  /* 三级位置选择：区域 / 机房 → 目标 PVE 集群 → 节点。
+     区域只是连接上的一个标签，先选它把集群与节点收窄到一个机房内。 */
+  const [region, setRegion] = useState('');
   const [node, setNode] = useState('');
   const [templateRef, setTemplateRef] = useState(''); // "node:vmid"
   const [osTemplate, setOsTemplate] = useState('');
@@ -221,10 +274,17 @@ export function QuickDeployForm({
      这台机器与模板彻底脱钩（模板删改都不影响它）。与自定义部署是同一件事。
      初值不是写死的 false：打开时按面板默认（见下面的预填效果）落一次。 */
   const [fullClone, setFullClone] = useState(false);
+  /* 额外数据盘：规格里的磁盘是系统盘，这里加的是随实例一起建的数据盘 */
+  const [extraDisks, setExtraDisks] = useState<ExtraDisk[]>([]);
   /* 默认静态：机器一般要固定地址；网段与地址由下面的 effect 自动挑 */
   const [nics, setNics] = useState<QuickNic[]>(() => [blankNic()]);
   const [ciUser, setCiUser] = useState('root');
   const [password, setPassword] = useState('');
+  /* 密码默认遮住；合并到「实例名称与登录」后它是这一段里唯一需要核对的
+     敏感值，给一个显隐按钮比让人盲打好 */
+  const [showPassword, setShowPassword] = useState(false);
+  /* 「初始登录」子块的组标签 id：视觉上是子块，语义上也得是一个命名的 group */
+  const loginGroupId = useId();
   /* 接入安全管控：把面板公钥写进 cloud-init，机器起来后自动登记为受管主机。
      与「自定义部署」向导里的那个开关同一套后端能力。 */
   const [manage, setManage] = useState(false);
@@ -244,6 +304,18 @@ export function QuickDeployForm({
   /** 已经按面板默认值预选过克隆方式：每次打开只填一次，不覆盖用户的选择 */
   const cloneDefaultRef = useRef(false);
 
+  /* 用户手动选过节点：之后不再被「按资源空闲度推荐」的自动选择覆盖。
+     换集群时复位（新集群的节点是另一批，推荐也该重算）。 */
+  const nodeTouchedRef = useRef(false);
+
+  /* 位置与镜像可以收起；**规格区不行**：默认就以卡片常驻展示，
+     想看得更全再点「查看更多规格」展开完整列表。 */
+  const [placeOpen, setPlaceOpen] = useState(true);
+  /* 规格：默认只摆几张预设卡，点「查看更多规格」展开完整列表 */
+  const [specAllOpen, setSpecAllOpen] = useState(false);
+  /* 镜像：未选中时先给 4 张快捷卡，点「查看全部」再打开完整模板列表 */
+  const [imageOpen, setImageOpen] = useState(false);
+
   /** 主网卡：IP 池自动挑地址那套只作用于它 */
   const primaryNic = nics[0];
 
@@ -254,24 +326,37 @@ export function QuickDeployForm({
     setNics((prev) => prev.map((n, i) => (i === index ? { ...n, ...patch } : n)));
   };
 
-  const addNic = () => setNics((prev) => [...prev, blankNic('dhcp')]);
 
-  const removeNic = (index: number) =>
-    setNics((prev) => (prev.length > 1 ? prev.filter((_, i) => i !== index) : prev));
+  /* 自定义部署那边带过来的初值：只在打开那一刻读。放 ref 是为了不让 draft 的
+     后续变化重跑下面的重置效果 —— 用户之后再在那边改了什么，切回来时会重新
+     挂载，那时读到的自然是新值。 */
+  const draftSeedRef = useRef<CreateModeDraft | undefined>(draft);
+  draftSeedRef.current = draft;
+  /* 带过来的节点要单独排队落：位置这块有两条效果会动它（换主机时清空、没有
+     手选时按空闲度推荐），在重置效果里直接 setNode 会被它们接着覆盖掉。
+     这两个 ref 记录「还欠一个节点没落」，由下面那个效果在主机定下来后落。 */
+  const seedNodeRef = useRef('');
+  const seedConnRef = useRef('');
 
-  /* 每次打开都从干净状态开始：弹窗关闭时组件并没有卸载，残留的字段会带到下一台 */
+  /* 每次打开都从干净状态开始：弹窗关闭时组件并没有卸载，残留的字段会带到下一台。
+     名称 / 标签 / 主机与区域若换了模式带过来（draft），就落在初值上而不是空串：
+     用户刚在自定义那边填好的东西，切过来还要重打一遍是最没道理的。 */
   useEffect(() => {
     if (!open) return;
-    setName('');
+    const seed = draftSeedRef.current;
+    setName(seed?.name ?? '');
     setQuantity(1);
     setNamePattern('{name}-{i:02}');
     setBatchResult(null);
-    setTags('');
+    setTags(seed?.tags ?? '');
     setSpecId('');
     setNode('');
+    seedNodeRef.current = seed?.node ?? '';
+    seedConnRef.current = seed?.targetConn ?? '';
     setTemplateRef('');
     setOsTemplate('');
     setStorage('');
+    setExtraDisks([]);
     setNics([blankNic()]);
     setCiUser('root');
     setPassword('');
@@ -281,9 +366,23 @@ export function QuickDeployForm({
        上一次开了完整克隆就悄悄沿用下去，等于替用户改了磁盘语义 */
     setFullClone(false);
     cloneDefaultRef.current = false;
-    /* targetConn 不清：保留上次选的主机（多台 PVE 时省一次选择），下面那个
-       effect 只在它为空时兜底选当前连接 */
+    nodeTouchedRef.current = false;
+    setPlaceOpen(true);
+    setSpecAllOpen(false);
+    setImageOpen(false);
+    /* targetConn / region 不清：保留上次选的主机（多台 PVE 时省一次选择），
+       下面那个 effect 只在它为空或不在当前区域里时兜底重选。
+       从自定义切过来时以那边的选择为准（非空才覆盖，'全部区域' 不覆盖）。 */
+    if (seed?.targetConn) setTargetConn(seed.targetConn);
+    if (seed?.region) setRegion(seed.region);
   }, [open]);
+
+  /* 把这批共享字段交回外层：切到自定义部署时，外层据此回填名称 / 标签 / 位置。
+     外层只是写一个 ref，不触发重渲染，所以这里不必防抖。 */
+  useEffect(() => {
+    if (!open || !onDraftChange) return;
+    onDraftChange({ name, tags, targetConn, region, node });
+  }, [open, onDraftChange, name, tags, targetConn, region, node]);
 
   /* ---- 数据 ---- */
   const specsQuery = useQuery({
@@ -386,41 +485,121 @@ export function QuickDeployForm({
   );
   const spec = specs.find((s) => s.id === specId);
 
-  const connectionOptions = useMemo(() => {
-    const list = connectionsQuery.data ?? [];
-    if (list.length === 0) return [];
-    return list.map((c) => ({
-      /* 标签里**不放主机地址**：普通用户不需要直接连这台 PVE，而「面板接了哪些
-         主机、地址是什么」属于管理信息，不该从一个创建表单里漏出去。连接名在
-         创建时默认就是主机地址，够认得出是哪台了。 */
-      label: `${c.name || c.host}${
-        c.active ? t('quickDeploy.currentConn') : ''
-      }`,
-      value: c.id,
-    }));
+  /* 第一级：区域 / 机房。标签来自连接上的 region；普通用户拿不到连接列表时
+     只剩「全部区域」一项，三级结构仍按同一套渲染，不会缺一级。 */
+  const regionOptions = useMemo(() => {
+    const seen = new Set<string>();
+    for (const item of connectionsQuery.data ?? []) {
+      const label = (item.region ?? '').trim();
+      if (label) seen.add(label);
+    }
+    return [
+      { label: t('vmCreate.regionAll'), value: '' },
+      ...[...seen].sort().map((label) => ({ label, value: label })),
+    ];
   }, [connectionsQuery.data, t]);
+
+  /* 第二级：区域内的 PVE 集群（一条连接 = 一套 PVE） */
+  const scopedConnections = useMemo(() => {
+    const list = connectionsQuery.data ?? [];
+    if (!region) return list;
+    return list.filter((c) => (c.region ?? '').trim() === region);
+  }, [connectionsQuery.data, region]);
+
+  const connectionOptions = useMemo(
+    () =>
+      scopedConnections.map((c) => ({
+        /* 标签里**不放主机地址**：普通用户不需要直接连这台 PVE，而「面板接了哪些
+           主机、地址是什么」属于管理信息，不该从一个创建表单里漏出去。连接名在
+           创建时默认就是主机地址，够认得出是哪台了。 */
+        label: `${c.name || c.host}${
+          c.active ? t('quickDeploy.currentConn') : ''
+        }`,
+        value: c.id,
+      })),
+    [scopedConnections, t],
+  );
 
   /* 默认落在顶栏「集群作用域」选的那一套，其次是兜底连接。
      不指定连接时后端会把所有 PVE 的节点合并返回 —— 那个列表在创建表单里没法用。
-     先看作用域：用户刚把作用域切到 B，进向导却默认在 A，多半不是他想要的。 */
+     先看作用域：用户刚把作用域切到 B，进向导却默认在 A，多半不是他想要的。
+     区域一换，原集群可能不在新范围里，这里会一起重选；节点由下一个 effect 清空重算。 */
   useEffect(() => {
-    if (!open || targetConn) return;
-    const list = connectionsQuery.data ?? [];
+    if (!open) return;
+    if (targetConn && scopedConnections.some((c) => c.id === targetConn)) return;
+    /* 从自定义部署带过来的主机优先：它是用户刚选定的那一套，不该在这里被
+       作用域兜底换掉。清单还没回来时先等 —— 空清单不代表那套主机不存在。
+       那套主机确实不在当前区域里，才连同节点一起放弃，回落到默认。 */
+    if (seedConnRef.current) {
+      if (scopedConnections.length === 0) return;
+      if (scopedConnections.some((c) => c.id === seedConnRef.current)) {
+        setTargetConn(seedConnRef.current);
+        return;
+      }
+      seedConnRef.current = '';
+      seedNodeRef.current = '';
+    }
     const target =
-      list.find((c) => c.id === getGlobalScope()) ??
-      list.find((c) => c.active) ??
-      list[0];
-    if (target) setTargetConn(target.id);
-  }, [open, targetConn, connectionsQuery.data]);
+      scopedConnections.find((c) => c.id === getGlobalScope()) ??
+      scopedConnections.find((c) => c.active) ??
+      scopedConnections[0];
+    setTargetConn(target?.id ?? '');
+  }, [open, targetConn, scopedConnections]);
 
   /* 换主机：节点、存储、模板都不通用，全部清掉重选。模板本来就要求用户自己确认，
-     清掉之后停在「可选模板列表」上，正好是他该做的那一步。 */
+     清掉之后停在「可选模板列表」上，正好是他该做的那一步。
+     手动选过节点的标记也一起复位：新集群的节点是另一批，推荐要按新清单重算。 */
   useEffect(() => {
     setNode('');
     setStorage('');
     setTemplateRef('');
     setOsTemplate('');
+    nodeTouchedRef.current = false;
   }, [targetConn]);
+
+  /* 第三级：节点。按「内存空闲 55% + CPU 空闲 30% + 磁盘空闲 15%」打分，
+     取在线节点里分数最高的一台 —— 内存是建机最常见的瓶颈，权重最高；磁盘
+     只作弱参考（快速部署默认链接克隆，几乎不额外占空间）。 */
+  const recommendedNode = useMemo(() => {
+    const online = (nodesQuery.data ?? []).filter((n) => n.status === 'online');
+    if (!online.length) return null;
+    const score = (n: NodeInfo) => {
+      const memFree =
+        (n.maxmem ?? 0) > 0 ? 1 - (n.mem ?? 0) / (n.maxmem ?? 0) : 0;
+      const cpuFree = 1 - Math.min(1, Math.max(0, n.cpu ?? 0));
+      const diskFree =
+        (n.maxdisk ?? 0) > 0 ? 1 - (n.disk ?? 0) / (n.maxdisk ?? 0) : 0;
+      return memFree * 0.55 + cpuFree * 0.3 + diskFree * 0.15;
+    };
+    return [...online].sort((a, b) => score(b) - score(a))[0] ?? null;
+  }, [nodesQuery.data]);
+
+  /* 进集群后默认落到推荐节点（节点清单是异步的，等它回来再落一次）。
+     用户手动选过之后不再覆盖 —— 「推荐」只是默认值，不是替他做决定。 */
+  useEffect(() => {
+    if (!open || node || nodeTouchedRef.current) return;
+    if (recommendedNode) setNode(recommendedNode.node);
+  }, [open, node, recommendedNode]);
+
+  /* 从自定义部署带过来的节点：**放在上面两条之后**落，因为它们会先清空 / 重推
+     一台节点，谁最后写谁生效。等主机落到带过来的那一套再落 —— 主机还没定时落
+     下去，紧接着的清理效果会把它抹掉；落完标成「手选过」，推荐逻辑不再换它。 */
+  useEffect(() => {
+    if (!open) return;
+    const want = seedNodeRef.current;
+    if (!want) return;
+    if (seedConnRef.current && targetConn !== seedConnRef.current) return;
+    seedNodeRef.current = '';
+    seedConnRef.current = '';
+    setNode(want);
+    nodeTouchedRef.current = true;
+  }, [open, targetConn]);
+
+  /** 手动选节点：记下来，别再被推荐逻辑改回去 */
+  const pickNode = (next: string) => {
+    nodeTouchedRef.current = true;
+    setNode(next);
+  };
 
   /* 换节点：节点名不通用，存储与模板也跟着变。模板列表现在按节点收窄了（见
      vmPickItems），旧的那个选中值已经不在候选里 —— 不清掉的话，界面上显示的是
@@ -519,6 +698,9 @@ export function QuickDeployForm({
     retry: false,
   });
   const myGroup = myQuotaQuery.data?.groups[isVm ? 'vm' : 'ct'];
+  const extraDiskGb = extraDisks.reduce((sum, disk) => sum + disk.size, 0);
+
+  /* 单台规格：规格卡上的封顶判断按一台算（与后端 max_* 同口径） */
   const quotaOver = useMemo(
     () =>
       checkGuestSpec(myGroup, {
@@ -529,13 +711,38 @@ export function QuickDeployForm({
       }),
     [myGroup, spec?.cores, spec?.memory, spec?.disk],
   );
+
+  /* 整单资源需求：单台规格 × 台数，额外数据盘也并进单台磁盘。
+     后端 check_batch_limits 同样是「封顶逐台看、总量看整批之和」；封顶已由
+     上面的 quotaOver 判过，这里只留总量维度，避免把 3 台 × 5 核误判成超
+     单台 8 核的封顶。 */
+  const perGuestDiskGb =
+    spec?.disk != null ? spec.disk + extraDiskGb : extraDiskGb || null;
+  const orderCores = spec?.cores != null ? spec.cores * quantity : null;
+  const orderMemoryMb = spec?.memory != null ? spec.memory * quantity : null;
+  const orderDiskGb = perGuestDiskGb !== null ? perGuestDiskGb * quantity : null;
+  const quotaTotalOver = useMemo(
+    () =>
+      checkGuestSpec(myGroup, {
+        count: quantity,
+        cores: orderCores,
+        memory_mb: orderMemoryMb,
+        disk_gb: orderDiskGb,
+      }).filter((field) => !field.startsWith('max_')),
+    [myGroup, quantity, orderCores, orderMemoryMb, orderDiskGb],
+  );
+
   /* 哪一项超了：同维度去重（核数同时踩上「总量」和「单台上限」时只报一次） */
   const quotaOverLabels = useMemo(
     () =>
-      Array.from(new Set(quotaOver.map((field) => t(QUOTA_FIELD_LABEL[field])))).join(
-        ' / ',
-      ),
-    [quotaOver, t],
+      Array.from(
+        new Set(
+          [...quotaOver, ...quotaTotalOver].map(
+            (field) => t(QUOTA_FIELD_LABEL[field]),
+          ),
+        ),
+      ).join(' / '),
+    [quotaOver, quotaTotalOver, t],
   );
   /* 我名下还剩多少：与两个创建向导共用 remainingSummary，两处口径一致 */
   const mySummary = remainingSummary(
@@ -555,7 +762,8 @@ export function QuickDeployForm({
      资源池。要分别报，各报各的数字 —— 混成一条会把「个人额度超了」说成
      「全局额度已用尽」，数字还是全局那份，用户看着只有困惑。 */
   const globalQuotaBlocked = Boolean(quota && !quota.can_create);
-  const quotaBlocked = globalQuotaBlocked || quotaOver.length > 0;
+  const quotaBlocked =
+    globalQuotaBlocked || quotaOver.length > 0 || quotaTotalOver.length > 0;
 
   /* 当前额度下建不了的规格：卡片上标「超出额度」，让人在挑的时候就看得见，
      不必点进去、再被下面那条警告顶回来。读数不可信时（error）不下结论 ——
@@ -578,32 +786,35 @@ export function QuickDeployForm({
     return out;
   }, [specs, myGroup]);
 
-  /* 「推荐」标哪一档（只加标记，不替用户选中）：
-     1. 额度有限额 → 额度内最大的一档，点了就能直接下发；
-     2. 没限额 → 上次用过的那档（同一个人通常反复开同一规格）；
-     3. 都没有 → 中间档，两头（最小 / 最大）最容易选错。
-     额度有限但一档都装不下时不给推荐 —— 那时任何一档都需要找管理员调额度。 */
-  const recommendedSpecId = useMemo(() => {
-    if (!specs.length) return '';
-    const limited = Boolean(
-      myGroup &&
-        !myGroup.error &&
-        myGroup.remaining &&
-        Object.values(myGroup.remaining).some((v) => typeof v === 'number'),
+  /* 规格一览：升序排（同档内从小往大），界面上就是一条自然的阶梯 */
+  const orderedSpecs = useMemo(
+    () =>
+      [...specs].sort(
+        (a, b) => a.cores - b.cores || a.memory - b.memory || a.disk - b.disk,
+      ),
+    [specs],
+  );
+
+  /* 档位配置：卡片左侧的图标与色块按档位取（与完整列表的分组同一套） */
+  const tierConfig = useMemo(
+    () => (specsQuery.data?.tiers?.length ? specsQuery.data.tiers : DEFAULT_TIERS),
+    [specsQuery.data],
+  );
+
+  /* 首屏摆出来的几张规格卡：没选时从最小的一档起排；选中的档不在这一屏里
+     （比如在完整列表里挑的）就把它挪进视野，别让用户看不到自己选了谁。 */
+  const quickSpecCards = useMemo(() => {
+    if (specs.length <= DEFAULT_SPEC_CARDS) return orderedSpecs;
+    const index = spec
+      ? orderedSpecs.findIndex((item) => item.id === spec.id)
+      : -1;
+    if (index < 0) return orderedSpecs.slice(0, DEFAULT_SPEC_CARDS);
+    const start = Math.min(
+      Math.max(index - 2, 0),
+      orderedSpecs.length - DEFAULT_SPEC_CARDS,
     );
-    if (limited) {
-      const fit = specs
-        .filter((item) => !blockedSpecIds.has(item.id))
-        .sort((a, b) => b.cores - a.cores || b.memory - a.memory || b.disk - a.disk);
-      return fit[0]?.id ?? '';
-    }
-    const last = readLastSpec(kind);
-    if (last && specs.some((item) => item.id === last)) return last;
-    const sorted = [...specs].sort(
-      (a, b) => a.cores - b.cores || a.memory - b.memory || a.disk - b.disk,
-    );
-    return sorted[Math.floor((sorted.length - 1) / 2)]?.id ?? '';
-  }, [specs, blockedSpecIds, myGroup, kind]);
+    return orderedSpecs.slice(start, start + DEFAULT_SPEC_CARDS);
+  }, [specs.length, orderedSpecs, spec]);
 
   /* 模板选择器的候选：只有「属于当前连接」这一层过滤是快速部署自己的业务，
      其余映射（名称 / 两列容量 / 标签 / 摘要说明）与自定义部署共用同一份
@@ -643,7 +854,7 @@ export function QuickDeployForm({
     return vmPickItems.find((item) => item.value === templateRef)?.minDiskGb ?? null;
   }, [isVm, templateRef, vmPickItems]);
 
-  /* 装不下当前模板的规格：行内置灰 + 写明原因（见 SpecPicker.unfitReasons）。 */
+  /* 装不下当前模板的规格：卡片置灰 + 角标「磁盘不足」，原因写在 title 里。 */
   const diskUnfitReasons = useMemo(() => {
     const out: Record<string, string> = {};
     if (!requiredDiskGb) return out;
@@ -714,41 +925,66 @@ export function QuickDeployForm({
   /* 当前选中的模板（还没选时 undefined）：提交摘要里那块「模板信息」用它。
      直接取选择器的候选 —— 摘要显示的名称 / 内存 / 磁盘必须与选择器逐字一致，
      再回原接口记录里拼一份，迟早会长出两种写法（见 utils/templatePick 文件头）。 */
+  /* 镜像按装机盘从小到大排：小盘通常是轻量发行版（Alpine / Rocky 这类），
+     先摆小盘，再往后是大盘的系统，顺序稳定、读起来就是一条从小到大的阶梯。
+     同容量保持接口原序，读不到容量的垫底（不去猜它是大是小）。 */
+  const tplItems = useMemo(() => {
+    const list = isVm ? vmPickItems : ctPickItems;
+    return [...list].sort(
+      (a, b) => (a.capacityBytes ?? Infinity) - (b.capacityBytes ?? Infinity),
+    );
+  }, [isVm, vmPickItems, ctPickItems]);
+  const templateValue = isVm ? templateRef : osTemplate;
+  const pickTemplate = (value: string) => {
+    if (isVm) setTemplateRef(value);
+    else setOsTemplate(value);
+    setImageOpen(false);
+  };
+
   const selectedTemplate = useMemo(() => {
     const value = isVm ? templateRef : osTemplate;
     if (!value) return undefined;
     return (isVm ? vmPickItems : ctPickItems).find((item) => item.value === value);
   }, [isVm, templateRef, osTemplate, vmPickItems, ctPickItems]);
 
+  /* 未选镜像时的 4 张快捷卡；选中后由模板选择器收成摘要卡 */
+  const quickTemplateCards = tplItems.slice(0, 4);
+
   /* 模板**不预选**：装哪套系统是要用户自己确认的决定，替他选第一张等于把
      「随机的默认值」当成答案 —— 选错了要到开机才发现。所以打开时模板为空，
      选择器直接铺出可选列表（见 SystemTemplatePicker：没选中值时列表常驻）。 */
 
-  const storageOptions = useMemo(() => {
+  /* 数据盘可用的存储：与系统盘 / 根盘同一份筛选（images / rootdir）。
+     额外硬盘的下拉与容量校验都用这一份，两处不会各说各话。 */
+  const diskStorages = useMemo(() => {
     const want = isVm ? 'images' : 'rootdir';
+    return (storagesQuery.data ?? []).filter(
+      (s) =>
+        s.active &&
+        s.content.split(/[,;]/).some((c) => c.trim() === want),
+    );
+  }, [storagesQuery.data, isVm]);
+
+  const storageOptions = useMemo(() => {
     return [
       { label: t('quickDeploy.selectStorage'), value: '' },
-      ...(storagesQuery.data ?? [])
-        .filter(
-          (s) => s.active && s.content.split(/[,;]/).some((c) => c.trim() === want),
-        )
-        .map((s) => ({
-          label: t('quickDeploy.storageOption', {
-            name: s.storage,
-            type: s.type,
-            avail: formatBytes(s.avail, 0),
-          }),
-          value: s.storage,
-        })),
+      ...diskStorages.map((s) => ({
+        label: t('quickDeploy.storageOption', {
+          name: s.storage,
+          type: s.type,
+          avail: formatBytes(s.avail, 0),
+        }),
+        value: s.storage,
+      })),
     ];
-  }, [storagesQuery.data, isVm, t]);
+  }, [diskStorages, t]);
 
-  const bridgeOptions = bridges.options;
 
   /* 什么时候要选存储：容器建 rootfs，或**虚拟机开了完整克隆**（磁盘要复制到
      某个存储上）。链接克隆不往任何存储写数据（磁盘留在模板所在存储），
      所以那条路不出现存储下拉 —— 摆一个必填框只会让人以为必须选。 */
   const storageNeeded = !isVm || fullClone;
+
 
   /* 批量命名的展开结果：数量为 1 时保持原名称，不强迫用户理解模板 */
   const batchNames = useMemo(() => {
@@ -804,11 +1040,20 @@ export function QuickDeployForm({
     if (isVm && !templateRef) return t('quickDeploy.errTemplate');
     if (!isVm && !osTemplate) return t('quickDeploy.errOsTemplate');
     if (storageNeeded && !storage) return t('quickDeploy.errStorage');
-    if (nics.some((n) => vlanInvalid(n.vlan))) {
-      return t('quickDeploy.errVlan');
+    /* 换节点后原来的存储可能不在新节点上：数据盘指向一个不存在的池子时
+       当场拦下，别等后端在建机中途失败。 */
+    if (diskStorageMissing(extraDisks, diskStorages)) {
+      return t('quickDeploy.errDiskStorage');
     }
-    if (nics.some((n) => n.ipMode === 'static' && !n.ip.trim())) {
-      return t('quickDeploy.errStaticIp');
+    /* 数据盘填了一半（容量空着、挂载点不合法 / 重复）：同样先拦，别把 0G 的盘
+       发给后端。 */
+    if (extraDiskInvalid(extraDisks, isVm ? 'qemu' : 'lxc')) {
+      return t('quickDeploy.errDiskInvalid');
+    }
+    /* 静态模式下没有可用地址（没有池 / 池已满）：让用户切回 DHCP，
+       而不是把空地址按 DHCP 悄悄提交。 */
+    if (primaryNic?.ipMode === 'static' && !primaryNic.ip.trim()) {
+      return t('quickDeploy.errStaticIpUnavailable');
     }
     if (quotaBlocked) {
       return quotaOver.length
@@ -832,6 +1077,8 @@ export function QuickDeployForm({
     osTemplate,
     storageNeeded,
     storage,
+    extraDisks,
+    diskStorages,
     quotaBlocked,
     quota,
     /* 批量静态的最终名单参与校验：换网段、改数量、手改地址都要重算 */
@@ -842,7 +1089,13 @@ export function QuickDeployForm({
   ]);
 
   const submit = async () => {
-    if (!spec || error || !canCreate) return;
+    if (!canCreate) return;
+    /* 校验没过：先把收起的位置选择展开，再让用户看到是哪一项 ——
+       否则「按钮就在眼前、点了却什么也没发生」比直接报错更难受。 */
+    if (!spec || error) {
+      setPlaceOpen(true);
+      return;
+    }
     setBusy(true);
     try {
       /* 静态时补 /24（云镜像默认掩码），网关留空就交给 DHCP/RA —— 后端对空
@@ -888,7 +1141,15 @@ export function QuickDeployForm({
         memory: spec.memory,
         cores: spec.cores,
         sockets: 1,
-        disks: [],
+        /* 额外数据盘：克隆只带模板自带的磁盘，这些由后端在克隆完成后按存储
+           类型逐个分配（槽位自动取第一个空闲 scsiN，见 _create_from_clone） */
+        disks: extraDisks.map((disk, index) => ({
+          storage: disk.storage,
+          size: disk.size,
+          /* 全新创建（非克隆）时按顺序落槽；克隆路径以后端自动槽位为准 */
+          interface: `scsi${index + 1}`,
+          format: disk.format,
+        })),
         networks: nics.map((nic) => ({
           bridge: nic.bridge,
           model: 'virtio',
@@ -943,6 +1204,12 @@ export function QuickDeployForm({
         cores: spec.cores,
         unprivileged: true,
         start: true,
+        /* 额外数据盘在容器里就是挂载点（mpN），建好即可写入 */
+        mounts: extraDisks.map((disk) => ({
+          storage: disk.storage,
+          size: disk.size,
+          mp: disk.mount,
+        })),
         tags: tags || undefined,
         networks: nics.map((nic, nicIndex) => {
           const addr = nicIp(nic, nicIndex, batchIndex);
@@ -992,8 +1259,6 @@ export function QuickDeployForm({
               targetConn,
             );
         setBatchResult(result);
-        /* 记住这一档：下次打开时它就是「推荐」（见 recommendedSpecId） */
-        writeLastSpec(kind, spec.id);
         queryClient.invalidateQueries({ queryKey: [isVm ? 'vms' : 'lxc'] });
         invalidateQuota(queryClient);
         toast.success(
@@ -1023,7 +1288,14 @@ export function QuickDeployForm({
         /* 多了一台机器 = 名下用量变了。额度读数有**好几份**（我的额度、平台台数、
            用户/角色额度…），只刷 ['quota'] 会漏掉其余几份 —— 统一走 invalidateQuota。 */
         invalidateQuota(queryClient);
-        onCreated?.(result.vmid ?? 0);
+        /* 第四参数是「建成了但有话说」（系统盘没到规格容量）：列表页的结果卡
+           据此标成「有警告」，而不是一律绿灯 */
+        onCreated?.(
+          result.vmid ?? 0,
+          node,
+          name.trim(),
+          result.disk_ok === false ? (result.disk_note ?? undefined) : undefined,
+        );
         onClose();
       } else {
         const result = await lxcApi.create(
@@ -1037,10 +1309,9 @@ export function QuickDeployForm({
         queryClient.invalidateQueries({ queryKey: ['lxc'] });
         /* 同虚拟机那条 */
         invalidateQuota(queryClient);
-        onCreated?.(result.vmid ?? 0);
+        onCreated?.(result.vmid ?? 0, node, name.trim());
         onClose();
       }
-      writeLastSpec(kind, spec.id);
     } catch (err) {
       toast.error(t('quickDeploy.createFailed'), errorMessage(err));
     } finally {
@@ -1070,27 +1341,397 @@ export function QuickDeployForm({
   }, [quota]);
   const quotaTone = quotaShort ? 'is-danger' : quotaPct >= 80 ? 'is-warn' : '';
 
-  /* 批量提交后不再显示表单：保留结果页，让每台的 PVE 任务在这里跑完 */
+  /* ---- 右栏下单摘要 ----
+     额度、规格、镜像都在右侧常驻小窗里：表单本身只留要填的字段，下单前
+     要核对的信息一直在视线内。宽屏两栏、窄屏在正文末尾。
+     内容由本组件自己算（quantity / spec / 额度都在这里），用 portal 送进
+     页面骨架的右栏挂载点，不把这些状态提升到页面层。 */
+  const quotaLabel =
+    quota?.scope === 'global'
+      ? t('quota.platformLabel')
+      : t('quickDeploy.quotaKindLabel', {
+          label: quota?.label ?? t('quickDeploy.quotaFallback'),
+        });
+  /* 容器的系统模板不在 selectedTemplate 里（那份只映射虚拟机模板） */
+  const selectedOs = isVm
+    ? undefined
+    : ctPickItems.find((item) => item.value === osTemplate);
+  const imageName = isVm ? selectedTemplate?.name : selectedOs?.name;
+  const clusterLabel =
+    connectionOptions.find((item) => item.value === targetConn)?.label ??
+    t('quickDeploy.currentClusterOnly');
+  /* 网络摘要要报「实际会怎样」，不能把静态但还没填地址的状态说成「待分配」：
+     有池且有空闲 → 从池子分配；池子空 → 明说没地址；没有池 → 明说未填写。
+     DHCP 则直接说 DHCP。 */
+  const bridgeLabel = primaryNic?.bridge || t('quickDeploy.bridgeMissing');
+  const primaryIp = (primaryNic?.ip ?? '').trim();
+  const primaryPool = (poolsQuery.data?.pools ?? []).find(
+    (pool) => pool.id === primaryNic?.poolId,
+  );
+  /* 摘要报当前模式下的实际地址；静态却挑不出地址时明说，不再假装是 DHCP */
+  /* 静态且没有地址：只有「连可分配的池都没有」才警示；
+     池里有空闲但预填还没跑完的那一帧不误报 */
+  const netMissing =
+    primaryNic?.ipMode === 'static' &&
+    !primaryIp &&
+    !(primaryPool && primaryPool.free.length > 0);
+  const netAddress =
+    primaryNic?.ipMode === 'dhcp'
+      ? t('quickDeploy.ipDhcp')
+      : primaryIp
+        ? primaryIp
+        : primaryPool && primaryPool.free.length > 0
+          ? t('quickDeploy.ipPoolAssign')
+          : t('quickDeploy.ipNoStatic');
+  /* 结果卡上的地址：只有真拿到一个地址时才用等宽大字；「从地址池分配」
+     「DHCP 自动获取」这类说明按普通文案排，免得一长串汉字被当成 IP 读 */
+  const netAddressIsIp =
+    primaryNic?.ipMode === 'static' && Boolean(primaryIp);
+  /* 结果卡上的事实项：DHCP 的地址与网关都由服务器下发、池子也不预留，
+     所以只有静态模式才把它们当成确定值展示，其余情况照实写「—」 */
+  const netVlan = (primaryNic?.vlan ?? '').trim();
+  const netGateway =
+    primaryNic?.ipMode === 'dhcp'
+      ? t('quickDeploy.ipDhcp')
+      : primaryPool?.gateway || primaryNic?.gateway || '—';
+  const netFree = primaryPool ? String(primaryPool.free_count) : '—';
+
+  /* 摘要里镜像那一行：系统家族 + 磁盘/大小 + 克隆方式，名称里通常已带版本 */
+  const summaryImageMeta = selectedTemplate
+    ? [
+        osFamilyLabel(templateFamily(selectedTemplate), t),
+        normalizeSizeText(
+          isVm ? selectedTemplate.metaText : selectedTemplate.sizeText,
+        ),
+        isVm
+          ? fullClone
+            ? t('vmCreate.cloneFull')
+            : t('vmCreate.cloneLinked')
+          : '',
+      ]
+        .filter(Boolean)
+        .join(' · ')
+    : '';
+  /* 摘要卡上的两个标识：规格用档位图形（与规格卡同一套 palette 配色），
+     镜像用系统官方 logo（与镜像卡同一份资源），下单前一眼认出选了什么。
+     两者都取不到时退回通用图标，不留空位。 */
+  const summaryTier = spec
+    ? tierOf(spec.cores, spec.memory, spec.disk, tierConfig)
+    : null;
+  const SummaryGlyph = summaryTier ? specTierGlyph(summaryTier.icon) : null;
+  const summaryFamily = selectedTemplate
+    ? templateFamily(selectedTemplate)
+    : null;
+  const orderSummary = (
+    <div className="quick-order">
+      {/* 两项核心选择：规格与镜像。做成两张卡，数字/名称给到最大字号 */}
+      <div className="quick-order-core">
+        <div className="quick-core-card">
+          <div className="quick-core-head">
+            <span
+              className="quick-core-icon"
+              data-palette={summaryTier?.palette}
+              aria-hidden="true"
+            >
+              {SummaryGlyph ? <SummaryGlyph size={13} /> : <IconCpu size={13} />}
+            </span>
+            <span className="quick-core-label">
+              {t('quickDeploy.summarySpecKey')}
+            </span>
+            {spec ? (
+              <span className="quick-core-sub" title={spec.name}>
+                {spec.name}
+              </span>
+            ) : null}
+            {quantity > 1 ? (
+              <span className="quick-core-qty">
+                {t('quickDeploy.specTimes', { qty: quantity, unit })}
+              </span>
+            ) : null}
+          </div>
+          {spec ? (
+            <div className="quick-core-metrics">
+              <span className="quick-core-metric">
+                <b>{spec.cores}</b>
+                <i>{t('quickDeploy.specUnitCores')}</i>
+              </span>
+              <span className="quick-core-metric">
+                <b>{gb(spec.memory)}</b>
+                <i>{t('quickDeploy.specUnitMem')}</i>
+              </span>
+              <span className="quick-core-metric">
+                <b>{spec.disk}</b>
+                <i>{t('quickDeploy.specUnitDisk')}</i>
+              </span>
+            </div>
+          ) : (
+            <div className="quick-core-empty">
+              {t('guestCreate.notChosen')}
+            </div>
+          )}
+        </div>
+
+        {/* 额外数据盘：跟在规格之后、系统镜像之前 —— 它和规格卡里的「磁盘」
+           是两件事（系统盘 / 加的数据盘），挨着才分得清；没加盘时整块不出现。
+           is-aux 是单行卡，视觉上比两张核心卡轻一级，不抢重心。 */}
+        {extraDisks.length ? (
+          <div className="quick-core-card is-aux">
+            <span className="quick-core-icon" aria-hidden="true">
+              <IconStorage size={13} />
+            </span>
+            <span className="quick-core-label">
+              {t('quickDeploy.summaryDisks')}
+            </span>
+            <span className="quick-core-aux-value">
+              {t('quickDeploy.diskTotalMeta', {
+                n: extraDisks.length,
+                size: extraDiskGb,
+              })}
+              {quantity > 1 ? (
+                <span className="quick-order-times">
+                  {t('quickDeploy.diskBatchTimes', { n: quantity })}
+                </span>
+              ) : null}
+            </span>
+          </div>
+        ) : null}
+
+        {/* 系统镜像：左侧只有「图标 + 标签」，右侧把镜像名与说明叠成一列右对齐
+            —— 两行都贴着右边，右侧不再留半张空白，也和下面「标签左 / 值右」
+            的位置行同一个节奏。 */}
+        <div className="quick-core-card is-compact">
+          <span
+            className={`quick-core-icon${summaryFamily ? ' is-os' : ''}`}
+            aria-hidden="true"
+          >
+            {summaryFamily ? (
+              <OsLogo family={summaryFamily} size="group" />
+            ) : (
+              <IconLayers size={13} />
+            )}
+          </span>
+          <span className="quick-core-label">
+            {t('quickDeploy.sectionImage')}
+          </span>
+          <span className="quick-core-side">
+            <span
+              className="quick-core-inline-name"
+              title={imageName ?? undefined}
+            >
+              {imageName ?? t('guestCreate.notChosen')}
+            </span>
+            {summaryImageMeta ? (
+              <span className="quick-core-meta">{summaryImageMeta}</span>
+            ) : null}
+          </span>
+        </div>
+      </div>
+
+      {/* 额度：次一级的状态信息，放在核心选择之后 */}
+      <div className="quick-order-quota-card">
+        <div className="quick-order-quota-head">
+          <span className="quick-order-key">{quotaLabel}</span>
+          {!quota ? (
+            <span className="quick-order-loading">
+              <Spinner size={12} /> {t('quickDeploy.loadingQuota')}
+            </span>
+          ) : !quota.limited ? (
+            <span className="quick-order-quota-num">
+              {t('quickDeploy.quotaUnlimitedUsed', {
+                used: quota.used,
+                unit,
+              })}
+            </span>
+          ) : quota.quota === null ? (
+            <span className="quick-order-quota-num">
+              {t('quickDeploy.quotaNoCapUsed', {
+                used: quota.used,
+                unit,
+              })}
+            </span>
+          ) : (
+            <span className="quick-order-quota-num">
+              {t('quickDeploy.quotaUsedOf', {
+                used: quota.used,
+                quota: quota.quota,
+                unit,
+              })}
+            </span>
+          )}
+        </div>
+        {quota?.limited && quota.quota !== null ? (
+          <>
+            <span className={`quick-order-bar ${quotaTone}`} aria-hidden="true">
+              <span style={{ width: `${quotaPct}%` }} />
+            </span>
+            <div className="quick-order-note">
+              {quantity > 1 ? (
+                <span className="deploy-chip">
+                  {t('quickDeploy.quotaThisBatch', {
+                    qty: quantity,
+                    unit,
+                  })}
+                </span>
+              ) : null}
+              {quotaShort ? (
+                <span className="quick-order-warn">
+                  {t('quickDeploy.quotaShortLeft', {
+                    n: quota.remaining,
+                    unit,
+                  })}
+                  {t('quickDeploy.quotaShortNeed', {
+                    qty: quantity,
+                    unit,
+                  })}
+                </span>
+              ) : (
+                <span>
+                  {t('quickDeploy.quotaAfter', {
+                    n: (quota.remaining ?? 0) - quantity,
+                    unit,
+                  })}
+                </span>
+              )}
+            </div>
+          </>
+        ) : null}
+
+        {/* 用户可用下发额度：台数是主数字，本次占用与资源剩余压成次级行。
+            这里的 quantity / 规格就是真正会提交的那份，不需要再推断一次。 */}
+        <QuotaAvailability
+          quota={quota}
+          group={myGroup}
+          countUnit={unit}
+          specOver={quotaOver.length > 0 || quotaTotalOver.length > 0}
+          loading={quotaQuery.isLoading || myQuotaQuery.isLoading}
+          compact
+          order={{
+            count: quantity,
+            cores: orderCores,
+            memory_mb: orderMemoryMb,
+            disk_gb: orderDiskGb,
+          }}
+        />
+      </div>
+
+      {/* 其余：名称、部署位置与初始登录，一行一项即可 */}
+      <dl className="quick-order-list">
+        {/* 名称原先只在左侧表单里，右栏核对时看不到：合并后补一行，
+            批量时直接报命名模板与台数 */}
+        <div className="quick-order-item">
+          <dt>{t('quickDeploy.labelName')}</dt>
+          <dd
+            title={
+              quantity > 1
+                ? namePattern || name
+                : name || undefined
+            }
+          >
+            {quantity > 1 ? (
+              t('quickDeploy.nameBatchSummary', {
+                name: namePattern.trim() || name,
+                n: quantity,
+              })
+            ) : (
+              <span className={name.trim() ? undefined : 'quick-place-missing'}>
+                {name.trim() || t('guestCreate.notChosen')}
+              </span>
+            )}
+          </dd>
+        </div>
+
+        {/* 位置按「区域 → 集群 → 节点」逐级写明：右栏只报一个节点时，
+            用户看不出它属于哪个机房、哪套 PVE，核对时还得回去翻表单。 */}
+        <div className="quick-order-item">
+          <dt>{t('quickDeploy.placeRegion')}</dt>
+          <dd>{region || t('vmCreate.regionAll')}</dd>
+        </div>
+
+        <div className="quick-order-item">
+          <dt>{t('quickDeploy.placeCluster')}</dt>
+          <dd title={clusterLabel || undefined}>{clusterLabel}</dd>
+        </div>
+
+        <div className="quick-order-item">
+          <dt>{t('quickDeploy.labelNode')}</dt>
+          <dd>
+            <span className={node ? undefined : 'quick-place-missing'}>
+              {node || t('guestCreate.notChosen')}
+            </span>
+            {node && recommendedNode?.node === node ? (
+              <span className="quick-place-tag">
+                {t('nodePicker.recommended')}
+              </span>
+            ) : null}
+          </dd>
+        </div>
+
+        <div className="quick-order-item">
+          <dt>{t('quickDeploy.loginBlockTitle')}</dt>
+          <dd>
+            {isVm ? ciUser || 'root' : 'root'} ·{' '}
+            {password
+              ? t('vmCreate.ciPasswordSet')
+              : t('vmCreate.ciPasswordUnset')}
+          </dd>
+        </div>
+      </dl>
+    </div>
+  );
+
+  const orderActions = (
+    <>
+      {error ? (
+        <div className="field-message text-danger">{error}</div>
+      ) : null}
+      <Button
+        variant="primary"
+        icon={<IconCloud size={15} />}
+        loading={busy}
+        disabled={!canCreate}
+        onClick={() => void submit()}
+      >
+        {isVm ? t('quickDeploy.createVm') : t('quickDeploy.createLxc')}
+      </Button>
+      <Button variant="secondary" onClick={onClose} disabled={busy}>
+        {t('common.cancel')}
+      </Button>
+    </>
+  );
+
+  /* 批量提交后不再显示表单：保留结果页，让每台的 PVE 任务在这里跑完。
+     跑完之后创建页会自己被叫走（onSettled → 跳列表 + 结果提示卡），所以这里
+     的「完成」只负责「提前离开」—— 不把还没落定的批次当成成功带回列表。 */
   if (batchResult) {
-    const firstVmid = batchResult.results.find((item) => item.ok)?.vmid ?? 0;
     return (
-      <BatchCreateProgress
-        response={batchResult}
-        /* 这批任务是在哪条连接上发起的：轮询任务与回查列表都要带上，
-           否则多连接部署里普通用户会被当成「这不是你的任务」 */
-        connectionId={targetConn}
-        onClose={() => {
-          setBatchResult(null);
-          onCreated?.(firstVmid);
-          onClose();
-        }}
-      />
+      <>
+        <BatchCreateProgress
+          response={batchResult}
+          /* 这批任务是在哪条连接上发起的：轮询任务与回查列表都要带上，
+             否则多连接部署里普通用户会被当成「这不是你的任务」 */
+          connectionId={targetConn}
+          onSettled={(rows) =>
+            onBatchFinished?.({ kind: isVm ? 'qemu' : 'lxc', rows })
+          }
+          onClose={() => {
+            setBatchResult(null);
+            onClose();
+          }}
+        />
+        {/* 结果页仍然把下单摘要留在右栏（按钮由结果页自己管），
+            避免整块右栏空着 */}
+        {asideSlots.summary
+          ? createPortal(orderSummary, asideSlots.summary)
+          : null}
+      </>
     );
   }
 
   return (
-    <div className="wizard-body">
-      <div className="wizard-section">
+    <>
+      <div className="create-surface">
+      {/* 权限 / 额度 / 无规格的提示：整页级提示，放在纸面顶部而不是塞进某个分区 */}
+      <div className="create-notices">
         {!canCreate ? (
           <Notice tone="warning" title={t('quickDeploy.noPermTitle')}>
             {t('quickDeploy.noPermBody')}
@@ -1142,152 +1783,493 @@ export function QuickDeployForm({
           </Notice>
         ) : null}
 
-        {/* ---- 1. 实例名称 ---- */}
-        <Card>
-          <CardHeader
-            title={t('quickDeploy.sectionName')}
-            subtitle={
-              isVm
-                ? t('quickDeploy.nameSubtitleVm')
-                : t('quickDeploy.nameSubtitleLxc')
+      </div>
+
+        {/* ---- 1. 实例名称与登录 ----
+            名称、数量、初始凭据都是「整批共用」的属性：这批机器叫什么、用
+            什么密码，在这里一次定完。原先登录单独占一段，只有一两个输入框，
+            夹在表单里像一段没收尾的内容。 */}
+        <section className="create-section" id={QUICK_SECTION_IDS[0]}>
+          <CreateSectionHead
+            index={1}
+            title={t('quickDeploy.sectionNameLogin')}
+          />
+          {/* 这一列里分两组：上面「叫什么」（名称 / 数量 / 标签），
+              下面「怎么登」（初始凭据）。整列封顶 900px —— 字段不跟着卡片
+              无限拉长，一行里的两个端点才不用来回扫。 */}
+          <div className="quick-identity">
+            {/* 名称 / 数量 / 标签同一行：数量决定批量命名，标签是可选短串 */}
+            <div className="quick-name-row">
+              <Input
+                label={t('quickDeploy.labelName')}
+                required
+                value={name}
+                onChange={(e) => setName(e.target.value)}
+                placeholder={
+                  isVm
+                    ? t('quickDeploy.namePlaceholderVm')
+                    : t('quickDeploy.namePlaceholderLxc')
+                }
+              />
+              <Input
+                label={t('batchCreate.quantity')}
+                type="number"
+                min={1}
+                max={50}
+                value={quantity}
+                onChange={(e) => {
+                  const next = Number(e.target.value);
+                  setQuantity(Number.isFinite(next) ? Math.floor(next) : 1);
+                }}
+                /* 加减步进：触屏上比原生的两个小箭头好按，也让这一行有个
+                   看得出来的「可调」控件；直接输入仍然照常可用 */
+                className="quick-qty-input"
+                prefix={
+                  <IconButton
+                    className="quick-qty-btn"
+                    label={t('quickDeploy.qtyDecrease')}
+                    disabled={quantity <= 1}
+                    onClick={() => setQuantity((n) => Math.max(1, n - 1))}
+                  >
+                    <IconMinus size={13} />
+                  </IconButton>
+                }
+                suffix={
+                  <IconButton
+                    className="quick-qty-btn"
+                    label={t('quickDeploy.qtyIncrease')}
+                    disabled={quantity >= 50}
+                    onClick={() => setQuantity((n) => Math.min(50, n + 1))}
+                  >
+                    <IconPlus size={13} />
+                  </IconButton>
+                }
+              />
+              <Input
+                label={t('quickDeploy.labelTags')}
+                value={tags}
+                onChange={(e) => setTags(e.target.value)}
+                placeholder={t('quickDeploy.tagsPlaceholder')}
+              />
+            </div>
+            {/* 批量命名紧贴名称：数量 > 1 才出现，不占单台用户的版面 */}
+            {quantity > 1 ? (
+              <div className="quick-batch">
+                <Input
+                  label={t('batchCreate.pattern')}
+                  value={namePattern}
+                  onChange={(e) => setNamePattern(e.target.value)}
+                  hint={t('batchCreate.patternHint')}
+                />
+                <div className="quick-batch-preview">
+                  {t('batchCreate.preview', {
+                    names: batchNames.join(', '),
+                  })}
+                </div>
+              </div>
+            ) : null}
+
+            {/* 登录凭据：与名称同一列里的第二组 —— 浅底一张面板，标题行说明
+                「写到哪里」，说明文字统一收在字段下方一行（原先挂在密码框上，
+                用户名那一列下面空一截，两列底边对不齐）。 */}
+            <div
+              className="quick-login"
+              role="group"
+              aria-labelledby={`${loginGroupId}-title`}
+            >
+              <div className="quick-login-head">
+                <span className="quick-login-icon" aria-hidden="true">
+                  <IconKey size={13} />
+                </span>
+                <span className="quick-login-title" id={`${loginGroupId}-title`}>
+                  {t('quickDeploy.loginBlockTitle')}
+                </span>
+                {/* 状态跟着输入框实时变：不填密码时也能一眼确认「这一步可以跳过」 */}
+                <span
+                  className={`quick-login-state${password ? ' is-set' : ''}`}
+                  aria-live="polite"
+                >
+                  {password
+                    ? t('quickDeploy.pwStateSet')
+                    : t('quickDeploy.pwStateNone')}
+                </span>
+                {isVm ? (
+                  <span className="quick-login-note">
+                    {t('quickDeploy.loginSubtitleVm')}
+                  </span>
+                ) : null}
+              </div>
+              <div className="quick-login-fields">
+                {isVm ? (
+                  <Input
+                    label={t('quickDeploy.labelUser')}
+                    value={ciUser}
+                    onChange={(e) => setCiUser(e.target.value)}
+                    placeholder="root"
+                  />
+                ) : null}
+                <Input
+                  label={
+                    isVm
+                      ? t('quickDeploy.labelPassword')
+                      : t('quickDeploy.labelRootPassword')
+                  }
+                  type={showPassword ? 'text' : 'password'}
+                  value={password}
+                  onChange={(e) => setPassword(e.target.value)}
+                  autoComplete="new-password"
+                  placeholder={t('quickDeploy.passwordPlaceholder')}
+                  aria-describedby={`${loginGroupId}-hint`}
+                  suffix={
+                    <IconButton
+                      label={
+                        showPassword
+                          ? t('quickDeploy.hidePassword')
+                          : t('quickDeploy.showPassword')
+                      }
+                      onClick={() => setShowPassword((v) => !v)}
+                    >
+                      {showPassword ? (
+                        <IconEyeOff size={15} />
+                      ) : (
+                        <IconEye size={15} />
+                      )}
+                    </IconButton>
+                  }
+                />
+              </div>
+              <p className="quick-login-hint" id={`${loginGroupId}-hint`}>
+                {[
+                  t('quickDeploy.passwordHint'),
+                  quantity > 1
+                    ? t('quickDeploy.loginBatchShared', { n: quantity })
+                    : '',
+                ]
+                  .filter(Boolean)
+                  .join(' · ')}
+              </p>
+            </div>
+          </div>
+        </section>
+
+        {/* ---- 2. 部署位置：区域 → 集群 → 节点 ----
+            三级依次收窄：先定机房，再定那一套 PVE，最后是节点。选了集群后
+            自动落到资源最宽裕的一台（只作默认值，用户随时可以换）。 */}
+        <section className="create-section" id={QUICK_SECTION_IDS[1]}>
+          <CreateSectionHead
+            index={2}
+            title={t('quickDeploy.sectionLocation')}
+            actions={
+              placeOpen ? (
+                <button
+                  type="button"
+                  className="link-button"
+                  onClick={() => setPlaceOpen(false)}
+                >
+                  {t('quickDeploy.collapse')}
+                </button>
+              ) : null
             }
           />
-          {/* 名称 / 数量 / 标签同一行：名称要装得下完整机器名，数量与标签都是
-              短串，按 2:1:1 分列，而不是让数量独占半行、标签掉到下一行 */}
-          <div className="form-grid-3-wide">
-            <Input
-              label={t('quickDeploy.labelName')}
-              required
-              value={name}
-              onChange={(e) => setName(e.target.value)}
-              placeholder={
-                isVm
-                  ? t('quickDeploy.namePlaceholderVm')
-                  : t('quickDeploy.namePlaceholderLxc')
-              }
-            />
-            <Input
-              label={t('batchCreate.quantity')}
-              type="number"
-              min={1}
-              max={50}
-              value={quantity}
-              onChange={(e) => {
-                const next = Number(e.target.value);
-                setQuantity(Number.isFinite(next) ? Math.floor(next) : 1);
-              }}
-              hint={t('batchCreate.quantityHint')}
-            />
-            <Input
-              label={t('quickDeploy.labelTags')}
-              value={tags}
-              onChange={(e) => setTags(e.target.value)}
-              placeholder={t('quickDeploy.tagsPlaceholder')}
-            />
-          </div>
-          {quantity > 1 ? (
-            <div className="form-grid-2">
-              <Input
-                label={t('batchCreate.pattern')}
-                value={namePattern}
-                onChange={(e) => setNamePattern(e.target.value)}
-                hint={t('batchCreate.patternHint')}
-              />
+          {placeOpen ? (
+            <>
+              <div className="create-place-chain">
+                <Select
+                  label={t('vmCreate.fieldRegion')}
+                  value={region}
+                  onChange={(e) => setRegion(e.target.value)}
+                  options={regionOptions}
+                />
+                <span className="create-place-arrow" aria-hidden="true">
+                  ›
+                </span>
+                <Select
+                  label={t('quickDeploy.labelConn')}
+                  value={targetConn}
+                  onChange={(e) => setTargetConn(e.target.value)}
+                  options={
+                    connectionOptions.length
+                      ? connectionOptions
+                      : [
+                          {
+                            label: t('quickDeploy.currentClusterOnly'),
+                            value: '',
+                          },
+                        ]
+                  }
+                />
+                <span className="create-place-arrow" aria-hidden="true">
+                  ›
+                </span>
+                <Field
+                  label={t('quickDeploy.labelNode')}
+                  required
+                  /* 口径放在标签行右侧：框里只留三个数字，既省宽度，
+                     也避免「90% 到底是剩的还是用的」这种误读 */
+                  labelExtra={
+                    <span className="create-node-free-label-extra">
+                      {t('nodePicker.freeResources')}
+                    </span>
+                  }
+                  error={
+                    nodesQuery.isError ? t('quickDeploy.nodeError') : undefined
+                  }
+                  hint={
+                    nodesQuery.isError
+                      ? errorMessage(nodesQuery.error)
+                      : undefined
+                  }
+                >
+                  <NodePicker
+                    nodes={nodesQuery.data ?? []}
+                    value={node}
+                    onChange={pickNode}
+                    loading={nodesQuery.isLoading}
+                    recommendedValue={recommendedNode?.node}
+                    freeUsage
+                  />
+                </Field>
+              </div>
+            </>
+          ) : (
+            /* 收起态：一行说明当前落点，点「更换」再展开三级选择 */
+            <div className="quick-summary-row">
+              <span className="quick-summary-label">
+                {t('quickDeploy.labelLocation')}
+              </span>
+              <span
+                className={`quick-summary-text${node ? '' : ' is-missing'}`}
+              >
+                {region || t('vmCreate.regionAll')} / {clusterLabel} /{' '}
+                {node || t('guestCreate.notChosen')}
+                {node && recommendedNode?.node === node
+                  ? ` · ${t('nodePicker.recommended')}`
+                  : ''}
+              </span>
+              <Button
+                size="sm"
+                variant="secondary"
+                onClick={() => setPlaceOpen(true)}
+              >
+                {t('quickDeploy.change')}
+              </Button>
             </div>
-          ) : null}
-          {quantity > 1 ? (
-            <div className="fs-sm text-secondary">
-              {t('batchCreate.preview', {
-                names: batchNames.join(', '),
-              })}
-            </div>
-          ) : null}
-        </Card>
+          )}
+        </section>
 
-        {/* ---- 2. 部署位置 ---- */}
-        <Card>
-          <CardHeader
-            title={t('quickDeploy.sectionLocation')}
-            subtitle={t('quickDeploy.locationSubtitle')}
+        {/* ---- 3. 规格与镜像 ----
+            规格先定大小、镜像定装什么系统。规格区常驻展开，但首屏只摆几张
+            预设卡（名称 + 用途，不堆核数/内存/磁盘读数）；要看全部点
+            「查看更多规格」，展开成与向导同一套的完整列表。 */}
+        <section className="create-section" id={QUICK_SECTION_IDS[2]}>
+          <CreateSectionHead
+            index={3}
+            title={t('quickDeploy.sectionSpecImage')}
+            actions={
+              <div className="quick-head-actions">
+                {/* 克隆方式做成「链接 / 完整」二选一：单靠一个开关，
+                    关掉代表什么、开完会多出什么，都得用户自己猜 */}
+                {isVm ? (
+                  <div
+                    className="quick-clone-mode"
+                    data-full={fullClone}
+                    role="radiogroup"
+                    aria-label={t('quickDeploy.cloneMode')}
+                  >
+                    {/* 滑块跟着选中项走，切换时是「移过去」而不是「闪一下」 */}
+                    <span className="quick-clone-thumb" aria-hidden="true" />
+                    <button
+                      type="button"
+                      role="radio"
+                      aria-checked={!fullClone}
+                      className={`quick-clone-option${fullClone ? '' : ' is-on'}`}
+                      onClick={() => setFullClone(false)}
+                    >
+                      {t('quickDeploy.linkedClone')}
+                    </button>
+                    <button
+                      type="button"
+                      role="radio"
+                      aria-checked={fullClone}
+                      className={`quick-clone-option${fullClone ? ' is-on' : ''}`}
+                      onClick={() => setFullClone(true)}
+                    >
+                      {t('quickDeploy.fullClone')}
+                    </button>
+                  </div>
+                ) : null}
+                {/* 存储落点在控件下方单独一行出现：位置固定，
+                    不会把上面的克隆方式挤来挤去 */}
+                {storageNeeded ? (
+                  <span
+                    className="quick-head-storage"
+                    title={
+                      isVm
+                        ? t('quickDeploy.storageHintVm')
+                        : t('quickDeploy.storageHint')
+                    }
+                  >
+                    <Select
+                      label={t('quickDeploy.labelStorage')}
+                      required
+                      value={storage}
+                      onChange={(e) => setStorage(e.target.value)}
+                      options={storageOptions}
+                    />
+                  </span>
+                ) : null}
+              </div>
+            }
           />
-          {/* 「连到哪套 PVE」和「落在哪个节点」是同一个决定的两半，并排一行；
-              只有一套连接时不给节点留半行空位，让它独占整行 */}
-          <div className={connectionOptions.length > 0 ? 'form-grid-2' : undefined}>
-            {connectionOptions.length > 0 ? (
-              <Select
-                label={t('quickDeploy.labelConn')}
-                value={targetConn}
-                onChange={(e) => setTargetConn(e.target.value)}
-                options={connectionOptions}
-                hint={t('quickDeploy.connHint')}
-              />
-            ) : null}
-            <Field
-              label={t('quickDeploy.labelNode')}
-              required
-              error={nodesQuery.isError ? t('quickDeploy.nodeError') : undefined}
-              hint={
-                nodesQuery.isError ? errorMessage(nodesQuery.error) : undefined
-              }
-            >
-              <NodePicker
-                nodes={nodesQuery.data ?? []}
-                value={node}
-                onChange={setNode}
-                loading={nodesQuery.isLoading}
-              />
-            </Field>
+
+          <div className="quick-focus">
+          <div className="quick-subhead">
+            <span className="quick-subhead-title">
+              <span className="quick-subhead-icon" aria-hidden="true">
+                <IconCpu size={13} />
+              </span>
+              {t('quickDeploy.sectionSpec')}
+            </span>
+            <span className="quick-subhead-side">
+              {specs.length && !specAllOpen ? (
+                <span className="quick-subhead-note">
+                  {t('specPicker.count', { n: specs.length })}
+                </span>
+              ) : null}
+              {specs.length > DEFAULT_SPEC_CARDS || specAllOpen ? (
+                <button
+                  type="button"
+                  className="quick-subhead-link"
+                  data-open={specAllOpen}
+                  aria-expanded={specAllOpen}
+                  onClick={() => setSpecAllOpen((prev) => !prev)}
+                >
+                  {specAllOpen
+                    ? t('quickDeploy.collapse')
+                    : t('quickDeploy.moreSpecs')}
+                </button>
+              ) : null}
+            </span>
           </div>
-        </Card>
 
-        {/* ---- 3. 资源规格 ----
-            排在部署位置之后：档位能不能用是按「所选节点上的存储」判的（装不下模板
-            系统盘的会被禁用），先定落点再挑档位，才不会点了一个禁用项才发现换台
-            节点就能用。 */}
-        <Card>
-          <CardHeader
-            title={t('quickDeploy.sectionSpec')}
-            subtitle={t('quickDeploy.specSubtitle')}
-          />
           {specsQuery.isLoading ? (
             <Spinner />
           ) : specs.length === 0 ? (
             /* 空态已在上面用 Notice 说明；这里不重复占位 */
             null
-          ) : (
-            /* 与「系统镜像」同一套列表：一行一档、字段成列，档位分组带色。
-               规格多了才有搜索 / 档位 chip / 分组，见 SpecPicker。 */
+          ) : specAllOpen ? (
+            /* 完整列表：与「系统镜像」同一套密集行，可搜索 / 按档位筛选 */
             <SpecPicker
               specs={specs}
               value={specId}
               onChange={setSpecId}
-              recommendedId={recommendedSpecId}
               blockedIds={blockedSpecIds}
+              tiers={specsQuery.data?.tiers}
               /* 装不下模板系统盘的档位：禁用 + 行内写明差多少 */
               unfitReasons={diskUnfitReasons}
               disabled={!canCreate}
             />
+          ) : (
+            /* 预设卡片：只放名称与用途，读数留给完整列表，卡片才放得下大字号 */
+            <div
+              className="quick-spec-cards"
+              role="radiogroup"
+              aria-label={t('quickDeploy.sectionSpec')}
+            >
+              {quickSpecCards.map((item) => {
+                const blocked = blockedSpecIds.has(item.id);
+                const unfit = diskUnfitReasons[item.id];
+                const selected = item.id === specId;
+                const tier = tierOf(item.cores, item.memory, item.disk, tierConfig);
+                const Glyph = specTierGlyph(tier.icon);
+                return (
+                  <button
+                    key={item.id}
+                    type="button"
+                    role="radio"
+                    aria-checked={selected}
+                    className={`quick-spec-card${selected ? ' is-on' : ''}${
+                      blocked || unfit ? ' is-off' : ''
+                    }`}
+                    disabled={Boolean(unfit) || !canCreate}
+                    title={
+                      unfit ??
+                      (blocked ? t('vmCreate.quotaSpecOver') : item.description)
+                    }
+                    onClick={() => setSpecId(item.id)}
+                  >
+                    {/* 档位图标：左边一块浅色方块，卡片因此有视觉锚点，
+                        也与「查看更多规格」里按档位分组的那套图形一致 */}
+                    <span
+                      className="quick-spec-card-mark"
+                      data-palette={tier.palette}
+                      aria-hidden="true"
+                    >
+                      <Glyph size={16} />
+                    </span>
+                    <span className="quick-spec-card-body">
+                      <span className="quick-spec-card-head">
+                        <span className="quick-spec-card-name">{item.name}</span>
+                        {selected ? (
+                          <span
+                            className="quick-spec-card-check"
+                            aria-hidden="true"
+                          >
+                            <IconCheck size={9} />
+                          </span>
+                        ) : null}
+                        {unfit ? (
+                          <span className="quick-spec-card-flag is-warn">
+                            {t('specPicker.diskTooSmall')}
+                          </span>
+                        ) : blocked ? (
+                          <span className="quick-spec-card-flag is-warn">
+                            {t('specPicker.overQuota')}
+                          </span>
+                        ) : null}
+                      </span>
+                      <span className="quick-spec-card-desc">
+                        {unfit ?? item.description ?? '—'}
+                      </span>
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
           )}
-        </Card>
 
-        {/* ---- 4. 系统镜像 ---- */}
-        <Card>
-          <CardHeader
-            title={t('quickDeploy.sectionImage')}
-            subtitle={
-              isVm
-                ? t('quickDeploy.imageSubtitleVm')
-                : t('quickDeploy.imageSubtitleLxc')
-            }
-          />
-          {/* 系统模板用与「创建虚拟机 / 创建容器」向导同一套选择器（见
-              SystemTemplatePicker）：一两张时直接平铺成行，几十张时给一张可滚动
-              列表（搜索 / 分类 / 分组），选定后再收成摘要卡。原来的原生下拉把发行版、
-              版本、容量全塞进一行，模板一多就只能靠运气翻。
-              **这里不预选**：装哪套系统由用户自己确认，见上面那段说明。 */}
+          </div>
+
+          <div className="quick-focus">
+          <div className="quick-subhead">
+            <span className="quick-subhead-title">
+              <span className="quick-subhead-icon" aria-hidden="true">
+                <IconLayers size={13} />
+              </span>
+              {t('quickDeploy.sectionImage')}
+            </span>
+            {!templateValue && imageOpen ? (
+              <button
+                type="button"
+                className="quick-subhead-link"
+                data-open
+                aria-expanded
+                onClick={() => setImageOpen(false)}
+              >
+                {t('quickDeploy.collapse')}
+              </button>
+            ) : !templateValue && tplItems.length > quickTemplateCards.length ? (
+              <button
+                type="button"
+                className="quick-subhead-link"
+                aria-expanded={false}
+                onClick={() => setImageOpen(true)}
+              >
+                {t('quickDeploy.viewAllImages', { n: tplItems.length })}
+              </button>
+            ) : null}
+          </div>
           <Field
-            label={isVm ? t('templatePicker.vmLabel') : t('templatePicker.ctLabel')}
-            required
             hint={
               isVm
                 ? templatesQuery.isError
@@ -1306,595 +2288,208 @@ export function QuickDeployForm({
                     : t('templatePicker.ctEmptyOnNode', { node })
             }
           >
-            <SystemTemplatePicker
-              kind={isVm ? 'vm' : 'ct'}
-              items={isVm ? vmPickItems : ctPickItems}
-              value={isVm ? templateRef : osTemplate}
-              onChange={(next) => {
-                if (isVm) setTemplateRef(next);
-                else setOsTemplate(next);
-              }}
-            />
-          </Field>
-
-          <div className="form-grid-2">
-            {/* 克隆方式紧挨着模板：它决定的正是「这个模板怎么变成一台机器」。
-                开关只留「完整克隆」四个字、不挂说明文字 —— 后果交给卡片底部那句
-                随开关变化的短提示（见下），这张卡要紧凑。
-                只有虚拟机克隆，容器是从 OS 模板建 rootfs，没有这一层。 */}
-            {isVm ? (
-              <div className="field-toggle">
-                <Switch
-                  checked={fullClone}
-                  onChange={setFullClone}
-                  label={t('quickDeploy.fullClone')}
-                />
-              </div>
-            ) : null}
-
-            {/* 容器建 rootfs 要选存储；虚拟机只有开了完整克隆才需要（磁盘要有落点）。
-                它排在模板选择器下方：模板占满整行，存储是「这个模板落到哪」的
-                下一步，不该再挤回模板那一行。 */}
-            {storageNeeded ? (
-              <Select
-                label={t('quickDeploy.labelStorage')}
-                required
-                value={storage}
-                onChange={(e) => setStorage(e.target.value)}
-                options={storageOptions}
-                hint={
-                  isVm
-                    ? t('quickDeploy.storageHintVm')
-                    : t('quickDeploy.storageHint')
-                }
+            {templateValue || imageOpen || !tplItems.length ? (
+              <SystemTemplatePicker
+                kind={isVm ? 'vm' : 'ct'}
+                items={tplItems}
+                value={templateValue}
+                /* 选中后直接收成「将使用此模板」摘要卡 */
+                collapseOnSelect
+                onChange={pickTemplate}
               />
-            ) : null}
+            ) : (
+              /* 没选镜像时先给 4 张快捷卡；选中后收成摘要卡 */
+              <div className="quick-image-cards">
+                {quickTemplateCards.map((item) => {
+                  const family = templateFamily(item);
+                  const meta = isVm ? item.metaText : item.sizeText;
+                  return (
+                    <button
+                      key={item.value}
+                      type="button"
+                      className="quick-image-card"
+                      title={item.name}
+                      onClick={() => pickTemplate(item.value)}
+                    >
+                      <span className="quick-image-logo">
+                        <OsLogo family={family} />
+                      </span>
+                      <span className="quick-image-text">
+                        <span className="quick-image-name">{item.name}</span>
+                        <span className="quick-image-meta">
+                          {osFamilyLabel(family, t)}
+                          {meta ? ` · ${normalizeSizeText(meta)}` : ''}
+                        </span>
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+          </Field>
           </div>
 
-          {isVm && spec ? (
-            <div className="mt-12 field-message">
-              {fullClone
-                ? t('quickDeploy.fullCloneNote', { n: spec.disk })
-                : t('quickDeploy.linkedCloneNote', { n: spec.disk })}
-            </div>
-          ) : null}
-        </Card>
+          {/* 存储：镜像下方，可选。系统盘由规格决定，这里加的是额外数据盘；
+              虚拟机是裸盘（自动分配 SCSI 槽位），容器是挂载点。 */}
+          <ExtraDiskSection
+            kind={isVm ? 'qemu' : 'lxc'}
+            storages={diskStorages}
+            disks={extraDisks}
+            onChange={setExtraDisks}
+            guestCount={quantity}
+            defaultStorage={storage}
+            nodeReady={Boolean(node)}
+            disabled={!canCreate}
+          />
+        </section>
 
-        {/* ---- 5. 网络 ---- */}
-        <Card>
-          <CardHeader
+        {/* ---- 4. 网络 ----
+            快速部署不让用户手调网络：地址由系统从空闲地址池自动分配，没有
+            可用网段（或池已满）时退回 DHCP。界面只留下「怎么拿地址」两个
+            选项，结果由下面的结果条直说。 */}
+        <section className="create-section" id={QUICK_SECTION_IDS[3]}>
+          <CreateSectionHead
+            index={4}
             title={t('quickDeploy.sectionNetwork')}
-            subtitle={
-              batchMode
-                ? t('quickDeploy.networkSubtitleBatch')
-                : isVm
-                  ? t('quickDeploy.networkSubtitleVm')
-                  : t('quickDeploy.networkSubtitleLxc')
-            }
             actions={
-              <Button
-                variant="secondary"
-                size="sm"
-                icon={<IconPlus size={14} />}
-                onClick={addNic}
-              >
-                {t('quickDeploy.addNic')}
-              </Button>
+              isVm && !sshNavOff ? (
+                /* 接入安全管控：开关放标题栏，长说明挂在悬停提示上，
+                   不再折进「高级选项」里多一次点击 */
+                <span
+                  className="quick-head-switch"
+                  title={
+                    primaryNic?.ipMode === 'static'
+                      ? t('vmCreate.ciManageHint')
+                      : t('vmCreate.ciManageDhcpHint')
+                  }
+                >
+                  <Switch
+                    label={t('vmCreate.ciManage')}
+                    checked={manageOn}
+                    onChange={setManage}
+                  />
+                </span>
+              ) : undefined
             }
           />
-          {/* 每张网卡一张卡片：多张时才有边界，否则「移除」按钮会贴在下一张的
-              字段上（看起来像属于下面那张）；也标出「1 号网卡 / 2 号网卡」。 */}
-          <div className="dyn-list">
-            {nics.map((nic, index) => (
-              <div className="dyn-item" key={nic.id}>
-                <div className="dyn-item-fields">
-                  {nics.length > 1 ? (
-                    <div className="dyn-item-title">
-                      {t('quickDeploy.nicTitle', { index: index + 1 })}
-                    </div>
-                  ) : null}
+          {/* 左边选「怎么拿地址」，右边直接摆出「最终拿到什么」：原来只有
+              一行摘要，宽屏右半边整片空着，用户还得把「vmbr0 · 172.16.149.22
+              · 业务网」拆开读。结果卡把网桥 / VLAN / 网关 / 空闲一次列清。 */}
+          <div className="quick-net">
+            <div className="quick-net-form">
+              <NicSegmentFields
+                hideAddress
+                autoAssignAddress
+                allSegments
+                autoFallbackDhcpOnFull
+                /* 快速部署里这块就是主决定：用带说明的卡片，而不是两个
+                   需要用户猜含义的分段按钮 */
+                modeVariant="cards"
+                modeHints={{
+                  static: t('quickDeploy.ipModeStaticDesc'),
+                  dhcp: t('quickDeploy.ipModeDhcpDesc'),
+                }}
+                staticHint={t('quickDeploy.staticSegmentHint')}
+                value={{
+                  bridge: primaryNic?.bridge ?? '',
+                  vlan: primaryNic?.vlan ?? '',
+                  ipMode: primaryNic?.ipMode ?? 'dhcp',
+                  ip: primaryNic?.ip ?? '',
+                  gateway: primaryNic?.gateway ?? '',
+                  poolId: primaryNic?.poolId ?? '',
+                }}
+                onChange={(patch) => updateNic(0, patch)}
+                node={node}
+                connection={targetConn}
+                pools={poolsQuery.data?.pools ?? []}
+                ready={Boolean(poolsQuery.data) && !bridges.isLoading}
+                poolError={
+                  poolsQuery.isError ? errorMessage(poolsQuery.error) : undefined
+                }
+              />
+            </div>
 
-                  <div className="qd-nic-row">
-                    <Select
-                      label={t('quickDeploy.labelBridge')}
-                      value={nic.bridge}
-                      onChange={(e) => updateNic(index, { bridge: e.target.value })}
-                      options={
-                        bridgeOptions.length
-                          ? bridgeOptions
-                          : [{ label: nic.bridge || 'vmbr0', value: nic.bridge || 'vmbr0' }]
-                      }
-                      hint={
-                        index === 0 && bridges.isError
-                          ? errorMessage(bridges.error)
-                          : undefined
-                      }
-                    />
-                    <Input
-                      label={t('quickDeploy.labelVlan')}
-                      type="number"
-                      min={1}
-                      max={4094}
-                      value={nic.vlan}
-                      onChange={(e) => updateNic(index, { vlan: e.target.value })}
-                      placeholder={t('quickDeploy.vlanPlaceholder')}
-                    />
-                    <Input
-                      label={t('quickDeploy.labelRate')}
-                      type="number"
-                      min={0}
-                      step={10}
-                      value={nic.rate}
-                      onChange={(e) => updateNic(index, { rate: e.target.value })}
-                      placeholder={t('quickDeploy.ratePlaceholder')}
-                    />
-                  </div>
-
-                  {/* 网段 / IP：与自定义部署共用同一块界面（NicSegmentFields）。
-                      批量时主网卡仍可选网段，但地址由池按台分配，所以这里关掉手填。 */}
-                  <NicSegmentFields
-                    value={{
-                      bridge: nic.bridge,
-                      vlan: nic.vlan,
-                      ipMode: nic.ipMode,
-                      ip: nic.ip,
-                      gateway: nic.gateway,
-                      poolId: nic.poolId,
-                    }}
-                    onChange={(patch) => updateNic(index, patch)}
-                    node={node}
-                    connection={targetConn}
-                    pools={poolsQuery.data?.pools ?? []}
-                    ready={Boolean(poolsQuery.data)}
-                    poolError={
-                      poolsQuery.isError ? errorMessage(poolsQuery.error) : undefined
-                    }
-                    /* 附加网卡没有第二套池可分配：批量时只能是 DHCP */
-                    forceDhcp={batchMode && index > 0}
-                    showPool={index === 0}
-                    hideAddress={batchMode && index === 0}
-                  />
-
-                  {batchMode && index === 0 && nic.ipMode === 'static'
-                    ? nic.poolId
-                      ? /* 已选网段：逐台列出系统预填的地址，允许改单台 */
-                        (
-                          <div className="qd-batch-ips">
-                            <div className="fs-sm text-muted">
-                              {batchIps.length < quantity
-                                ? t('quickDeploy.batchIpScarce', {
-                                    n: batchIps.length,
-                                  })
-                                : t('quickDeploy.batchIpHint')}
-                            </div>
-                            <div className="qd-batch-ip-list">
-                              {Array.from({ length: quantity }, (_, i) => (
-                                <div className="qd-batch-ip-row" key={i}>
-                                  <span
-                                    className="qd-batch-ip-name"
-                                    title={batchNames[i]}
-                                  >
-                                    {batchNames[i]}
-                                  </span>
-                                  <Input
-                                    mono
-                                    value={batchIpRaw(i)}
-                                    onChange={(e) =>
-                                      setBatchIpEdits((prev) => ({
-                                        ...prev,
-                                        [i]: e.target.value,
-                                      }))
-                                    }
-                                    placeholder={t('quickDeploy.ipPlaceholder')}
-                                    aria-label={`${batchNames[i]} ${t(
-                                      'quickDeploy.labelIp',
-                                    )}`}
-                                  />
-                                </div>
-                              ))}
-                            </div>
-                          </div>
-                        )
-                      : /* 还没选网段：先引导，不摆一排空输入框 */
-                        (
-                          <div className="fs-sm text-secondary mt-8">
-                            {t('quickDeploy.batchIpPickPool', {
-                              count: quantity,
-                            })}
-                          </div>
-                        )
-                    : null}
+            {/* 结果条：横跨整块面板，地址是主角，二层网络与地址池信息排在
+                右侧做核对项；批量时本批地址直接接在下面同一张卡里 */}
+            <div className={`quick-net-result${netMissing ? ' is-missing' : ''}`}>
+              <div className="quick-net-result-main">
+                <div className="quick-net-hero">
+                  <span className="quick-net-hero-icon" aria-hidden="true">
+                    <IconNetwork size={18} />
+                  </span>
+                  <span className="quick-net-hero-text">
+                    <span className="quick-net-hero-label">
+                      {t('quickDeploy.currentConfig')}
+                      <span className="quick-net-result-mode">
+                        {primaryNic?.ipMode === 'dhcp'
+                          ? 'DHCP'
+                          : t('quickDeploy.ipModeStatic')}
+                      </span>
+                    </span>
+                    <span
+                      className={`quick-net-hero-ip${
+                        netAddressIsIp ? '' : ' is-text'
+                      }`}
+                    >
+                      {netAddress}
+                    </span>
+                    <span className="quick-net-hero-sub">
+                      {primaryPool
+                        ? `${primaryPool.name} · ${primaryPool.subnet}`
+                        : t('quickDeploy.noPoolSelected')}
+                    </span>
+                  </span>
                 </div>
 
-                {nics.length > 1 ? (
-                  <div className="dyn-item-remove">
-                    <IconButton
-                      label={t('quickDeploy.removeNic')}
-                      title={t('quickDeploy.removeNic')}
-                      variant="danger"
-                      onClick={() => removeNic(index)}
-                    >
-                      <IconTrash size={15} />
-                    </IconButton>
+                <dl className="quick-net-facts">
+                  <div className="quick-net-fact">
+                    <dt>{t('quickDeploy.netBridge')}</dt>
+                    <dd>{bridgeLabel}</dd>
                   </div>
-                ) : null}
+                  <div className="quick-net-fact">
+                    <dt>{t('quickDeploy.netVlan')}</dt>
+                    <dd>{netVlan || '—'}</dd>
+                  </div>
+                  <div className="quick-net-fact">
+                    <dt>{t('quickDeploy.netGateway')}</dt>
+                    <dd>{netGateway}</dd>
+                  </div>
+                  {primaryNic?.ipMode === 'static' ? (
+                    <div className="quick-net-fact">
+                      <dt>{t('quickDeploy.netFree')}</dt>
+                      <dd>{netFree}</dd>
+                    </div>
+                  ) : null}
+                </dl>
               </div>
-            ))}
-          </div>
 
-          {/* 接入安全管控：**只有虚拟机有这条能力**（与「自定义部署」向导里同一个
-              开关）。快速部署走链接克隆，公钥由后端注入 cloud-init，机器起来后自动
-              登记为受管主机。容器没有 cloud-init，后端 /api/lxc 也不接受这个字段。
-              与网卡列表用一条分隔线隔开 —— 它不属于「某一张网卡」，而是整台机器的
-              选项，挨着最后一张卡会让人以为在说那张卡。
-              「SSH 安全」入口被面板级开关关掉时（sshNavOff）整项不出现：机器登记成
-              受管主机之后要在那个入口下面才能看到与管理。 */}
-          {isVm && !sshNavOff ? (
-            <div className="qd-divider">
-              <Switch
-                label={t('vmCreate.ciManage')}
-                checked={manageOn}
-                onChange={setManage}
-                /* DHCP 与静态都能接入，差别只在登记时机（静态立刻登记，DHCP 等机器
-                   自报地址）—— 文案里说清这件事，别让人以为 DHCP 用不了 */
-                hint={
-                  primaryNic?.ipMode === 'static'
-                    ? t('vmCreate.ciManageHint')
-                    : t('vmCreate.ciManageDhcpHint')
-                }
-              />
-            </div>
-          ) : null}
-        </Card>
-
-        {/* ---- 6. 登录信息 ---- */}
-        <Card>
-          <CardHeader
-            title={t('quickDeploy.sectionLogin')}
-            subtitle={
-              isVm
-                ? t('quickDeploy.loginSubtitleVm')
-                : t('quickDeploy.loginSubtitleLxc')
-            }
-          />
-          <div className="form-grid-2">
-            {isVm ? (
-              <Input
-                label={t('quickDeploy.labelUser')}
-                value={ciUser}
-                onChange={(e) => setCiUser(e.target.value)}
-                placeholder="root"
-              />
-            ) : null}
-            <Input
-              label={
-                isVm
-                  ? t('quickDeploy.labelPassword')
-                  : t('quickDeploy.labelRootPassword')
-              }
-              type="password"
-              value={password}
-              onChange={(e) => setPassword(e.target.value)}
-              placeholder={t('quickDeploy.passwordPlaceholder')}
-            />
-          </div>
-        </Card>
-
-        {/* ---- 提交 ---- */}
-        <div className="deploy-submit">
-          {/* 用中性提示而不是红色报错：这是「还差什么」的引导，不是用户填错了 */}
-          {error ? <div className="field-message">{error}</div> : null}
-
-          {/* 提交摘要：额度与规格各占一行，左侧标签成立一列，数值在右列对齐。
-              原来挤在按钮右边那一行里，「已用 3 / 」后面直接断掉、紧接「1C · 1G · 20G」，
-              既看不出还够不够建，也读不出单位。 */}
-          <dl className="deploy-summary">
-            <div className="deploy-summary-row">
-              <dt className="deploy-summary-key">
-                {/* 口径写在标签上：普通用户看到的是自己名下（并点明是虚拟机还是容器），
-                    能管设置的人看到的是全平台 —— 同一个数字两种含义，不能都写「额度」 */}
-                {quota?.scope === 'global'
-                  ? t('quota.platformLabel')
-                  : t('quickDeploy.quotaKindLabel', {
-                      label: quota?.label ?? t('quickDeploy.quotaFallback'),
-                    })}
-              </dt>
-              <dd className="deploy-summary-value deploy-summary-quota">
-                {/* 同一行两栏：左 = 额度读数（还能建几台），右 = 模板信息（按哪张
-                    模板建）。额度读数右边原来空着半行，把模板放在那儿，正好
-                    补上那块空白。宽度不够时也不拆成两行：右栏按宽度逐级收起
-                    配置、规格，最后只留模板名（见 components.css 里
-                    .deploy-summary-quota 上的 @container 三档）。 */}
-                <span className="deploy-quota-main">
-                  {!quota ? (
-                    <span className="deploy-summary-loading">
-                      <Spinner size={12} /> {t('quickDeploy.loadingQuota')}
-                    </span>
-                  ) : !quota.limited ? (
-                    /* 两层都没设限：只报已用，别把「不限制」写成「已用 x / 」 */
-                    t('quickDeploy.quotaUnlimitedUsed', {
-                      used: quota.used,
-                      unit,
-                    })
-                  ) : quota.quota === null ? (
-                    /* 只限了规格、没限台数（或个人池在限、全局护栏没设）：
-                       台数这一维本来就是无限，说「台数不限」比留一个空数字诚实 */
-                    t('quickDeploy.quotaNoCapUsed', {
-                      used: quota.used,
-                      unit,
-                    })
-                  ) : (
-                    <>
-                      {/* 已用 / 上限 + 占用条：一眼看出「还剩多少空间」，
-                          不必先在脑里做一次除法 */}
-                      <span className="deploy-quota-text">
-                        {t('quickDeploy.quotaUsedOf', {
-                          used: quota.used,
-                          quota: quota.quota,
-                          unit,
-                        })}
-                      </span>
-                      {/* 纯视觉辅助：同一信息已由左边那句「已用 15 / 30 台」表达，
-                          进度条不再重复朗读 */}
-                      <span
-                        className={`deploy-quota-bar ${quotaTone}`}
-                        aria-hidden="true"
-                      >
-                        <span
-                          className="deploy-quota-fill"
-                          style={{ width: `${quotaPct}%` }}
-                        />
-                      </span>
-                      {quantity > 1 ? (
-                        <span className="deploy-chip">
-                          {t('quickDeploy.quotaThisBatch', {
-                            qty: quantity,
-                            unit,
-                          })}
-                        </span>
-                      ) : null}
-                      <span className="deploy-summary-divider" aria-hidden="true" />
-                      {quotaShort ? (
-                        /* 拆成两段：前半（含数字与单位）不许断行，后半才折行 ——
-                           否则窄屏会把「2 台」拆成「2 / 台」 */
-                        <span className="deploy-quota-short">
-                          <span className="deploy-summary-em is-warn">
-                            {t('quickDeploy.quotaShortLeft', {
-                              n: quota.remaining,
-                              unit,
-                            })}
-                          </span>
-                          <span className="deploy-summary-warn">
-                            {t('quickDeploy.quotaShortNeed', {
-                              qty: quantity,
-                              unit,
-                            })}
-                          </span>
-                        </span>
-                      ) : (
-                        <span className="deploy-summary-em">
-                          {t('quickDeploy.quotaAfter', {
-                            n: (quota.remaining ?? 0) - quantity,
-                            unit,
-                          })}
-                        </span>
-                      )}
-                    </>
-                  )}
-                </span>
-                <TemplateBrief
-                  item={selectedTemplate}
-                  kind={kind}
-                  fullClone={fullClone}
-                  storage={storage}
-                />
-              </dd>
-            </div>
-            <div className="deploy-summary-row">
-              <dt className="deploy-summary-key">
-                {t('quickDeploy.summarySpecKey')}
-              </dt>
-              {/* 规格不再拼成一整句「单台 2 核 · …，共 3 台（合计 …）」：括号里再套
-                  一遍同样的三项，读的时候得先拆句再对数。改成三段 —— 单台三个
-                  胶囊、乘数、合计 —— 每台与整批各自成组，眼睛扫一眼就能对上
-                  「2 核 ×3 = 6 核」。
-                  磁盘两种类型都按规格生效（VM 是克隆后扩容系统盘），所以这里直接
-                  写实际大小，不再有「虚拟机沿用模板磁盘」那个例外。 */}
-              <dd className="deploy-summary-value deploy-summary-spec">
-                {spec ? (
-                  <span className="deploy-spec">
-                    <span className="deploy-spec-label">
-                      {t('quickDeploy.specPerGuest')}
-                    </span>
-                    <span className="deploy-spec-chips">
-                      <span className="deploy-spec-chip">
-                        {t('quickDeploy.specCores', { n: spec.cores })}
-                      </span>
-                      <span className="deploy-spec-chip">
-                        {t('quickDeploy.specMem', { n: gb(spec.memory) })}
-                      </span>
-                      <span className="deploy-spec-chip">
-                        {t('quickDeploy.summaryDisk', { n: spec.disk })}
-                      </span>
-                    </span>
-                    {quantity > 1 ? (
-                      <>
-                        {/* 乘数：中文「× 3 台」，英文的台数单位是空串，模板里
-                            只写数量 —— 两语各自读得通，不是漏了单位 */}
-                        <span className="deploy-spec-times">
-                          {t('quickDeploy.specTimes', {
-                            qty: quantity,
-                            unit,
-                          })}
-                        </span>
-                        {/* 虚点引导线：把「单台」与「合计」之间那截空白变成一条
-                            视线路径 —— 两组数字被读成一道乘法，而不是各占一头、
-                            互不相干的两条读数。只有批量（有乘数）时才需要。 */}
-                        <span className="deploy-spec-leader" aria-hidden="true" />
-                        <span className="deploy-spec-total">
-                          <span className="deploy-spec-label">
-                            {t('quickDeploy.specTotalLabel')}
-                          </span>
-                          <span className="deploy-spec-chip is-total">
-                            {t('quickDeploy.specCores', {
-                              n: spec.cores * quantity,
-                            })}
-                          </span>
-                          <span className="deploy-spec-chip is-total">
-                            {t('quickDeploy.specMem', {
-                              n: gb(spec.memory * quantity),
-                            })}
-                          </span>
-                          <span className="deploy-spec-chip is-total">
-                            {t('quickDeploy.summaryDisk', {
-                              n: spec.disk * quantity,
-                            })}
-                          </span>
-                        </span>
-                      </>
-                    ) : null}
+              {batchMode && primaryNic?.ipMode === 'static' ? (
+                <div className="quick-ip-list">
+                  <span className="quick-ip-list-label">
+                    {t('quickDeploy.batchIpAuto')}
                   </span>
-                ) : (
-                  '—'
-                )}
-              </dd>
+                  <span className="quick-ip-chips">
+                    {batchIps.map((ip) => (
+                      <code key={ip}>{ip}</code>
+                    ))}
+                  </span>
+                  {batchIps.length < quantity ? (
+                    <span className="quick-ip-warn">
+                      {t('quickDeploy.batchIpScarce', { n: batchIps.length })}
+                    </span>
+                  ) : null}
+                </div>
+              ) : null}
             </div>
-          </dl>
-
-          <div className="deploy-actions">
-            <Button
-              variant="primary"
-              icon={<IconCloud size={15} />}
-              loading={busy}
-              disabled={Boolean(error) || !canCreate}
-              onClick={() => void submit()}
-            >
-              {isVm ? t('quickDeploy.createVm') : t('quickDeploy.createLxc')}
-            </Button>
-            <Button variant="secondary" onClick={onClose} disabled={busy}>
-              {t('common.cancel')}
-            </Button>
           </div>
-        </div>
+        </section>
       </div>
-    </div>
-  );
-}
-
-/**
- * 提交摘要里的「模板信息」卡（额度读数右边那块）。
- *
- * 为什么放在摘要里而不是再开一张卡：下单前用户只确认两件事 —— 「还能建几台」
- * 和「按哪张模板建」。前者是额度行，后者原来只在上面「系统镜像」卡里，滚到底
- * 部按按钮时已经看不见了；额度行右侧本来空着半行，正好把模板的名字、规格与
- * 关键配置摆在那里，一屏之内两件事都读得到。
- *
- * 显示规则：
- * · 名称 / 系统与选择器里的写法逐字一致（都来自 TemplatePickItem），不另拼一份；
- * · 虚拟机模板只报磁盘大小：核数与内存由规格决定（下一行「单台」），这里再报
- *   一遍模板自带的数值，用户就得先分辨哪组数才作数；容器模板报压缩包大小，
- *   它的 rootfs 同样由规格决定、模板本身没有「磁盘」；
- * · 「关键配置」只放模板自身的身份与落点：VMID、克隆方式、存储、节点。网络、
- *   登录这些字段属于这台机器，不在这里重复。
- */
-function TemplateBrief({
-  item,
-  kind,
-  fullClone,
-  storage,
-}: {
-  item: TemplatePickItem | undefined;
-  kind: QuickDeployKind;
-  fullClone: boolean;
-  storage: string;
-}) {
-  const t = useT();
-  const isVm = kind === 'qemu';
-
-  /* 模板还没选：留一个占位而不是整块消失 —— 否则用户看到的是额度行右边一片
-     空白，不知道这里本该有什么。 */
-  if (!item) {
-    return (
-      <span className="deploy-tpl-brief is-empty">
-        <span className="deploy-tpl-kicker">
-          {t('quickDeploy.templateTitle')}
-        </span>
-        <span className="deploy-tpl-empty">
-          {t('quickDeploy.templateEmpty')}
-        </span>
-      </span>
-    );
-  }
-
-  const family = templateFamily(item);
-
-  const specs: string[] = [];
-  if (isVm) {
-    /* 只报模板磁盘。核数与内存不在这里报 —— 它们是模板当时那台机器的数值，
-        而这次创建用多少由规格决定（下一行「单台」写的就是它），两处都写
-        反而要用户自己去分辨哪组数才作数。 */
-    const disk = normalizeSizeText(item.metaText);
-    if (disk !== '—') specs.push(t('quickDeploy.templateDisk', { size: disk }));
-  } else {
-    /* 容器模板只报压缩包大小：rootfs 多大由规格决定，模板本身没有「磁盘」 */
-    const size = normalizeSizeText(item.sizeText);
-    if (size !== '—') specs.push(t('quickDeploy.templateSize', { size }));
-  }
-
-  const config: string[] = [];
-  if (item.vmid) config.push(t('quickDeploy.templateVmid', { vmid: item.vmid }));
-  if (isVm) {
-    config.push(fullClone ? t('vmCreate.cloneFull') : t('vmCreate.cloneLinked'));
-    /* 链接克隆不写存储（磁盘留在模板那块盘上），只有完整克隆才有落点 */
-    if (fullClone && storage) {
-      config.push(t('quickDeploy.templateStorage', { storage }));
-    }
-  } else if (item.metaText) {
-    config.push(t('quickDeploy.templateStorage', { storage: item.metaText }));
-  }
-  if (item.node) config.push(t('quickDeploy.templateNode', { node: item.node }));
-
-  return (
-    <span className="deploy-tpl-brief" data-os={family.key}>
-      <span className="deploy-tpl-mark" aria-hidden="true">
-        <OsLogo family={family} size="chip" />
-      </span>
-      <span className="deploy-tpl-body">
-        <span className="deploy-tpl-head">
-          <span className="deploy-tpl-kicker">
-            {t('quickDeploy.templateTitle')}
-          </span>
-          <strong className="deploy-tpl-name" title={item.name}>
-            {item.name}
-          </strong>
-          <span className="deploy-tpl-os">{osFamilyLabel(family, t)}</span>
-        </span>
-        {/* 一项一个 span：整句拼起来只能整段折行，窄屏上会溢出卡片；拆开后
-            每个「4 GB 内存」自己不许断，「·」由 CSS 补在同一组相邻两项之间，
-            折行时不会出现以「·」起头的一行。 */}
-        <span className="deploy-tpl-meta">
-          {specs.map((text, index) => (
-            <span
-              className={`deploy-tpl-specs${
-                index < specs.length - 1 ? ' has-sep' : ''
-              }`}
-              key={`spec-${text}`}
-            >
-              {text}
-            </span>
-          ))}
-          {config.map((text, index) => (
-            <span
-              className={`deploy-tpl-config${
-                index === 0 && specs.length > 0 ? ' is-first' : ''
-              }${index < config.length - 1 ? ' has-sep' : ''}`}
-              key={`config-${text}`}
-            >
-              {text}
-            </span>
-          ))}
-        </span>
-      </span>
-    </span>
+      {asideSlots.summary
+        ? createPortal(orderSummary, asideSlots.summary)
+        : null}
+      {asideSlots.actions
+        ? createPortal(orderActions, asideSlots.actions)
+        : null}
+    </>
   );
 }

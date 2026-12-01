@@ -649,6 +649,28 @@ def build_cloudinit_for_clone(
     return config
 
 
+#: 盘位优先顺序（同序号时谁更像系统盘）。``parse_config_disks`` 与
+#: :func:`app.diskspec.boot_disk_entry` 共用：PVE 默认各总线的 0 号盘是系统盘，
+#: 但**不能按接口名字符串排序** —— ``sata0`` / ``ide0`` 会排在 ``scsi0`` 前面，
+#: 于是「20G 系统盘 + 200G 数据盘」的模板被当成 200G（见 boot_disk_entry）。
+DISK_BUS_ORDER = ("scsi", "virtio", "sata", "ide")
+
+
+def disk_sort_key(disk: Dict[str, Any]) -> tuple:
+    """盘位排序键：先按总线优先级，再按**数字**序号。
+
+    两处都要：总线优先级决定「谁是系统盘」（scsi0 > sata0），数字序号决定
+    ``scsi2`` 排在 ``scsi10`` 前面 —— 字符串比较会把 10 号盘当成第一块。
+    """
+    key = str(disk.get("interface") or "")
+    match = re.match(r"^([a-z]+)(\d+)$", key)
+    if not match:
+        return (len(DISK_BUS_ORDER), 0, key)
+    bus, index = match.group(1), int(match.group(2))
+    rank = DISK_BUS_ORDER.index(bus) if bus in DISK_BUS_ORDER else len(DISK_BUS_ORDER)
+    return (rank, index, key)
+
+
 def parse_config_disks(config: Dict[str, Any]) -> List[Dict[str, Any]]:
     """Extract disk entries from a VM config dict."""
     disks: List[Dict[str, Any]] = []
@@ -667,7 +689,7 @@ def parse_config_disks(config: Dict[str, Any]) -> List[Dict[str, Any]]:
         parsed = _parse_disk_value(key, value)
         if parsed:
             disks.append(parsed)
-    disks.sort(key=lambda d: d["interface"])
+    disks.sort(key=disk_sort_key)
     return disks
 
 
@@ -754,10 +776,28 @@ def _parse_disk_value(key: str, value: str) -> Optional[Dict[str, Any]]:
             entry[k.strip()] = v.strip()
 
     _attach_size(entry, volid)
+    if entry.get("size"):
+        entry["size"] = normalise_config_size(str(entry["size"]))
     return entry
 
 
-_SIZE_RE = re.compile(r"size=(\d+(?:\.\d+)?)([KMGTP])", re.IGNORECASE)
+_SIZE_RE = re.compile(r"size=(\d+(?:\.\d+)?)([BKMGTP])", re.IGNORECASE)
+
+#: ``size=`` 里裸数字（无单位）的写法。PVE 的约定是**字节**，
+#: 但面板早先按 GB 解释 —— 一块 20G 的系统盘写成 ``size=21474836480``
+#: 就成了「21474836480G」。线上真实例子：``sata0: local:101/vm-101-disk-0.raw,
+#: size=1141145088``（PVE 自己报 maxdisk = 1G）。
+_BARE_SIZE_RE = re.compile(r"^\d+(?:\.\d+)?$")
+
+
+def normalise_config_size(value: str) -> str:
+    """把 config 里的 ``size=`` 归一成**带单位**的写法。
+
+    无单位的裸数字补上 ``B``：它是字节，不是 GB。集中在这一处归一，所有下游
+    （``disk_size_to_gb`` / 详情页展示 / 扩容判定）就不必各自记住这条约定。
+    """
+    text = str(value or "").strip()
+    return f"{text}B" if _BARE_SIZE_RE.match(text) else text
 
 
 def _attach_size(entry: Dict[str, Any], volid: str) -> None:
@@ -788,6 +828,8 @@ def disk_value_gb(value: Any) -> Optional[float]:
     text = str(value or "")
     if "size=" in text:
         text = text.split("size=", 1)[1].split(",", 1)[0]
+        # ``size=`` 的裸数字是字节，不是 GB（见 normalise_config_size）
+        text = normalise_config_size(text)
     else:
         head = text.split(",", 1)[0]
         if ":" not in head:
@@ -797,15 +839,30 @@ def disk_value_gb(value: Any) -> Optional[float]:
 
 
 def disk_size_to_gb(size: str) -> Optional[float]:
-    """Convert a PVE size string such as ``32G`` / ``512M`` into GB."""
+    """Convert a PVE size string such as ``32G`` / ``512M`` into GB.
+
+    ``B`` 也算合法单位（``parse_config_disks`` 会把无单位的字节数补成
+    ``…B``）。无单位时按 **GB** 解释，因为这条路径的另一个调用方是
+    ``存储:50`` 这种「数字就是 GB」的简写；配置里的 ``size=`` 在进来之前
+    已经被 :func:`normalise_config_size` 补好单位了。
+    """
     if not size:
         return None
-    match = re.match(r"^(\d+(?:\.\d+)?)\s*([KMGTP])?$", str(size).strip(), re.IGNORECASE)
+    match = re.match(
+        r"^(\d+(?:\.\d+)?)\s*([BKMGTP])?$", str(size).strip(), re.IGNORECASE
+    )
     if not match:
         return None
     value = float(match.group(1))
     unit = (match.group(2) or "G").upper()
-    factors = {"K": 1 / 1024 / 1024, "M": 1 / 1024, "G": 1, "T": 1024, "P": 1024 * 1024}
+    factors = {
+        "B": 1 / 1024 ** 3,
+        "K": 1 / 1024 ** 2,
+        "M": 1 / 1024,
+        "G": 1,
+        "T": 1024,
+        "P": 1024 * 1024,
+    }
     return round(value * factors.get(unit, 1), 2)
 
 
@@ -962,6 +1019,8 @@ def parse_lxc_rootfs(config: Dict[str, Any]) -> Dict[str, Any]:
         match = re.search(r"(\d+(?:\.\d+)?)([KMGTP])", volid, re.IGNORECASE)
         if match:
             entry["size"] = f"{match.group(1)}{match.group(2).upper()}"
+    if entry.get("size"):
+        entry["size"] = normalise_config_size(str(entry["size"]))
     return entry
 
 
@@ -984,6 +1043,8 @@ def parse_lxc_mounts(config: Dict[str, Any]) -> List[Dict[str, Any]]:
             if "=" in segment:
                 k, _, v = segment.partition("=")
                 entry[k.strip()] = v.strip()
+        if entry.get("size"):
+            entry["size"] = normalise_config_size(str(entry["size"]))
         mounts.append(entry)
     mounts.sort(key=lambda m: m["interface"])
     return mounts

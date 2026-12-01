@@ -62,6 +62,13 @@ export interface SystemTemplatePickerProps {
   /** 不超过这个数量时直接平铺，不做摘要卡 */
   inlineMax?: number;
   disabled?: boolean;
+  /**
+   * 选中一行后立刻收成「将使用此模板」摘要卡。
+   *
+   * 默认 false：模板选择器在重装 / 自定义配置里是「挑一个再核对」，让用户
+   * 停在列表里确认更稳。快速部署要的是少一步，传 true。
+   */
+  collapseOnSelect?: boolean;
 }
 
 /** 每个分组默认铺几行 */
@@ -80,6 +87,7 @@ export function SystemTemplatePicker({
   onChange,
   inlineMax = 4,
   disabled = false,
+  collapseOnSelect = false,
 }: SystemTemplatePickerProps) {
   const t = useT();
   const sizeLabel =
@@ -256,9 +264,9 @@ export function SystemTemplatePicker({
           checked={checked}
           disabled={disabled}
           onChange={() => {
-            /* 点完一行不要把列表收成摘要卡：展开态交给用户（右上角的「收起」），
-               否则「从一堆里挑一个」的动线会在点中的瞬间被打断，想改还得再展开 */
-            setListOpen(true);
+            /* 默认点完不收，展开态交给用户（右上角的「收起」）：从一堆里挑一个
+               的动线不该在点中的瞬间被打断。快速部署另说 —— 它要的是少一步。 */
+            setListOpen(!collapseOnSelect);
             onChange(item.value);
           }}
         />

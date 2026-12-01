@@ -22,7 +22,7 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 os.environ.setdefault("SECRET_KEY", "test-secret-key-for-unit-tests-only")
 
-from app import diskspec  # noqa: E402
+from app import diskspec, vmconfig  # noqa: E402
 from app.pve import ProxmoxError  # noqa: E402
 from app.schemas import CloneSpec, VmCreateRequest  # noqa: E402
 
@@ -160,7 +160,7 @@ class TestResizeClonedRootfs:
         client = _FakeCloneClient(20, grow=False)
         note, ok = asyncio.run(
             vms._resize_cloned_rootfs(
-                client, "pve", 110, 100, "", linked_clone=True
+                client, "pve", 110, 100, linked_clone=True
             )
         )
         assert ok is False
@@ -237,3 +237,83 @@ class TestEnsureSpecDiskFits:
 
         self._patch(monkeypatch, False, 100)
         asyncio.run(vms._ensure_spec_disk_fits(self._payload(20), object()))
+
+
+class TestSystemDiskDetection:
+    """系统盘识别：不能让**数据盘**冒充系统盘。
+
+    线上投诉「模板实际 20G，下发时显示 200G」的两个来源都在这里：
+    数据盘的盘位别名排在 ``scsi0`` 之前、以及 ``size=`` 的裸数字被当成 GB。
+    """
+
+    def test_sata_data_disk_does_not_win_without_boot_order(self) -> None:
+        """20G 的 scsi0 系统盘 + 200G 的 sata0 数据盘，且 config 没写 boot。"""
+        config = {
+            "scsi0": "local-lvm:vm-9000-disk-0,size=20G",
+            "sata0": "local-lvm:vm-9000-disk-1,size=200G",
+        }
+        assert diskspec.root_disk_gb(config) == 20
+        assert diskspec.boot_disk_entry(config)["interface"] == "scsi0"
+
+    def test_ide_data_disk_does_not_win_without_boot_order(self) -> None:
+        config = {
+            "scsi0": "local-lvm:vm-9000-disk-0,size=20G",
+            "ide0": "local-lvm:vm-9000-disk-1,size=200G",
+        }
+        assert diskspec.root_disk_gb(config) == 20
+
+    def test_scsi_index_is_compared_numerically(self) -> None:
+        """``scsi2`` 必须排在 ``scsi10`` 前面（字符串排序会反过来）。"""
+        config = {
+            "scsi2": "local-lvm:vm-9000-disk-2,size=20G",
+            "scsi10": "local-lvm:vm-9000-disk-10,size=200G",
+        }
+        assert diskspec.root_disk_gb(config) == 20
+
+    def test_bootdisk_field_wins(self) -> None:
+        """PVE 8 的 ``bootdisk`` 明确指了盘位时以它为准（哪怕它排在后面）。"""
+        config = {
+            "scsi0": "local-lvm:vm-9000-disk-0,size=20G",
+            "sata0": "local-lvm:vm-9000-disk-1,size=200G",
+            "bootdisk": "sata0",
+        }
+        assert diskspec.root_disk_gb(config) == 200
+
+    def test_boot_order_still_wins(self) -> None:
+        config = {
+            "scsi0": "local-lvm:vm-9000-disk-0,size=20G",
+            "sata0": "local-lvm:vm-9000-disk-1,size=200G",
+            "boot": "order=sata0",
+        }
+        assert diskspec.root_disk_gb(config) == 200
+
+
+class TestConfigSizeUnits:
+    """``size=`` 的裸数字是**字节**（PVE 约定），不是 GB。"""
+
+    def test_bare_size_is_bytes(self) -> None:
+        # 21474836480 B = 20 GiB；按 GB 解释会得到 21474836480G
+        config = {"scsi0": "local-lvm:vm-9000-disk-0,size=21474836480"}
+        assert diskspec.root_disk_gb(config) == 20
+
+    def test_bare_bytes_round_up(self) -> None:
+        """线上真实配置：``sata0 … size=1141145088``（PVE 自己报 maxdisk = 1G）。"""
+        config = {"sata0": "local:101/vm-101-disk-0.raw,size=1141145088"}
+        assert diskspec.root_disk_gb(config) == 2
+
+    def test_unit_suffixes_are_untouched(self) -> None:
+        assert diskspec.root_disk_gb({"scsi0": "local-lvm:vm-9000-disk-0,size=20G"}) == 20
+        assert diskspec.root_disk_gb({"scsi0": "local-lvm:vm-9000-disk-0,size=20480M"}) == 20
+
+    def test_parsed_disk_marks_the_unit(self) -> None:
+        disks = vmconfig.parse_config_disks({"scsi0": "local-lvm:vm-9000-disk-0,size=21474836480"})
+        assert disks[0]["size"] == "21474836480B"
+
+    def test_storage_shorthand_is_still_gb(self) -> None:
+        """``local-lvm:50`` 这种「存储:GB」简写里的数字仍然是 GB。"""
+        assert vmconfig.disk_value_gb("local-lvm:50") == 50
+
+    def test_disk_value_gb_reads_bare_size_as_bytes(self) -> None:
+        assert (
+            vmconfig.disk_value_gb("local-lvm:vm-9000-disk-0,size=1141145088") == 1.06
+        )

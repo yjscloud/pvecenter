@@ -1,0 +1,4001 @@
+/* ==========================================================================
+   pvecenter — 创建页样式（虚拟机 / 容器）
+   --------------------------------------------------------------------------
+   只在创建页加载（见 components/CreatePageLayout.tsx 的 import）：这两页是
+   懒加载的，样式跟着页面走，不进首屏 CSS 预算。与布局相关的通用类（.page、
+   .page-index、.wizard-section、.summary-list）仍留在 layout.css / global.css。
+   ========================================================================== */
+
+/* ---------------------------------------------------------------------------
+   创建页（虚拟机 / 容器）
+   ---------------------------------------------------------------------------
+   弹窗装不下一整张创建单：分区多、要来回对照，确认页又看不到前面填了什么。
+   这里铺成独立页面：左栏按分区排卡片，右栏一条吸顶的配置清单 + 操作按钮。
+   视觉沿用控制台语言 —— 白卡、细边框、品牌蓝做序号与强调，不额外引入色板。
+   --------------------------------------------------------------------------- */
+
+.create-page {
+  /* 右栏宽度：够放「KEY — VALUE」两列，又不至于把表单区挤成窄条 */
+  --create-aside-w: 316px;
+}
+
+/* ---- 页头：返回 / 标题 + 创建类型 / 模式 + 部署路径 ---- */
+.create-page-head {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.create-back {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  align-self: flex-start;
+  padding: 2px 6px 2px 2px;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text-secondary);
+  font-family: inherit;
+  font-size: var(--font-size-sm);
+  cursor: pointer;
+  transition: color var(--transition-fast), background var(--transition-fast);
+}
+
+.create-back:hover {
+  color: var(--accent);
+  background: var(--accent-dim);
+}
+
+/* 选择区整块：标题在上一行、下面左侧选模式、右侧看路径。
+   比原先散在页头里的三段更像一张「选择卡」，也让页头与正文纸面同宽对齐。 */
+.create-head-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  padding: 16px 18px 18px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  background: var(--bg-surface);
+  background-image: var(--grad-panel);
+  box-shadow: var(--shadow-sm);
+}
+
+.create-head-intro {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 14px;
+  min-width: 0;
+}
+
+.create-head-kind {
+  margin-left: auto;
+  min-width: 0;
+}
+
+.create-head-text {
+  flex: 1 1 240px;
+  min-width: 0;
+}
+
+.create-head-title {
+  margin: 0;
+  font-size: var(--font-size-xl);
+  font-weight: var(--font-weight-semibold);
+  line-height: 1.25;
+  color: var(--text-primary);
+}
+
+.create-head-desc {
+  margin: 4px 0 0;
+  font-size: var(--font-size-sm);
+  color: var(--text-secondary);
+}
+
+/* 模式区 + 路径区：左宽右窄，路径贴着一条竖分隔线。
+   高度由两边内容里较高的那侧决定，模式卡跟着拉满，不会一高一低。 */
+.create-head-body {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(212px, 0.36fr);
+  align-items: stretch;
+  gap: 18px;
+}
+
+.create-head-body.is-solo {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.create-choice {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+
+.create-choice-head,
+.create-path-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 18px;
+}
+
+.create-choice-title,
+.create-path-title {
+  margin: 0;
+  font-size: var(--font-size-xs);
+  font-weight: var(--font-weight-semibold);
+  letter-spacing: 0.06em;
+  line-height: 1.4;
+  color: var(--text-secondary);
+}
+
+.create-path-meta {
+  padding: 0 6px;
+  border-radius: var(--radius-pill);
+  background: var(--accent-dim);
+  color: var(--accent);
+  font-size: 10px;
+  font-weight: var(--font-weight-semibold);
+  line-height: 16px;
+}
+
+.create-path {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+  padding-left: 18px;
+  border-left: 1px solid var(--border-muted);
+}
+
+.create-head-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  width: 42px;
+  height: 42px;
+  border-radius: var(--radius-lg);
+  color: #ffffff;
+  background: var(--grad-accent);
+  box-shadow: var(--glow-accent);
+}
+
+/* 创建类型：分段控件。容器是底槽，选中项浮起来（白底 + 品牌色文字），
+   扫一眼就知道「正在创建什么」，也不会抢走下面模式卡的注意力。 */
+.create-kind {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.create-kind-label {
+  font-size: var(--font-size-xs);
+  color: var(--text-muted);
+}
+
+.create-kind-tabs {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-pill);
+  background: var(--bg-base);
+}
+
+.create-kind-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px 4px 8px;
+  border: 0;
+  border-radius: var(--radius-pill);
+  background: transparent;
+  color: var(--text-secondary);
+  font-family: inherit;
+  font-size: var(--font-size-xs);
+  line-height: 1.4;
+  cursor: pointer;
+  transition:
+    color var(--transition-fast),
+    background var(--transition-fast),
+    box-shadow var(--transition-fast);
+}
+
+.create-kind-tab:hover:not(.is-active):not(:disabled) {
+  color: var(--text-primary);
+  background: var(--bg-elevated);
+}
+
+.create-kind-tab.is-active {
+  background: var(--bg-surface);
+  color: var(--accent);
+  font-weight: var(--font-weight-semibold);
+  box-shadow: var(--shadow-sm);
+}
+
+.create-kind-tab:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.create-kind-tab-icon {
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+}
+
+.create-kind-tab-tag {
+  padding: 0 4px;
+  border: 1px solid var(--border-muted);
+  border-radius: 3px;
+  color: var(--text-muted);
+  font-family: var(--font-mono);
+  font-size: 9px;
+  line-height: 13px;
+  letter-spacing: 0.03em;
+}
+
+.create-kind-tab.is-active .create-kind-tab-tag {
+  border-color: var(--accent-border);
+  color: var(--accent);
+}
+
+/* 部署模式：两张等宽卡铺满模式区。
+   卡头是「图标块 + 标题 / 说明 + 勾选圈」，卡底一行要点；选中的那张整块点亮，
+   两张卡高度一致，切换时不会跳。 */
+.create-mode-cards {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+  min-width: 0;
+}
+
+.create-mode-card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  height: 100%;
+  padding: 12px 13px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  background: var(--bg-surface);
+  color: inherit;
+  font-family: inherit;
+  text-align: left;
+  cursor: pointer;
+  transition:
+    border-color var(--transition-fast),
+    background var(--transition-fast),
+    box-shadow var(--transition-fast),
+    transform var(--transition-fast);
+}
+
+.create-mode-card:hover {
+  border-color: var(--accent-border);
+  background: var(--bg-elevated);
+}
+
+/* 键盘用户同样看得到焦点：卡片是 button，默认描边被清掉了 */
+.create-mode-card:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.create-mode-card.is-active {
+  border-color: var(--accent);
+  background: var(--bg-surface);
+  background-image: var(--grad-panel);
+  box-shadow: 0 0 0 3px var(--accent-dim);
+  /* 新选中的那张卡亮一下，让「换了一个模式」有落点；hover / 颜色仍走 transition */
+  animation: create-mode-pick 260ms ease-out;
+}
+
+@keyframes create-mode-pick {
+  from {
+    box-shadow: 0 0 0 0 var(--accent-dim);
+  }
+  to {
+    box-shadow: 0 0 0 3px var(--accent-dim);
+  }
+}
+
+.create-mode-top {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  min-width: 0;
+}
+
+/* 图标块：未选中是安静的浅底，选中后填成品牌蓝，与卡片描边一起给「已选」 */
+.create-mode-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  width: 30px;
+  height: 30px;
+  border: 1px solid var(--border-muted);
+  border-radius: var(--radius);
+  background: var(--bg-base);
+  color: var(--text-secondary);
+  transition:
+    color var(--transition-fast),
+    background var(--transition-fast),
+    border-color var(--transition-fast);
+}
+
+.create-mode-card.is-active .create-mode-icon {
+  border-color: var(--accent);
+  background: var(--accent);
+  color: #ffffff;
+}
+
+/* 勾选圈：未选中是空心环，选中填蓝打勾 */
+.create-mode-radio {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  margin-left: auto;
+  width: 18px;
+  height: 18px;
+  border: 1px solid var(--border);
+  border-radius: 50%;
+  background: var(--bg-base);
+  color: #ffffff;
+  transition:
+    border-color var(--transition-fast),
+    background var(--transition-fast);
+}
+
+.create-mode-card.is-active .create-mode-radio {
+  border-color: var(--accent);
+  background: var(--accent);
+}
+
+.create-mode-body {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.create-mode-title {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  font-size: var(--font-size-sm);
+  font-weight: var(--font-weight-semibold);
+  line-height: 1.4;
+  color: var(--text-primary);
+}
+
+.create-mode-card.is-active .create-mode-title {
+  color: var(--accent);
+}
+
+.create-mode-badge {
+  padding: 0 5px;
+  border-radius: var(--radius-sm);
+  background: var(--accent-dim);
+  border: 1px solid var(--accent-border);
+  color: var(--accent);
+  font-size: 10px;
+  font-weight: var(--font-weight-semibold);
+  line-height: 15px;
+}
+
+.create-mode-desc {
+  font-size: var(--font-size-xs);
+  color: var(--text-secondary);
+  line-height: 1.5;
+}
+
+/* 卡底要点：三条短词，回答「这个模式能做什么」。与卡头用虚线分开，不抢标题 */
+.create-mode-points {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: auto;
+  padding-top: 9px;
+  border-top: 1px dashed var(--border-muted);
+}
+
+.create-mode-point {
+  padding: 0 7px;
+  border: 1px solid var(--border-muted);
+  border-radius: var(--radius-pill);
+  background: var(--bg-base);
+  color: var(--text-secondary);
+  font-size: 11px;
+  line-height: 18px;
+  white-space: nowrap;
+}
+
+.create-mode-card.is-active .create-mode-point {
+  border-color: var(--accent-border);
+  color: var(--accent);
+  background: var(--accent-dim);
+}
+
+/* 切换模式后的一句提示（「已带入 3 项已填内容」），几秒后自己消失。
+   贴着卡片下方一行，不占纸面、不弹窗 —— 它只是回答「我刚才填的还在吗」。 */
+.create-mode-note {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin: 0;
+  font-size: var(--font-size-xs);
+  line-height: 1.5;
+  color: var(--accent);
+  animation: create-note-in 180ms ease-out;
+}
+
+.create-mode-note svg {
+  flex-shrink: 0;
+}
+
+@keyframes create-note-in {
+  from {
+    opacity: 0;
+    transform: translateY(-2px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+/* ---- 部署路径：模式卡右侧的竖排轨迹 ----
+   每段一行：序号 + 段名，序号列下面一条细线把各段连起来。滚到哪段哪行点亮
+   （useCreateSectionTracker），点一行直接跳过去。竖排正好把模式区右侧的空白
+   填上，段名也不用再横向滑动。 */
+.create-path .create-flow {
+  overflow: visible;
+  max-width: none;
+  margin: 0;
+  padding: 0;
+}
+
+.create-flow::-webkit-scrollbar {
+  display: none;
+}
+
+.create-path .create-flow-list {
+  position: relative;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 2px;
+  width: 100%;
+}
+
+/* 连接各段的细线：序号列下方一条，视觉上是一条路 */
+.create-path .create-flow-list::before {
+  content: '';
+  position: absolute;
+  left: 14px;
+  top: 12px;
+  bottom: 12px;
+  width: 1px;
+  background: var(--border-muted);
+}
+
+.create-path .create-flow-item {
+  width: 100%;
+}
+
+.create-path .create-flow-item + .create-flow-item::before {
+  display: none;
+}
+
+.create-path .create-flow-step {
+  width: 100%;
+  padding: 5px 8px 5px 4px;
+  gap: 8px;
+  border-radius: var(--radius);
+}
+
+.create-flow-list {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  width: max-content;
+}
+
+.create-flow-item {
+  display: flex;
+  align-items: center;
+  flex-shrink: 0;
+}
+
+/* 段与段之间一条短横线，比箭头安静 */
+.create-flow-item + .create-flow-item::before {
+  content: '';
+  width: 10px;
+  height: 1px;
+  margin: 0 3px;
+  background: var(--border);
+}
+
+.create-flow-step {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 9px 2px 3px;
+  border: 0;
+  border-radius: var(--radius-pill);
+  background: transparent;
+  color: var(--text-secondary);
+  font-family: inherit;
+  font-size: var(--font-size-xs);
+  cursor: pointer;
+  transition:
+    color var(--transition-fast),
+    background var(--transition-fast);
+}
+
+.create-flow-step:hover {
+  color: var(--text-primary);
+  background: var(--bg-elevated);
+}
+
+.create-flow-index {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 20px;
+  height: 18px;
+  padding: 0 3px;
+  border: 1px solid var(--border-muted);
+  border-radius: var(--radius-pill);
+  background: var(--bg-base);
+  font-family: var(--font-mono);
+  font-size: 10px;
+  letter-spacing: 0.02em;
+  transition:
+    color var(--transition-fast),
+    background var(--transition-fast),
+    border-color var(--transition-fast);
+}
+
+.create-flow-step.is-current {
+  color: var(--accent);
+  background: var(--accent-dim);
+  font-weight: var(--font-weight-semibold);
+}
+
+.create-flow-step.is-current .create-flow-index {
+  border-color: var(--accent);
+  background: var(--accent);
+  color: #ffffff;
+}
+
+.create-flow-label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* 右侧路径列放不下时（平板 / 窄窗）：整块折到模式卡下方，
+   轨迹改回横排一条，可以横向滑动，不给正文让出太多高度。 */
+@media (max-width: 1000px) {
+  .create-head-body {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 12px;
+  }
+
+  .create-path {
+    padding-left: 0;
+    padding-top: 10px;
+    border-left: 0;
+    border-top: 1px solid var(--border-muted);
+  }
+
+  .create-path .create-flow {
+    overflow-x: auto;
+    scrollbar-width: none;
+  }
+
+  .create-path .create-flow-list {
+    flex-direction: row;
+    width: max-content;
+  }
+
+  .create-path .create-flow-list::before {
+    display: none;
+  }
+
+  .create-path .create-flow-item {
+    width: auto;
+  }
+
+  .create-path .create-flow-item + .create-flow-item::before {
+    display: block;
+    content: '';
+    width: 10px;
+    height: 1px;
+    margin: 0 3px;
+    background: var(--border);
+  }
+
+  .create-path .create-flow-step {
+    width: auto;
+    padding: 2px 9px 2px 3px;
+    border-radius: var(--radius-pill);
+  }
+}
+
+/* ---- 两栏 ---- */
+.create-page-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) var(--create-aside-w);
+  align-items: start;
+  gap: 20px;
+}
+
+.create-page-main {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  min-width: 0;
+}
+
+/* ---- 连续纸面 ----
+   快速部署与自定义配置共用同一张「纸」：一个白面 + 分区之间的细分隔线。
+   原先每个分区各是一张卡，切换模式时像换了一个页面；现在只有首尾两条外框，
+   中间靠序号标题与留白分隔，读起来是同一份表单。 */
+.create-surface {
+  background: var(--bg-surface);
+  background-image: var(--grad-panel);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  box-shadow: var(--shadow-sm);
+  overflow: hidden;
+  /* 切模式时这张纸会整块换掉：让它轻轻淡入并上移一点，比瞬间跳到另一套表单
+     更像「换了一页」，也不会在视觉上把页头甩开。 */
+  animation: create-surface-in 220ms ease-out;
+}
+
+@keyframes create-surface-in {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+/* 系统开了「减少动态效果」就别做这些装饰性动画，内容与操作完全不变 */
+@media (prefers-reduced-motion: reduce) {
+  .create-surface,
+  .create-mode-card.is-active,
+  .create-mode-note {
+    animation: none;
+  }
+}
+
+.create-section {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  padding: 20px 24px;
+  min-width: 0;
+  /* 从流程轨迹 / 校验条跳过来时，分区标题别被固定顶栏盖住 */
+  scroll-margin-top: calc(var(--topbar-height) + 12px);
+}
+
+.create-section + .create-section {
+  border-top: 1px solid var(--border-muted);
+}
+
+.create-section-head {
+  display: flex;
+  align-items: flex-start;
+  flex-wrap: wrap;
+  gap: 12px;
+  padding-bottom: 12px;
+  border-bottom: 1px solid var(--border-muted);
+}
+
+/* 分区标题右侧的操作（如「添加网卡」）：折行时仍靠右 */
+.create-section-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 6px;
+  margin-left: auto;
+  flex-shrink: 0;
+}
+
+.create-section-index {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  min-width: 30px;
+  height: 24px;
+  padding: 0 6px;
+  border-radius: var(--radius-sm);
+  background: var(--accent-dim);
+  border: 1px solid var(--accent-border);
+  color: var(--accent);
+  font-family: var(--font-mono);
+  font-size: var(--font-size-xs);
+  font-weight: var(--font-weight-bold);
+  letter-spacing: 0.04em;
+}
+
+.create-section-heading {
+  min-width: 0;
+}
+
+.create-section-title {
+  display: block;
+  margin: 0;
+  font-size: var(--font-size-md);
+  font-weight: var(--font-weight-semibold);
+  color: var(--text-primary);
+  line-height: 1.4;
+}
+
+.create-section-desc {
+  margin: 3px 0 0;
+  font-size: var(--font-size-xs);
+  color: var(--text-muted);
+  line-height: 1.5;
+}
+
+/* ---------------------------------------------------------------------------
+   表单正文的排版语言
+   ---------------------------------------------------------------------------
+   一个分区里往往还有几组配置（如系统 / 固件 / CPU 内存）。原先每组靠一行
+   `.wizard-section-title` 加 mt-8 / mt-16 手动抬起，间距各处不一。这里统一成
+   三件套：组标题（细横线收口）、双列字段网格、可折叠的高级设置。
+   --------------------------------------------------------------------------- */
+
+/* 分组：标题 + 内容，组与组之间由 .create-section 的 gap 统一隔开 */
+.create-sub {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+}
+
+.create-sub-head {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  padding-bottom: 7px;
+  border-bottom: 1px solid var(--border-muted);
+}
+
+.create-sub-title {
+  margin: 0;
+  font-size: var(--font-size-xs);
+  font-weight: var(--font-weight-semibold);
+  letter-spacing: 0.02em;
+  color: var(--text-primary);
+}
+
+/* 右侧附注：磁盘总量、克隆方式这类「结论」，跟着标题走，不另起一行 */
+.create-sub-note {
+  margin-left: auto;
+  font-size: var(--font-size-xs);
+  color: var(--text-secondary);
+  font-family: var(--font-mono);
+}
+
+/* 组标题右侧的操作（如「应用 Windows 11 推荐配置」「添加节点」） */
+.create-sub-action {
+  display: inline-flex;
+  align-items: center;
+  margin-left: auto;
+}
+
+/* 计数跟在操作按钮左边时：跟着按钮走，用正文字体，不用等宽 */
+.create-sub-action .create-sub-note {
+  margin-left: 0;
+  margin-right: 2px;
+  font-family: inherit;
+  color: var(--text-secondary);
+}
+
+/* 附注里的错误（如「至少需要一块磁盘」）：不用等宽字体 */
+.create-sub-note.is-error {
+  color: var(--danger);
+  font-family: inherit;
+}
+
+/* 勾选项列表（如容器特性）：一行一个，间距比默认值松一点 */
+.create-check-group {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+
+.create-check-group > .field-label {
+  margin-bottom: 0;
+}
+
+/* 并排的开关（如「随节点启动 / 创建后开机」） */
+.create-switch-row {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px 18px;
+}
+
+@media (max-width: 900px) {
+  .create-switch-row {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+/* 开关卡：固件扩展的 EFI / TPM。
+   一个开关 + 它自己的几个字段收进同一张卡，勾选后卡内展开；关掉时只留开关，
+   两卡并排，既填满了原来的空白，也不用猜「下面那个存储池属于哪一项」。 */
+.create-option-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  align-items: start;
+  gap: 12px;
+}
+
+@media (max-width: 900px) {
+  .create-option-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+.create-option {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 13px 16px;
+  border: 1px solid var(--border-muted);
+  border-radius: var(--radius);
+  background: var(--bg-base);
+  transition:
+    border-color var(--transition-fast),
+    background var(--transition-fast);
+}
+
+/* 卡里的说明文字比全局的 11px muted 提一档：这是要读的内容，不是装饰 */
+.create-option .switch-hint {
+  color: var(--text-secondary);
+}
+
+.create-option.is-on {
+  border-color: var(--accent-border);
+  background: var(--bg-surface);
+  background-image: var(--grad-panel);
+  box-shadow: inset 3px 0 0 var(--accent);
+}
+
+/* 卡内展开的依赖项：虚线分隔，视觉上仍属于上面那个开关 */
+.create-option-body {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding-top: 12px;
+  border-top: 1px dashed var(--border-muted);
+}
+
+/* ---- NUMA 卡 ----
+   一个开关配一张拓扑预览：图标块给出「这块是干什么的」，右侧开关和「已启用」
+   文字同时表达状态，开时图标块铺品牌蓝、描边变浅蓝；下面的节点条实时反映
+   真正会下发的 numa0 / numa1，不用回头核对表单。 */
+.numa-card {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  padding: 14px 16px;
+  border: 1px solid var(--border-muted);
+  border-radius: var(--radius-lg);
+  background: var(--bg-surface);
+  box-shadow: var(--shadow-sm);
+  transition:
+    border-color var(--transition-fast),
+    box-shadow var(--transition-fast);
+}
+
+.numa-card.is-on {
+  border-color: var(--accent-border);
+}
+
+.numa-card-head {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  align-items: start;
+  gap: 12px;
+}
+
+.numa-card-text {
+  min-width: 0;
+}
+
+/* 标题与开关同一行：开关贴右边，说明文字在下面独占一行 ——
+   窄屏时标题换行也不会把说明挤成一条竖排 */
+.numa-card-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.numa-card-top > .switch-field {
+  flex-shrink: 0;
+}
+
+.numa-card-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 34px;
+  height: 34px;
+  border-radius: var(--radius);
+  background: var(--bg-hover);
+  color: var(--text-muted);
+  transition:
+    background var(--transition-fast),
+    color var(--transition-fast);
+}
+
+.numa-card.is-on .numa-card-icon {
+  background: var(--accent);
+  color: #ffffff;
+}
+
+.numa-card-title {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin: 0;
+  font-size: var(--font-size-base);
+  font-weight: var(--font-weight-semibold);
+  line-height: 1.5;
+  color: var(--text-primary);
+}
+
+/* 这张卡实际写进 PVE 的键值：紧贴标题，不单独占一行 */
+.numa-card-key {
+  padding: 0 6px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-hover);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: var(--font-weight-normal);
+  line-height: 18px;
+  color: var(--text-muted);
+  transition:
+    background var(--transition-fast),
+    color var(--transition-fast);
+}
+
+.numa-card.is-on .numa-card-key {
+  background: var(--accent-dim);
+  color: var(--accent);
+}
+
+/* 状态文字：圆点 + 文案，关掉时退成灰，和图标块、描边一起表达三处一致的状态 */
+.numa-card-state {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: var(--font-size-xs);
+  font-weight: var(--font-weight-normal);
+  color: var(--text-muted);
+}
+
+.numa-card-state::before {
+  content: '';
+  width: 6px;
+  height: 6px;
+  border-radius: var(--radius-pill);
+  background: currentColor;
+  box-shadow: 0 0 0 3px var(--bg-hover);
+}
+
+.numa-card-state.is-on {
+  color: var(--accent);
+}
+
+.numa-card-state.is-on::before {
+  box-shadow: 0 0 0 3px var(--accent-dim);
+}
+
+.numa-card-desc {
+  margin: 2px 0 0;
+  font-size: var(--font-size-xs);
+  line-height: 1.6;
+  color: var(--text-secondary);
+}
+
+/* 开关关着但已绑定节点：PVE 仍会按拓扑建机，这行把「显示与实际」对齐 */
+.numa-card-note {
+  margin: 4px 0 0;
+  font-size: var(--font-size-xs);
+  line-height: 1.6;
+  color: var(--text-muted);
+}
+
+/* 拓扑预览：一个节点一张小牌，CPU 用等宽小片列出来 */
+.numa-topo {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding-top: 12px;
+  border-top: 1px solid var(--border-muted);
+}
+
+.numa-node {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 120px;
+  max-width: 100%;
+  padding: 8px 10px;
+  border: 1px solid var(--border-muted);
+  border-radius: var(--radius);
+  background: var(--bg-base);
+}
+
+.numa-node-label {
+  font-size: 11px;
+  line-height: 1.4;
+  letter-spacing: 0.02em;
+  color: var(--text-muted);
+}
+
+.numa-node-cpus {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.numa-cpu {
+  padding: 0 5px;
+  border-radius: 3px;
+  background: var(--accent-dim);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  line-height: 18px;
+  color: var(--accent);
+}
+
+/* 还没填 CPU 的节点：占位小片，示意这行是空的而不是渲染丢了 */
+.numa-cpu.is-empty {
+  background: var(--bg-hover);
+  color: var(--text-muted);
+}
+
+.numa-node-meta {
+  font-size: 11px;
+  line-height: 1.4;
+  color: var(--text-secondary);
+}
+
+/* 关掉 NUMA 时的默认形态：一句话说明客户机看到什么，不留空白卡 */
+.numa-topo-empty {
+  margin: 0;
+  font-size: var(--font-size-xs);
+  line-height: 1.6;
+  color: var(--text-muted);
+}
+
+/* 手机上图标让位给文字：标题优先一行读完，说明也不再挤成窄条 */
+@media (max-width: 480px) {
+  .numa-card-icon {
+    display: none;
+  }
+
+  .numa-card-head {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+/* 列表型分组的空状态：虚线框说明「这里还差什么」，添加按钮留在组标题右侧 */
+.create-empty {
+  margin: 0;
+  padding: 12px 14px;
+  border: 1px dashed var(--border);
+  border-radius: var(--radius);
+  background: var(--bg-base);
+  font-size: var(--font-size-xs);
+  line-height: 1.65;
+  color: var(--text-secondary);
+}
+
+/* 单开关卡（随宿主机启动）：和 NUMA 卡同一套圆角与白底，开启时描边变蓝 */
+.create-toggle-tile {
+  display: flex;
+  align-items: flex-start;
+  padding: 12px 14px;
+  border: 1px solid var(--border-muted);
+  border-radius: var(--radius-lg);
+  background: var(--bg-surface);
+  box-shadow: var(--shadow-sm);
+  transition: border-color var(--transition-fast);
+}
+
+.create-toggle-tile.is-on {
+  border-color: var(--accent-border);
+}
+
+/* 启动：启动顺序 + 随宿主机启动，并排一行。开关收进卡片，右侧不留空白 */
+.create-boot-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(240px, 300px);
+  align-items: start;
+  gap: 12px 18px;
+}
+
+@media (max-width: 900px) {
+  .create-boot-row {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+/* 分区内部已经用 flex gap 控制间距，面板自带的 margin-top 会再叠一层 */
+.create-page .choice-panel {
+  margin-top: 0;
+}
+
+/* 字段网格：两列。单个字段最多 500px 宽，留白比拉满一行更好读 */
+.create-field-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 14px 18px;
+  min-width: 0;
+}
+
+/* 节点选择、模板列表这类需要整行的字段 */
+.create-field-grid > .field-span-2 {
+  grid-column: 1 / -1;
+}
+
+/* 短字段三格一行：计算资源（核心数 / 内存 / Swap）、网络（网桥 / IPv6 / VLAN）。
+   .create-row-3 的 auto-fit 在中等宽度会掉成两格，这里不想要那种折行。 */
+.create-row-3-compact {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 14px 18px;
+  min-width: 0;
+}
+
+@media (max-width: 640px) {
+  .create-row-3-compact {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 12px;
+  }
+}
+
+/* 五格一行：CPU 类型 / 核心数 / 插槽数 / 内存 / 最低保留内存。
+   都是窄字段，够宽时并成一排最紧凑；中等宽度回到三格，窄屏一列。 */
+.create-row-5 {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: 14px 18px;
+  min-width: 0;
+}
+
+@media (max-width: 1360px) {
+  .create-row-5 {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 700px) {
+  .create-row-5 {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+/* 四格一行：操作系统 / BIOS / 机型 / SCSI 控制器。
+   只在左栏够宽时排四列（>1280px 视口，左栏 ≥ 900px），中等宽度回到两列，
+   窄屏一列 —— 四列在 800px 以下每格不足 200px，标签和值都要折行，反而更难读。 */
+.create-row-4 {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 14px 18px;
+  min-width: 0;
+}
+
+@media (max-width: 1280px) {
+  .create-row-4 {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 700px) {
+  .create-row-4 {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+/* 三格一行：部署位置（区域 / 集群 / 节点）、名称与标识（名称 / VMID / 标签）。
+   auto-fit 让窄屏自动降到两格、一格；该行只有两项时（如没配区域、只有名称与
+   VMID），空轨道会折叠，两格各占一半，不会留一个空洞。 */
+.create-row-3 {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+  gap: 14px 18px;
+  min-width: 0;
+}
+
+/* 动态列表项里的一行：磁盘（存储池 / 大小 / 总线 / 格式）、
+   网卡（网桥 / 型号 / VLAN / MAC / 速率上限）。
+   列表项比分区内容窄一圈（内边距 + 右侧删除按钮），断点按这里剩下的宽度取：
+   4 列撑到 1180（每格 ≥150），5 列撑到 1280（每格 ≥140），再窄就退。 */
+.create-dyn-row-4 {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 12px 16px;
+  min-width: 0;
+}
+
+.create-dyn-row-5 {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: 12px 16px;
+  min-width: 0;
+}
+
+@media (max-width: 1280px) {
+  .create-dyn-row-5 {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 1180px) {
+  .create-dyn-row-4 {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 700px) {
+  .create-dyn-row-4,
+  .create-dyn-row-5 {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+@media (max-width: 900px) {
+  .create-field-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+/* 高级设置：默认收起，展开后与普通分组同一套间距 */
+.create-advanced {
+  border: 1px solid var(--border-muted);
+  border-radius: var(--radius);
+  background: var(--bg-base);
+}
+
+.create-advanced > summary {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 14px;
+  cursor: pointer;
+  font-size: var(--font-size-xs);
+  font-weight: var(--font-weight-semibold);
+  color: var(--text-secondary);
+  list-style: none;
+  user-select: none;
+}
+
+.create-advanced > summary::-webkit-details-marker {
+  display: none;
+}
+
+/* 收起时也能看出 NUMA 是否打开，否则这个开关藏在折叠区里等于不可见 */
+.create-advanced-state {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 7px;
+  border-radius: var(--radius-pill);
+  background: var(--accent-dim);
+  color: var(--accent);
+  font-size: 11px;
+  font-weight: var(--font-weight-medium);
+  white-space: nowrap;
+}
+
+.create-advanced > summary::after {
+  content: '';
+  width: 6px;
+  height: 6px;
+  margin-left: auto;
+  border-right: 1.5px solid var(--text-muted);
+  border-bottom: 1.5px solid var(--text-muted);
+  transform: rotate(45deg) translateY(-2px);
+  transition: transform var(--transition-fast);
+}
+
+.create-advanced[open] > summary {
+  border-bottom: 1px solid var(--border-muted);
+  color: var(--text-primary);
+}
+
+.create-advanced[open] > summary::after {
+  transform: rotate(-135deg) translateY(-2px);
+}
+
+.create-advanced-body {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  padding: 14px;
+}
+
+/* 额度：一行说清，替代原先两条并排的 Notice 文字块 */
+.create-quota {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 10px;
+  padding: 8px 12px;
+  border: 1px solid var(--border-muted);
+  border-radius: var(--radius);
+  background: var(--bg-base);
+  font-size: var(--font-size-xs);
+  line-height: 1.5;
+  color: var(--text-secondary);
+}
+
+.create-quota::before {
+  content: '';
+  flex-shrink: 0;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--accent);
+}
+
+.create-quota strong {
+  font-weight: var(--font-weight-semibold);
+  color: var(--text-primary);
+}
+
+.create-quota-sep {
+  color: var(--border);
+}
+
+.create-quota.is-warn {
+  border-color: var(--warning-dim);
+  background: var(--warning-dim);
+  color: var(--warning);
+}
+
+.create-quota.is-warn::before {
+  background: var(--warning);
+}
+
+.create-quota.is-warn strong {
+  color: var(--warning);
+}
+
+/* ---- 右栏：配置清单 ---- */
+.create-page-aside {
+  position: sticky;
+  /* 没有吸顶分区导航了：贴住内容区顶部留一点呼吸空间即可 */
+  top: 16px;
+  align-self: start;
+  min-width: 0;
+}
+
+.create-summary-card {
+  display: flex;
+  flex-direction: column;
+  /* 卡片自己封顶：清单再长也不把「创建」按钮推出一屏之外。
+     扣掉的 300px 是「顶栏 + 页头 + 吸顶导航 + 卡片内容上下留白」的大致占用，
+     只为保证首屏不滚动时按钮也在视口内；内部由清单区滚动。 */
+  max-height: calc(100vh - 300px);
+  background: var(--bg-surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  box-shadow: var(--shadow-sm);
+  overflow: hidden;
+}
+
+.create-summary-head {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 14px 16px;
+  border-bottom: 1px solid var(--border-muted);
+  background: var(--bg-elevated);
+}
+
+.create-summary-title {
+  font-size: var(--font-size-md);
+  font-weight: var(--font-weight-semibold);
+  color: var(--text-primary);
+}
+
+.create-summary-badge {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 8px;
+  border: 1px solid var(--accent-border);
+  border-radius: var(--radius-pill);
+  background: var(--accent-dim);
+  color: var(--accent);
+  font-size: var(--font-size-xs);
+  font-weight: var(--font-weight-medium);
+  white-space: nowrap;
+}
+
+/* 清单可以比一屏长（磁盘 / 网卡逐条列出）：只让这一段滚，
+   卡片标题与底部操作区固定 —— 「创建」永远在同一位置。 */
+.create-summary-scroll {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 14px 16px 4px;
+}
+
+/* 快速部署的下单摘要由表单 portal 到这里；没挂载前不占位 */
+.create-aside-slot:empty {
+  display: none;
+}
+
+/* 清单里的分组标题在窄栏里不必大写间距那么大 */
+.create-summary-scroll .summary-group {
+  margin-bottom: 14px;
+}
+
+/* 额度块与下面的配置分组同距；快速部署的摘要里由父级 gap 控制，不需要这句 */
+.create-summary-scroll > .summary-list > .quota-avail {
+  margin-bottom: 14px;
+}
+
+.create-summary-scroll .summary-group:last-child {
+  margin-bottom: 0;
+}
+
+.create-summary-scroll .desc-item {
+  grid-template-columns: minmax(0, 42%) minmax(0, 1fr);
+  gap: 10px;
+  padding: 3px 0;
+}
+
+.create-summary-scroll .desc-label {
+  min-width: 0;
+}
+
+.create-summary-scroll .desc-value {
+  text-align: right;
+  word-break: break-word;
+}
+
+.create-summary-foot {
+  flex: none;
+  padding: 10px 16px;
+  border-top: 1px solid var(--border-muted);
+  font-size: var(--font-size-xs);
+  color: var(--text-muted);
+  line-height: 1.55;
+}
+
+.create-summary-foot > * + * {
+  margin-top: 8px;
+}
+
+.create-summary-actions {
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px 16px 16px;
+  border-top: 1px solid var(--border-muted);
+  background: var(--bg-elevated);
+}
+
+/* 自定义模式的按钮直接放在这里；快速模式由表单 portal 注入。
+   两边都没内容时不画这条空的操作栏 */
+.create-summary-actions:empty {
+  display: none;
+}
+
+.create-summary-actions .btn {
+  width: 100%;
+}
+
+/* 校验汇总条：红字 + 图标，放在按钮正上方，点创建后一眼看到还差什么 */
+.create-error-banner {
+  display: flex;
+  align-items: flex-start;
+  flex-wrap: wrap;
+  flex-shrink: 0;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  background: var(--danger-dim);
+  color: var(--danger);
+  font-size: var(--font-size-xs);
+  line-height: 1.5;
+}
+
+/* 「定位到第一处问题」：靠右，像条链接，不跟红字抢注意力 */
+.create-check-jump {
+  margin-left: auto;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--danger);
+  font-family: inherit;
+  font-size: inherit;
+  font-weight: var(--font-weight-semibold);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  cursor: pointer;
+}
+
+/* ---- 窄屏：清单落到正文末尾，创建按钮钉在底部 ---- */
+.create-page-mobile-actions {
+  display: none;
+}
+
+@media (max-width: 1100px) {
+  .create-page-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .create-page-aside {
+    position: static;
+  }
+
+  .create-summary-card {
+    max-height: none;
+  }
+}
+
+@media (max-width: 768px) {
+  .create-section {
+    padding: 16px 14px 18px;
+  }
+
+  .create-notices {
+    padding: 14px;
+    gap: 8px;
+  }
+
+  .create-head-panel {
+    padding: 14px;
+    gap: 12px;
+  }
+
+  .create-head-icon {
+    width: 36px;
+    height: 36px;
+  }
+
+  /* 底部固定操作条：与右栏是同一份按钮，这里常驻一屏可见。
+     节点顺序是「创建、取消」，横排时反过来 —— 取消在左、创建在右，
+     与桌面上「主按钮在上」的顺序各读各的都不别扭。 */
+  .create-page-mobile-actions {
+    position: fixed;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    z-index: 60;
+    display: flex;
+    flex-direction: row-reverse;
+    gap: 8px;
+    padding: 10px 12px calc(10px + env(safe-area-inset-bottom));
+    border-top: 1px solid var(--border);
+    background: var(--bg-surface);
+    box-shadow: 0 -6px 18px -12px rgba(0, 0, 0, 0.5);
+  }
+
+  .create-page-mobile-actions .btn {
+    flex: 1;
+  }
+
+  /* 固定条会盖住正文最后一段，给页面尾部补出它的高度 */
+  .create-page {
+    padding-bottom: 64px;
+  }
+
+  /* 自定义模式窄屏有底部固定操作条：侧栏里的同一组按钮收起来，
+     免得滚到底部时看到两套一模一样的「创建 / 取消」。
+     快速模式没有固定条（按钮由表单 portal 进侧栏），必须保留这组按钮。 */
+  .create-page.has-page-actions .create-summary-actions {
+    display: none;
+  }
+}
+
+@media (max-width: 640px) {
+  /* 两张模式卡竖排：横排时每张只剩 ~150px，说明文字会断成三行 */
+  .create-mode-cards {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 8px;
+  }
+
+  .create-mode-card {
+    padding: 11px 12px;
+  }
+
+  /* 类型开关独占一行：与标题挤在一行时只剩「虚拟机 / 容器」四个字 */
+  .create-head-kind {
+    width: 100%;
+    margin-left: 0;
+  }
+
+  .create-kind-tabs {
+    flex: 1 1 auto;
+  }
+
+  .create-kind-tab {
+    flex: 1 1 auto;
+    justify-content: center;
+  }
+}
+
+/* ---- 部署位置：区域 → 集群 → 节点 三级联动 ----
+   三列**等宽**，中间用一个小箭头说明「逐级收窄」；窄屏折成一列，箭头不显示。
+   节点框里还要摆 CPU / 内存 / 磁盘三条空闲读数，所以它的内容靠「名字可截断、
+   读数不换行」来保证在等宽列里也排得下。 */
+.create-place-chain {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr) auto minmax(0, 1fr);
+  align-items: start;
+  gap: 10px;
+}
+
+.create-place-arrow {
+  /* 与标签下方的控件对齐（标签行高 + 间距），不跟字段顶部对齐 */
+  margin-top: calc(var(--field-label-line) + var(--field-gap) + 8px);
+  color: var(--text-muted);
+  font-size: var(--font-size-md);
+  line-height: 1;
+  user-select: none;
+}
+
+@media (max-width: 900px) {
+  .create-place-chain {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 14px;
+  }
+
+  .create-place-arrow {
+    display: none;
+  }
+}
+
+/* 三级选择上方的「已自动选择」提示条（轻量，不与错误提示抢色） */
+.create-place-note {
+  margin: 0;
+  font-size: var(--font-size-xs);
+  color: var(--text-muted);
+}
+
+/* 三级链里的节点下拉：节点名 + 推荐标记 + 三条**空闲**读数，全部收在同一个
+   框里（与左右两个下拉等宽）。列宽固定成三等分后，这里靠「名字可截断、
+   读数不换行」来保证三条读数始终排在同一基线上、右端与箭头对齐。 */
+.create-place-chain .node-select-trigger {
+  min-width: 0;
+  gap: 6px;
+  padding-left: 10px;
+  padding-right: 6px;
+}
+
+/* 名字可以让位：宁可把「node-very-long-name」截断，也不能把读数挤没 */
+.create-place-chain .node-select-name {
+  flex-shrink: 1;
+  min-width: 0;
+}
+
+.create-place-chain .node-select-trigger .badge {
+  flex-shrink: 0;
+}
+
+/* 三条读数：图标 + 剩余百分比。图标代替「CPU / 内存 / 磁盘」三个词，
+   省下的宽度留给数字；整组右对齐、与节点名同一行居中。 */
+.create-place-chain .node-select-inline {
+  align-items: center;
+  gap: 9px;
+  min-width: 0;
+  margin-left: auto;
+  overflow: hidden;
+  font-size: var(--font-size-xs);
+  line-height: 1;
+}
+
+.create-place-chain .node-select-free {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  white-space: nowrap;
+  color: var(--text-muted);
+}
+
+.create-place-chain .node-select-free svg {
+  flex: none;
+  width: 12px;
+  height: 12px;
+  opacity: 0.75;
+}
+
+.create-place-chain .node-select-free b {
+  font-weight: var(--font-weight-medium, 500);
+  font-variant-numeric: tabular-nums;
+  color: var(--text-secondary);
+}
+
+/* 瓶颈：剩余最少的那一项加粗并提到正文色，其余保持次级色 ——
+   一眼先落在「哪一项快满了」，而不是三个同等重的数字。 */
+.create-place-chain .node-select-free.is-tight b {
+  font-weight: var(--font-weight-semibold);
+  color: var(--text-primary);
+}
+
+/* 按**剩余量**定阈值（不是使用率）：<25% 黄、<10% 红。
+   45% 剩余属于正常水位，不该被染成告警色。 */
+.create-place-chain .node-select-free.is-warn b {
+  color: var(--usage-mid);
+  font-weight: var(--font-weight-semibold);
+}
+
+.create-place-chain .node-select-free.is-low b {
+  color: var(--danger);
+  font-weight: var(--font-weight-semibold);
+}
+
+.create-place-chain .node-select-offline {
+  color: var(--text-muted);
+  font-size: var(--font-size-xs);
+}
+
+/* 节点标签右侧的「剩余资源」：只说明框里三枚读数的口径，不抢标签注意力
+   （.field-label-extra 默认用的是主色，那是给「忘记密码？」这类可点链接的）*/
+.create-node-free-label-extra {
+  color: var(--text-muted);
+  font-weight: 400;
+}
+
+/* 纸面顶部的整页提示（无权限 / 额度用尽 / 没有可用规格）：
+   它们不属于任何一个分区，单独给一段内边距，避免贴住纸面边框。 */
+.create-notices {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 16px 24px;
+}
+
+.create-notices:empty {
+  display: none;
+}
+
+/* 有提示时，第一条分区线画在提示与分区之间；没有提示时纸面顶部不留线 */
+.create-notices:not(:empty) + .create-section {
+  border-top: 1px solid var(--border-muted);
+}
+
+
+/* ---- 快速部署：右栏下单摘要 ----
+   窄栏里不再用底部那张横向摘要表（额度 + 模板并排），改成纵向三块：
+   额度读数 + 进度条、规格胶囊、镜像。 */
+.quick-order {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+/* 两项核心选择：规格与镜像。卡片式呈现，数字 / 名称放到最大字号，
+   让下单前最后一眼先落在这里。 */
+.quick-order-core {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.quick-core-card {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  padding: 10px 12px;
+  border: 1px solid var(--border-muted);
+  border-radius: var(--radius-lg);
+  background: var(--bg-elevated);
+}
+
+/* 数据盘：它不是「选哪一档」，只是规格之外再加的一块盘 —— 压成单行卡，
+   放在规格与系统镜像之间时不与两张核心卡抢重心。窄到一行放不下时，
+   数值整段换到第二行右对齐，不把标签挤成两行。 */
+.quick-core-card.is-aux {
+  flex-direction: row;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 8px;
+  padding: 8px 12px;
+}
+
+/* 系统镜像：左侧「图标 + 标签」，右侧把镜像名和说明叠成一列右对齐。
+   比原来「名称独占一行、说明再占一行」矮一行，右侧也不再有半张空白；
+   左右两侧都压住自己那一边，中间的空档只剩一条固定的 8px 间隔。 */
+.quick-core-card.is-compact {
+  flex-direction: row;
+  flex-wrap: nowrap;
+  align-items: center;
+  gap: 6px 8px;
+  padding: 8px 12px;
+}
+
+/* 镜像卡的系统 logo 比另两张卡大一号（26px）：它是这张卡的主体，
+   体量撑起来之后左半边才不会显得空 */
+.quick-core-card.is-compact .quick-core-icon {
+  width: 26px;
+  height: 26px;
+  border-radius: 8px;
+}
+
+.quick-core-card.is-compact .quick-core-icon .os-logo-group {
+  width: 17px;
+  height: 17px;
+}
+
+/* 右侧那一列：名称在上、说明在下，整体贴右；窄栏里说明自己折行 */
+.quick-core-side {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 2px;
+  min-width: 0;
+  margin-left: auto;
+  text-align: right;
+}
+
+.quick-core-aux-value {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: flex-end;
+  gap: 0 5px;
+  min-width: 0;
+  margin-left: auto;
+  font-size: var(--font-size-base);
+  font-weight: var(--font-weight-semibold);
+  line-height: 1.45;
+  color: var(--text-primary);
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+}
+
+/* 单行卡里的右对齐值：长镜像名省略，不与标签抢位 */
+.quick-core-inline-name {
+  max-width: 100%;
+  min-width: 0;
+  overflow: hidden;
+  font-size: var(--font-size-md);
+  font-weight: var(--font-weight-semibold);
+  line-height: 1.45;
+  color: var(--text-primary);
+  text-align: right;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* 说明行跟着右列走：窄栏里允许自己折行，不撑破卡片 */
+.quick-core-side .quick-core-meta {
+  max-width: 100%;
+}
+
+.quick-core-head {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+
+.quick-core-icon {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  border-radius: 7px;
+  /* 与规格卡的档位图标同色：palette 变量由 data-palette 提供，缺省走品牌色 */
+  background: var(--os-tint, var(--accent-dim));
+  color: var(--os-color, var(--accent));
+}
+
+/* 系统 logo：官方品牌色不能压成品牌蓝，垫一块浅底（与镜像卡的 logo 方块一致） */
+.quick-core-icon.is-os {
+  background: var(--bg-base);
+  box-shadow: inset 0 0 0 1px var(--border-muted);
+}
+
+.quick-core-icon .os-logo-group {
+  width: 15px;
+  height: 15px;
+}
+
+.quick-core-icon .os-logo-fallback.os-logo-group {
+  font-size: 8px;
+}
+
+.quick-core-label {
+  flex: none;
+  font-size: var(--font-size-xs);
+  font-weight: var(--font-weight-semibold);
+  letter-spacing: 0.02em;
+  color: var(--text-secondary);
+  white-space: nowrap;
+}
+
+/* 规格名跟在「规格」后面，长名字省略，不与数量徽标抢位 */
+.quick-core-sub {
+  min-width: 0;
+  overflow: hidden;
+  font-size: 11px;
+  line-height: 1.4;
+  color: var(--text-muted);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* 批量时在标题右侧标出倍数 */
+.quick-core-qty {
+  margin-left: auto;
+  padding: 0 6px;
+  border-radius: var(--radius-pill);
+  background: var(--accent-dim);
+  color: var(--accent);
+  font-size: 11px;
+  font-weight: var(--font-weight-semibold);
+  line-height: 16px;
+  white-space: nowrap;
+}
+
+/* 三个读数并排：大数字 + 紧跟的中文单位（2 核 / 2 G 内存 / 50 G 磁盘），
+   同一基线一行读完，不再把单位压到数字底下 —— 整张规格卡因此矮一截。
+   窄到单位放不下时才回退成上下两行。 */
+.quick-core-metrics {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+
+.quick-core-metric {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 0 3px;
+  min-width: 0;
+}
+
+.quick-core-metric + .quick-core-metric {
+  padding-left: 10px;
+  border-left: 1px solid var(--border-muted);
+}
+
+.quick-core-metric b {
+  font-size: 17px;
+  font-weight: var(--font-weight-bold);
+  line-height: 1.2;
+  color: var(--text-primary);
+  font-variant-numeric: tabular-nums;
+}
+
+.quick-core-metric i {
+  font-style: normal;
+  font-size: 11px;
+  line-height: 1.4;
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+
+.quick-core-meta {
+  font-size: 11px;
+  line-height: 1.45;
+  color: var(--text-muted);
+}
+
+.quick-core-empty {
+  font-size: var(--font-size-xs);
+  color: var(--text-muted);
+}
+
+/* 窄屏时清单变成整宽：两张核心卡并排，宽屏右栏里仍然上下叠放 */
+@media (max-width: 900px) {
+  .quick-order-core {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  }
+}
+
+/* 额度卡：浅底 + 细边，是右栏唯一「有数字进度」的一块 */
+.quick-order-quota-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 0 0;
+  border-top: 1px solid var(--border-muted);
+}
+
+.quick-order-quota-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.quick-order-key {
+  flex: none;
+  font-size: var(--font-size-xs);
+  font-weight: var(--font-weight-semibold);
+  letter-spacing: 0.02em;
+  color: var(--text-muted);
+}
+
+.quick-order-quota-num {
+  min-width: 0;
+  font-size: var(--font-size-base);
+  font-weight: var(--font-weight-semibold);
+  color: var(--text-primary);
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+  word-break: break-word;
+}
+
+.quick-order-loading {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: var(--font-size-xs);
+  color: var(--text-muted);
+}
+
+.quick-order-bar {
+  display: block;
+  width: 100%;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--border-muted);
+  overflow: hidden;
+}
+
+.quick-order-bar > span {
+  display: block;
+  height: 100%;
+  border-radius: inherit;
+  background: var(--accent);
+  transition: width var(--transition-fast), background var(--transition-fast);
+}
+
+.quick-order-bar.is-warn > span {
+  background: var(--warning);
+}
+
+.quick-order-bar.is-danger > span {
+  background: var(--danger);
+}
+
+.quick-order-note {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  font-size: var(--font-size-xs);
+  color: var(--text-muted);
+  line-height: 1.5;
+}
+
+.quick-order-warn {
+  color: var(--danger);
+}
+
+/* ---- 用户可用下发额度：下单摘要与配置清单共用 ----
+   台数是主角（大号数字 + 单位 + 状态徽标），本次占用 / 下单后剩余作次级行，
+   资源额度再压成一行短句。额度不足时整块转红，不额外占正文位置。 */
+.quota-avail {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+  padding: 11px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--bg-elevated);
+}
+
+.quota-avail.is-compact {
+  gap: 6px;
+  padding: 9px 10px;
+}
+
+.quota-avail.is-short {
+  border-color: var(--danger);
+  background: var(--danger-dim);
+}
+
+.quota-avail-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.quota-avail-title {
+  font-size: var(--font-size-xs);
+  font-weight: var(--font-weight-semibold);
+  color: var(--text-secondary);
+}
+
+.quota-avail-badge {
+  padding: 0 7px;
+  border: 1px solid var(--accent-border);
+  border-radius: var(--radius-pill);
+  background: var(--accent-dim);
+  color: var(--accent);
+  font-size: 10px;
+  font-weight: var(--font-weight-semibold);
+  line-height: 17px;
+  white-space: nowrap;
+}
+
+.quota-avail.is-short .quota-avail-badge {
+  border-color: var(--danger);
+  background: var(--danger);
+  color: #ffffff;
+}
+
+.quota-avail-main {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.quota-avail-figure {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 4px;
+  min-width: 0;
+  color: var(--accent);
+}
+
+.quota-avail.is-short .quota-avail-figure {
+  color: var(--danger);
+}
+
+.quota-avail-figure strong {
+  font-size: var(--font-size-xl);
+  font-weight: var(--font-weight-semibold);
+  line-height: 1.1;
+  font-variant-numeric: tabular-nums;
+}
+
+.quota-avail-unit {
+  font-size: var(--font-size-xs);
+  color: var(--text-secondary);
+}
+
+.quota-avail-caption {
+  font-size: var(--font-size-xs);
+  color: var(--text-muted);
+}
+
+.quota-avail-rows {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.quota-avail-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+  font-size: var(--font-size-xs);
+  line-height: 1.5;
+}
+
+.quota-avail-row > span {
+  flex: none;
+  color: var(--text-muted);
+}
+
+.quota-avail-row > b {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: var(--font-weight-medium);
+  color: var(--text-primary);
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+}
+
+.quota-avail-resources {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin: 0;
+  padding-top: 7px;
+  border-top: 1px dashed var(--border-muted);
+  font-size: 11px;
+  line-height: 1.5;
+  color: var(--text-secondary);
+}
+
+.quota-avail-resources > span {
+  color: var(--text-muted);
+}
+
+/* 扣减口径：比数值再轻一档，避免抢走主数字 */
+.quota-avail-formula {
+  margin: -3px 0 0;
+  font-size: 10px;
+  line-height: 1.4;
+  color: var(--text-muted);
+}
+
+.quota-avail-warn {
+  margin: 0;
+  font-size: var(--font-size-xs);
+  line-height: 1.5;
+  font-weight: var(--font-weight-semibold);
+  color: var(--danger);
+}
+
+/* 「标签 — 值」清单：逐行右对齐，行间只有一条极淡的分隔线 */
+.quick-order-list {
+  display: flex;
+  flex-direction: column;
+  margin: 0;
+}
+
+.quick-order-item {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 7px 0;
+  border-bottom: 1px solid var(--border-muted);
+}
+
+.quick-order-item:first-child {
+  padding-top: 0;
+}
+
+.quick-order-item:last-child {
+  padding-bottom: 0;
+  border-bottom: 0;
+}
+
+.quick-order-item dt {
+  flex: none;
+  padding-top: 1px;
+  font-size: var(--font-size-xs);
+  line-height: 1.5;
+  color: var(--text-muted);
+}
+
+.quick-order-item dd {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 5px;
+  min-width: 0;
+  margin: 0;
+  font-size: var(--font-size-base);
+  font-weight: var(--font-weight-semibold);
+  line-height: 1.45;
+  color: var(--text-primary);
+  text-align: right;
+  word-break: break-word;
+}
+
+.quick-order-times {
+  font-size: var(--font-size-xs);
+  font-weight: var(--font-weight-normal);
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+/* 位置三级（区域 / 集群 / 节点）各占一行，沿用「标签 — 值」的右对齐；
+   未选节点时用弱化字色，不再和真实取值同一强度。 */
+.quick-place-missing {
+  font-weight: var(--font-weight-normal);
+  color: var(--text-muted);
+}
+
+.quick-place-tag {
+  flex: none;
+  padding: 0 5px;
+  border-radius: var(--radius-pill);
+  background: var(--accent-dim);
+  color: var(--accent);
+  font-size: 10px;
+  font-weight: var(--font-weight-semibold);
+  line-height: 15px;
+}
+
+/* 镜像名可能很长：最多两行，不撑破右栏 */
+.quick-order-image {
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+/* ---- 快速部署：简化的分区内容 ---- */
+
+/* 名称与登录同处一列：整列宽度封顶。字段跟着卡片无限拉长时，一行里
+   名字在左端、标签在右端，读的时候视线要横穿整张卡。 */
+.quick-identity {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  max-width: 900px;
+}
+
+/* 名称与数量同一行；数量只占一个窄列 */
+.quick-name-row {
+  display: grid;
+  /* 名称是这一行的主字段，占最宽的一轨；数量固定窄列、够放下两位数即可；
+     标签是可选项，吃掉剩下的宽度 —— 原先名称被 420px 封顶、标签拿走全部
+     剩余宽度，主次的视觉重量正好反了。 */
+  grid-template-columns: minmax(0, 1.5fr) 116px minmax(0, 1fr);
+  gap: 16px;
+}
+
+/* 批量命名紧贴名称下方：数量 > 1 才出现 */
+.quick-batch {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+/* 数量做成加减步进：触屏上比原生小箭头好按，视觉上也明确「这一格是可调的」。
+   输入框本身照旧可以打字，步进只是额外的快捷方式。 */
+.quick-name-row .input-wrap:has(.quick-qty-btn) {
+  padding: 0 4px;
+  gap: 2px;
+}
+
+.quick-qty-btn {
+  width: 24px;
+  height: 24px;
+}
+
+.quick-qty-input {
+  text-align: center;
+  /* 原生上下箭头会和两侧按钮重复 */
+  appearance: textfield;
+  -moz-appearance: textfield;
+}
+
+.quick-qty-input::-webkit-outer-spin-button,
+.quick-qty-input::-webkit-inner-spin-button {
+  margin: 0;
+  -webkit-appearance: none;
+}
+
+.quick-batch-preview {
+  font-size: var(--font-size-xs);
+  color: var(--text-muted);
+  line-height: 1.5;
+}
+
+/* ---- 「初始登录」子面板 ----
+   名称与登录同属 01 段。分隔靠分区内的间距 + 这块下沉底的小面板，
+   不再额外画一条通栏细线 —— 线与面板上边框只隔十几像素，会读成双层线。 */
+.quick-login {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 11px;
+  padding: 14px 16px 14px 19px;
+  overflow: hidden;
+  border: 1px solid var(--border-muted);
+  border-radius: var(--radius-lg);
+  /* 与「规格 / 镜像」两块 focus 面板同一层级：浅色下沉一档、深色再暗一档，
+     里面的输入框才是抬起来的；再压一层极淡的品牌渐变，让这块不是一块死灰 */
+  background: var(--bg-base);
+  background-image: var(--grad-panel);
+}
+
+/* 左侧一竖条品牌渐变（与网络结果卡同一套做法）：这组是「可选凭据」，
+   和上面那排必填字段拉开层次，而不是又一个灰盒子 */
+.quick-login::before {
+  position: absolute;
+  top: 12px;
+  bottom: 12px;
+  left: 0;
+  width: 3px;
+  border-radius: 0 3px 3px 0;
+  content: '';
+  background: var(--grad-accent);
+}
+
+.quick-login-head {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  /* 面板变窄时让备注整句换到下一行，而不是被截成半个词 */
+  flex-wrap: wrap;
+}
+
+/* 标题前的小圆章：比分区序号的方块小一号，只做「这是凭据区」的锚点 */
+.quick-login-icon {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  border-radius: 50%;
+  background: var(--accent-dim);
+  color: var(--accent);
+}
+
+.quick-login-title {
+  flex: none;
+  font-size: var(--font-size-xs);
+  font-weight: var(--font-weight-semibold);
+  letter-spacing: 0.02em;
+  color: var(--text-primary);
+}
+
+/* 密码的实时状态：一个圆点 + 一句话。文案用次级灰（11px 的彩色字对比度不够），
+   只有「已设置」那枚圆点转成成功绿 */
+.quick-login-state {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 5px;
+  font-size: 11px;
+  color: var(--text-secondary);
+}
+
+.quick-login-state::before {
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  content: '';
+  background: var(--text-muted);
+}
+
+.quick-login-state.is-set::before {
+  background: var(--success);
+}
+
+/* 「经 cloud-init 写入」这类说明靠右收着，不参与字段栅格 */
+.quick-login-note {
+  overflow: hidden;
+  margin-left: auto;
+  font-size: 11px;
+  color: var(--text-muted);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* 说明横跨两列、贴在字段下方：原先它挂在密码框的 hint 上，用户名那一列
+   底下空一截，两个字段的底边对不齐。 */
+.quick-login-hint {
+  margin: 0;
+  font-size: var(--font-size-xs);
+  line-height: 1.5;
+  color: var(--text-muted);
+}
+
+.quick-login-fields {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px 16px;
+}
+
+/* 容器没有「用户名」这一格：root 密码独占整行，不缩在左半边留个空洞 */
+.quick-login-fields > .field:only-child {
+  grid-column: 1 / -1;
+}
+
+/* 面板是浅灰底，输入框换白面才压得住 */
+.quick-login-fields .input-wrap {
+  background: var(--bg-surface);
+}
+
+/* 收起态的一行摘要：位置 / 网络与登录 */
+.quick-summary-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+  /* 一条状态摘要：贴在内容宽度上，不拉满整行 */
+  width: fit-content;
+  max-width: 100%;
+  padding: 10px 12px;
+  border: 1px solid var(--border-muted);
+  border-radius: var(--radius-sm);
+  background: var(--bg-elevated);
+}
+
+.quick-summary-label {
+  flex: none;
+  font-size: var(--font-size-xs);
+  font-weight: var(--font-weight-semibold);
+  color: var(--text-muted);
+}
+
+.quick-summary-text {
+  flex: 0 1 auto;
+  min-width: 0;
+  font-size: var(--font-size-sm);
+  color: var(--text-primary);
+  word-break: break-word;
+}
+
+/* 必填还没选好（如位置）时用警示色，避免收起的摘要看起来一切正常 */
+.quick-summary-text.is-missing {
+  color: var(--warning);
+}
+
+/* ---- 快速部署：网络 ----
+   设置在上、结果在下，分两层读：
+     1) 两列设置：左边「获取方式」两张卡，右边「网段」下拉；
+     2) 一条全宽结果条：大号地址 + 网桥 / VLAN / 网关 / 空闲。
+   不再左右分栏 —— 结果卡比控件高，控件下方会空出一大块灰底，看着像没填完。 */
+.quick-net {
+  /* 面板自己当容器：什么时候折成一列取决于这块面板有多宽，而不是视口 ——
+     同一视口下右侧还有 316px 的配置清单，按视口判断会在 1100px 附近
+     把两列挤成两条窄缝。 */
+  container-type: inline-size;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  padding: 16px;
+  border: 1px solid var(--border-muted);
+  border-radius: var(--radius-lg);
+  /* 与页面里其他「内嵌块」（规格 / 镜像面板）一致：浅色下沉一档、
+     深色再暗一档，里面的输入框与结果条才是抬起来的 */
+  background: var(--bg-base);
+}
+
+/* 两块设置并排：左「获取方式」，右「网段」 */
+.quick-net-form {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  gap: 16px 20px;
+  align-items: start;
+  min-width: 0;
+}
+
+/* NicSegmentFields 自带的上边距交给 gap；两个 .dyn-row 直接当两列用 */
+.quick-net-form .dyn-row {
+  margin-top: 0;
+}
+
+/* 只有「获取方式」一块时（没配任何 IP 池）独占整行，不留半格空位 */
+.quick-net-form > .dyn-row:only-child {
+  grid-column: 1 / -1;
+}
+
+.quick-net-form .nic-seg-mode,
+.quick-net-form .nic-seg-pool {
+  max-width: none;
+}
+
+/* 面板是下沉灰，输入框换成白面才压得住 */
+.quick-net-form .input-wrap,
+.quick-net-form .select {
+  background: var(--bg-surface);
+}
+
+/* ---- 获取方式：两张带说明的卡片 ----
+   分段控件只能写「静态 / DHCP」两个词，用户得靠猜；卡片能带一句
+   「地址从哪来」，也是这块唯一需要用户拍板的地方，值得占点位置。 */
+.nic-mode-cards {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(148px, 1fr));
+  gap: 10px;
+}
+
+.nic-mode-card {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 0;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--bg-surface);
+  font-family: inherit;
+  text-align: left;
+  cursor: pointer;
+  transition: border-color var(--transition-fast), background var(--transition-fast),
+    box-shadow var(--transition-fast);
+}
+
+.nic-mode-card:hover {
+  border-color: var(--accent-border);
+}
+
+.nic-mode-card.is-active {
+  border-color: var(--accent);
+  background: var(--accent-dim);
+  box-shadow: inset 0 0 0 1px var(--accent-border);
+}
+
+.nic-mode-card:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.nic-mode-card:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+
+.nic-mode-card-head {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+
+/* 单选圆点：选中时中心实心，比换个边框颜色更容易一眼分出主次 */
+.nic-mode-radio {
+  position: relative;
+  flex: none;
+  width: 14px;
+  height: 14px;
+  border: 1.5px solid var(--border);
+  border-radius: 50%;
+  background: var(--bg-surface);
+  transition: border-color var(--transition-fast);
+}
+
+.nic-mode-card.is-active .nic-mode-radio {
+  border-color: var(--accent);
+}
+
+.nic-mode-card.is-active .nic-mode-radio::after {
+  position: absolute;
+  inset: 3px;
+  border-radius: 50%;
+  background: var(--accent);
+  content: '';
+}
+
+.nic-mode-card-title {
+  overflow: hidden;
+  font-size: var(--font-size-sm);
+  font-weight: var(--font-weight-semibold);
+  color: var(--text-primary);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.nic-mode-card.is-active .nic-mode-card-title {
+  color: var(--accent);
+}
+
+.nic-mode-card-desc {
+  font-size: var(--font-size-xs);
+  line-height: 1.5;
+  /* 说明文字是用户判断「选哪档」的依据，压到 --text-muted 在白底与
+     选中的浅蓝底上都太淡 */
+  color: var(--text-secondary);
+}
+
+/* ---- 结果条 ---- */
+.quick-net-result {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+  padding: 14px 16px 14px 19px;
+  overflow: hidden;
+  border: 1px solid var(--border-muted);
+  border-radius: var(--radius-lg);
+  background: var(--bg-surface);
+  background-image: var(--grad-panel);
+  box-shadow: var(--shadow-sm);
+}
+
+/* 左侧一条品牌渐变：这块不是又一组输入，而是一张「结论」 */
+.quick-net-result::before {
+  position: absolute;
+  top: 14px;
+  bottom: 14px;
+  left: 0;
+  width: 3px;
+  border-radius: 0 3px 3px 0;
+  content: '';
+  background: var(--grad-accent);
+}
+
+.quick-net-result-main {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px 24px;
+  min-width: 0;
+}
+
+.quick-net-hero {
+  display: flex;
+  flex: 1 1 240px;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+}
+
+.quick-net-hero-icon {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: 40px;
+  height: 40px;
+  border-radius: var(--radius);
+  background: var(--accent-dim);
+  color: var(--accent);
+}
+
+.quick-net-hero-text {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.quick-net-hero-label {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+  font-weight: var(--font-weight-semibold);
+  letter-spacing: 0.04em;
+  color: var(--text-secondary);
+}
+
+.quick-net-hero-ip {
+  font-family: var(--font-mono);
+  font-size: var(--font-size-xl);
+  font-weight: var(--font-weight-semibold);
+  line-height: 1.2;
+  letter-spacing: -0.01em;
+  color: var(--text-primary);
+  overflow-wrap: anywhere;
+}
+
+/* 「从地址池分配」这类整句说明：等宽大字会把中文排得松散，退回正文体 */
+.quick-net-hero-ip.is-text {
+  font-family: var(--font-sans);
+  font-size: var(--font-size-lg);
+  line-height: 1.4;
+}
+
+.quick-net-hero-sub {
+  overflow: hidden;
+  font-size: var(--font-size-xs);
+  color: var(--text-muted);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* 静态 / DHCP 小徽标：贴在「当前配置」右边 */
+.quick-net-result-mode {
+  flex: none;
+  padding: 0 6px;
+  border-radius: var(--radius-pill);
+  background: var(--accent-dim);
+  color: var(--accent);
+  font-size: 10px;
+  font-weight: var(--font-weight-bold);
+  line-height: 16px;
+  letter-spacing: 0.02em;
+}
+
+/* 右侧核对项：贴住结果条右缘均匀排开；少一项（DHCP 不展示「空闲」）
+   时最后一项也对齐右缘，不会在右边空出一条 */
+.quick-net-facts {
+  display: flex;
+  flex: 1 1 412px;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 8px 24px;
+  min-width: 0;
+  margin: 0;
+  padding-left: 20px;
+  border-left: 1px dashed var(--border-muted);
+}
+
+.quick-net-fact {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 72px;
+}
+
+/* 最后一项贴住结果条右缘：否则它自己的最小宽度会在右侧留下一条空 */
+.quick-net-fact:last-child {
+  align-items: flex-end;
+  text-align: right;
+}
+
+.quick-net-fact dt {
+  font-size: 11px;
+  font-weight: var(--font-weight-semibold);
+  letter-spacing: 0.04em;
+  line-height: 1.4;
+  /* 10px 的 --text-muted 在白底上只有 3.5:1，字号又小；这些标签是用户要
+     核对的信息（网桥 / VLAN / 网关），提到次级灰 */
+  color: var(--text-secondary);
+}
+
+.quick-net-fact dd {
+  margin: 0;
+  overflow: hidden;
+  font-family: var(--font-mono);
+  font-size: var(--font-size-base);
+  color: var(--text-primary);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* 静态却挑不出地址：地址与左侧强调条同时转成警示色，不让结果条看起来一切正常 */
+.quick-net-result.is-missing .quick-net-hero-ip {
+  color: var(--warning);
+}
+
+.quick-net-result.is-missing::before {
+  background: var(--warning);
+}
+
+/* 面板窄于 600px：设置改为上下排，结果条里的核对项也收成两列 */
+@container (max-width: 600px) {
+  .quick-net-form {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 14px;
+  }
+
+  .quick-net-facts {
+    flex-basis: 100%;
+    padding-left: 0;
+    border-left: 0;
+  }
+}
+
+@container (max-width: 420px) {
+  .quick-net-fact {
+    flex: 1 1 calc(50% - 12px);
+  }
+}
+
+/* 分区内部的次级标题（规格 / 镜像 / 网络 / 登录） */
+.quick-subhead {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding-top: 4px;
+  font-size: var(--font-size-sm);
+  font-weight: var(--font-weight-semibold);
+  color: var(--text-primary);
+}
+
+/* 次级标题右侧的计数与入口：靠右成组，计数不会飘在标题和按钮中间 */
+.quick-subhead-side {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+/* 规格 / 镜像两块「焦点面板」
+   ---------------------------------------------------------------------------
+   它们是快速部署里唯二必须用户自己做的选择，所以从纸面里单独拎出来：
+   浅灰底 + 细边 + 10px 圆角，白色卡片压在上面，对比更强、视线自然落在这里。 */
+.quick-focus {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px 14px;
+  border: 1px solid var(--border-muted);
+  border-radius: var(--radius-lg);
+  background: var(--bg-base);
+}
+
+.quick-focus .quick-subhead {
+  padding-top: 0;
+}
+
+/* 子标题：一枚浅品牌色小图标 + 名称，给两组选择一个清楚的起点 */
+.quick-subhead-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.quick-subhead-icon {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  border-radius: 8px;
+  background: var(--accent-dim);
+  color: var(--accent);
+}
+
+/* 次级标题右侧的计数：只报「共几档」，不是可点的操作 */
+.quick-subhead-note {
+  font-size: var(--font-size-xs);
+  font-weight: var(--font-weight-normal);
+  color: var(--text-muted);
+}
+
+/* 次级标题右侧的入口（查看更多规格 / 查看全部模板）
+   ---------------------------------------------------------------------------
+   原来只是一行带色小字，落在一整片留白里几乎看不见。改成描边胶囊按钮：
+   浅色底 + 品牌色文字 + 右侧箭头，既是一句说明，也是一眼能认出的可点入口；
+   悬停填色、按下微缩，展开后箭头转向下方。 */
+.quick-subhead-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px 10px;
+  border: 1px solid var(--accent-border);
+  border-radius: var(--radius-pill);
+  background: var(--accent-dim);
+  color: var(--accent);
+  font-family: inherit;
+  font-size: var(--font-size-xs);
+  font-weight: var(--font-weight-semibold);
+  line-height: 1.5;
+  white-space: nowrap;
+  cursor: pointer;
+  transition:
+    color var(--transition-fast),
+    background var(--transition-fast),
+    border-color var(--transition-fast),
+    box-shadow var(--transition-fast),
+    transform var(--transition-fast);
+}
+
+.quick-subhead-link::after {
+  content: '';
+  width: 5px;
+  height: 5px;
+  margin: 0 1px 0 2px;
+  border-right: 1.5px solid currentColor;
+  border-bottom: 1.5px solid currentColor;
+  transform: rotate(-45deg);
+  transition: transform var(--transition-fast);
+}
+
+.quick-subhead-link[data-open='true']::after {
+  transform: rotate(45deg) translate(-1px, -1px);
+}
+
+.quick-subhead-link:hover {
+  color: #ffffff;
+  background: var(--accent);
+  border-color: var(--accent);
+  box-shadow: var(--glow-accent);
+}
+
+.quick-subhead-link:active {
+  transform: translateY(1px);
+  box-shadow: none;
+}
+
+.quick-subhead-link:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+/* 分区标题右上角的克隆方式与存储
+   ---------------------------------------------------------------------------
+   克隆方式不再是一个「完整克隆」开关（关掉代表链接克隆，语义要猜），而是
+   「链接克隆 | 完整克隆」二选一的分段控件；存储落点放在控件下方单独一行，
+   只在需要时出现 —— 这样切换时上面的控件不会被挤来挤去。 */
+.quick-head-actions {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 8px;
+  min-width: 0;
+}
+
+/* 标题栏里的单个开关（如「接入安全管控」）：做成带底色的胶囊，
+   与标题处在同一条基线上，悬停时描边提亮，表明它是可点的 */
+.quick-head-switch {
+  display: inline-flex;
+  align-items: center;
+  min-width: 0;
+  padding: 3px 10px 3px 8px;
+  border: 1px solid var(--border-muted);
+  border-radius: var(--radius-pill);
+  background: var(--bg-elevated);
+  transition: border-color var(--transition-fast);
+}
+
+.quick-head-switch:hover {
+  border-color: var(--accent-border);
+}
+
+.quick-head-switch .switch-field {
+  align-items: center;
+  gap: 8px;
+}
+
+.quick-head-switch .switch-label {
+  font-size: var(--font-size-xs);
+  font-weight: var(--font-weight-semibold);
+  color: var(--text-secondary);
+}
+
+.quick-clone-mode {
+  position: relative;
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  padding: 2px;
+  border: 1px solid var(--border-muted);
+  border-radius: var(--radius-pill);
+  background: var(--bg-elevated);
+}
+
+/* 白色滑块：贴着选中的那一格，切换时平移到另一侧 */
+.quick-clone-thumb {
+  position: absolute;
+  top: 2px;
+  bottom: 2px;
+  left: 2px;
+  right: 50%;
+  border-radius: var(--radius-pill);
+  background: var(--bg-surface);
+  box-shadow: var(--shadow-sm);
+  transition: transform var(--transition-fast);
+}
+
+.quick-clone-mode[data-full='true'] .quick-clone-thumb {
+  transform: translateX(100%);
+}
+
+.quick-clone-option {
+  position: relative;
+  z-index: 1;
+  padding: 3px 12px;
+  border: 0;
+  border-radius: var(--radius-pill);
+  background: transparent;
+  color: var(--text-secondary);
+  font-family: inherit;
+  font-size: var(--font-size-xs);
+  font-weight: var(--font-weight-semibold);
+  line-height: 1.5;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: color var(--transition-fast);
+}
+
+.quick-clone-option:hover {
+  color: var(--text-primary);
+}
+
+.quick-clone-option.is-on {
+  color: var(--accent);
+}
+
+.quick-clone-option:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+/* 存储落点：Select 默认「标签在上」，这里压成一行：标签 + 200px 下拉 */
+.quick-head-storage {
+  display: inline-flex;
+  min-width: 0;
+  animation: quick-head-storage-in 0.16s ease-out;
+}
+
+.quick-head-storage .field {
+  flex-direction: row;
+  align-items: center;
+  gap: 8px;
+}
+
+.quick-head-storage .field-label {
+  margin: 0;
+  white-space: nowrap;
+  font-size: var(--font-size-xs);
+  font-weight: var(--font-weight-semibold);
+  color: var(--text-secondary);
+}
+
+.quick-head-storage .select-wrap {
+  width: 200px;
+  min-width: 0;
+}
+
+.quick-head-storage .select {
+  height: 30px;
+  border-radius: var(--radius-pill);
+  background: var(--bg-surface);
+}
+
+@keyframes quick-head-storage-in {
+  from {
+    opacity: 0;
+    transform: translateY(-4px);
+  }
+
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+/* 窄屏：标题栏折行时，存储下拉占满一行，不与克隆方式硬挤 */
+@media (max-width: 640px) {
+  .quick-head-actions {
+    align-items: stretch;
+    width: 100%;
+  }
+
+  .quick-clone-mode {
+    align-self: flex-end;
+  }
+
+  .quick-head-storage .field {
+    width: 100%;
+  }
+
+  .quick-head-storage .select-wrap {
+    flex: 1 1 auto;
+    width: auto;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .quick-head-storage {
+    animation: none;
+  }
+
+  .quick-clone-thumb {
+    transition: none;
+  }
+}
+
+/* 资源规格：预设卡片
+   ---------------------------------------------------------------------------
+   一张卡就是一个选项，结构只有「图标 + 两行文字」：
+     ① 档位图标（34px 浅色方块，按档位取图形与颜色）
+     ② 名称（13px / 600）+ 状态胶囊（10px，右对齐）
+     ③ 用途说明（12px / secondary，两行封顶）
+   读数仍只在「查看更多规格」的完整列表里，卡片保持清爽。
+
+   视觉取「安静」路线：纯色底、1px 中性描边、10px 圆角、零阴影；只有悬停/选中
+   才加描边色、浅底与一圈极轻的投影 —— 静止时一整片卡片不会互相抢注意力。 */
+.quick-spec-cards {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: stretch;
+  gap: 10px;
+}
+
+.quick-spec-card {
+  display: flex;
+  align-items: center;
+  gap: 11px;
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: min(320px, 100%);
+  padding: 11px 13px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  background: var(--bg-surface);
+  color: inherit;
+  font-family: inherit;
+  text-align: left;
+  cursor: pointer;
+  transition:
+    border-color var(--transition-fast),
+    background var(--transition-fast),
+    box-shadow var(--transition-fast),
+    transform var(--transition-fast);
+}
+
+.quick-spec-card:hover:not(:disabled) {
+  border-color: var(--accent-border);
+  background: var(--bg-elevated);
+  box-shadow: var(--shadow-sm);
+  transform: translateY(-1px);
+}
+
+.quick-spec-card:active:not(:disabled) {
+  transform: translateY(0);
+  box-shadow: none;
+}
+
+.quick-spec-card:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+/* 选中：浅品牌底 + 品牌描边 + 图标方块描一圈档位色 */
+.quick-spec-card.is-on {
+  border-color: var(--accent);
+  background: var(--accent-dim);
+  box-shadow: inset 0 0 0 1px var(--accent);
+}
+
+/* 不可选：只降饱和、换浅底，不描虚线、不加阴影，免得像「坏掉的控件」 */
+.quick-spec-card.is-off {
+  border-color: var(--border-muted);
+  background: var(--bg-surface);
+  opacity: 0.65;
+  cursor: not-allowed;
+}
+
+/* 档位图标：34px 的浅色方块，卡片左侧有了视觉锚点，也不再是一整片纯文字。
+   颜色与「查看更多规格」里按档位分组的色带同源（teal / blue / violet / amber）。 */
+.quick-spec-card-mark {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: 34px;
+  height: 34px;
+  border-radius: 9px;
+  background: var(--os-tint, var(--accent-dim));
+  color: var(--os-color, var(--accent));
+  transition:
+    box-shadow var(--transition-fast),
+    transform var(--transition-fast);
+}
+
+/* 档位配色一处定义、两处使用：规格卡图标与右栏摘要卡的规格图标同源 */
+.quick-spec-card-mark[data-palette='teal'],
+.quick-core-icon[data-palette='teal'] {
+  --os-color: #0f766e;
+  --os-tint: rgba(15, 118, 110, 0.1);
+}
+
+.quick-spec-card-mark[data-palette='blue'],
+.quick-core-icon[data-palette='blue'] {
+  --os-color: #2f6fd0;
+  --os-tint: rgba(47, 111, 208, 0.12);
+}
+
+.quick-spec-card-mark[data-palette='violet'],
+.quick-core-icon[data-palette='violet'] {
+  --os-color: #6b4ee6;
+  --os-tint: rgba(107, 78, 230, 0.11);
+}
+
+.quick-spec-card-mark[data-palette='amber'],
+.quick-core-icon[data-palette='amber'] {
+  --os-color: #b45309;
+  --os-tint: rgba(180, 83, 9, 0.11);
+}
+
+.quick-spec-card-mark[data-palette='rose'],
+.quick-core-icon[data-palette='rose'] {
+  --os-color: #be123c;
+  --os-tint: rgba(190, 18, 60, 0.1);
+}
+
+.quick-spec-card-mark[data-palette='slate'],
+.quick-core-icon[data-palette='slate'] {
+  --os-color: #475569;
+  --os-tint: rgba(71, 85, 105, 0.12);
+}
+
+:root[data-theme='dark'] .quick-spec-card-mark[data-palette='teal'],
+:root[data-theme='dark'] .quick-core-icon[data-palette='teal'] {
+  --os-color: #4fd1b5;
+  --os-tint: rgba(79, 209, 181, 0.12);
+}
+
+:root[data-theme='dark'] .quick-spec-card-mark[data-palette='blue'],
+:root[data-theme='dark'] .quick-core-icon[data-palette='blue'] {
+  --os-color: #79aaff;
+  --os-tint: rgba(121, 170, 255, 0.14);
+}
+
+:root[data-theme='dark'] .quick-spec-card-mark[data-palette='violet'],
+:root[data-theme='dark'] .quick-core-icon[data-palette='violet'] {
+  --os-color: #b3a4ff;
+  --os-tint: rgba(179, 164, 255, 0.13);
+}
+
+:root[data-theme='dark'] .quick-spec-card-mark[data-palette='amber'],
+:root[data-theme='dark'] .quick-core-icon[data-palette='amber'] {
+  --os-color: #f0b071;
+  --os-tint: rgba(240, 176, 113, 0.12);
+}
+
+:root[data-theme='dark'] .quick-spec-card-mark[data-palette='rose'],
+:root[data-theme='dark'] .quick-core-icon[data-palette='rose'] {
+  --os-color: #fb7185;
+  --os-tint: rgba(251, 113, 133, 0.13);
+}
+
+:root[data-theme='dark'] .quick-spec-card-mark[data-palette='slate'],
+:root[data-theme='dark'] .quick-core-icon[data-palette='slate'] {
+  --os-color: #94a3b8;
+  --os-tint: rgba(148, 163, 184, 0.14);
+}
+
+.quick-spec-card.is-on .quick-spec-card-mark {
+  box-shadow: inset 0 0 0 1px var(--os-color);
+  transform: scale(1.04);
+}
+
+.quick-spec-card-body {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+
+.quick-spec-card-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.quick-spec-card-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: var(--font-size-base);
+  font-weight: var(--font-weight-semibold);
+  letter-spacing: 0.01em;
+  color: var(--text-primary);
+}
+
+/* 状态胶囊：浅底 + 细描边，说明性信息，不再用实心块压过名称 */
+/* 选中勾选：紧跟在名称后的实心小圆，和描边/浅底一起给三重确认 */
+.quick-spec-card-check {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: 15px;
+  height: 15px;
+  border-radius: 50%;
+  background: var(--accent);
+  color: #ffffff;
+}
+
+.quick-spec-card-flag {
+  flex: none;
+  padding: 0 6px;
+  border-radius: var(--radius-pill);
+  background: var(--accent-dim);
+  box-shadow: inset 0 0 0 1px var(--accent-border);
+  color: var(--accent);
+  font-size: 10px;
+  font-weight: var(--font-weight-semibold);
+  line-height: 16px;
+  white-space: nowrap;
+}
+
+.quick-spec-card-flag.is-warn {
+  background: var(--warning-dim);
+  box-shadow: inset 0 0 0 1px var(--warning-dim);
+  color: var(--warning);
+}
+
+/* 用途说明：两行封顶，长文案不把卡片撑得高低不齐 */
+.quick-spec-card-desc {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+  font-size: var(--font-size-xs);
+  line-height: 1.55;
+  color: var(--text-secondary);
+  word-break: break-word;
+}
+
+@media (max-width: 900px) {
+  .quick-name-row {
+    grid-template-columns: minmax(0, 420px) 110px;
+    gap: 12px;
+  }
+
+  /* 标签换到下一行并占满，避免挤在名称与数量的右边 */
+  .quick-name-row > .field:last-child {
+    grid-column: 1 / -1;
+  }
+}
+
+/* 窄屏：间距与内边距收紧，避免一张卡占满一屏还显得空 */
+@media (max-width: 640px) {
+  .quick-spec-cards {
+    gap: 8px;
+  }
+
+  .quick-spec-card {
+    padding: 10px 11px;
+  }
+}
+
+/* 用户要求减少动效时不位移、不缩放，只保留颜色反馈 */
+@media (prefers-reduced-motion: reduce) {
+  .quick-spec-card,
+  .quick-spec-card-mark {
+    transition: none;
+  }
+
+  .quick-spec-card:hover:not(:disabled) {
+    transform: none;
+  }
+
+  .quick-spec-card.is-on .quick-spec-card-mark {
+    transform: none;
+  }
+}
+
+/* 镜像快捷卡：与规格卡同一套「先选一张」的动线
+   卡片宽度按内容收（flex 0 1 auto），不拉成等分列 —— 镜像名与读数长短不一，
+   等宽栅格会在每张卡右侧留一大片空白；放不下就换行。 */
+.quick-image-cards {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: stretch;
+  gap: 10px;
+}
+
+.quick-image-card {
+  display: inline-flex;
+  align-items: center;
+  gap: 9px;
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 100%;
+  padding: 8px 11px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  background: var(--bg-surface);
+  color: inherit;
+  font-family: inherit;
+  text-align: left;
+  cursor: pointer;
+  transition:
+    border-color var(--transition-fast),
+    background var(--transition-fast),
+    box-shadow var(--transition-fast),
+    transform var(--transition-fast);
+}
+
+.quick-image-card:hover {
+  border-color: var(--accent-border);
+  background: var(--bg-surface);
+  box-shadow: var(--shadow-sm);
+  transform: translateY(-1px);
+}
+
+/* 图标垫一块浅底：与规格卡的档位图标同一套「方块 + 图标」的语言 */
+.quick-image-logo {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: 30px;
+  height: 30px;
+  border-radius: 9px;
+  background: var(--bg-base);
+}
+
+.quick-image-card .os-logo-card {
+  width: 20px;
+  height: 20px;
+}
+
+.quick-image-card .os-logo-fallback.os-logo-card {
+  font-size: 10px;
+}
+
+.quick-image-text {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+}
+
+.quick-image-name {
+  min-width: 0;
+  font-size: var(--font-size-base);
+  font-weight: var(--font-weight-semibold);
+  line-height: 1.3;
+  color: var(--text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.quick-image-meta {
+  font-size: var(--font-size-xs);
+  line-height: 1.3;
+  color: var(--text-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* ---- 存储：额外数据盘 ----
+   不做弹窗：一行就是一块盘，用途 / 存储 / 容量 / 格式（或挂载点）/ 操作
+   五列对齐；容量用「− / +」步进，改完即生效。加盘 = 追加一行，不再在页面里
+   堆一层卡片。窄屏时表格折成两列，列名收进每个单元格上方的小字。 */
+.quick-disk-optional {
+  padding: 0 6px;
+  border-radius: var(--radius-pill);
+  background: var(--bg-hover);
+  color: var(--text-muted);
+  font-size: 10px;
+  font-weight: var(--font-weight-normal);
+  line-height: 16px;
+  white-space: nowrap;
+}
+
+/* 折叠看「这一块有多宽」，而不是「浏览器有多宽」：快速部署常被塞进窄栏，
+   media query 在这里会失效（表头还在、列被裁掉）。 */
+.quick-disk-block {
+  container: disk-block / inline-size;
+}
+
+.quick-disk-table {
+  border: 1px solid var(--border-muted);
+  border-radius: var(--radius-lg);
+  background: var(--bg-elevated);
+  overflow: hidden;
+}
+
+.quick-disk-thead,
+.quick-disk-row {
+  display: grid;
+  grid-template-columns:
+    minmax(112px, 1.05fr)
+    minmax(150px, 1.35fr)
+    178px
+    minmax(104px, 0.9fr)
+    36px;
+  gap: 10px;
+  align-items: center;
+}
+
+.quick-disk-thead {
+  padding: 7px 12px;
+  border-bottom: 1px solid var(--border-muted);
+  background: var(--bg-hover);
+  font-size: 11px;
+  font-weight: var(--font-weight-medium);
+  color: var(--text-muted);
+}
+
+.quick-disk-col-actions {
+  text-align: right;
+}
+
+.quick-disk-row {
+  padding: 9px 12px;
+  border-bottom: 1px solid var(--border-muted);
+  row-gap: 6px;
+  transition: background var(--transition-fast);
+}
+
+.quick-disk-row:last-child {
+  border-bottom: 0;
+}
+
+/* 超量只是提示（琥珀），填错 / 存储没了才是红 */
+.quick-disk-row.is-warn {
+  background: var(--warning-dim);
+}
+
+.quick-disk-row.is-error {
+  background: var(--danger-dim);
+}
+
+.quick-disk-purpose {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.quick-disk-mark {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  border-radius: 8px;
+  background: var(--accent-dim);
+  color: var(--accent);
+}
+
+.quick-disk-purpose-text {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+}
+
+.quick-disk-purpose-name {
+  overflow: hidden;
+  font-size: var(--font-size-sm);
+  font-weight: var(--font-weight-semibold);
+  color: var(--text-primary);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.quick-disk-purpose-meta {
+  overflow: hidden;
+  font-size: 10px;
+  line-height: 1.3;
+  color: var(--text-muted);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.quick-disk-cell {
+  min-width: 0;
+}
+
+.quick-disk-cell.is-actions {
+  justify-self: end;
+}
+
+.quick-disk-select,
+.quick-disk-mount,
+.quick-disk-stepper {
+  height: 32px;
+}
+
+.quick-disk-select,
+.quick-disk-mount {
+  width: 100%;
+  min-width: 0;
+  font-size: var(--font-size-xs);
+}
+
+/* 容量步进器：左右按钮 + 中间数字 + 单位，整体一个控件的高度 */
+.quick-disk-stepper {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+  border: 1px solid var(--border-muted);
+  border-radius: 8px;
+  background: var(--bg-surface);
+  overflow: hidden;
+  transition: border-color var(--transition-fast);
+}
+
+.quick-disk-stepper:hover {
+  border-color: var(--border);
+}
+
+.quick-disk-stepper.is-invalid {
+  border-color: var(--danger);
+}
+
+.quick-disk-step {
+  flex: none;
+  width: 28px;
+  height: 100%;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--text-secondary);
+  font-family: inherit;
+  font-size: 14px;
+  line-height: 1;
+  cursor: pointer;
+  transition:
+    background var(--transition-fast),
+    color var(--transition-fast);
+}
+
+.quick-disk-step:hover:not(:disabled) {
+  background: var(--bg-hover);
+  color: var(--accent);
+}
+
+.quick-disk-step:disabled {
+  opacity: 0.35;
+  cursor: not-allowed;
+}
+
+.quick-disk-step:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+
+.quick-disk-size-input {
+  flex: 1 1 auto;
+  width: 100%;
+  min-width: 0;
+  height: 100%;
+  padding: 0 2px;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+  font-size: var(--font-size-base);
+  font-weight: var(--font-weight-semibold);
+  color: var(--text-primary);
+  text-align: center;
+  font-variant-numeric: tabular-nums;
+  /* 原生上下箭头会与两侧按钮重复，去掉 */
+  appearance: textfield;
+  -moz-appearance: textfield;
+}
+
+.quick-disk-size-input::-webkit-outer-spin-button,
+.quick-disk-size-input::-webkit-inner-spin-button {
+  margin: 0;
+  -webkit-appearance: none;
+}
+
+.quick-disk-size-input:focus {
+  outline: none;
+  box-shadow: none;
+}
+
+.quick-disk-unit {
+  flex: none;
+  padding-right: 8px;
+  font-size: 11px;
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+
+/* 行内校验 / 警示：紧贴这一行，不另起一块 */
+.quick-disk-row-msg {
+  display: flex;
+  grid-column: 1 / -1;
+  align-items: flex-start;
+  gap: 5px;
+  font-size: 11px;
+  line-height: 1.4;
+  color: var(--text-secondary);
+}
+
+.quick-disk-row-msg svg {
+  flex: none;
+  margin-top: 1px;
+}
+
+.quick-disk-row-msg.is-warn {
+  color: var(--warning);
+}
+
+.quick-disk-row-msg.is-error {
+  color: var(--danger);
+}
+
+/* 空态 / 区块级提示 */
+.quick-disk-note {
+  display: flex;
+  align-items: flex-start;
+  gap: 5px;
+  font-size: 11px;
+  line-height: 1.45;
+  color: var(--text-muted);
+}
+
+.quick-disk-note svg {
+  flex: none;
+  margin-top: 1px;
+}
+
+.quick-disk-empty {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  width: 100%;
+  padding: 14px 16px;
+  border: 1px dashed var(--border);
+  border-radius: var(--radius-lg);
+  background: var(--bg-elevated);
+  font-family: inherit;
+  text-align: left;
+  cursor: pointer;
+  transition:
+    border-color var(--transition-fast),
+    background var(--transition-fast),
+    box-shadow var(--transition-fast);
+}
+
+.quick-disk-empty:hover:not(:disabled) {
+  border-color: var(--accent);
+  background: var(--accent-dim);
+  box-shadow: var(--shadow-sm);
+}
+
+.quick-disk-empty:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.quick-disk-empty:disabled {
+  cursor: not-allowed;
+  opacity: 0.6;
+}
+
+.quick-disk-empty-icon {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: 34px;
+  height: 34px;
+  border-radius: 10px;
+  background: var(--accent-dim);
+  color: var(--accent);
+}
+
+.quick-disk-empty-text {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.quick-disk-empty-text b {
+  font-size: var(--font-size-sm);
+  font-weight: var(--font-weight-semibold);
+  color: var(--text-primary);
+}
+
+.quick-disk-empty-text span {
+  font-size: var(--font-size-xs);
+  line-height: 1.4;
+  color: var(--text-muted);
+}
+
+/* 窄栏：表头隐藏，每行折成两列，列名落到单元格上方；删除按钮固定在右上角。
+   五列的最小宽度加起来约 720px，容器比这更窄时再排一行必然被裁，所以按容器
+   宽度折叠（740px 留出内边距），在侧栏、窄卡片里同样生效。 */
+@container disk-block (max-width: 740px) {
+  .quick-disk-thead {
+    display: none;
+  }
+
+  .quick-disk-row {
+    position: relative;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    align-items: start;
+    padding-right: 44px;
+  }
+
+  .quick-disk-purpose {
+    grid-column: 1 / -1;
+    padding-right: 4px;
+  }
+
+  .quick-disk-cell[data-label]::before {
+    display: block;
+    margin-bottom: 3px;
+    content: attr(data-label);
+    font-size: 10px;
+    color: var(--text-muted);
+  }
+
+  .quick-disk-cell.is-actions {
+    position: absolute;
+    top: 8px;
+    right: 8px;
+  }
+
+  .quick-disk-row-msg {
+    grid-column: 1 / -1;
+  }
+}
+
+/* 再窄一点：存储名（含类型和可用空间）比容量更需要完整显示，独占一行，
+   容量与格式/挂载点并排在下一行。 */
+@container disk-block (max-width: 520px) {
+  .quick-disk-cell.is-storage {
+    grid-column: 1 / -1;
+  }
+}
+
+/* 手机上数量另起一行，名称独占整行；桌面/平板保持缩短的宽度 */
+@media (max-width: 640px) {
+  .quick-name-row {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .quick-name-row > .field:last-child {
+    grid-column: auto;
+  }
+
+  /* 用户名 / 密码在手机上竖排；子面板内边距收一档 */
+  .quick-login-fields {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .quick-login {
+    padding: 12px;
+  }
+
+  /* 数量独占一行时不必拉满：步进的两个按钮一左一右贴在 300px 两端，
+     手指要跨半个屏幕才能加减，读起来也不像一个「数值」控件 */
+  .quick-name-row > .field:nth-child(2) {
+    max-width: 160px;
+  }
+}
+
+/* 批量静态：本批要从池里依次拿走哪些地址。接在结果条下方，用一条虚线
+   与上面的地址分开，地址以等宽小卡片排开 */
+.quick-ip-list {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 8px;
+  padding-top: 11px;
+  border-top: 1px dashed var(--border-muted);
+  font-size: var(--font-size-xs);
+  color: var(--text-secondary);
+}
+
+.quick-ip-list-label {
+  color: var(--text-secondary);
+}
+
+.quick-ip-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-width: 0;
+}
+
+.quick-ip-list code {
+  padding: 1px 8px;
+  border: 1px solid var(--border-muted);
+  border-radius: var(--radius-sm);
+  background: var(--bg-elevated);
+  font-family: var(--font-mono);
+  font-size: var(--font-size-xs);
+  line-height: 18px;
+  color: var(--text-primary);
+}
+
+.quick-ip-warn {
+  color: var(--danger);
+}

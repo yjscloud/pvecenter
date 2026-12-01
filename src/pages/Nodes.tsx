@@ -16,9 +16,15 @@
    ========================================================================== */
 
 import { useEffect, useMemo, useState, type ReactNode } from 'react';
-import { useNavigate } from 'react-router';
+import { useNavigate, useSearchParams } from 'react-router';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import { clusterApi, connectionsApi, nodesApi } from '../api/endpoints';
+import {
+  clusterApi,
+  connectionsApi,
+  nodesApi,
+  prefsApi,
+} from '../api/endpoints';
+import { SCOPE_PREF_KEY, setGlobalScope } from '../api/scope';
 import { errorMessage, isNotConfigured } from '../api/client';
 import { PageShell } from '../components/Layout';
 import { Card, CardHeader } from '../components/ui/Card';
@@ -452,6 +458,46 @@ export function Nodes() {
      摊开「新增连接」表单（?new=1 由 ConnectionManager 读取） */
   const addNode = () => navigate('/nodes/connections?new=1');
 
+  /* ---- 作用域把列表收窄到一套集群 ----
+     顶栏「集群作用域」是**按用户记住**的（localStorage + 服务端偏好）：选过
+     一套之后，刷新页面、换台设备打开都还是那一套。于是「连接配置里明明有三套
+     集群，节点页却只剩一台」看起来就像面板只认了其中一套 —— 而这一页又恰好
+     只读作用域内的那一条连接。这里把事实摆出来，并给一个一键回到全部集群的
+     出口；否则用户唯一的线索只有顶栏那个不起眼的当前值。 */
+  const [, setSearchParams] = useSearchParams();
+  const scopeName = useMemo(() => {
+    if (!scope) return '';
+    const hit = conns.find((c) => String(c.id) === scope);
+    return String(hit?.name || hit?.host || scope);
+  }, [scope, conns]);
+  const hiddenConnCount = useMemo(
+    () => (scope ? conns.filter((c) => String(c.id) !== scope).length : 0),
+    [scope, conns],
+  );
+  /* 被藏起来的节点数取自机队状态（那份读数是全机队的，不受作用域影响）；
+     探测还没回来时按「0」处理，文案退化成只报连接数 */
+  const hiddenNodeCount = useMemo(() => {
+    if (!scope) return 0;
+    return fleetItems
+      .filter((c) => c.id !== scope && c.ok)
+      .reduce((sum, c) => sum + (c.node_count || 0), 0);
+  }, [scope, fleetItems]);
+  const showAllClusters = () => {
+    setGlobalScope('');
+    /* 服务端那份偏好与地址里的 ?scope= 一并清掉：否则下次打开（或刷新这条
+       地址）又会按旧视角只读一套集群 */
+    void prefsApi.save(SCOPE_PREF_KEY, '').catch(() => undefined);
+    setSearchParams(
+      (prev) => {
+        const params = new URLSearchParams(prev);
+        params.delete('scope');
+        return params;
+      },
+      { replace: false },
+    );
+    void queryClient.invalidateQueries();
+  };
+
   return (
     <PageShell
       title={
@@ -568,6 +614,28 @@ export function Nodes() {
             </span>
           ))}
           {isAdmin ? t('nodes.limitedConnsTailAdmin') : t('nodes.limitedConnsTailUser')}
+        </Notice>
+      ) : null}
+
+      {/* 作用域正在按连接筛选：说清「少了的那些不是掉了」，并给一键出口。
+          这一页只读作用域内那一条连接，而连接配置页列的是全部连接 ——
+          两页对不上时，人第一反应是「连接丢了」。 */}
+      {scope && hiddenConnCount > 0 ? (
+        <Notice
+          tone="info"
+          title={t('nodes.scopeFilteredTitle', { name: scopeName })}
+          action={
+            <Button variant="secondary" size="sm" onClick={showAllClusters}>
+              {t('nodes.scopeFilteredAction')}
+            </Button>
+          }
+        >
+          {hiddenNodeCount > 0
+            ? t('nodes.scopeFilteredBody', {
+                n: hiddenConnCount,
+                nodes: hiddenNodeCount,
+              })
+            : t('nodes.scopeFilteredBodyShort', { n: hiddenConnCount })}
         </Notice>
       ) : null}
 

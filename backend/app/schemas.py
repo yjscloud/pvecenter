@@ -75,6 +75,24 @@ class UserOut(BaseModel):
     tenant_id: str = "default"
 
 
+class MyTenantOut(BaseModel):
+    """「我所在的租户」摘要，供个人中心展示。
+
+    与 :class:`app.routers.tenants` 的 ``TenantOut`` 不同，这里不返回成员数、
+    额度这类管理面数据：普通账号没有 ``tenant.view``，个人中心只需要边界本身
+    的名称、状态与开通时间。读取范围由后端按当前用户锁定，不接受任何入参。
+    """
+
+    id: str
+    name: str
+    description: str = ""
+    # active / disabled
+    status: str = "active"
+    # 开通时间（Unix 秒）；旧库缺行时为 0，前端显示为「—」
+    created: float = 0
+    updated: float = 0
+
+
 class LoginResponse(BaseModel):
     """登录结果。
 
@@ -937,6 +955,34 @@ class ResizeRequest(BaseModel):
     size: str  # e.g. "20G" or "+10G"
 
 
+class GuestSpecChangeRequest(BaseModel):
+    """改一台虚拟机 / 容器的规格（核数 / 内存 / 系统盘）。
+
+    两种传法二选一：
+
+    * ``spec_id``：从管理员配好的预设规格里挑一个，核数 / 内存取预设规格值，磁盘比
+      当前小则**保持原盘**（PVE 不能缩盘）；
+    * ``cores`` / ``memory_mb`` / ``disk_gb``：自定义（需要 ``vm.config.custom`` /
+      ``ct.config.custom`` 权限）。
+
+    两个都给时以 ``spec_id`` 为准 —— 那是有目录依据的来源，不该被表单里残留
+    的旧数字覆盖。
+    """
+
+    cores: Optional[int] = Field(default=None, ge=1, le=128)
+    memory_mb: Optional[int] = Field(default=None, ge=128, le=1024 * 1024)
+    disk_gb: Optional[int] = Field(default=None, ge=1, le=65536)
+    spec_id: Optional[str] = Field(default=None, max_length=64)
+    #: 变更后立即重启（虚拟机的核数 / 内存需要重启才生效）
+    restart_after: bool = False
+
+    @model_validator(mode="after")
+    def _need_something(self) -> "GuestSpecChangeRequest":
+        if not self.spec_id and self.cores is None and self.memory_mb is None and self.disk_gb is None:
+            raise ValueError("请提供目标规格，或至少填一项核数 / 内存 / 磁盘")
+        return self
+
+
 class MoveDiskRequest(BaseModel):
     disk: str
     storage: str
@@ -1360,6 +1406,13 @@ class BulkParams(BaseModel):
     steward: Optional[str] = None
     # assign：变更理由 / 工单号（只进审计，不参与判定）
     reason: str = ""
+    # spec_change：预设规格 id（优先）；与下面三项自定义值二选一
+    spec_id: Optional[str] = None
+    cores: Optional[int] = Field(default=None, ge=1, le=128)
+    memory_mb: Optional[int] = Field(default=None, ge=128, le=1024 * 1024)
+    disk_gb: Optional[int] = Field(default=None, ge=1, le=65536)
+    # spec_change：芯片变更后立即重启（虚拟机核数 / 内存需重启生效）
+    restart_after: bool = False
 
 
 class BulkRequest(BaseModel):
@@ -1946,6 +1999,9 @@ class ApprovalRequest(BaseModel):
     # 与 UserUpdate 同义：None = 继承角色；列表（含空列表）= 以它为准
     permissions: Optional[List[str]] = None
     set_permissions: bool = False
+    # 审批时确认该账号归属哪个租户。None = 沿用注册时写入的租户（旧调用方
+    # 无需改动）；前端显式传空串表示「没选」，由路由层挡掉，不静默落回 default。
+    tenant_id: Optional[str] = None
     # 拒绝时的理由，写进审计日志
     reason: str = ""
 

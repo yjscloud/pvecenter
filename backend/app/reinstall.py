@@ -194,7 +194,10 @@ async def _disk_gb(
         config = {}
     raw = str(config.get(disk_key) or "")
     if "size=" in raw:
-        size = vmconfig.disk_size_to_gb(raw.split("size=", 1)[1].split(",", 1)[0])
+        # ``size=`` 的裸数字是字节（PVE 约定），先归一成带单位的写法
+        size = vmconfig.disk_size_to_gb(
+            vmconfig.normalise_config_size(raw.split("size=", 1)[1].split(",", 1)[0])
+        )
         if size:
             return float(size)
     try:

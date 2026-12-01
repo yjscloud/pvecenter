@@ -75,17 +75,35 @@ def _as_config(config: Any) -> Dict[str, Any]:
 
 
 def boot_disk_entry(config: Dict[str, Any]) -> Optional[Dict[str, Any]]:
-    """系统盘那一条（boot order 点名的优先，否则盘位排序第一块）。
+    """系统盘那一条。
 
-    与 :mod:`app.reinstall` 的判定同源：只认真正的磁盘键，跳过 cloud-init 与
-    光驱（``parse_config_disks`` 已经过滤掉这两类）。
+    判定顺序（前一条命中就不再往下看）：
+
+    1. ``bootdisk`` —— PVE 8 起写在 config 里的「系统盘」指针，磁盘顺序被人
+       工调整过时它是唯一可信的字段；
+    2. ``boot: order=…`` 里第一块**真正的磁盘**（光驱 / cloud-init 已被
+       :func:`vmconfig.parse_config_disks` 过滤掉）；
+    3. 两样都没写时才按盘位取第一块：总线优先级 scsi → virtio → sata → ide，
+       同一总线按**数字**序号（``scsi2`` 在 ``scsi10`` 之前）。
+
+    第 3 条以前是「接口名字符串排序」，这正是模板容量显示错乱的来源：
+    ``sata0`` / ``ide0`` 会排在 ``scsi0`` 前面，于是一块 **20G 的 scsi0 系统盘
+    加一块 200G 的 sata0 数据盘**、而 config 里恰好没写 ``boot: order`` 时，
+    面板把数据盘的 200G 当成了模板系统盘 —— 模板页（读 ``maxdisk``，即 scsi0）
+    显示 20G，创建向导（读这里）显示 200G。改动后两处口径一致。
+
+    与 :mod:`app.reinstall` 的判定同源：只认真正的磁盘键。
     """
     data = _as_config(config)
     disks = parse_config_disks(data)
     if not disks:
         return None
-    ordered = _boot_order_keys(data)
-    for key in ordered:
+    boot_disk = str(data.get("bootdisk") or "").strip()
+    if boot_disk:
+        for disk in disks:
+            if disk.get("interface") == boot_disk:
+                return disk
+    for key in _boot_order_keys(data):
         for disk in disks:
             if disk.get("interface") == key:
                 return disk

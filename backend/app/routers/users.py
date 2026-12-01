@@ -654,11 +654,14 @@ async def approve_user(
     # 审批 = 放行一个新账号登录面板，属于账号生命周期操作
     _step_up: Dict[str, Any] = Depends(security.require_step_up()),
 ) -> Dict[str, Any]:
-    """审批通过一条注册申请，并当场把角色与权限定下来。
+    """审批通过一条注册申请，并当场把角色、权限与所属租户定下来。
 
     角色/权限一起在这里给定，省掉「先通过、再编辑」两次操作。请求里没带角色时
     **沿用账号当前角色** —— 邀请链接在注册那一刻就把角色写进去了，审批只负责
     放行，不该因为管理员没重新选一次就把人打回 viewer。
+
+    租户同理：请求带了 tenant_id 就按审批人的选择写回注册记录；没带则沿用注册
+    时写入的租户，保持旧调用方（脚本 / 旧前端）的行为不变。
     """
     existing = await store.get_user(username)
     if not existing:
@@ -667,6 +670,25 @@ async def approve_user(
         raise HTTPException(status_code=409, detail=f"用户 {username} 已是正常状态")
     # 审批是「改」账号状态：租户管理员只能批本租户的注册申请
     security.ensure_same_tenant(user, existing)
+
+    wanted_tenant: Optional[str] = None
+    if payload.tenant_id is not None:
+        wanted_tenant = str(payload.tenant_id).strip().lower()
+        if not wanted_tenant:
+            raise HTTPException(status_code=400, detail="请选择用户所属租户")
+        try:
+            await tenants.ensure_active(wanted_tenant)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        # 换租户与 PUT /users 同口径：等于把人连同名下资源搬去另一个租户，
+        # 租户管理员只能确认本租户，不能借审批把人迁出去。
+        current_tenant = str(
+            existing.get("tenant_id") or tenants.DEFAULT_TENANT_ID
+        )
+        if wanted_tenant != current_tenant and not security.is_admin(user):
+            raise HTTPException(
+                status_code=403, detail="只有超级管理员可以在审批时调整账号所属租户"
+            )
 
     role_id = (payload.role or existing.get("role") or "viewer").strip()
     role = await store.get_role(role_id)
@@ -688,6 +710,8 @@ async def approve_user(
         status=store.STATUS_ACTIVE,
         permissions=permissions,
         permissions_provided=payload.set_permissions,
+        tenant_id=wanted_tenant,
+        tenant_provided=wanted_tenant is not None,
     )
 
     background_tasks.add_task(
@@ -704,6 +728,8 @@ async def approve_user(
         detail={
             "role": role_id,
             "permissions": permissions,
+            "tenant_id": wanted_tenant
+            or str(existing.get("tenant_id") or tenants.DEFAULT_TENANT_ID),
             "mail": "审批结果邮件已转入后台发送",
         },
     )

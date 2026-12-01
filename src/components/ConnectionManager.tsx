@@ -154,10 +154,14 @@ export function ConnectionManager({
 
   /* 每条连接下面挂着哪些节点 —— 「这台主机接进来后到底看到了几个节点」
      是连接列表最该回答的第二个问题（第一个是能不能连上）。
-     复用节点页那份 ['nodes'] 缓存：同一个键、同一份数据，切页不重复请求。 */
+     这里必须用**不受集群作用域影响**的读法（``nodesApi.listAll``）：
+     顶栏聚焦某一套集群时，``/nodes`` 只回那一套，另外几台连接会被显示成
+     「无节点」—— 明明接进来了却像坏了一样，正是这页最不该给出的结论。
+     键与节点页的 ``['nodes']`` 分开存：那份是「当前作用域下的节点」，
+     这份是「全部连接的节点」，语义不同，不能共用一个缓存。 */
   const nodesQuery = useQuery({
-    queryKey: ['nodes'],
-    queryFn: nodesApi.list,
+    queryKey: ['nodes', 'all'],
+    queryFn: nodesApi.listAll,
     staleTime: 60_000,
   });
   const nodesByConnection = useMemo(() => {

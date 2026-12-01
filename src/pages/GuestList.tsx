@@ -23,10 +23,11 @@ import {
   useState,
   type ReactNode,
 } from 'react';
-import { useNavigate, useSearchParams } from 'react-router';
+import { useLocation, useNavigate, useSearchParams } from 'react-router';
 import { keepPreviousData, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useT, type MessageKey } from '../i18n';
 import {
+  configApi,
   connectionsApi,
   exportUrl,
   lxcApi,
@@ -40,6 +41,15 @@ import {
 } from '../api/endpoints';
 import { guestPath, guestPower, guestsApi, guestTypeOf } from '../api/guests';
 import { BulkResultNotice, bulkActionKey } from '../components/BulkResultNotice';
+import { CreateResultNotice } from '../components/CreateResultNotice';
+import {
+  readCreateResult,
+  type CreateResultPayload,
+} from '../utils/createResult';
+import { SpecChangeDialog } from '../components/SpecChangeDialog';
+import { SpecDiffPanel, BulkTile } from '../components/SpecDiff';
+import type { BulkChip, BulkTally } from '../components/SpecDiff';
+import { SpecPicker } from '../components/SpecPicker';
 import {
   BulkSnapshotRestoreDialog,
   type RestoreCandidate,
@@ -73,8 +83,6 @@ import { useAiAssistantEntry } from '../components/AskAiButton';
 import { useSnapshotQuota } from '../hooks/useSnapshotQuota';
 import { useNodeStorages } from '../hooks/useNodeStorages';
 import { useGuestPins } from '../hooks/useGuestPins';
-import { VmCreateWizard } from '../components/VmCreateWizard';
-import { LxcCreateWizard } from '../components/LxcCreateWizard';
 /* VMware 互操作：OVF/OVA 导入与镜像导出（只有虚拟机有这两件事，容器不参与） */
 import { VmImportWizard } from '../components/VmImportWizard';
 import { VmExportDialog } from '../components/VmExportDialog';
@@ -113,6 +121,8 @@ import {
   IconPlus,
   IconDownload,
   IconEdit,
+  IconCpu,
+  IconMemory,
   IconKey,
   IconUpload,
   IconSparkle,
@@ -233,6 +243,8 @@ interface RowMenuProps {
   onResetPassword: () => void;
   /** 打开「备注」：面板侧的手动 IP + 系统标识（不写回 PVE） */
   onMeta: () => void;
+  /** 打开「变更规格」：核数 / 内存 / 系统盘（需要 vm.config / ct.config） */
+  onSpec: () => void;
   onExport: () => void;
   onDelete: () => void;
   disabled: boolean;
@@ -269,6 +281,7 @@ function RowMenu({
   onMeta,
   onExport,
   onDelete,
+  onSpec,
   disabled,
   canAssign,
   canResetPassword,
@@ -482,6 +495,10 @@ function RowMenu({
           {canMigrateRow
             ? item(t('guestList.migrate'), <IconLayers size={15} />, onMigrate)
             : null}
+          {/* 规格变更：与详情页同一个弹窗。模板不摆（后端会拒绝） */}
+          {canMeta && !vm.template
+            ? item(t('specChange.action'), <IconCpu size={15} />, onSpec)
+            : null}
           {/* 重装系统：换掉系统盘，VMID / 网卡与 MAC / CPU 内存都不变。
               容器不摆这一项 —— 它没有重装的概念（换系统盘就是换模板）。 */}
           {canReinstallRow
@@ -535,6 +552,7 @@ export function GuestListPage({ kind }: { kind: GuestKind }) {
   const isLxc = kind === 'lxc';
 
   const navigate = useNavigate();
+  const location = useLocation();
   const queryClient = useQueryClient();
   const toast = useToast();
   const runner = useTaskRunner();
@@ -605,22 +623,27 @@ export function GuestListPage({ kind }: { kind: GuestKind }) {
     direction: 'asc',
   });
   const [selected, setSelected] = useState<Set<string>>(new Set());
-  const [createOpen, setCreateOpen] = useState(false);
+  /* 创建入口现在是独立页面（/vms/new、/lxc/new），列表只负责跳过去 */
+  const goCreate = useCallback(() => {
+    navigate(isLxc ? '/lxc/new' : '/vms/new');
+  }, [navigate, isLxc]);
   /* 导入 / 导出都是虚拟机专有：容器没有 OVF、也没有「导出磁盘镜像」这回事 */
   const [importOpen, setImportOpen] = useState(false);
   const [exportTarget, setExportTarget] = useState<VmSummary | null>(null);
 
-  /* 快捷入口深链：仪表盘工作台的「创建虚拟机 / 创建容器」跳到 ?new=1，
-     直接拉开创建向导，省掉「进列表 → 找按钮」两步。
-     读完立刻把参数抹掉：否则用户关掉向导后一刷新，它又自己弹出来。 */
+  /* 快捷入口深链：早期仪表盘工作台的「创建虚拟机」跳到 ?new=1 直接拉开弹窗。
+     创建改成独立页之后，这里改成「跳去创建页」——旧书签 / 收藏仍然有效，
+     不必让用户先落到列表再点一次按钮。 */
   const [searchParams, setSearchParams] = useSearchParams();
   useEffect(() => {
     if (searchParams.get('new') !== '1') return;
-    if (canCreate) setCreateOpen(true);
-    const next = new URLSearchParams(searchParams);
-    next.delete('new');
-    setSearchParams(next, { replace: true });
-  }, [searchParams, setSearchParams, canCreate]);
+    if (canCreate) navigate(isLxc ? '/lxc/new' : '/vms/new', { replace: true });
+    else {
+      const next = new URLSearchParams(searchParams);
+      next.delete('new');
+      setSearchParams(next, { replace: true });
+    }
+  }, [searchParams, setSearchParams, canCreate, navigate, isLxc]);
 
   /* 状态深链：仪表盘「资源分布」点某个状态跳过来（/vms?status=running）。
      只认四个合法值；读完立刻把参数抹掉 —— 否则用户随后手动改筛选，地址栏
@@ -646,6 +669,8 @@ export function GuestListPage({ kind }: { kind: GuestKind }) {
   const [bulkDelete, setBulkDelete] = useState(false);
   const [cloneTarget, setCloneTarget] = useState<VmSummary | null>(null);
   const [templateTarget, setTemplateTarget] = useState<VmSummary | null>(null);
+  /* 规格变更（核数 / 内存 / 系统盘）：与详情页共用同一个弹窗 */
+  const [specTarget, setSpecTarget] = useState<VmSummary | null>(null);
   const [migrateTarget, setMigrateTarget] = useState<VmSummary | null>(null);
   /* 重装系统（仅虚拟机）：用 Cloud-Init 模板重建系统盘，机器身份保持不变。
      状态里存的是「重装要用的那几项」（见 reinstallTargetOf），不是整行 —— 详情页
@@ -683,6 +708,25 @@ export function GuestListPage({ kind }: { kind: GuestKind }) {
   const [bulkResult, setBulkResult] = useState<BulkResponse | null>(null);
   /** 上一次批量用的参数 —— "仅重试失败的" 要带着它重放 */
   const lastBulkParams = useRef<BulkParams | undefined>(undefined);
+
+  /* ---- 创建结果（创建页带回来的） ----
+     创建成功后会导航到这一页，并把逐台结论放进 location.state。这里只读一次：
+     先把 payload 落进本页 state，再把 state 清掉 —— 否则用户刷新或按浏览器
+     后退，这张已经看过的卡会又冒出来。清 state 不影响渲染，卡片读的是 state
+     里那份拷贝。 */
+  const [createResult, setCreateResult] = useState<CreateResultPayload | null>(
+    () => readCreateResult(location.state),
+  );
+  const createResultConsumed = useRef(false);
+  useEffect(() => {
+    if (createResultConsumed.current) return;
+    createResultConsumed.current = true;
+    if (!readCreateResult(location.state)) return;
+    navigate(`${location.pathname}${location.search}`, {
+      replace: true,
+      state: null,
+    });
+  }, [location.pathname, location.search, location.state, navigate]);
 
   /* ---- 数据 ----
      两个页面各自的缓存键互不重叠：容器走 /lxc，虚拟机走 /vms?type=qemu。
@@ -2156,6 +2200,7 @@ export function GuestListPage({ kind }: { kind: GuestKind }) {
               canResetPassword={canConfig}
               onMeta={() => openIpEditor(vm)}
               canMeta={canConfig}
+              onSpec={() => setSpecTarget(vm)}
               onExport={() => setExportTarget(vm)}
               canExport={canExport}
               onDelete={() => setDeleteTarget(vm)}
@@ -2264,7 +2309,7 @@ export function GuestListPage({ kind }: { kind: GuestKind }) {
             <Button
               variant="primary"
               icon={meta.createIcon}
-              onClick={() => setCreateOpen(true)}
+              onClick={goCreate}
               disabled={quotaBlocked}
               title={createBlockedHint}
             >
@@ -2274,6 +2319,14 @@ export function GuestListPage({ kind }: { kind: GuestKind }) {
         </>
       }
     >
+      {/* ---- 创建结果回报：刚建完的机器在这里先报到，再往下才是列表 ---- */}
+      {createResult ? (
+        <CreateResultNotice
+          payload={createResult}
+          onClose={() => setCreateResult(null)}
+        />
+      ) : null}
+
       {/* ---- 批量结果回报 ---- */}
       {bulkResult ? (
         <BulkResultNotice
@@ -2374,6 +2427,10 @@ export function GuestListPage({ kind }: { kind: GuestKind }) {
                     ? [
                         { label: t('guestList.bulkTag'), value: 'tag' as BulkAction },
                         { label: t('guestList.bulkBalloon'), value: 'balloon' as BulkAction },
+                        {
+                          label: t('guestList.bulkSpecChange'),
+                          value: 'spec_change' as BulkAction,
+                        },
                       ]
                     : []),
                   ...(canMigrate
@@ -2597,7 +2654,7 @@ export function GuestListPage({ kind }: { kind: GuestKind }) {
                 <Button
                   variant="primary"
                   icon={meta.createIcon}
-                  onClick={() => setCreateOpen(true)}
+                  onClick={goCreate}
                   disabled={quotaBlocked}
                   title={createBlockedHint}
                 >
@@ -2750,31 +2807,8 @@ export function GuestListPage({ kind }: { kind: GuestKind }) {
         </div>
       </Modal>
 
-      {/* ---- 创建向导：两个页面各用各的向导 ----
-          容器向导要的是「系统模板 + rootfs」，虚拟机向导要的是「ISO + 磁盘总线」，
-          两者的必填项几乎不重叠，因此这里按 kind 二选一，不做任何合流。 */}
-      {isLxc ? (
-        <LxcCreateWizard
-          open={createOpen}
-          onClose={() => setCreateOpen(false)}
-          onCreated={() => {
-            invalidateGuests();
-            // 新容器可能用的是回收来的 vmid：重读偏好，别让旧键把它标成收藏
-            void pins.reload();
-          }}
-        />
-      ) : (
-        <VmCreateWizard
-          open={createOpen}
-          onClose={() => setCreateOpen(false)}
-          onCreated={() => {
-            invalidateGuests();
-            invalidateSecurityViews();
-            // 同上：同号的新机器必须从「未收藏、未置顶」开始
-            void pins.reload();
-          }}
-        />
-      )}
+      {/* 创建入口已搬到独立页面（/vms/new、/lxc/new）：列表页不再挂创建向导，
+          创建成功后在那边直接跳到详情，回到列表时数据自然是最新的。 */}
 
       {/* OVF/OVA 导入 与 镜像导出：两件事都只有虚拟机有（容器既没有 OVF，
           也没有「把磁盘导成 VMDK」这回事），所以整块按 kind 收口 */}
@@ -2987,6 +3021,19 @@ export function GuestListPage({ kind }: { kind: GuestKind }) {
         }}
       />
 
+      <SpecChangeDialog
+        open={Boolean(specTarget)}
+        onClose={() => setSpecTarget(null)}
+        kind={isLxc ? 'lxc' : 'qemu'}
+        node={specTarget?.node ?? ''}
+        vmid={specTarget?.vmid ?? 0}
+        name={specTarget?.name || String(specTarget?.vmid ?? '')}
+        onDone={() => {
+          invalidateGuests(specTarget ?? undefined);
+          setSpecTarget(null);
+        }}
+      />
+
       <SnapshotDialog
         vm={snapshotTarget}
         isLxc={isLxc}
@@ -3003,6 +3050,7 @@ export function GuestListPage({ kind }: { kind: GuestKind }) {
         unit={L.unit}
         noun={L.noun}
         nodes={bulkMigrateNodes}
+        guests={selectedGuests}
         hasContainer={isLxc}
         busy={pendingAction}
         onClose={() => setBulkDialog(null)}
@@ -3556,6 +3604,7 @@ function BulkParamsDialog({
   unit,
   noun,
   nodes,
+  guests,
   hasContainer,
   busy,
   onClose,
@@ -3566,6 +3615,8 @@ function BulkParamsDialog({
   unit: string;
   noun: string;
   nodes: string[];
+  /** 选中的机器：批量改规格的预览要知道每台当前的核数 / 内存 */
+  guests: VmSummary[];
   /**
    * 目标是容器 —— 容器快照没有内存状态，迁移也没有在线迁移，
    * 这两处的开关 / 文案都要换成容器能兑现的说法
@@ -3590,6 +3641,77 @@ function BulkParamsDialog({
   /** 批量 assign 写的是归属还是代管：代管只换运维的人，不动归属 */
   const [assignRole, setAssignRole] = useState<'owner' | 'steward'>('owner');
   const [assignReason, setAssignReason] = useState('');
+  /** 批量改规格：选一个预设规格整批套用（磁盘比某台当前盘小时那台保持原盘） */
+  const [specId, setSpecId] = useState('');
+  const [restartAfter, setRestartAfter] = useState(false);
+
+  /* 预设规格目录只有这个动作用得到：其它动作时查询关着，不会白打一次接口 */
+  const specQuery = useQuery({
+    queryKey: ['config', 'specs'],
+    queryFn: configApi.getSpecs,
+    enabled: action === 'spec_change',
+    staleTime: 60_000,
+    retry: false,
+  });
+  const specOptions = useMemo(
+    () =>
+      (specQuery.data?.specs ?? []).filter(
+        (item) =>
+          item.kind === (hasContainer ? 'lxc' : 'vm') || item.kind === 'both',
+      ),
+    [specQuery.data, hasContainer],
+  );
+
+  const selectedSpec = useMemo(
+    () => specOptions.find((item) => item.id === specId),
+    [specOptions, specId],
+  );
+
+  /* 统一目标的分布：核数 / 内存逐台和列表读数比。系统盘不参与统计 ——
+     虚拟机的 maxdisk 是磁盘总量，不等于系统盘，拿它算增减会误导；磁盘的
+     「只增不减」写在卡片说明里。读不到读数的机器直接跳过，不猜。 */
+  const targetStats = useMemo(() => {
+    if (!selectedSpec) return null;
+    const tally = (pick: (vm: VmSummary) => number | undefined, target: number) => {
+      let up = 0;
+      let down = 0;
+      let same = 0;
+      for (const vm of guests) {
+        const value = pick(vm);
+        if (value == null || !Number.isFinite(value) || value <= 0) continue;
+        if (value < target) up += 1;
+        else if (value > target) down += 1;
+        else same += 1;
+      }
+      return { up, down, same };
+    };
+    return {
+      cores: tally((vm) => vm.maxcpu, selectedSpec.cores),
+      memory: tally((vm) => vm.maxmem, selectedSpec.memory * 1024 * 1024),
+    };
+  }, [selectedSpec, guests]);
+
+  /**
+   * 列表能可靠给出的当前值，用来画「当前」一侧的区间：
+   * 核数、内存（字节 → G）；容器的 maxdisk 就是 rootfs，可以进系统盘区间。
+   * 虚拟机的 maxdisk 是磁盘总量而不是系统盘，不能拿来当当前盘（会显示错的
+   * 增减方向），所以虚拟机不做系统盘区间。
+   */
+  const readings = useMemo(() => {
+    const cores: number[] = [];
+    const memoryGb: number[] = [];
+    const diskGb: number[] = [];
+    for (const vm of guests) {
+      if (vm.maxcpu != null && vm.maxcpu > 0) cores.push(vm.maxcpu);
+      if (vm.maxmem != null && vm.maxmem > 0) {
+        memoryGb.push(Math.round(vm.maxmem / 1024 ** 3));
+      }
+      if (hasContainer && vm.maxdisk != null && vm.maxdisk > 0) {
+        diskGb.push(Math.round(vm.maxdisk / 1024 ** 3));
+      }
+    }
+    return { cores, memoryGb, diskGb };
+  }, [guests, hasContainer]);
 
   useEffect(() => {
     if (!action) return;
@@ -3605,6 +3727,8 @@ function BulkParamsDialog({
     setAssignUser('');
     setAssignRole('owner');
     setAssignReason('');
+    setSpecId('');
+    setRestartAfter(false);
   }, [action]);
 
   const nodeOptions = nodes.map((n) => ({ label: n, value: n }));
@@ -3637,7 +3761,9 @@ function BulkParamsDialog({
             ? Boolean(assignUser.trim())
             : action === 'snapshot'
               ? Boolean(snapName) && !snapNameError
-              : false;
+              : action === 'spec_change'
+                ? Boolean(specId)
+                : false;
 
   const submit = () => {
     if (!action || !canSubmit) return;
@@ -3662,6 +3788,8 @@ function BulkParamsDialog({
               reason: assignReason.trim(),
             },
       );
+    else if (action === 'spec_change')
+      onSubmit({ spec_id: specId, restart_after: restartAfter });
     else onSubmit({ name: snapName, description: snapDesc, vmstate });
   };
 
@@ -3673,7 +3801,101 @@ function BulkParamsDialog({
     balloon: 'guestList.bulkBalloon',
     snapshot: 'guestList.bulkSnapshot',
     assign: 'guestList.bulkDialog.titleAssign',
+    spec_change: 'guestList.bulkDialog.titleSpecChange',
   };
+
+  /** 当前值区间：各机不同就写 2–8C，只有一种值就写 2C */
+  const rangeOf = (values: number[], unit: string) => {
+    if (!values.length) return '—';
+    const min = Math.min(...values);
+    const max = Math.max(...values);
+    return min === max ? `${min}${unit}` : `${min}–${max}${unit}`;
+  };
+
+  /** 卡片底色：整批只升 / 只降时沿用单台的绿 / 橙，混合时保持中性 */
+  const tallyTone = (tally: BulkTally, known: boolean) => {
+    if (!known) return 'same' as const;
+    if (tally.up && tally.down) return 'mixed' as const;
+    if (tally.up) return 'up' as const;
+    if (tally.down) return 'down' as const;
+    return 'same' as const;
+  };
+
+  /** 右上角标签：方向台数；读不到读数时退回「统一目标」，不谎报「不变」 */
+  const tallyChips = (tally: BulkTally, known: boolean): BulkChip[] => {
+    if (!known) return [{ tone: 'rule', text: t('specChange.bulkTargetChip') }];
+    const chips: BulkChip[] = [];
+    if (tally.up) {
+      chips.push({ tone: 'up', text: t('specChange.bulkUp', { n: tally.up }) });
+    }
+    if (tally.down) {
+      chips.push({ tone: 'down', text: t('specChange.bulkDown', { n: tally.down }) });
+    }
+    if (tally.same) {
+      chips.push({ tone: 'same', text: t('specChange.bulkSame', { n: tally.same }) });
+    }
+    if (!chips.length) chips.push({ tone: 'same', text: t('specChange.diffSame') });
+    return chips;
+  };
+
+  /* 批量预览：当前区间 → 统一目标，方向台数写在 chip 里 */
+  const specPreview = (() => {
+    if (!selectedSpec || !targetStats) return null;
+    const cpuKnown = readings.cores.length > 0;
+    const memKnown = readings.memoryGb.length > 0;
+    const cpuChips = tallyChips(targetStats.cores, cpuKnown);
+    const memChips = tallyChips(targetStats.memory, memKnown);
+    const cpu = {
+      from: rangeOf(readings.cores, 'C'),
+      to: `${selectedSpec.cores}C`,
+      tone: tallyTone(targetStats.cores, cpuKnown),
+      chips: cpuChips,
+    };
+    const mem = {
+      from: rangeOf(readings.memoryGb, 'G'),
+      to: `${Math.round(selectedSpec.memory / 1024)}G`,
+      tone: tallyTone(targetStats.memory, memKnown),
+      chips: memChips,
+    };
+    const disk = {
+      from: hasContainer ? rangeOf(readings.diskGb, 'G') : '—',
+      to: `≥${selectedSpec.disk}G`,
+    };
+    const detail = (chips: BulkChip[], note?: string) =>
+      [...chips.map((chip) => chip.text), note].filter(Boolean).join('，');
+    return {
+      cpu: {
+        ...cpu,
+        aria: t('specChange.bulkAria', {
+          label: t('specChange.colCpu'),
+          from: cpu.from,
+          to: cpu.to,
+          detail: detail(cpuChips),
+        }),
+      },
+      mem: {
+        ...mem,
+        aria: t('specChange.bulkAria', {
+          label: t('specChange.colMem'),
+          from: mem.from,
+          to: mem.to,
+          detail: detail(memChips),
+        }),
+      },
+      disk: {
+        ...disk,
+        aria: t('specChange.bulkAria', {
+          label: t('specChange.colDisk'),
+          from: disk.from,
+          to: disk.to,
+          detail: detail(
+            [{ tone: 'rule', text: t('specChange.bulkDiskChip') }],
+            t('specChange.bulkDiskNote'),
+          ),
+        }),
+      },
+    };
+  })();
 
   return (
     <Modal
@@ -3690,7 +3912,7 @@ function BulkParamsDialog({
         noun,
         extra: action === 'snapshot' ? t('guestList.bulkDialog.descSnapshot') : '',
       })}
-      size="sm"
+      size={action === 'spec_change' ? 'lg' : 'sm'}
       footer={
         <>
           <Button variant="secondary" onClick={onClose} disabled={busy}>
@@ -3803,6 +4025,67 @@ function BulkParamsDialog({
             <Notice tone="warning" title={t('guestList.bulkDialog.balloonCtTitle')}>
               {t('guestList.bulkDialog.balloonCtDesc')}
             </Notice>
+          ) : null}
+        </div>
+      ) : null}
+
+      {action === 'spec_change' ? (
+        <div className="flex flex-col gap-16">
+          {specOptions.length ? (
+            <SpecPicker specs={specOptions} value={specId} onChange={setSpecId} />
+          ) : (
+            <Notice tone="info" title={t('specChange.noSpecs')}>
+              {t('specChange.noSpecsBody')}
+            </Notice>
+          )}
+          {specPreview ? (
+            <SpecDiffPanel
+              title={t('specChange.diffTitle')}
+              bulk
+              note={t('specChange.bulkDiskNote')}
+            >
+              <BulkTile
+                icon={<IconCpu size={14} />}
+                label={t('specChange.colCpu')}
+                from={specPreview.cpu.from}
+                to={specPreview.cpu.to}
+                beforeLabel={t('specChange.current')}
+                afterLabel={t('specChange.diffAfter')}
+                tone={specPreview.cpu.tone}
+                chips={specPreview.cpu.chips}
+                aria={specPreview.cpu.aria}
+              />
+              <BulkTile
+                icon={<IconMemory size={14} />}
+                label={t('specChange.colMem')}
+                from={specPreview.mem.from}
+                to={specPreview.mem.to}
+                beforeLabel={t('specChange.current')}
+                afterLabel={t('specChange.diffAfter')}
+                tone={specPreview.mem.tone}
+                chips={specPreview.mem.chips}
+                aria={specPreview.mem.aria}
+              />
+              <BulkTile
+                icon={<IconDisk size={14} />}
+                label={t('specChange.colDisk')}
+                from={specPreview.disk.from}
+                to={specPreview.disk.to}
+                beforeLabel={t('specChange.current')}
+                afterLabel={t('specChange.diffAfter')}
+                tone="same"
+                chips={[{ tone: 'rule', text: t('specChange.bulkDiskChip') }]}
+                aria={specPreview.disk.aria}
+              />
+            </SpecDiffPanel>
+          ) : null}
+          {!hasContainer ? (
+            <Switch
+              checked={restartAfter}
+              onChange={setRestartAfter}
+              label={t('specChange.restartAfter')}
+              hint={t('guestList.bulkDialog.specRestartHint')}
+            />
           ) : null}
         </div>
       ) : null}
