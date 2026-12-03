@@ -1523,7 +1523,15 @@ async def evaluate(owner: Optional[str] = None) -> List[Dict[str, Any]]:
             }
             await alerting.mark_active(key, state)
             active[key] = dict(state, alarm_key=key)
-            entry = {**state, "result": "sent" if ok else "failed", "detail": detail, "kind": "alarm"}
+            entry = {
+                **state,
+                "result": "sent" if ok else "failed",
+                "detail": detail,
+                "kind": "alarm",
+                # 端口 / 进程异常直接影响可用性，按「严重」归档
+                "severity": "critical",
+                "message": text,
+            }
             await alerting.record(
                 entry,
                 source=alerting.SOURCE_PORTGUARD,
@@ -1571,6 +1579,8 @@ async def evaluate(owner: Optional[str] = None) -> List[Dict[str, Any]]:
                 "result": "sent" if ok else "failed",
                 "detail": detail,
                 "kind": "recovery",
+                "severity": "critical",
+                "message": text,
             },
             source=alerting.SOURCE_PORTGUARD,
             channels=alerting.channel_ids(

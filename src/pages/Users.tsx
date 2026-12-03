@@ -3034,9 +3034,11 @@ function ResetPasswordDialog({
       )}
 
       {!done ? (
-        <Notice tone="warning" title={t('users.resetNotifyTitle')}>
-          {t('users.resetNotifyBody')}
-        </Notice>
+        <div style={{ marginTop: 10 }}>
+          <Notice tone="warning" title={t('users.resetNotifyTitle')}>
+            {t('users.resetNotifyBody')}
+          </Notice>
+        </div>
       ) : null}
     </Modal>
   );

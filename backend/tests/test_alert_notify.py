@@ -155,6 +155,10 @@ class TestNotifySourcesConfig:
         ids = [item["id"] for item in alerting.NOTIFY_SOURCES]
         assert ids == [
             "resource",
+            "resource_availability",
+            "resource_performance",
+            "resource_capacity",
+            "resource_backup",
             "portguard",
             "sshguard",
             "sshremote",
@@ -168,11 +172,35 @@ class TestNotifySourcesConfig:
         assert alerting.NOTIFY_SOURCE_IDS == tuple(ids)
         # 审计日志要把 id 翻成人话，标签不能缺
         assert all(alerting.NOTIFY_LABELS[i] for i in ids)
+        # 资源父开关与四个子域必须同组，前端靠它把分项收进父卡
+        assert all(
+            next(item for item in alerting.NOTIFY_SOURCES if item["id"] == sid).get(
+                "group"
+            )
+            == "resource"
+            for sid in (alerting.SOURCE_RESOURCE, *alerting.RESOURCE_DOMAIN_IDS)
+        )
+
+    def test_every_rule_metric_maps_to_a_domain(self, db) -> None:
+        """所有能在规则里选的指标都要有归属；漏登记的指标会绕过子开关。"""
+        from app import alertmetrics
+
+        configurable = set(alertmetrics.configurable())
+        assert set(alerting.RESOURCE_METRIC_DOMAINS) == configurable
+        for metric in configurable:
+            assert alerting.resource_domain(metric) in alerting.RESOURCE_DOMAIN_IDS
+        # 认不出的指标回落到父开关，不至于被某个子开关误伤
+        assert alerting.resource_domain("not-a-metric") == alerting.SOURCE_RESOURCE
+        assert alerting.resource_domain(None) == alerting.SOURCE_RESOURCE
 
     def test_every_source_has_a_call_site_constant(self, db) -> None:
         """每个来源都要有对应常量，否则调用点只能手写字符串 —— 拼错就永远静默。"""
         for name in (
             "SOURCE_RESOURCE",
+            "SOURCE_RESOURCE_AVAILABILITY",
+            "SOURCE_RESOURCE_PERFORMANCE",
+            "SOURCE_RESOURCE_CAPACITY",
+            "SOURCE_RESOURCE_BACKUP",
             "SOURCE_PORTGUARD",
             "SOURCE_SSHGUARD",
             "SOURCE_SSHREMOTE",
@@ -191,6 +219,113 @@ class TestNotifySourcesConfig:
         assert all(cfg.values())
         # 没配过时必须全开：升级后不能突然少收到告警
         assert all(_run(alerting.push_enabled(s)) for s in alerting.NOTIFY_SOURCE_IDS)
+
+    def test_domain_switch_mutes_only_its_own_domain(self, db, monkeypatch) -> None:
+        """拆域的意义：停性能告警不能把可用性/容量告警一起按掉。"""
+        rec = _Recorder(monkeypatch)
+        cfg = _all_channels_on()
+        _run(
+            alerting.save_notify_sources(
+                {alerting.SOURCE_RESOURCE_PERFORMANCE: False}
+            )
+        )
+
+        ok, detail = _run(
+            alerting.dispatch(
+                "admin",
+                cfg["feishu"],
+                cfg["email"],
+                "t",
+                "b",
+                {},
+                source=alerting.SOURCE_RESOURCE_PERFORMANCE,
+            )
+        )
+        assert ok is False and detail == alerting.MUTED_DETAIL
+        assert rec.calls == {"feishu": 0, "email": 0, "webhook": 0, "inbox": 0}
+
+        ok, _ = _run(
+            alerting.dispatch(
+                "admin",
+                cfg["feishu"],
+                cfg["email"],
+                "t",
+                "b",
+                {},
+                source=alerting.SOURCE_RESOURCE_CAPACITY,
+            )
+        )
+        assert ok is True
+
+    def test_master_switch_mutes_every_domain(self, db) -> None:
+        """父开关仍是「全停资源告警」的一键开关，子域不能绕过它。"""
+        _run(alerting.save_notify_sources({alerting.SOURCE_RESOURCE: False}))
+        for source in alerting.RESOURCE_DOMAIN_IDS:
+            assert _run(alerting.push_enabled(source)) is False
+        # 其它巡检来源不受影响
+        assert _run(alerting.push_enabled(alerting.SOURCE_PORTGUARD)) is True
+
+    def test_domain_mute_does_not_leak_to_other_domains_history(
+        self, db, monkeypatch
+    ) -> None:
+        rec = _Recorder(monkeypatch)
+        _run(
+            alerting.save_notify_sources({alerting.SOURCE_RESOURCE_BACKUP: False})
+        )
+        before = _history_count()
+
+        _run(
+            alerting.record(
+                _entry(result="failed", detail=alerting.MUTED_DETAIL),
+                source=alerting.SOURCE_RESOURCE_BACKUP,
+            )
+        )
+        assert _history_count() == before
+        assert rec.calls["inbox"] == 0
+
+        _run(
+            alerting.record(
+                _entry(result="sent"),
+                source=alerting.SOURCE_RESOURCE_CAPACITY,
+            )
+        )
+        assert _history_count() == before + 1
+        assert rec.calls["inbox"] == 1
+
+    def test_visible_active_hides_muted_domain_and_master(self, db) -> None:
+        """待办列表与发送门禁同口径：停一个域只少那一类，关父开关全少。"""
+
+        def mark(key: str, source: str) -> None:
+            _run(
+                alerting.mark_active(
+                    key,
+                    {
+                        "username": "admin",
+                        "rule_id": key,
+                        "target": key,
+                        "ts": 1_700_000_000,
+                        "notify_source": source,
+                    },
+                )
+            )
+
+        mark("perf", alerting.SOURCE_RESOURCE_PERFORMANCE)
+        mark("cap", alerting.SOURCE_RESOURCE_CAPACITY)
+
+        _run(
+            alerting.save_notify_sources(
+                {alerting.SOURCE_RESOURCE_PERFORMANCE: False}
+            )
+        )
+        left = _run(alerting.visible_active())
+        assert [row["notify_source"] for row in left] == [
+            alerting.SOURCE_RESOURCE_CAPACITY
+        ]
+
+        # 父开关关掉：四个子域一起从待办里消失（旧版 resource 行也一样）
+        mark("legacy", alerting.SOURCE_RESOURCE)
+        _run(alerting.save_notify_sources({alerting.SOURCE_RESOURCE: False}))
+        assert _run(alerting.visible_active()) == []
 
     def test_save_and_reload_roundtrip(self, db) -> None:
         saved = _run(alerting.save_notify_sources({SOURCE: False}))
@@ -334,6 +469,41 @@ class TestPushGate:
 
         assert _history_count() == before + 1
         assert rec.calls["inbox"] == 1
+
+    def test_record_keeps_severity_and_message(self, db, monkeypatch) -> None:
+        """级别与正文随记录落库：规则之后改级别 / 文案，历史仍是当时那份。"""
+        _Recorder(monkeypatch)
+        _run(
+            alerting.record(
+                _entry(
+                    severity="critical",
+                    message="虚拟机 web-01 的内存使用率 92%，超过阈值 80%。",
+                )
+            )
+        )
+
+        rows = _exec(
+            "SELECT severity, message FROM alert_history ORDER BY id DESC LIMIT 1"
+        )
+        assert rows[0][0] == "critical"
+        assert "web-01" in rows[0][1]
+
+    def test_record_rejects_unknown_severity_and_falls_back_to_text(
+        self, db, monkeypatch
+    ) -> None:
+        """拼错的级别不能变成界面上的第四档；正文缺失时用 text 兜底。"""
+        _Recorder(monkeypatch)
+        _run(
+            alerting.record(
+                _entry(severity="urgent", text="宿主机 pve-1 已离线。")
+            )
+        )
+
+        rows = _exec(
+            "SELECT severity, message FROM alert_history ORDER BY id DESC LIMIT 1"
+        )
+        assert rows[0][0] == ""
+        assert rows[0][1] == "宿主机 pve-1 已离线。"
 
     def test_record_without_source_always_pushes(self, db, monkeypatch) -> None:
         """不带来源的调用（第三方模块自建的事件）保持原行为，不受开关影响。"""
@@ -704,6 +874,10 @@ class TestNotifySourcesApi:
         assert [s["id"] for s in body["notify_sources"]] == list(
             alerting.NOTIFY_SOURCE_IDS
         )
+        # 资源父开关与子域带 group，前端据此渲染「父开关 + 四个分项」
+        assert body["notify_sources"][0]["group"] == "resource"
+        assert body["notify_sources"][1]["group"] == "resource"
+        assert all("group" in item for item in body["notify_sources"])
         assert body["notify_enabled"] == alerting.default_notify_sources()
         # 首页待办看的是 active（尚未恢复的），不是 history 的条数
         assert body["active"] == []

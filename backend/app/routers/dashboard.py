@@ -200,6 +200,9 @@ async def dashboard_top(
     # 这个接口原先直接返回集群全量 —— 普通用户在仪表盘上就能读到别人机器的
     # 名字与占用，顺着 node/vmid 还能摸到详情接口。管理员是超管视角（owner 为 None）。
     owner = await security.visible_owners(user)
+    # 区域管理员的世界是「本区域内全部机器」，不是「自己名下」。``visible_owners``
+    # 对他们只返回本人，若直接按归属过滤，榜单会在汇总卡显示 10 台时返回 0。
+    regional = security.is_region_admin(user)
 
     async def _build() -> Dict[str, Any]:
         pairs = _scope_pairs()
@@ -232,7 +235,13 @@ async def dashboard_top(
                 detail=failure.message,
             )
 
-        if owner is not None:
+        if regional:
+            running = [
+                (cid, row)
+                for cid, row in running
+                if security.region_in_scope(user, store.connection_region(cid))
+            ]
+        elif owner is not None:
             owners = await ownership.owners_map_for(ownership.KIND_VM)
             running = [
                 (cid, row)

@@ -620,7 +620,7 @@ export function App() {
         <Route
           path="/backups"
           element={
-            <RequireAnyPermission perms={['vm.backup', 'ct.backup']}>
+            <RequireAnyPermission perms={['backup.view', 'vm.backup', 'ct.backup']}>
               <Backups />
             </RequireAnyPermission>
           }

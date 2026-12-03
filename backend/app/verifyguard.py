@@ -215,6 +215,9 @@ async def evaluate(owner: Optional[str] = None) -> List[Dict[str, Any]]:
             "result": "sent" if ok else "failed",
             "detail": detail,
             "kind": "alarm",
+            # 备份校验失败 = 这份归档不能用，按「重要」归档（数据仍在，可重做）
+            "severity": "major",
+            "message": text,
         }
         await alerting.record(
             entry,
@@ -259,6 +262,8 @@ async def evaluate(owner: Optional[str] = None) -> List[Dict[str, Any]]:
                 "result": "sent" if ok else "failed",
                 "detail": detail,
                 "kind": "recovery",
+                "severity": "major",
+                "message": text,
             },
             source=alerting.SOURCE_BACKUPVERIFY,
             channels=alerting.channel_ids(feishu, email_cfg, webhook_cfg),

@@ -75,8 +75,10 @@ function TierMark({ tier, size = 16 }: { tier: SpecTier; size?: number }) {
   );
 }
 
-/** 每个分组默认铺几行（超出部分收在「显示另外 N 档」后面） */
-const GROUP_PREVIEW = 5;
+/* 每个分组默认铺几行（超出部分收在「显示另外 N 档」后面）。
+   8 行≈一屏能扫完的长度：档位分组靠 chips 切换，组内再截到 5 行会让用户
+   误以为这一档只有五档规格、剩下的必须再点一次才存在。 */
+const GROUP_PREVIEW = 8;
 
 /** GB → 「G」读数：规格存 MB，界面一律说 GB（与快速部署的摘要同一口径） */
 const gb = (mb: number) => Math.round(mb / 1024);

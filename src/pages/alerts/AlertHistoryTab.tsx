@@ -7,19 +7,19 @@
    ========================================================================== */
 
 import { useMemo, useState } from "react";
+import { useQuery } from "@tanstack/react-query";
 
 import { Card, CardHeader, StatCell, StatStrip } from "../../components/ui/Card";
 import { Badge } from "../../components/ui/Badge";
 import { Button } from "../../components/ui/Button";
 import { Input, Select } from "../../components/ui/Input";
-import { Table, sortRows, type Column, type SortState } from "../../components/ui/Table";
 import { ConfirmDialog } from "../../components/ui/ConfirmDialog";
 import { Notice } from "../../components/ui/EmptyState";
 import {
   IconAlert,
   IconBell,
   IconCheck,
-  IconClock,
+  IconChevronDown,
   IconPlug,
   IconSearch,
   IconShieldCheck,
@@ -27,18 +27,89 @@ import {
 } from "../../components/Icons";
 import { PagerBar, usePaged } from "../../hooks/usePaged";
 import { formatDateTime, formatRelative, usageColor } from "../../utils/format";
+import { ApiError } from "../../api/client";
+import { alertsApi } from "../../api/endpoints";
+import type { MessageKey } from "../../i18n";
 import type { AlertRecord } from "../../api/types";
 import { useAlertsPage } from "./context";
 import {
   CHANNEL_LABELS,
   INTERNAL_METRIC_LABELS,
+  RULE_LEVEL_KEYS,
+  RULE_LEVEL_RANK,
   channelIdsOf,
   deliveryMeta,
+  formatMetricValue,
   isStateMetric,
+  metricOptionOf,
   metricOptions,
+  metricUnitText,
+  ruleLevelOf,
+  type RuleLevel,
 } from "./shared";
+import "../../styles/alerts-history.css";
 
 const SECTION_ID = "alert-history";
+
+/**
+ * 历史行的严重级别。
+ *
+ * 新记录直接带写入时的级别（规则改了级别也不影响历史）；升级前的记录没有这一列，
+ * 用与规则列表同一套 ``ruleLevelOf`` 按指标推导。内置来源（端口 / SSH / 校验等）
+ * 不在规则指标表里，按「影响面」补一张表 —— 否则它们会一律落成「提示」。
+ */
+const HISTORY_LEVEL_HINTS: Record<string, RuleLevel> = {
+  port_exposure: "critical",
+  susp_process: "critical",
+  ssh_fail: "critical",
+  ssh_login: "critical",
+  backup_integrity: "critical",
+  backup_verify: "major",
+  pbs_health: "critical",
+  pbs_capacity: "major",
+  quorum: "critical",
+  quota: "major",
+  certificate: "major",
+};
+
+/** 对象类型的中文名词：历史里 host / ssh / cluster / user 都有，不能一律当虚拟机 */
+const TARGET_TYPE_KEYS: Record<string, MessageKey> = {
+  vm: "alerts.targetVm",
+  lxc: "alerts.targetVm",
+  node: "alerts.targetNode",
+  storage: "alerts.targetStorage",
+  connection: "alerts.targetConnection",
+  cert: "alerts.targetCert",
+  host: "alerts.targetHost",
+  ssh: "alerts.targetHost",
+  cluster: "alerts.targetCluster",
+  user: "alerts.targetUser",
+};
+
+function historyLevelOf(r: AlertRecord): RuleLevel {
+  const explicit = String(r.severity || "");
+  if (explicit === "critical" || explicit === "major" || explicit === "info") {
+    return explicit;
+  }
+  const hinted = HISTORY_LEVEL_HINTS[String(r.metric || "")];
+  if (hinted) return hinted;
+  /* 其余按与规则列表同一套推导，避免两处对「严重」的口径不一致 */
+  return ruleLevelOf({
+    metric: String(r.metric || ""),
+    threshold: Number(r.threshold ?? 0),
+  });
+}
+
+type TimeRange = "all" | "24h" | "7d" | "30d";
+type KindFilter = "all" | "alarm" | "recovery";
+type SortMode = "time-desc" | "time-asc" | "level" | "object";
+
+const RANGE_SECONDS: Record<TimeRange, number> = {
+  all: 0,
+  "24h": 24 * 3600,
+  "7d": 7 * 24 * 3600,
+  "30d": 30 * 24 * 3600,
+};
 
 export function AlertHistoryTab() {
   const s = useAlertsPage();
@@ -139,207 +210,89 @@ export function AlertHistoryTab() {
     });
   }
 
-  /* 告警历史的列宽。
-     这里必须**每一列都给死宽度**，一个都不能漏。原因在 .table-resizable：
-     它给全站表格加了 `table-layout: fixed` —— 定宽布局下浏览器严格按声明的
-     宽度排，多出来的横向空间只会被「唯一没声明宽度的那一列」独吞。 */
-  const histColumns = useMemo<Array<Column<AlertRecord>>>(
-    () => [
-      {
-        key: "time",
-        header: t("alerts.colTime"),
-        width: 168,
-        sortable: true,
-        sortValue: (r) => Number(r.ts ?? 0),
-        render: (r) => (
-          /* 绝对时间必须常显：复盘时最常问的就是「这条到底哪一刻发的」，
-             挂在 title 上等于藏起来（触屏设备连 hover 都没有）。 */
-          <span className="alert-hist-time">
-            <IconClock size={12} aria-hidden="true" />
-            <span className="alert-hist-clock">
-              <span className="alert-hist-abs">{formatDateTime(r.ts)}</span>
-              <span className="alert-hist-rel">{formatRelative(r.ts)}</span>
-            </span>
-          </span>
-        ),
-      },
-      {
-        key: "status",
-        header: t("alerts.colStatus"),
-        width: 145,
-        sortable: true,
-        sortValue: (r) => deliveryMeta(r, t).rank,
-        render: (r) => {
-          const meta = deliveryMeta(r, t);
+  /* 筛选与排序都在**整份**数据上做，再交给分页切片：
+     顺序反了的话，第 2 页里时间最新的那条永远排不到最前。 */
+  const [levelFilter, setLevelFilter] = useState<"all" | RuleLevel>("all");
+  const [kindFilter, setKindFilter] = useState<KindFilter>("all");
+  const [timeRange, setTimeRange] = useState<TimeRange>("all");
+  const [sortMode, setSortMode] = useState<SortMode>("time-desc");
+  const [openId, setOpenId] = useState<number | null>(null);
+
+  /* 告警正文可能很长（自定义模板上限 4000 字），只在展开时按 id 取一条：
+     总览每隔几十秒轮询一次，80 条正文每次都重传是纯浪费。 */
+  const detailQuery = useQuery({
+    /* 独立前缀：清空历史后 invalidate ["alerts"] 不会连带把已删除的单条再拉一次 */
+    queryKey: ["alert-history-record", openId] as const,
+    queryFn: () => alertsApi.historyRecord(Number(openId)),
+    enabled: openId !== null,
+    staleTime: 60_000,
+    retry: false,
+  });
+
+  /* 记录被清空 / 越权时后端统一给 404：重试永远不会成功，别让用户对着
+     「载入失败 + 重试」空转，直接说清这条已经没了。 */
+  const detailGone =
+    detailQuery.error instanceof ApiError && detailQuery.error.status === 404;
+
+  const visibleRecords = useMemo(() => {
+    const span = RANGE_SECONDS[timeRange];
+    const cutoff = span > 0 ? nowTick / 1000 - span : 0;
+    return records.filter((r) => {
+      if (levelFilter !== "all" && historyLevelOf(r) !== levelFilter) return false;
+      if (kindFilter !== "all" && (r.kind ?? "alarm") !== kindFilter) return false;
+      if (cutoff > 0 && Number(r.ts ?? 0) < cutoff) return false;
+      return true;
+    });
+  }, [records, levelFilter, kindFilter, timeRange, nowTick]);
+
+  const sortedRecords = useMemo(() => {
+    const list = [...visibleRecords];
+    list.sort((a, b) => {
+      switch (sortMode) {
+        case "time-asc":
+          return Number(a.ts ?? 0) - Number(b.ts ?? 0);
+        case "level":
           return (
-            <span className="alert-hist-status">
-              <Badge variant={meta.variant} size="sm" dot>
-                {meta.label}
-              </Badge>
-              {/* 每发一次通知就落一条，重复提醒要标出来：否则同一对象的三条
-                  记录看着像「告警触发了三次」，而不是「提醒了三次」 */}
-              {r.is_repeat ? (
-                <span className="alert-hist-repeat">{t("alerts.repeatNotice")}</span>
-              ) : null}
-              {/* 失败原因不能只挂在 title 上：触屏没有 hover、键盘也读不到。 */}
-              {r.result !== "sent" && r.detail ? (
-                <span className="alert-hist-detail">{r.detail}</span>
-              ) : null}
-            </span>
+            RULE_LEVEL_RANK[historyLevelOf(a)] -
+              RULE_LEVEL_RANK[historyLevelOf(b)] ||
+            Number(b.ts ?? 0) - Number(a.ts ?? 0)
           );
-        },
-      },
-      {
-        key: "channel",
-        header: t("alerts.colChannel"),
-        width: 160,
-        sortable: true,
-        sortValue: (r) => channelIdsOf(r.channel).join(","),
-        render: (r) => {
-          /* 渠道列回答的是「这条告警是从哪个渠道发出的」。记的是**尝试过**的
-             渠道：邮件发失败了也要显示「邮件」，否则用户永远查不出「为什么
-             收不到」。 */
-          const ids = channelIdsOf(r.channel);
-          if (ids.length === 0) {
-            return <span className="text-muted">-</span>;
-          }
+        case "object":
           return (
-            <span className="alert-hist-channels">
-              {ids.map((id) => (
-                <Badge key={id} variant="neutral" size="sm">
-                  {CHANNEL_LABELS[id] ? t(CHANNEL_LABELS[id]) : id}
-                </Badge>
-              ))}
-            </span>
+            String(a.target ?? "").localeCompare(String(b.target ?? ""), "zh-CN") ||
+            Number(b.ts ?? 0) - Number(a.ts ?? 0)
           );
-        },
-      },
-      {
-        key: "rule",
-        header: t("alerts.colRule"),
-        width: 200,
-        sortable: true,
-        sortValue: (r) => r.rule_name || "",
-        render: (r) => (
-          <span className="alert-hist-rule">
-            <span className="fw-500 truncate">{r.rule_name || t("alerts.fallbackAlarm")}</span>
-            {isAdmin && r.username ? (
-              <Badge variant="neutral" size="sm">
-                {r.username}
-              </Badge>
-            ) : null}
-          </span>
-        ),
-      },
-      {
-        key: "object",
-        header: t("alerts.colObject"),
-        width: 165,
-        sortable: true,
-        sortValue: (r) => `${r.target_type}:${r.target ?? ""}`,
-        render: (r) => (
-          <span className="truncate">
-            {r.target_type === "node"
-              ? t("alerts.targetNodePrefix")
-              : r.target_type === "cert"
-                ? t("alerts.targetCertPrefix")
-                : t("alerts.targetVmPrefix")}
-            {r.target ?? ""}
-          </span>
-        ),
-      },
-      {
-        key: "metric",
-        header: t("alerts.colMetric"),
-        width: 130,
-        sortable: true,
-        sortValue: (r) => r.metric,
-        render: (r) => {
-          /* 指标列要同时认「规则可选的指标」和「内置来源自建的指标」。
-             后者不能塞进 metricOptions —— 那是规则编辑器的可选项。 */
-          const meta =
-            metricMap[r.metric] ??
-            (INTERNAL_METRIC_LABELS[r.metric]
-              ? {
-                  label: t(INTERNAL_METRIC_LABELS[r.metric]),
-                  icon: <IconAlert size={14} />,
-                }
-              : { label: r.metric, icon: <IconAlert size={14} /> });
-          return (
-            <span className="alert-hist-metric">
-              <span className="alert-hist-metric-icon" aria-hidden="true">
-                {meta.icon}
-              </span>
-              {meta.label}
-            </span>
-          );
-        },
-      },
-      {
-        key: "value",
-        header: t("alerts.colValue"),
-        /* 条形 + 16px 间距 + 约 30px 数值 + 约 58px 阈值文案 + 20px 内边距 */
-        width: 190,
-        sortable: true,
-        sortValue: (r) => Number(r.value ?? 0),
-        render: (r) => {
-          const value = Number(r.value ?? 0);
-          const threshold = Number(r.threshold ?? 0);
-          const pct = Math.min(100, Math.max(0, value));
-          /* 状态型记录没有百分比：画条只会是一根 0% 的空槽，直接陈述结果更清楚 */
-          if (isStateMetric(String(r.metric))) {
-            const recovered = r.kind === "recovery";
-            return (
-              <span
-                className="fw-600"
-                style={{
-                  color: recovered ? "var(--text-secondary)" : "var(--danger)",
-                }}
-              >
-                {recovered ? t("alerts.recoveredOk") : t("alerts.stateAbnormal")}
-              </span>
-            );
-          }
-          return (
-            <span className="alert-hist-value">
-              <span
-                className="alert-hist-bar"
-                title={t("alerts.threshold", { n: threshold })}
-              >
-                {/* 与全站同一套分档（见 utils/format 的 usageColor） */}
-                <span
-                  className="alert-hist-bar-fill"
-                  style={{ width: `${pct}%`, background: usageColor(value) }}
-                />
-                <span
-                  className="alert-hist-bar-threshold"
-                  style={{ left: `${Math.min(100, threshold)}%` }}
-                />
-              </span>
-              <span className="alert-hist-num">{value}%</span>
-              <span className="alert-hist-thr">
-                {t("alerts.threshold", { n: threshold })}
-              </span>
-            </span>
-          );
-        },
-      },
-    ],
-    [isAdmin, metricMap, t],
+        default:
+          return Number(b.ts ?? 0) - Number(a.ts ?? 0);
+      }
+    });
+    return list;
+  }, [visibleRecords, sortMode]);
+
+  /* 归属作用域 / 搜索 / 任一筛选变化都回第一页；越界由 hook 自己夹住 */
+  const histPage = usePaged(
+    sortedRecords,
+    `${isAdmin}|${search}|${tenantId}|${levelFilter}|${kindFilter}|${timeRange}|${sortMode}`,
   );
 
-  /* 排序必须在**整份**数据上做完再切页（顺序反了排的只是当前页 —— 第 2 页里时间
-     最新的那条永远排不到最前，翻页时看着像坏了）。 */
-  const [histSort, setHistSort] = useState<SortState | null>({
-    key: "time",
-    direction: "desc",
-  });
-  const sortedRecords = useMemo(
-    () => sortRows(records as AlertRecord[], histColumns, histSort),
-    [records, histColumns, histSort],
-  );
-  /* 归属作用域一变（管理员 ↔ 普通用户）就回第一页；条数不够时的越界由 hook 自己夹住 */
-  const histPage = usePaged(sortedRecords, `${isAdmin}|${search}|${tenantId}`);
+  const filtersActive =
+    levelFilter !== "all" || kindFilter !== "all" || timeRange !== "all";
+
+  function resetFilters() {
+    setLevelFilter("all");
+    setKindFilter("all");
+    setTimeRange("all");
+    setSortMode("time-desc");
+  }
+
+  /* 级别与指标标签在行摘要和详情里都要用，抽成一次查找 */
+  function metricLabelOf(metric: string): string {
+    const internalKey = INTERNAL_METRIC_LABELS[metric];
+    return (
+      metricMap[metric]?.label ??
+      (internalKey ? t(internalKey) : metric || "—")
+    );
+  }
 
   const activeTone =
     query.isError || !query.data
@@ -517,11 +470,18 @@ export function AlertHistoryTab() {
                         <span className="alert-active-value">
                           {state
                             ? t("alerts.stateAbnormal")
-                            : `${Number(item.value ?? 0)}%`}
+                            : formatMetricValue(String(item.metric || ""), Number(item.value ?? 0), t)}
                           {!state ? (
                             <span className="alert-active-threshold">
                               {t("alerts.threshold", {
-                                n: Number(item.threshold ?? 0),
+                                n:
+                                  metricOptionOf(String(item.metric || ""), t)?.unit === "pct"
+                                    ? String(Math.round(Number(item.threshold ?? 0)))
+                                    : Number(item.threshold ?? 0),
+                                unit: metricUnitText(
+                                  metricOptionOf(String(item.metric || ""), t)?.unit ?? "pct",
+                                  t,
+                                ),
                               })}
                             </span>
                           ) : null}
@@ -560,14 +520,17 @@ export function AlertHistoryTab() {
           icon={<IconAlert size={16} />}
         />
 
-        {/* 筛选与搜索放在标题栏下方的工具栏里：标题栏只负责「这张卡是什么」，
-            控件集中在一条横线上，窄屏换行也不会把标题挤窄 */}
-        <div className="alert-toolbar">
+        {/* 搜索、租户、四个筛选、计数与清空统一一行；窄屏才折行 */}
+        <div
+          className="alert-history-filters"
+          role="group"
+          aria-label={t("alerts.historyFilterLabel")}
+        >
           {/* 管理员按租户筛：规则 / 历史 / 进行中告警一起收窄（后端同一份
               overview 返回）。 */}
           {isAdmin ? (
             <Select
-              className="alert-toolbar-select"
+              style={{ width: 120 }}
               value={tenantId}
               onChange={(e) => setTenantId(e.target.value)}
               options={[
@@ -581,9 +544,9 @@ export function AlertHistoryTab() {
               title={t("alerts.tenantFilterHint")}
             />
           ) : null}
-          {/* 一个框同时匹配对象名称与规则名称 */}
           <Input
             id="alert-history-search"
+            style={{ width: 170 }}
             value={searchInput}
             onChange={(e) => setSearchInput(e.target.value)}
             prefix={<IconSearch size={14} />}
@@ -591,7 +554,60 @@ export function AlertHistoryTab() {
             aria-label={t("alerts.searchPlaceholder")}
             block={false}
           />
-          <span className="alert-toolbar-spacer" />
+          <Select
+            value={levelFilter}
+            onChange={(e) =>
+              setLevelFilter(e.target.value as "all" | RuleLevel)
+            }
+            options={[
+              { label: t("alerts.historyFilterAll"), value: "all" },
+              ...(["critical", "major", "info"] as RuleLevel[]).map((level) => ({
+                label: t(RULE_LEVEL_KEYS[level]),
+                value: level,
+              })),
+            ]}
+            aria-label={t("alerts.historyFilterLevel")}
+          />
+          <Select
+            value={kindFilter}
+            onChange={(e) => setKindFilter(e.target.value as KindFilter)}
+            options={[
+              { label: t("alerts.historyKindAll"), value: "all" },
+              { label: t("alerts.historyKindAlarm"), value: "alarm" },
+              { label: t("alerts.historyKindRecovery"), value: "recovery" },
+            ]}
+            aria-label={t("alerts.historyFilterKind")}
+          />
+          <Select
+            value={timeRange}
+            onChange={(e) => setTimeRange(e.target.value as TimeRange)}
+            options={[
+              { label: t("alerts.historyTimeAll"), value: "all" },
+              { label: t("alerts.historyTime24h"), value: "24h" },
+              { label: t("alerts.historyTime7d"), value: "7d" },
+              { label: t("alerts.historyTime30d"), value: "30d" },
+            ]}
+            aria-label={t("alerts.historyFilterTime")}
+          />
+          <Select
+            value={sortMode}
+            onChange={(e) => setSortMode(e.target.value as SortMode)}
+            options={[
+              { label: t("alerts.historySortTimeDesc"), value: "time-desc" },
+              { label: t("alerts.historySortTimeAsc"), value: "time-asc" },
+              { label: t("alerts.historySortLevel"), value: "level" },
+              { label: t("alerts.historySortObject"), value: "object" },
+            ]}
+            aria-label={t("alerts.historySortLabel")}
+          />
+          <span className="alert-history-count" aria-live="polite">
+            {filtersActive
+              ? t("alerts.historyFilteredCount", {
+                  shown: sortedRecords.length,
+                  total: records.length,
+                })
+              : t("alerts.totalRecords", { n: records.length })}
+          </span>
           <Button
             variant="ghost"
             size="sm"
@@ -608,28 +624,327 @@ export function AlertHistoryTab() {
           </Button>
         </div>
 
-        <Table<AlertRecord>
-          caption={t("alerts.historyTitle")}
-          columns={histColumns}
-          rows={histPage.rows}
-          rowKey={(r) => r.id}
-          dense
-          loading={query.isLoading}
-          sort={histSort}
-          onSortChange={setHistSort}
-          emptyTitle={
-            search
-              ? t("alerts.historyEmptySearch", { q: search })
-              : t("alerts.historyEmpty")
-          }
-          emptyDescription={
-            search ? undefined : t("alerts.historyEmptyHint")
-          }
-          rowTitle={(r) => r.detail ?? ""}
-        />
-        {/* 分页条只在真有记录时出现：空列表上那个「每页 N 条」下拉会让人以为
-            底下还有东西没露出来 */}
-        {records.length > 0 ? <PagerBar pager={histPage} /> : null}
+        {query.isLoading && records.length === 0 ? (
+          <ul className="alert-history-list" aria-busy="true">
+            {Array.from({ length: 4 }, (_, index) => (
+              <li className="alert-history-skeleton" key={index}>
+                <span className="skeleton" />
+              </li>
+            ))}
+          </ul>
+        ) : sortedRecords.length === 0 ? (
+          <div className="alert-history-empty">
+            <span className="alert-history-empty-icon" aria-hidden="true">
+              <IconSearch size={18} />
+            </span>
+            <strong>
+              {records.length === 0
+                ? search
+                  ? t("alerts.historyEmptySearch", { q: search })
+                  : t("alerts.historyEmpty")
+                : t("alerts.historyNoMatchTitle")}
+            </strong>
+            <span>
+              {records.length === 0
+                ? search
+                  ? ""
+                  : t("alerts.historyEmptyHint")
+                : t("alerts.historyNoMatchHint")}
+            </span>
+            {records.length > 0 && (filtersActive || search) ? (
+              <Button
+                variant="ghost"
+                size="sm"
+                onClick={() => {
+                  resetFilters();
+                  setSearchInput("");
+                }}
+              >
+                {t("alerts.historyResetFilters")}
+              </Button>
+            ) : null}
+          </div>
+        ) : (
+          <>
+            <div className="alert-history-head" aria-hidden="true">
+              <span>{t("alerts.historyDetailLevel")}</span>
+              <span>{t("alerts.historyDetailName")}</span>
+              <span>{t("alerts.historyDetailObject")}</span>
+              <span>{t("alerts.historyDetailMetric")}</span>
+              <span>{t("alerts.colChannel")}</span>
+              <span>{t("alerts.historyDetailDelivery")}</span>
+              <span className="alert-history-time-head">
+                {t("alerts.historyDetailTime")}
+              </span>
+              <span />
+            </div>
+            <ul className="alert-history-list">
+              {histPage.rows.map((r) => {
+              const level = historyLevelOf(r);
+              const meta = deliveryMeta(r, t);
+              const channels = channelIdsOf(r.channel);
+              const metric = String(r.metric || "");
+              const state = isStateMetric(metric);
+              const value = Number(r.value ?? 0);
+              const threshold = Number(r.threshold ?? 0);
+              const opt = metricOptionOf(metric, t);
+              const recovered = r.kind === "recovery";
+              const valueText = state
+                ? recovered
+                  ? t("alerts.recoveredOk")
+                  : t("alerts.stateAbnormal")
+                : opt
+                  ? formatMetricValue(metric, value, t)
+                  : `${Number(value.toFixed(1))}${
+                      metric === "pbs_capacity" ? "%" : ""
+                    }`;
+              const unit = opt ? metricUnitText(opt.unit, t) : "";
+              /* 内置来源的阈值可能是 0（事件型指标），那种情况不摆「阈值 0」 */
+              const hasThreshold = Boolean(opt) || threshold !== 0;
+              const thresholdText = t("alerts.threshold", {
+                n:
+                  opt && opt.unit !== "pct"
+                    ? threshold
+                    : String(Math.round(threshold)),
+                unit,
+              });
+              const typeKey = TARGET_TYPE_KEYS[r.target_type];
+              const typeLabel = typeKey ? t(typeKey) : "";
+              const targetName = String(r.target || "—");
+              const open = openId === r.id;
+              const detailId = `alert-history-detail-${r.id}`;
+              const detail =
+                detailQuery.data && detailQuery.data.id === r.id
+                  ? detailQuery.data
+                  : null;
+              return (
+                <li
+                  key={r.id}
+                  className={
+                    "alert-history-item" + (open ? " is-open" : "")
+                  }
+                >
+                  <button
+                    type="button"
+                    className="alert-history-row"
+                    aria-expanded={open}
+                    aria-controls={open ? detailId : undefined}
+                    aria-label={`${
+                      open ? t("alerts.historyCollapse") : t("alerts.historyExpand")
+                    }：${t(RULE_LEVEL_KEYS[level])} · ${
+                      r.rule_name || t("alerts.fallbackAlarm")
+                    } · ${targetName}`}
+                    onClick={() => setOpenId(open ? null : r.id)}
+                  >
+                    <span className={`alert-history-level is-${level}`}>
+                      <span className="alert-history-level-dot" aria-hidden="true" />
+                      {t(RULE_LEVEL_KEYS[level])}
+                    </span>
+                    <span className="alert-history-summary">
+                      <span className="alert-history-name-row">
+                        <span className="alert-history-name">
+                          {r.rule_name || t("alerts.fallbackAlarm")}
+                        </span>
+                        {recovered ? (
+                          <Badge variant="success" size="sm" dot>
+                            {t("alerts.historyKindRecovery")}
+                          </Badge>
+                        ) : null}
+                        {Number(r.is_repeat) === 1 ? (
+                          <span className="alert-history-repeat">
+                            {t("alerts.repeatNotice")}
+                          </span>
+                        ) : null}
+                      </span>
+                      <span className="alert-history-meta">
+                        <span className="alert-history-object">
+                          {typeLabel ? `${typeLabel} · ` : ""}
+                          {targetName}
+                        </span>
+                        <span className="alert-history-metric">
+                          {metricLabelOf(metric)}
+                          <span className="alert-history-value">{valueText}</span>
+                        </span>
+                        {channels.length ? (
+                          <span className="alert-history-channels">
+                            {channels.map((id) => (
+                              <Badge key={id} variant="neutral" size="sm">
+                                {CHANNEL_LABELS[id] ? t(CHANNEL_LABELS[id]) : id}
+                              </Badge>
+                            ))}
+                          </span>
+                        ) : null}
+                      </span>
+                    </span>
+                    <span className="alert-history-side">
+                      <Badge variant={meta.variant} size="sm" dot>
+                        {meta.label}
+                      </Badge>
+                      <span className="alert-history-time">
+                        <span className="alert-history-abs">
+                          {formatDateTime(r.ts)}
+                        </span>
+                        <span className="alert-history-rel">
+                          {formatRelative(r.ts, nowTick)}
+                        </span>
+                      </span>
+                    </span>
+                    <span className="alert-history-chevron" aria-hidden="true">
+                      <IconChevronDown size={14} />
+                    </span>
+                  </button>
+                  {open ? (
+                    <div
+                      className="alert-history-detail"
+                      id={detailId}
+                      role="region"
+                      aria-label={r.rule_name || t("alerts.fallbackAlarm")}
+                    >
+                      <dl className="alert-history-facts">
+                        <div className="is-wide">
+                          <dt>{t("alerts.historyDetailName")}</dt>
+                          <dd className="alert-history-name-fact">
+                            <strong>
+                              {r.rule_name || t("alerts.fallbackAlarm")}
+                            </strong>
+                            {recovered ? (
+                              <Badge variant="success" size="sm" dot>
+                                {t("alerts.historyKindRecovery")}
+                              </Badge>
+                            ) : null}
+                            {Number(r.is_repeat) === 1 ? (
+                              <span className="alert-history-repeat">
+                                {t("alerts.repeatNotice")}
+                              </span>
+                            ) : null}
+                          </dd>
+                        </div>
+                        <div>
+                          <dt>{t("alerts.historyDetailLevel")}</dt>
+                          <dd>
+                            <span className={`alert-history-level is-${level}`}>
+                              <span
+                                className="alert-history-level-dot"
+                                aria-hidden="true"
+                              />
+                              {t(RULE_LEVEL_KEYS[level])}
+                            </span>
+                          </dd>
+                        </div>
+                        <div>
+                          <dt>{t("alerts.historyDetailTime")}</dt>
+                          <dd>
+                            {formatDateTime(r.ts)}
+                            <span className="alert-history-fact-sub">
+                              {formatRelative(r.ts, nowTick)}
+                            </span>
+                          </dd>
+                        </div>
+                        <div>
+                          <dt>{t("alerts.historyDetailObject")}</dt>
+                          <dd>
+                            {typeLabel ? `${typeLabel} · ` : ""}
+                            {targetName}
+                          </dd>
+                        </div>
+                        <div>
+                          <dt>{t("alerts.colOwner")}</dt>
+                          <dd>{r.username || "—"}</dd>
+                        </div>
+                        <div className="is-wide">
+                          <dt>{t("alerts.historyDetailMetric")}</dt>
+                          <dd className="alert-history-metric-fact">
+                            <span>{metricLabelOf(metric)}</span>
+                            <strong>{valueText}</strong>
+                            {state || !hasThreshold ? null : (
+                              <span className="alert-history-thr">
+                                {thresholdText}
+                              </span>
+                            )}
+                            {!state && opt?.unit === "pct" ? (
+                              <span className="alert-history-bar" aria-hidden="true">
+                                <span
+                                  className="alert-history-bar-fill"
+                                  style={{
+                                    width: `${Math.min(100, Math.max(0, value))}%`,
+                                    background: usageColor(value),
+                                  }}
+                                />
+                                <span
+                                  className="alert-history-bar-mark"
+                                  style={{
+                                    left: `${Math.min(100, Math.max(0, threshold))}%`,
+                                  }}
+                                />
+                              </span>
+                            ) : null}
+                          </dd>
+                        </div>
+                        <div className="is-full">
+                          <dt>{t("alerts.historyDetailDelivery")}</dt>
+                          <dd className="alert-history-delivery">
+                            <Badge variant={meta.variant} size="sm" dot>
+                              {meta.label}
+                            </Badge>
+                            {channels.length ? (
+                              <span className="alert-history-channels">
+                                {channels.map((id) => (
+                                  <Badge key={id} variant="neutral" size="sm">
+                                    {CHANNEL_LABELS[id]
+                                      ? t(CHANNEL_LABELS[id])
+                                      : id}
+                                  </Badge>
+                                ))}
+                              </span>
+                            ) : null}
+                            {r.detail ? (
+                              <span className="alert-history-detail-text">
+                                {r.detail}
+                              </span>
+                            ) : null}
+                          </dd>
+                        </div>
+                      </dl>
+                      <div className="alert-history-content">
+                        <span className="alert-history-content-label">
+                          {t("alerts.historyDetailContent")}
+                        </span>
+                        {detailGone ? (
+                          <p className="is-muted">
+                            {t("alerts.historyContentGone")}
+                          </p>
+                        ) : detailQuery.isError ? (
+                          <p className="is-muted">
+                            {t("alerts.historyContentError")}{" "}
+                            <button
+                              type="button"
+                              className="alert-history-linkbtn"
+                              onClick={() => void detailQuery.refetch()}
+                            >
+                              {t("common.retry")}
+                            </button>
+                          </p>
+                        ) : !detail ? (
+                          <p className="is-muted">
+                            {t("alerts.historyContentLoading")}
+                          </p>
+                        ) : detail.message && detail.message.trim() ? (
+                          <p>{detail.message}</p>
+                        ) : (
+                          <p className="is-muted">
+                            {t("alerts.historyContentMissing")}
+                          </p>
+                        )}
+                      </div>
+                    </div>
+                  ) : null}
+                </li>
+              );
+              })}
+            </ul>
+          </>
+        )}
+        {sortedRecords.length > 0 ? <PagerBar pager={histPage} /> : null}
       </Card>
 
       <ConfirmDialog

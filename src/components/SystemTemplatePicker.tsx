@@ -23,11 +23,14 @@
    必须是用户亲自点的。
 
    列表细节沿用重装那套密集行：一行 38px、字段横向对齐、内部滚动封顶、
-   每个分组默认铺 5 行、搜索/选分类时自动全展开。选择结果只回传 value：
-   虚拟机是 `node:vmid`，容器是 `volid`，本组件不引入第二套标识。
+   每个分组默认铺 5 行、搜索/选分类时自动全展开。**同一个镜像在多个节点 /
+   多个存储上的副本聚合成一行**（行上写节点数，展开再按节点挑），否则本地存储
+   上同一张模板会在列表里出现好几次，看起来像「同系列镜像重复了」。
+   选择结果只回传 value：虚拟机是 `node:vmid`，容器是 `volid`，本组件不引入
+   第二套标识。
    ========================================================================== */
 
-import { useEffect, useId, useMemo, useRef, useState } from 'react';
+import { Fragment, useEffect, useId, useMemo, useRef, useState } from 'react';
 import { Button } from './ui/Button';
 import { Input } from './ui/Input';
 import {
@@ -40,14 +43,17 @@ import { OsLogo } from './OsLogo';
 import { normalizeSizeText } from '../utils/format';
 import { useT } from '../i18n';
 import {
-  groupTemplates,
   osFamilyLabel,
   osFamilyScene,
   templateFamily,
   type OsFamily,
   type OsFamilyKey,
 } from '../utils/osFamily';
-import type { TemplatePickItem } from '../utils/templatePick';
+import {
+  clusterTemplateItems,
+  type TemplateCluster,
+  type TemplatePickItem,
+} from '../utils/templatePick';
 
 export interface SystemTemplatePickerProps {
   /**
@@ -69,9 +75,22 @@ export interface SystemTemplatePickerProps {
    * 停在列表里确认更稳。快速部署要的是少一步，传 true。
    */
   collapseOnSelect?: boolean;
+  /**
+   * 挂载时就把完整列表铺开（即使已经有选中值）。
+   *
+   * 快速部署的「更多模板」要的是那份完整列表：用户点它是为了「再挑一张」，
+   * 先给一张「将使用此模板」摘要卡再让他点「更换模板」，等于白点一次。
+   * 默认 false，其他入口（重装 / 自定义配置）维持「先看已选、再决定换不换」。
+   */
+  initialListOpen?: boolean;
+  /**
+   * 目标节点：同一张镜像在多个节点各有一份时，聚合行默认选中这一节点上的副本。
+   * 不传则按接口原序取第一份。
+   */
+  preferredNode?: string;
 }
 
-/** 每个分组默认铺几行 */
+/** 每个分组默认铺几行（聚合后「一行 = 一张镜像」，5 行已能覆盖一个家族的常见版本） */
 const GROUP_PREVIEW = 5;
 
 /** 名称里的第一段数字：`ubuntu-24.04` → 24.04、`centos7` → 7 */
@@ -88,6 +107,8 @@ export function SystemTemplatePicker({
   inlineMax = 4,
   disabled = false,
   collapseOnSelect = false,
+  initialListOpen = false,
+  preferredNode,
 }: SystemTemplatePickerProps) {
   const t = useT();
   const sizeLabel =
@@ -103,8 +124,12 @@ export function SystemTemplatePicker({
   const [familyFilter, setFamilyFilter] = useState<OsFamilyKey | 'all'>('all');
   const [collapsed, setCollapsed] = useState<Set<OsFamilyKey>>(() => new Set());
   const [expanded, setExpanded] = useState<Set<OsFamilyKey>>(() => new Set());
+  /** 已展开副本的聚合行（默认收成一行，只在用户要挑节点/存储时铺开） */
+  const [openClusters, setOpenClusters] = useState<Set<string>>(() => new Set());
+  /** 用户手动收起的聚合行：即使里面有一份被选中，也尊重「收起」这个动作 */
+  const [closedClusters, setClosedClusters] = useState<Set<string>>(() => new Set());
   /** 多模板场景下是否展开完整列表（没选中时无论如何都会展开，见 showList） */
-  const [listOpen, setListOpen] = useState(false);
+  const [listOpen, setListOpen] = useState(initialListOpen);
   const listRef = useRef<HTMLDivElement>(null);
 
   /* 候选集整个换掉（切主机 / 切节点）时把筛选状态清干净：上一台的搜索词或
@@ -118,27 +143,34 @@ export function SystemTemplatePicker({
     setFamilyFilter('all');
     setCollapsed(new Set());
     setExpanded(new Set());
+    setOpenClusters(new Set());
+    setClosedClusters(new Set());
     setListOpen(false);
   }, [signature]);
 
-  const matched = useMemo(() => {
+  /* 列表按「一张镜像一行」聚合：同一个模板在多个节点 / 多个存储上的副本只占
+     一行，行上写副本数，展开再挑。聚合在搜索**之后**做 —— 搜节点名时只剩命中的
+     那一份，不会又把整张镜像的所有副本铺出来。 */
+  const clusters = useMemo(() => {
     const q = search.trim().toLowerCase();
-    if (!q) return items;
-    return items.filter((item) =>
-      `${item.name} ${item.keywords ?? ''}`.toLowerCase().includes(q),
-    );
-  }, [items, search]);
+    const source = q
+      ? items.filter((item) =>
+          `${item.name} ${item.keywords ?? ''}`.toLowerCase().includes(q),
+        )
+      : items;
+    return clusterTemplateItems(source, preferredNode);
+  }, [items, search, preferredNode]);
 
   const families = useMemo(() => {
     const counts = new Map<OsFamilyKey, { family: OsFamily; count: number }>();
-    for (const item of matched) {
-      const family = templateFamily(item);
-      const hit = counts.get(family.key);
-      if (hit) hit.count += 1;
-      else counts.set(family.key, { family, count: 1 });
+    for (const cluster of clusters) {
+      const hit = counts.get(cluster.family.key);
+      const n = cluster.variants.length;
+      if (hit) hit.count += n;
+      else counts.set(cluster.family.key, { family: cluster.family, count: n });
     }
     return [...counts.values()].sort((a, b) => a.family.rank - b.family.rank);
-  }, [matched]);
+  }, [clusters]);
 
   /* 选中的分类在搜索后可能一张都不剩：按「全部」渲染，别给一屏空白 */
   const activeFamily: OsFamilyKey | 'all' =
@@ -149,16 +181,41 @@ export function SystemTemplatePicker({
   const scoped = useMemo(
     () =>
       activeFamily === 'all'
-        ? matched
-        : matched.filter((item) => templateFamily(item).key === activeFamily),
-    [matched, activeFamily],
+        ? clusters
+        : clusters.filter((cluster) => cluster.family.key === activeFamily),
+    [clusters, activeFamily],
   );
 
-  const groups = useMemo(() => groupTemplates(scoped), [scoped]);
+  /** 计数按「份」而不是按行：同一张镜像有 3 份时，说 3 个模板仍然是对的 */
+  const countOf = (list: TemplateCluster[]) =>
+    list.reduce((n, cluster) => n + cluster.variants.length, 0);
+  const matchedCount = countOf(clusters);
+  const scopedCount = countOf(scoped);
+
+  const groups = useMemo(() => {
+    const buckets = new Map<
+      OsFamilyKey,
+      { family: OsFamily; clusters: TemplateCluster[] }
+    >();
+    for (const cluster of scoped) {
+      const hit = buckets.get(cluster.family.key);
+      if (hit) hit.clusters.push(cluster);
+      else buckets.set(cluster.family.key, { family: cluster.family, clusters: [cluster] });
+    }
+    for (const group of buckets.values()) {
+      group.clusters.sort((a, b) =>
+        a.name.localeCompare(b.name, undefined, { numeric: true }),
+      );
+    }
+    return [...buckets.values()].sort((a, b) => a.family.rank - b.family.rank);
+  }, [scoped]);
 
   /* 模板很少时直接平铺：按家族排好序，但不显示分组头（四行分三组只会更乱） */
   const inline = items.length <= inlineMax;
-  const flat = useMemo(() => groupTemplates(items).flatMap((group) => group.items), [items]);
+  const flat = useMemo(
+    () => groups.flatMap((group) => group.clusters),
+    [groups],
+  );
 
   /* 摘要读全集：模板被当前筛选藏起来时，用户仍要看到自己选的是哪一张 */
   const selected = items.find((item) => item.value === value);
@@ -245,9 +302,21 @@ export function SystemTemplatePicker({
     );
   }
 
-  const renderRow = (item: TemplatePickItem) => {
+  const renderRow = (
+    item: TemplatePickItem,
+    options?: { variant?: boolean; clusterTag?: string },
+  ) => {
     const family = templateFamily(item);
     const checked = item.value === value;
+    const variant = options?.variant ?? false;
+    const clusterTag = options?.clusterTag;
+    /* 展开副本后每行都是同一张镜像：第三列改放「在哪」，否则一列同名行
+       靠右侧的容量去猜节点。 */
+    const scene = variant
+      ? item.node
+        ? t('templatePicker.variantNode', { node: item.node })
+        : item.metaText ?? '—'
+      : osFamilyScene(family, t);
     return (
       <label
         key={item.value}
@@ -277,23 +346,90 @@ export function SystemTemplatePicker({
         </span>
         <span className="os-row-name" title={item.name}>
           {item.name}
+          {/* 窄屏（≤840px）第三列会整列收起：副本行不能因此变成两行一模一样的
+              名字，节点跟在名称后面；宽屏由「适用场景」那一列显示，不再重复。 */}
+          {variant && item.node ? (
+            <span className="os-row-variant-node"> · {item.node}</span>
+          ) : null}
         </span>
         {/* 版本列已去掉：名字里本来就有 v11 / v24，再列一列只是把同一句话写两遍 */}
-        <span className="os-row-scene" title={osFamilyScene(family, t)}>
-          {osFamilyScene(family, t)}
+        <span className="os-row-scene" title={scene}>
+          {scene}
         </span>
         {showSize ? (
           <span className="os-row-disk">{normalizeSizeText(item.sizeText)}</span>
         ) : null}
         <span className="os-row-used">{normalizeSizeText(item.metaText)}</span>
         <span className="os-row-tags">
-          {(item.tags ?? []).map((tag) => (
-            <span className="os-row-tag" key={tag}>
-              {tag}
-            </span>
-          ))}
+          {/* 聚合行代表多份副本：VMID 是每份各自的坐标，只写其中一个会误导，
+              也会把 76px 的标签列挤爆 —— 副本的 VMID 留到展开后的行尾。 */}
+          {clusterTag ? (
+            <span className="os-row-tag is-accent">{clusterTag}</span>
+          ) : (
+            (item.tags ?? []).map((tag) => (
+              <span className="os-row-tag" key={tag}>
+                {tag}
+              </span>
+            ))
+          )}
         </span>
       </label>
+    );
+  };
+
+  const toggleCluster = (key: string, open: boolean) => {
+    setOpenClusters((prev) => {
+      const next = new Set(prev);
+      if (open) next.delete(key);
+      else next.add(key);
+      return next;
+    });
+    setClosedClusters((prev) => {
+      const next = new Set(prev);
+      if (open) next.add(key);
+      else next.delete(key);
+      return next;
+    });
+  };
+
+  /* 选中的副本在聚合行里时默认展开：否则「已选 X」在下面，行却被收成另一份，
+     用户会以为自己选的东西不见了。但用户手动点过「收起到一张」之后要听他的。 */
+  const isClusterOpen = (cluster: TemplateCluster) =>
+    !closedClusters.has(cluster.key) &&
+    (openClusters.has(cluster.key) ||
+      cluster.variants.some((item) => item.value === value));
+
+  const renderCluster = (cluster: TemplateCluster) => {
+    const open = isClusterOpen(cluster);
+    const hasCopies = cluster.variants.length > 1;
+    const nodes = new Set(
+      cluster.variants
+        .map((item) => item.node)
+        .filter((node): node is string => Boolean(node)),
+    );
+    const clusterTag = !hasCopies
+      ? undefined
+      : nodes.size > 1
+        ? t('templatePicker.clusterNodes', { n: nodes.size })
+        : t('templatePicker.clusterCopies', { n: cluster.variants.length });
+    return (
+      <Fragment key={cluster.key}>
+        {open
+          ? cluster.variants.map((item) => renderRow(item, { variant: true }))
+          : renderRow(cluster.representative, { clusterTag })}
+        {hasCopies ? (
+          <button
+            type="button"
+            className="os-pick-more os-cluster-more"
+            aria-expanded={open}
+            onClick={() => toggleCluster(cluster.key, open)}
+          >
+            {open
+              ? t('templatePicker.clusterCollapse')
+              : t('templatePicker.clusterExpand', { n: cluster.variants.length })}
+          </button>
+        ) : null}
+      </Fragment>
     );
   };
 
@@ -307,7 +443,7 @@ export function SystemTemplatePicker({
       <div className="os-pick-bar">
         <span className="os-pick-title">{t('templatePicker.listTitle')}</span>
         <span className="os-pick-count">
-          {t('templatePicker.count', { n: scoped.length })}
+          {t('templatePicker.count', { n: scopedCount })}
         </span>
         {!inline ? (
           <>
@@ -356,7 +492,7 @@ export function SystemTemplatePicker({
             }}
           >
             {t('templatePicker.filterAll')}
-            <span className="os-chip-count">{matched.length}</span>
+            <span className="os-chip-count">{matchedCount}</span>
           </button>
           {families.map((entry) => (
             <button
@@ -398,21 +534,21 @@ export function SystemTemplatePicker({
           </div>
 
           {inline
-            ? flat.map(renderRow)
+            ? flat.map(renderCluster)
             : groups.map((group) => {
                 const isCollapsed = collapsed.has(group.family.key);
-                const containsSelected = group.items.some(
-                  (item) => item.value === value,
+                const containsSelected = group.clusters.some((cluster) =>
+                  cluster.variants.some((item) => item.value === value),
                 );
                 const showAll =
                   narrowing ||
                   containsSelected ||
                   expanded.has(group.family.key) ||
-                  group.items.length <= GROUP_PREVIEW;
+                  group.clusters.length <= GROUP_PREVIEW;
                 const rows = showAll
-                  ? group.items
-                  : group.items.slice(0, GROUP_PREVIEW);
-                const hiddenRows = group.items.length - rows.length;
+                  ? group.clusters
+                  : group.clusters.slice(0, GROUP_PREVIEW);
+                const hiddenRows = group.clusters.length - rows.length;
 
                 return (
                   <section className="os-pick-group" key={group.family.key}>
@@ -436,7 +572,7 @@ export function SystemTemplatePicker({
 
                     {isCollapsed ? null : (
                       <div className="os-pick-rows">
-                        {rows.map(renderRow)}
+                        {rows.map(renderCluster)}
                         {hiddenRows > 0 ? (
                           <button
                             type="button"

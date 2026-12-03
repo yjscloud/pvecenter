@@ -1132,7 +1132,15 @@ async def evaluate(owner: Optional[str] = None) -> List[Dict[str, Any]]:
         }
         await alerting.mark_active(key, state)
         active[key] = dict(state, alarm_key=key)
-        entry = {**state, "result": "sent" if ok else "failed", "detail": detail, "kind": "alarm"}
+        entry = {
+            **state,
+            "result": "sent" if ok else "failed",
+            "detail": detail,
+            "kind": "alarm",
+            # 登录爆破 / 陌生 IP 登录属于安全事件，按「严重」归档
+            "severity": "critical",
+            "message": text,
+        }
         await alerting.record(
             entry,
             source=alerting.SOURCE_SSHGUARD,
@@ -1189,7 +1197,14 @@ async def evaluate(owner: Optional[str] = None) -> List[Dict[str, Any]]:
             # 这是一次性事件：只用 active 记录做冷却，冷却过后自动清掉（不算「正在告警」）
             await alerting.mark_active(key, state)
             active[key] = dict(state, alarm_key=key)
-            entry = {**state, "result": "sent" if ok else "failed", "detail": detail, "kind": "alarm"}
+            entry = {
+                **state,
+                "result": "sent" if ok else "failed",
+                "detail": detail,
+                "kind": "alarm",
+                "severity": "critical",
+                "message": text,
+            }
             await alerting.record(
                 entry,
                 source=alerting.SOURCE_SSHGUARD,
@@ -1235,6 +1250,8 @@ async def evaluate(owner: Optional[str] = None) -> List[Dict[str, Any]]:
                 "result": "sent" if ok else "failed",
                 "detail": detail,
                 "kind": "recovery",
+                "severity": "critical",
+                "message": text,
             },
             source=alerting.SOURCE_SSHGUARD,
             channels=alerting.channel_ids(feishu, email_cfg, webhook_cfg),

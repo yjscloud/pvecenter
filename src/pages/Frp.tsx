@@ -65,12 +65,11 @@ export function Frp() {
       }
       subtitle={t('frp.subtitle')}
       actions={<HeaderActions />}
+      className="frp-page"
     >
-      <StatusRow />
-
-      <div className="grid grid-2">
+      <div className="frp-top">
         <ServerCard />
-        <ProcessCard />
+        <StatusRow />
       </div>
 
       <RulesCard />
@@ -138,11 +137,25 @@ function HeaderActions() {
 }
 
 /* ---------------------------------------------------------------------------
-   状态行：运行状态 / frpc 二进制 / 规则数
+   frpc 客户端：进程 / 版本 / 连接目标 / 公网入口 / 已加载规则，外加自动拉起
+   开关与未安装时的安装入口。
+
+   和左栏的「frps 服务端」配成一对：左边是**配置**（连哪台 frps、用什么 token），
+   右边是**运行**（这台机器上的 frpc 现在在做什么）。所以标题不叫「运行状态」
+   —— 那会盖不住「已加载规则」「公网入口」这些内容，也不便和左卡对照。
+   五行指标按客户端的视角命名：连接目标 = 它连到哪，已加载规则 = 它实际渲染了
+   几条（失效规则不算，与规则表的条数可能不同）。
+
+   这些内容原先单独一张卡、和 frps 表单并排，但只有三行，被网格行高
+   （`align-items: stretch`）拉满后底部空出一大块。现在它和 frps 表单各占
+   一半、等高并排（表单在左、状态在右），指标竖排成「标签 — 值」的清单，
+   行与行之间用细线分开，多出的高度摊进行距，不会空在卡片末尾。
    --------------------------------------------------------------------------- */
 function StatusRow() {
   const t = useT();
   const { hasPermission } = useAuth();
+  const toast = useToast();
+  const qc = useQueryClient();
   const refresh = useRefreshInterval();
   const statusQuery = useQuery({
     queryKey: ["frp", "status"],
@@ -164,59 +177,189 @@ function StatusRow() {
   const available = statusQuery.data?.available ?? false;
   /* 装的是哪一版，取自二进制本身（后端跑一次 frpc -v 并缓存） */
   const version = (statusQuery.data?.version ?? "").trim();
-  const ruleCount = rulesQuery.data?.rules.length ?? 0;
+  /* 已加载 = frpc 当前配置里真正渲染出来的代理数（失效规则不算），
+     和规则列表的条数可能不同，所以单独取 status.proxy_count */
+  const loadedCount = statusQuery.data?.proxy_count ?? 0;
   /* 服务端地址只有管理员能拿到（见 /api/frp/server）：普通用户看到的是
      「由管理员配置」，而不是一个看起来像「还没配」的空地址。 */
   const canManage = hasPermission("settings.manage");
+  const autoRestart = statusQuery.data?.auto_restart ?? false;
   const serverAddr = serverQuery.data?.server_addr ?? "";
   const serverPort = serverQuery.data?.server_port ?? 7000;
   const tokenSet = serverQuery.data?.token_set ?? false;
+  /* 对外访问地址由后端按 public_addr 回落到 server_addr 给出；空串 = 还没配 */
+  const publicHost = rulesQuery.data?.public_host ?? "";
+  /* 端口区间来自策略接口；规则卡用的是同一个 queryKey，这里不会多发请求 */
+  const policyQuery = useQuery({
+    queryKey: ["frp", "policy"],
+    queryFn: () => frpApi.policy(),
+    refetchInterval: refresh,
+  });
+  const portMin = policyQuery.data?.remote_port_min ?? 0;
+  const portMax = policyQuery.data?.remote_port_max ?? 0;
+  /* 端口占用：used_remote_ports 是全部规则占掉的端口（含失效规则预留的），
+     分母是区间容量 —— 管理员据此判断「还能开几条」 */
+  const usedPorts = policyQuery.data?.used_remote_ports.length ?? 0;
+  const portCapacity = portMin && portMax ? portMax - portMin + 1 : 0;
+  const blockPanelSubnet = policyQuery.data?.block_panel_subnet ?? false;
+  /* IPv6 入口要加方括号，否则 host:port 会被读成别的东西 */
+  const publicEntry =
+    publicHost && portMin && portMax
+      ? `${publicHost.includes(":") ? `[${publicHost}]` : publicHost}:${portMin}–${portMax}`
+      : publicHost;
+
+  const [busy, setBusy] = useState(false);
 
   return (
-    <Card collapsible={false}>
-      <CardHeader title={t('frp.statusTitle')} icon={<IconNetwork size={16} />} />
-      <div className="grid grid-4">
+    <Card collapsible={false} className="frp-status-card">
+      <CardHeader
+        title={t('frp.clientTitle')}
+        subtitle={t('frp.clientSubtitle')}
+        icon={<IconNetwork size={16} />}
+      />
+      <div className="frp-status-list">
         <Stat label={t('frp.statProcess')}>
           <Badge variant={running ? "success" : "neutral"} dot pulse={running} size="sm">
             {running ? t('frp.running') : t('frp.stoppedState')}
           </Badge>
         </Stat>
-        <Stat label={t('frp.statClient')}>
+        <Stat label={t('frp.statVersion')}>
           <Badge variant={available ? "success" : "warning"} size="sm">
             {available
               ? version
-                ? t('frp.installedWithVersion', { version })
+                ? `v${version}`
                 : t('frp.installed')
               : t('frp.notInstalled')}
           </Badge>
         </Stat>
-        <Stat label={t('frp.statServer')}>
+        <Stat label={t('frp.statTarget')}>
           {serverAddr ? (
             <span className="mono fs-sm">
               {serverAddr}:{serverPort}
               {tokenSet ? <span className="text-success"> · token</span> : null}
             </span>
-          ) : canManage ? (
-            <span className="text-warning fs-sm">{t('frp.notConfigured')}</span>
           ) : (
-            <span className="text-secondary fs-sm">
-              {t('frp.serverManagedByAdmin')}
+            <span className="text-warning fs-sm">{t('frp.notConfigured')}</span>
+          )}
+        </Stat>
+        <Stat label={t('frp.statPublicAddr')}>
+          {publicEntry ? (
+            <span className="mono fs-sm">{publicEntry}</span>
+          ) : (
+            <span className="text-warning fs-sm">{t('frp.notConfigured')}</span>
+          )}
+        </Stat>
+        <Stat label={t('frp.statPortUsage')}>
+          {portCapacity ? (
+            <span className="mono fs-sm">
+              {usedPorts} / {portCapacity}
+              <span className="text-muted">
+                {" "}
+                · {portMin}–{portMax}
+              </span>
             </span>
+          ) : (
+            <span className="mono fs-sm text-muted">—</span>
           )}
         </Stat>
         <Stat label={t('frp.statRules')}>
-          <span className="mono">{t('frp.ruleCount', { n: ruleCount })}</span>
+          <span className="mono">{t('frp.ruleCount', { n: loadedCount })}</span>
         </Stat>
+        {canManage && policyQuery.data ? (
+          <Stat label={t('frp.statPolicy')}>
+            <Badge variant={blockPanelSubnet ? "success" : "neutral"} size="sm">
+              {blockPanelSubnet
+                ? t('frp.policyBlockPanelOn')
+                : t('frp.policyBlockPanelOff')}
+            </Badge>
+          </Stat>
+        ) : null}
       </div>
+
+      {!available ? (
+        <Notice tone="warning" title={t('frp.notInstalledTitle')}>
+          <div>{t('frp.notInstalledBody')}</div>
+          {canManage ? (
+            <>
+              <div className="frp-notice-next">{t('frp.installNextStep')}</div>
+              {/* 状态卡只有半栏宽，按钮放进行内提示里自己占一行，
+                  比塞在右侧 action 槽更不容易把正文挤成一列字 */}
+              <Button
+                className="frp-notice-btn"
+                variant="primary"
+                size="sm"
+                icon={<IconDownload size={14} />}
+                loading={busy}
+                onClick={async () => {
+                  setBusy(true);
+                  try {
+                    const res = await frpApi.server.install();
+                    toast.success(t('frp.installDone'), res.binary);
+                    void qc.invalidateQueries({ queryKey: ["frp"] });
+                  } catch (err) {
+                    toast.error(t('frp.installFailed'), errorMessage(err));
+                  } finally {
+                    setBusy(false);
+                  }
+                }}
+              >
+                {t('frp.installBtn')}
+              </Button>
+            </>
+          ) : null}
+        </Notice>
+      ) : null}
+
+      {canManage ? (
+        <div className="frp-auto-restart">
+          <div className="frp-auto-restart-head">
+            <span className="fs-sm">{t('frp.autoRestartLabel')}</span>
+            <Switch
+              checked={autoRestart}
+              disabled={busy || statusQuery.isLoading || !available}
+              ariaLabel={t('frp.autoRestartAria')}
+              onChange={async (next) => {
+                setBusy(true);
+                try {
+                  const res = await frpApi.server.autoRestart(next);
+                  if (res.start_error) {
+                    toast.warning(
+                      t('frp.autoRestartOn'),
+                      t('frp.autoRestartStartFailed', { error: res.start_error }),
+                    );
+                  } else if (res.started) {
+                    toast.success(t('frp.autoRestartOn'), t('frp.autoRestartStarted'));
+                  } else {
+                    toast.success(
+                      next ? t('frp.autoRestartOn') : t('frp.autoRestartOff'),
+                      next ? t('frp.autoRestartOnDetail') : undefined,
+                    );
+                  }
+                  void qc.invalidateQueries({ queryKey: ["frp"] });
+                } catch (err) {
+                  toast.error(t('common.opFailed'), errorMessage(err));
+                } finally {
+                  setBusy(false);
+                }
+              }}
+            />
+          </div>
+          {/* 说明文字另起一行：卡片只有三百多像素宽，跟标题挤在同一行会把
+              「停止后自动拉起」压成两行，开关还会被挤到下一行去 */}
+          <span className="fs-xs text-muted">{t('frp.autoRestartHint')}</span>
+        </div>
+      ) : null}
     </Card>
   );
 }
 
+/* 竖排列（标签左、值右）：状态卡和 frps 表单并排后只有三百多像素宽，
+   四项指标横排会把「42.194.184.49:7001 · token」这种值挤成两行。 */
 function Stat({ label, children }: { label: string; children: React.ReactNode }) {
   return (
-    <div className="flex flex-col gap-6">
-      <span className="fs-xs text-muted">{label}</span>
-      <div>{children}</div>
+    <div className="frp-status-row">
+      <span className="frp-status-label fs-xs text-muted">{label}</span>
+      <span className="frp-status-value">{children}</span>
     </div>
   );
 }
@@ -467,11 +610,7 @@ function ServerCard() {
           ) : null
         }
       />
-      {!canManage ? (
-        /* 服务端配置只对管理员有意义：地址与 token 都不下发（见 /api/frp/server），
-           普通用户看到一句说明，而不是几个禁用状态的空输入框。 */
-        <p className="fs-sm text-secondary">{t('frp.serverManagedByAdmin')}</p>
-      ) : draft ? (
+      {draft ? (
         <div className="frp-form">
           {/* 基础参数：决定「连不连得上」，两项都必填 */}
           <section className="frp-form-section">
@@ -481,12 +620,13 @@ function ServerCard() {
                 {t('frp.sectionBasicHint')}
               </span>
             </div>
-            {/* .form-grid 是 auto-fit：这张卡在桌面上常常只占半栏（约 490px），
-                写死两列会把两条说明挤成三行；宽的时候它自己并排，窄的时候自己叠。 */}
+            {/* .form-grid 是 auto-fit：卡片铺满内容区时地址与端口并排，
+                窄视口（侧边栏占位后只剩三百来像素）时自己叠成一列，
+                不用写死列数。 */}
             <div className="form-grid">
               <Field
                 label={t('frp.fieldServerAddr')}
-                required
+                required={canManage}
                 htmlFor="frp-server-addr"
                 error={errorFor('server_addr')}
                 hint={t('frp.serverAddrHint')}
@@ -508,7 +648,7 @@ function ServerCard() {
               </Field>
               <Field
                 label={t('frp.fieldServerPort')}
-                required
+                required={canManage}
                 htmlFor="frp-server-port"
                 error={errorFor('server_port')}
                 hint={t('frp.serverPortHint')}
@@ -562,9 +702,11 @@ function ServerCard() {
               }
               htmlFor="frp-token"
               hint={
-                serverQuery.data?.token_set
-                  ? t('frp.tokenHintSet')
-                  : t('frp.tokenHintUnset')
+                canManage
+                  ? serverQuery.data?.token_set
+                    ? t('frp.tokenHintSet')
+                    : t('frp.tokenHintUnset')
+                  : t('frp.tokenHintReadonly')
               }
             >
               <div className="frp-token-row">
@@ -644,120 +786,6 @@ function ServerCard() {
       ) : (
         <div className="skeleton skeleton-text" />
       )}
-    </Card>
-  );
-}
-
-/* ---------------------------------------------------------------------------
-   进程控制：安装 frpc 二进制（admin only）
-   --------------------------------------------------------------------------- */
-function ProcessCard() {
-  const t = useT();
-  const { hasPermission } = useAuth();
-  const toast = useToast();
-  const qc = useQueryClient();
-  const canManage = hasPermission("settings.manage");
-  const refresh = useRefreshInterval();
-
-  const statusQuery = useQuery({
-    queryKey: ["frp", "status"],
-    queryFn: frpApi.status,
-    refetchInterval: refresh,
-  });
-  const available = statusQuery.data?.available ?? false;
-  const version = (statusQuery.data?.version ?? "").trim();
-
-  const [busy, setBusy] = useState(false);
-
-  return (
-    <Card collapsible={false}>
-      <CardHeader title={t('frp.clientTitle')} icon={<IconNetwork size={16} />} />
-      <div className="flex flex-col gap-12">
-        {/* 刻意不显示 frpc 的安装路径：路径是面板的实现细节，对用户没有用处，
-            对探测者却是一条「这台机器上装了什么、目录怎么摆」的情报（V2-04）。 */}
-        <div className="flex items-center justify-between">
-          <span className="fs-sm text-secondary">{t('frp.clientVersion')}</span>
-          {/* 显示二进制自己报的版本号（后端 frpc -v），而不是「已就绪」这种
-              等于没说的状态：排障时要知道装的到底是哪一版。 */}
-          <span className="mono fs-sm">
-            {available
-              ? version
-                ? `v${version}`
-                : t('frp.versionUnknown')
-              : t('frp.missing')}
-          </span>
-        </div>
-        {!available ? (
-          <Notice tone="warning" title={t('frp.notInstalledTitle')}>
-            {t('frp.notInstalledBody')}
-          </Notice>
-        ) : null}
-        {canManage && !available ? (
-          <Button
-            variant="primary"
-            icon={<IconDownload size={14} />}
-            loading={busy}
-            onClick={async () => {
-              setBusy(true);
-              try {
-                const res = await frpApi.server.install();
-                toast.success(t('frp.installDone'), res.binary);
-                void qc.invalidateQueries({ queryKey: ["frp"] });
-              } catch (err) {
-                toast.error(t('frp.installFailed'), errorMessage(err));
-              } finally {
-                setBusy(false);
-              }
-            }}
-          >
-            {t('frp.installBtn')}
-          </Button>
-        ) : null}
-        {canManage ? (
-          <div className="flex items-center justify-between gap-16">
-            <div className="flex flex-col gap-2">
-              <span className="fs-sm">{t('frp.autoRestartLabel')}</span>
-              <span className="fs-xs text-muted">
-                {t('frp.autoRestartHint')}
-              </span>
-            </div>
-            <Switch
-              checked={statusQuery.data?.auto_restart ?? false}
-              disabled={busy || statusQuery.isLoading || !available}
-              ariaLabel={t('frp.autoRestartAria')}
-              onChange={async (next) => {
-                setBusy(true);
-                try {
-                  const res = await frpApi.server.autoRestart(next);
-                  if (res.start_error) {
-                    toast.warning(
-                      t('frp.autoRestartOn'),
-                      t('frp.autoRestartStartFailed', { error: res.start_error }),
-                    );
-                  } else if (res.started) {
-                    toast.success(t('frp.autoRestartOn'), t('frp.autoRestartStarted'));
-                  } else {
-                    toast.success(
-                      next ? t('frp.autoRestartOn') : t('frp.autoRestartOff'),
-                      next ? t('frp.autoRestartOnDetail') : undefined,
-                    );
-                  }
-                  void qc.invalidateQueries({ queryKey: ["frp"] });
-                } catch (err) {
-                  toast.error(t('common.opFailed'), errorMessage(err));
-                } finally {
-                  setBusy(false);
-                }
-              }}
-            />
-          </div>
-        ) : null}
-        {canManage ? (
-          <p className="fs-xs text-muted">
-            {t('frp.installNextStep')}
-          </p>
-        ) : null}
-      </div>
     </Card>
   );
 }

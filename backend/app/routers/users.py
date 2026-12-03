@@ -144,8 +144,16 @@ async def list_assignable_users(
     """
     # 租户管理员只能指派给本租户的人：列全平台既暴露别的租户的账号名，
     # 指派出去也不会生效（改派接口会拒绝跨租户目标）。
+    # 区域管理员同理：他们能看见区域内其它租户的机器，但归属改派被限制在
+    # 本租户内（见 security.ensure_can_assign_in_tenant），候选人也必须一致，
+    # 否则下拉里会出现「选了也 403」的账号（测试风险 R1）。
     scope_tenant = (
-        security.tenant_of(user) if security.is_tenant_admin(user) else None
+        security.tenant_of(user)
+        if (
+            security.is_tenant_admin(user)
+            or security.is_region_admin(user)
+        )
+        else None
     )
     users = await store.list_users(tenant_id=scope_tenant)
     return [

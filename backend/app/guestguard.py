@@ -175,7 +175,9 @@ async def set_guest_steward(
         target = await store.get_user(name)
         if not target:
             raise HTTPException(status_code=404, detail=f"用户 {name} 不存在")
-    if security.is_tenant_admin(user):
+    if security.is_tenant_admin(user) or security.is_region_admin(user):
+        # 租户管理员：机器与目标人都要在本租户；区域管理员：可见区域内其它租户
+        # 的机器，但代管人同样只能从本租户里选（见 ensure_can_assign_in_tenant）。
         security.ensure_can_assign_in_tenant(user, owner_tenant, target)
     elif target is not None and owner_tenant:
         if security.tenant_of(target) != owner_tenant:

@@ -4715,6 +4715,22 @@ class TestMonitoringIsolation:
         assert bob_history
         assert {r["username"] for r in bob_history} == {"bob"}
 
+        # 总览不带正文（可能很长，轮询时不该重传），展开单条时才取
+        bob_record = bob_history[0]
+        assert "message" not in bob_record
+        assert bob_record["severity"] in ("critical", "major", "info")
+        detail = api.get(f"/api/alerts/history/{bob_record['id']}", headers=bob)
+        assert detail.status_code == 200, detail.text
+        assert detail.json()["message"]
+        # 管理员可见全部，普通用户读别人的记录与读不存在的一律 404
+        assert (
+            api.get(f"/api/alerts/history/{bob_record['id']}", headers=admin).status_code
+            == 200
+        )
+        assert (
+            api.get("/api/alerts/history/999999", headers=bob).status_code == 404
+        )
+
         # 管理员检测跑全部规则：这台机器属于 bob，告警仍记在 bob 名下
         # （收件人跟机器归属走），管理员的历史里不该多出一条「别人的机器」
         assert api.post("/api/alerts/check", headers=admin).status_code == 200
@@ -4736,6 +4752,13 @@ class TestMonitoringIsolation:
         remaining = api.get("/api/alerts", headers=admin).json()["history"]
         assert remaining
         assert {r["username"] for r in remaining} == {"admin"}
+        # 别人的记录 id 不能读出正文：这里用不存在与无权两种情况都不泄露
+        assert (
+            api.get(
+                f"/api/alerts/history/{remaining[0]['id']}", headers=bob
+            ).status_code
+            == 404
+        )
 
     # ---- 证书站点 / 密钥 / 日志 ----
     @staticmethod

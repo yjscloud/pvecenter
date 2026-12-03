@@ -1265,6 +1265,9 @@ export function GuestListPage({ kind }: { kind: GuestKind }) {
     void queryClient.invalidateQueries({ queryKey: ['ports'] });
     void queryClient.invalidateQueries({ queryKey: ['baseline'] });
     void queryClient.invalidateQueries({ queryKey: ['ssh'] });
+    /* 登录审计的主机下拉也是同一份受管主机清单（见 backend/app/routers/
+       hostaudit.py 的 /hosts）；删除机器后不失效的话，下拉里还会留着它。 */
+    void queryClient.invalidateQueries({ queryKey: ['host-audit'] });
   }, [queryClient]);
 
   /* ---- 批量操作后的短时高频刷新 ----
@@ -1394,7 +1397,12 @@ export function GuestListPage({ kind }: { kind: GuestKind }) {
         invalidateGuests();
         /* 删除会连同这些机器的置顶 / 收藏一起清掉（见后端 prefs.forget_guest_refs）。
            本页内存里那份偏好还在，不重读的话，紧接着新建的同号机器会「自带星标」。 */
-        if (action === 'delete' && result.ok > 0) void pins.reload();
+        if (action === 'delete' && result.ok > 0) {
+          void pins.reload();
+          /* 受管主机（SSH 安全 / 端口进程 / 安全基线 / 登录审计）里的那一行
+             也随删除一起清掉了，让这四页立刻重取，而不是等下次 staleTime。 */
+          invalidateSecurityViews();
+        }
         /* 逐台任务是异步的：让列表在这几十秒里跟着进度动（见 startBurst） */
         startBurst();
       } catch (err) {
@@ -1406,7 +1414,16 @@ export function GuestListPage({ kind }: { kind: GuestKind }) {
         setPendingAction(false);
       }
     },
-    [selectedGuests, invalidateGuests, startBurst, toast, t, L.unit, pins.reload],
+    [
+      selectedGuests,
+      invalidateGuests,
+      invalidateSecurityViews,
+      startBurst,
+      toast,
+      t,
+      L.unit,
+      pins.reload,
+    ],
   );
 
   /* 批量电源操作前的确认：一次点击打的是勾选里的每一台，代价比单台大得多，
@@ -1456,6 +1473,12 @@ export function GuestListPage({ kind }: { kind: GuestKind }) {
           ['storages'],
           ['quota'],
           ['guests'],
+          /* 这台机器若登记成了受管主机，后端已把四套安全数据一并清掉；前端
+             这几页的查询仍缓存着旧清单，不失效就会在删除后继续显示它。 */
+          ['ports'],
+          ['baseline'],
+          ['ssh'],
+          ['host-audit'],
         ],
         destructive: true,
       });
@@ -1511,6 +1534,8 @@ export function GuestListPage({ kind }: { kind: GuestKind }) {
           ['lxc'],
           [isLxc ? 'lxc' : 'vm', vm.node, vm.vmid],
           ['vm-meta'],
+          // 虚拟机改名会一并同步「SSH 安全 / 端口进程 / 安全基线 / 登录审计」里的受管主机名
+          ...(isLxc ? [] : [['ssh'], ['ports'], ['baseline'], ['host-audit']]),
         ],
       });
       setRenameTarget(null);

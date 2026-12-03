@@ -2347,30 +2347,49 @@
 
 /* ---- 快速部署：简化的分区内容 ---- */
 
-/* 名称与登录同处一列：整列宽度封顶。字段跟着卡片无限拉长时，一行里
-   名字在左端、标签在右端，读的时候视线要横穿整张卡。 */
+/* 名称与登录这一段按自身宽度排版（见下方 @container）：给它一个命名容器，
+   判据就是「这一段有多宽」，不跟着视口走 —— 右侧清单在不在，可用宽度差 316px。 */
+.quick-identity-section {
+  container-name: quick-identity;
+  container-type: inline-size;
+}
+
+/* 名称与登录：窄屏上下排，宽屏并排（见下方 @container）。不再给整列封一个
+   900px 的上限 —— 上限之外的那半张卡原本只能空着。 */
 .quick-identity {
   display: flex;
   flex-direction: column;
   gap: 16px;
-  max-width: 900px;
+  min-width: 0;
+}
+
+/* 「叫什么」这一组：名称 / 数量一行，命名模板与标签一行 */
+.quick-identity-main {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  min-width: 0;
 }
 
 /* 名称与数量同一行；数量只占一个窄列 */
 .quick-name-row {
   display: grid;
-  /* 名称是这一行的主字段，占最宽的一轨；数量固定窄列、够放下两位数即可；
-     标签是可选项，吃掉剩下的宽度 —— 原先名称被 420px 封顶、标签拿走全部
-     剩余宽度，主次的视觉重量正好反了。 */
-  grid-template-columns: minmax(0, 1.5fr) 116px minmax(0, 1fr);
+  grid-template-columns: minmax(0, 1fr) 116px;
   gap: 16px;
 }
 
-/* 批量命名紧贴名称下方：数量 > 1 才出现 */
-.quick-batch {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
+/* 命名模板（仅批量时）与标签同一行：模板排在标签前面 */
+.quick-name-foot {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 16px 20px;
+  align-items: start;
+}
+
+/* 单台部署时这一行只有标签：独占整宽，不留半格空位 */
+.quick-name-foot > .field:only-child,
+.quick-name-foot > .quick-batch-preview {
+  grid-column: 1 / -1;
 }
 
 /* 数量做成加减步进：触屏上比原生小箭头好按，视觉上也明确「这一格是可调的」。
@@ -2509,8 +2528,35 @@
 
 .quick-login-fields {
   display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
+  /* 用户名通常就是 root（或一个短账号），不必和密码等宽；
+     省出来的宽度留给密码 —— 自动生成的那串才看得全 */
+  grid-template-columns: minmax(0, 0.7fr) minmax(0, 1.3fr);
   gap: 10px 16px;
+}
+
+/* 密码标签右侧的「自动生成」：小号链接按钮，不抢字段本身的注意力 */
+.quick-login-generate {
+  flex: none;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--accent);
+  font-family: inherit;
+  font-size: 11px;
+  font-weight: var(--font-weight-semibold);
+  line-height: 1.4;
+  cursor: pointer;
+}
+
+.quick-login-generate:hover {
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.quick-login-generate:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+  border-radius: 3px;
 }
 
 /* 容器没有「用户名」这一格：root 密码独占整行，不缩在左半边留个空洞 */
@@ -2521,6 +2567,26 @@
 /* 面板是浅灰底，输入框换白面才压得住 */
 .quick-login-fields .input-wrap {
   background: var(--bg-surface);
+}
+
+/* 这一段够宽（约 1100px 以上）：命名与初始登录并排。
+   左侧「叫什么」（名称 / 数量，命名模板 / 标签），右侧「怎么登」（用户名 / 密码）。
+   两组顶边对齐、各自占一列，卡片右侧不再空出半张；字段也不会因为整行
+   拉长而变得又扁又宽。
+   判据是这一段自己的宽度，不是视口：右侧清单收起前后差了 316px，
+   用视口媒体查询会在同一个宽度下忽并排忽堆叠。 */
+@container quick-identity (min-width: 1100px) {
+  .quick-identity {
+    display: grid;
+    grid-template-columns: minmax(0, 1.3fr) minmax(360px, 1fr);
+    align-items: start;
+    gap: 20px;
+  }
+
+  /* 登录面板与命名组顶边对齐，各自占一列 */
+  .quick-login {
+    align-self: start;
+  }
 }
 
 /* 收起态的一行摘要：位置 / 网络与登录 */
@@ -3203,19 +3269,32 @@
    才加描边色、浅底与一圈极轻的投影 —— 静止时一整片卡片不会互相抢注意力。 */
 .quick-spec-cards {
   display: flex;
-  flex-wrap: wrap;
+  /* 只摆一行：卡片张数按容器宽度算好（宽屏多、窄屏少），始终铺满这一行；
+     窗口再窄也横向滚动，不折成第二行把下面的镜像区推走。
+     内边距给焦点描边留出位置，否则第一张卡的 outline 会被滚动容器裁掉。 */
+  flex-wrap: nowrap;
   align-items: stretch;
-  gap: 10px;
+  gap: 8px;
+  overflow-x: auto;
+  padding: 3px 2px;
+  /* 滚动条不占高度：卡片在右缘被切开本身就是「右边还有」的提示 */
+  scrollbar-width: none;
+}
+
+.quick-spec-cards::-webkit-scrollbar {
+  display: none;
 }
 
 .quick-spec-card {
   display: flex;
   align-items: center;
-  gap: 11px;
-  flex: 0 1 auto;
+  gap: 10px;
+  /* 卡数由容器宽度算出（见 QuickDeployForm），这里只负责把这一行均匀撑满：
+     可伸展、但不收缩 —— 估窄了顶多最后一张被滚动容器切开，名称不会被省略号吃掉。 */
+  flex: 1 0 auto;
   min-width: 0;
   max-width: min(320px, 100%);
-  padding: 11px 13px;
+  padding: 11px;
   border: 1px solid var(--border);
   border-radius: var(--radius-lg);
   background: var(--bg-surface);
@@ -3247,12 +3326,8 @@
   outline-offset: 2px;
 }
 
-/* 选中：浅品牌底 + 品牌描边 + 图标方块描一圈档位色 */
-.quick-spec-card.is-on {
-  border-color: var(--accent);
-  background: var(--accent-dim);
-  box-shadow: inset 0 0 0 1px var(--accent);
-}
+/* 选中反馈与镜像卡共用一套，见下方「选中态」那组规则 —— 两处必须同时生效，
+   否则同一屏里两张卡会各描各的边。 */
 
 /* 不可选：只降饱和、换浅底，不描虚线、不加阴影，免得像「坏掉的控件」 */
 .quick-spec-card.is-off {
@@ -3274,9 +3349,6 @@
   border-radius: 9px;
   background: var(--os-tint, var(--accent-dim));
   color: var(--os-color, var(--accent));
-  transition:
-    box-shadow var(--transition-fast),
-    transform var(--transition-fast);
 }
 
 /* 档位配色一处定义、两处使用：规格卡图标与右栏摘要卡的规格图标同源 */
@@ -3352,11 +3424,6 @@
   --os-tint: rgba(148, 163, 184, 0.14);
 }
 
-.quick-spec-card.is-on .quick-spec-card-mark {
-  box-shadow: inset 0 0 0 1px var(--os-color);
-  transform: scale(1.04);
-}
-
 .quick-spec-card-body {
   display: flex;
   flex: 1 1 auto;
@@ -3379,13 +3446,15 @@
   white-space: nowrap;
   font-size: var(--font-size-base);
   font-weight: var(--font-weight-semibold);
-  letter-spacing: 0.01em;
+  line-height: 1.3;
   color: var(--text-primary);
 }
 
 /* 状态胶囊：浅底 + 细描边，说明性信息，不再用实心块压过名称 */
-/* 选中勾选：紧跟在名称后的实心小圆，和描边/浅底一起给三重确认 */
-.quick-spec-card-check {
+/* 选中勾选：紧跟在名称后的实心小圆，和描边/浅底一起给三重确认。
+   规格卡与镜像卡共用这一个圆点，尺寸/配色只在这里定义一次。 */
+.quick-spec-card-check,
+.quick-image-check {
   display: inline-flex;
   flex: none;
   align-items: center;
@@ -3434,9 +3503,10 @@
     gap: 12px;
   }
 
-  /* 标签换到下一行并占满，避免挤在名称与数量的右边 */
-  .quick-name-row > .field:last-child {
-    grid-column: 1 / -1;
+  /* 平板/手机：模板与标签不再并排，各占一整行 */
+  .quick-name-foot {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 14px;
   }
 }
 
@@ -3446,7 +3516,8 @@
     gap: 8px;
   }
 
-  .quick-spec-card {
+  .quick-spec-card,
+  .quick-image-card {
     padding: 10px 11px;
   }
 }
@@ -3454,37 +3525,46 @@
 /* 用户要求减少动效时不位移、不缩放，只保留颜色反馈 */
 @media (prefers-reduced-motion: reduce) {
   .quick-spec-card,
-  .quick-spec-card-mark {
+  .quick-image-card {
     transition: none;
   }
 
-  .quick-spec-card:hover:not(:disabled) {
-    transform: none;
-  }
-
-  .quick-spec-card.is-on .quick-spec-card-mark {
+  .quick-spec-card:hover:not(:disabled),
+  .quick-image-card:hover {
     transform: none;
   }
 }
 
-/* 镜像快捷卡：与规格卡同一套「先选一张」的动线
-   卡片宽度按内容收（flex 0 1 auto），不拉成等分列 —— 镜像名与读数长短不一，
-   等宽栅格会在每张卡右侧留一大片空白；放不下就换行。 */
+/* 镜像快捷卡：与资源规格卡同一套「先选一张」的动线
+   每张卡的宽度由内容决定（名称、读数有多长就多宽，最长 258px），张数由行宽
+   决定（见 QuickDeployForm 里的宽度估算）—— 不再把每张卡拉成等宽，短卡右侧
+   不会空出一大片。一行始终只有一行，窗口再窄也是横向滚动，不折行把下面的
+   存储区推走；选中就地打勾（is-on），与规格卡共用描边 / 浅底那套反馈。 */
 .quick-image-cards {
   display: flex;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
   align-items: stretch;
-  gap: 10px;
+  gap: 8px;
+  overflow-x: auto;
+  padding: 3px 2px;
+  scrollbar-width: none;
+}
+
+.quick-image-cards::-webkit-scrollbar {
+  display: none;
 }
 
 .quick-image-card {
-  display: inline-flex;
+  display: flex;
   align-items: center;
-  gap: 9px;
-  flex: 0 1 auto;
+  gap: 10px;
+  /* 内容自适应宽度：不伸展、不收缩（张数已经按宽度算好），名字长了由下面
+     的文字列省略，卡片本身不被挤压 */
+  flex: 0 0 auto;
   min-width: 0;
-  max-width: 100%;
-  padding: 8px 11px;
+  /* 190px 文字上限 + 68px 图标/内边距：与 QuickDeployForm 的 IMAGE_TEXT_MAX 对应 */
+  max-width: min(258px, 100%);
+  padding: 11px;
   border: 1px solid var(--border);
   border-radius: var(--radius-lg);
   background: var(--bg-surface);
@@ -3501,40 +3581,82 @@
 
 .quick-image-card:hover {
   border-color: var(--accent-border);
-  background: var(--bg-surface);
+  background: var(--bg-elevated);
   box-shadow: var(--shadow-sm);
   transform: translateY(-1px);
 }
 
-/* 图标垫一块浅底：与规格卡的档位图标同一套「方块 + 图标」的语言 */
+.quick-image-card:active {
+  transform: translateY(0);
+  box-shadow: none;
+}
+
+.quick-image-card:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+/* 选中态：资源规格与系统镜像共用同一套视觉 —— 一圈 1px 品牌描边 + 浅品牌底 +
+   极轻投影，名称后的勾选圆点尺寸也相同。两个选择器写在一起，避免以后再各改
+   一套：同一屏里两张卡必须是同一种「被选中」的样子。
+   不叠内描边（1px 边框再套 1px 内阴影会糊成一根粗毛边），也不给图标加描圈/
+   放大 —— 图标底本来就有家族色，再套一圈撞色的描边只会显脏。 */
+.quick-spec-card.is-on,
+.quick-image-card.is-on {
+  border-color: var(--accent);
+  background: var(--accent-dim);
+  box-shadow: 0 1px 3px color-mix(in srgb, var(--accent) 14%, transparent);
+  transform: none;
+}
+
+/* 选中后悬停保持选中色，不被灰底盖掉、也不再上浮 */
+.quick-spec-card.is-on:hover:not(:disabled),
+.quick-image-card.is-on:hover {
+  border-color: var(--accent);
+  background: var(--accent-dim);
+  box-shadow: 0 1px 3px color-mix(in srgb, var(--accent) 20%, transparent);
+  transform: none;
+}
+
+/* 系统标识垫一块家族色浅底：与规格卡的档位方块同一套「方块 + 图标」的语言 */
 .quick-image-logo {
   display: inline-flex;
   flex: none;
   align-items: center;
   justify-content: center;
-  width: 30px;
-  height: 30px;
+  width: 34px;
+  height: 34px;
   border-radius: 9px;
-  background: var(--bg-base);
+  background: var(--os-tint, var(--accent-dim));
+  color: var(--os-color, var(--accent));
 }
 
 .quick-image-card .os-logo-card {
-  width: 20px;
-  height: 20px;
+  width: 22px;
+  height: 22px;
 }
 
 .quick-image-card .os-logo-fallback.os-logo-card {
-  font-size: 10px;
+  font-size: 11px;
 }
 
 .quick-image-text {
   display: flex;
+  flex: 1 1 auto;
   flex-direction: column;
-  gap: 1px;
+  gap: 3px;
+  min-width: 0;
+}
+
+.quick-image-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
   min-width: 0;
 }
 
 .quick-image-name {
+  flex: 0 1 auto;
   min-width: 0;
   font-size: var(--font-size-base);
   font-weight: var(--font-weight-semibold);
@@ -3545,13 +3667,85 @@
   white-space: nowrap;
 }
 
+/* 勾选圆点与规格卡共用，定义见上方 .quick-spec-card-check */
+
+/* 读数行与规格卡的「用途说明」同一套排版：12px、1.55 行高、两行封顶、
+   次要文字色 —— 两排卡片上下相邻，这两行看起来必须是一种字 */
 .quick-image-meta {
-  font-size: var(--font-size-xs);
-  line-height: 1.3;
-  color: var(--text-muted);
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
   overflow: hidden;
-  text-overflow: ellipsis;
+  font-size: var(--font-size-xs);
+  line-height: 1.55;
+  color: var(--text-secondary);
+  word-break: break-word;
+}
+
+/* 「更多模板」：与镜像卡同高的一张卡片，收在快捷卡这一行的末尾，不再占用
+   标题栏右上角。浅灰底与白色镜像卡区分开 —— 它是「展开完整列表」的动作，
+   不是又一张镜像；圆圈里的下箭头表示「下面还收着一些」。 */
+.quick-image-more {
+  display: inline-flex;
+  align-items: center;
+  align-self: stretch;
+  justify-content: center;
+  gap: 6px;
+  /* 只占内容宽度，不拉伸成一整块灰底；给一个最小宽度，免得它比旁边的
+     镜像卡矮一截、看起来像挤在行尾的小按钮（132px 与 QuickDeployForm 的
+     IMAGE_MORE_MIN_WIDTH 同值） */
+  flex: none;
+  min-width: 132px;
+  padding: 11px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  background: var(--bg-elevated);
+  color: var(--text-secondary);
+  font: inherit;
+  font-size: var(--font-size-xs);
   white-space: nowrap;
+  cursor: pointer;
+  transition:
+    border-color var(--transition-fast),
+    background var(--transition-fast),
+    color var(--transition-fast);
+}
+
+.quick-image-more-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  border: 1px solid var(--border);
+  border-radius: 50%;
+  background: var(--bg-surface);
+  transition:
+    border-color var(--transition-fast),
+    color var(--transition-fast);
+}
+
+.quick-image-more:hover {
+  border-color: var(--accent-border);
+  background: var(--bg-hover);
+  color: var(--accent);
+}
+
+.quick-image-more:hover .quick-image-more-icon {
+  border-color: var(--accent-border);
+  color: var(--accent);
+}
+
+.quick-image-more:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+/* 窄屏边框收紧，但这一行不折行：卡数按容器实际宽度算，剩下的横向滚动 */
+@media (max-width: 640px) {
+  .quick-image-cards {
+    gap: 8px;
+  }
 }
 
 /* ---- 存储：额外数据盘 ----
@@ -3941,10 +4135,6 @@
     grid-template-columns: minmax(0, 1fr);
   }
 
-  .quick-name-row > .field:last-child {
-    grid-column: auto;
-  }
-
   /* 用户名 / 密码在手机上竖排；子面板内边距收一档 */
   .quick-login-fields {
     grid-template-columns: minmax(0, 1fr);
@@ -3961,41 +4151,194 @@
   }
 }
 
-/* 批量静态：本批要从池里依次拿走哪些地址。接在结果条下方，用一条虚线
-   与上面的地址分开，地址以等宽小卡片排开 */
-.quick-ip-list {
+/* 批量静态：逐台地址卡 ------------------------------------------------------
+   共享的二层 / 池信息留在上面的结果条里，这里只逐台回答「这台用哪个地址」。
+   地址可改，卡内标出预填 / 手动 / 需修改，并直接说明空、越界、撞网关、与
+   别台重复 —— 提交前就能看出是哪一台的问题，而不是只得到一句泛泛的报错。 */
+.quick-ip-table {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+  padding-top: 11px;
+  border-top: 1px dashed var(--border-muted);
+}
+
+.quick-ip-table-head {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 6px 8px;
-  padding-top: 11px;
-  border-top: 1px dashed var(--border-muted);
-  font-size: var(--font-size-xs);
-  color: var(--text-secondary);
-}
-
-.quick-ip-list-label {
-  color: var(--text-secondary);
-}
-
-.quick-ip-chips {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
+  justify-content: space-between;
+  gap: 4px 12px;
   min-width: 0;
 }
 
-.quick-ip-list code {
-  padding: 1px 8px;
-  border: 1px solid var(--border-muted);
-  border-radius: var(--radius-sm);
-  background: var(--bg-elevated);
+.quick-ip-table-title {
+  font-size: var(--font-size-xs);
+  font-weight: var(--font-weight-semibold);
+  letter-spacing: 0.02em;
+  color: var(--text-secondary);
+}
+
+.quick-ip-table-side {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.quick-ip-count {
   font-family: var(--font-mono);
   font-size: var(--font-size-xs);
-  line-height: 18px;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-secondary);
+  white-space: nowrap;
+}
+
+/* 还差几台：提示色即可，具体哪一行有问题由行内红字说明 */
+.quick-ip-count.is-partial {
+  color: var(--warning);
+}
+
+/* 回头入口与「已分配」同一行：压到 24px，不把表头撑成第二层按钮 */
+.quick-ip-refill.btn-sm {
+  height: 24px;
+  padding: 0 6px;
+  font-size: var(--font-size-xs);
+  font-weight: 400;
+}
+
+.quick-ip-table-hint {
+  margin: -2px 0 0;
+  font-size: var(--font-size-xs);
+  line-height: 1.5;
+  color: var(--text-muted);
+}
+
+.quick-ip-rows {
+  display: grid;
+  /* 宽屏一行排几张卡，窄屏一张占满。空列会被收掉，所以 2 台不会出现
+     「第三格空着」的缺口；用自适应列数而不是整行表格，实例名与地址之间
+     不会再被拉开几百像素 */
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 8px;
+  /* 50 台铺到底会把下面的登录区推出一屏：超过这个高度就在卡区内滚动 */
+  max-height: 360px;
+  margin: 0;
+  padding: 2px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  list-style: none;
+}
+
+/* 一台一张窄卡：序号 / 实例名 / 状态在上，地址独占整行 —— 卡片自身就有
+   边界，窄屏也不需要在「四列」和「两行」之间切换 */
+.quick-ip-row {
+  display: grid;
+  grid-template-columns: 16px minmax(0, 1fr) auto;
+  grid-template-areas:
+    'idx name state'
+    'ip ip ip'
+    'msg msg msg';
+  align-items: center;
+  /* 同一行里有一张卡带错误信息时，其余卡会被拉到同高；内容一律贴顶，
+     这样各卡的地址输入仍在同一条水平线上，不会一张高一张低 */
+  align-content: start;
+  gap: 4px 8px;
+  min-width: 0;
+  padding: 8px 10px;
+  border: 1px solid var(--border-muted);
+  border-radius: var(--radius);
+  background: var(--bg-elevated);
+}
+
+/* 悬停 / 聚焦只动边框：地址框本身已有焦点环，这里再加底色会显得很重 */
+.quick-ip-row:hover {
+  border-color: var(--border);
+}
+
+.quick-ip-row:focus-within {
+  border-color: var(--accent);
+}
+
+.quick-ip-row.has-error,
+.quick-ip-row.has-error:focus-within {
+  border-color: var(--danger);
+}
+
+.quick-ip-index {
+  grid-area: idx;
+  font-family: var(--font-mono);
+  font-size: var(--font-size-xs);
+  color: var(--text-muted);
+  text-align: center;
+}
+
+/* 有问题的行：序号也转成警示色，一眼看出是哪几台 */
+.quick-ip-row.has-error .quick-ip-index {
+  color: var(--danger);
+}
+
+.quick-ip-name {
+  grid-area: name;
+  overflow: hidden;
+  font-size: var(--font-size-sm);
   color: var(--text-primary);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* Input 自带 Field 外壳（label 空着）：让它在卡里撑满、错误信息由行内
+   自己的 .quick-ip-msg 承担，所以这里不留 Field 的纵向间距 */
+.quick-ip-row .field {
+  grid-area: ip;
+  gap: 0;
+}
+
+.quick-ip-input {
+  font-size: var(--font-size-sm);
+}
+
+.quick-ip-state {
+  grid-area: state;
+  justify-self: end;
+  padding: 0 6px;
+  border-radius: var(--radius-pill);
+  background: var(--bg-base);
+  font-size: 10px;
+  font-weight: var(--font-weight-semibold);
+  line-height: 16px;
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+
+.quick-ip-state.is-manual {
+  background: var(--accent-dim);
+  color: var(--accent);
+}
+
+.quick-ip-state.is-error {
+  background: var(--danger-dim);
+  color: var(--danger);
+}
+
+.quick-ip-msg {
+  grid-area: msg;
+  font-size: var(--font-size-xs);
+  line-height: 1.4;
+  color: var(--danger);
 }
 
 .quick-ip-warn {
+  margin: 0;
+  font-size: var(--font-size-xs);
+  line-height: 1.5;
   color: var(--danger);
+}
+
+.quick-ip-empty {
+  margin: 0;
+  font-size: var(--font-size-xs);
+  line-height: 1.5;
+  color: var(--text-secondary);
 }

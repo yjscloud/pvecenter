@@ -19,7 +19,15 @@ import {
   useQueryClient,
 } from "@tanstack/react-query";
 
-import { alertsApi, exportUrl, nodesApi, tenantsApi, vmsApi } from "../api/endpoints";
+import {
+  alertsApi,
+  connectionsApi,
+  exportUrl,
+  nodesApi,
+  storagesApi,
+  tenantsApi,
+  vmsApi,
+} from "../api/endpoints";
 import { PageShell } from "../components/Layout";
 import { Button } from "../components/ui/Button";
 import { Notice } from "../components/ui/EmptyState";
@@ -41,14 +49,13 @@ import {
   type AlertsPageState,
   type AlertsTabKey,
   type LastDeletedRule,
-  type TemplateField,
 } from "./alerts/context";
 import {
-  TPL_FEISHU_GUIDE_KEYS,
-  TPL_MAIL_GUIDE_KEYS,
+  connectionRef,
+  storageRef,
   targetRef,
   tplSections,
-  type TplMetric,
+  type TplTab,
 } from "./alerts/shared";
 import { AlertHistoryTab } from "./alerts/AlertHistoryTab";
 import { AlertRulesTab } from "./alerts/AlertRulesTab";
@@ -69,6 +76,8 @@ export function Alerts() {
   }, []);
 
   const [rules, setRules] = useState<AlertRule[] | null>(null);
+  /* 规则的自定义顺序：拖动后先改本地再落库，null 表示沿用服务端返回的顺序 */
+  const [ruleOrder, setRuleOrder] = useState<string[] | null>(null);
   const [feishu, setFeishu] = useState<Record<string, any> | null>(null);
   const [emailCfg, setEmailCfg] = useState<AlertEmailConfig | null>(null);
   const [hook, setHook] = useState<AlertWebhookConfig | null>(null);
@@ -101,10 +110,8 @@ export function Alerts() {
   }, [searchInput]);
   /* 通知文案模板：本地副本 + 显式保存，与其它通道配置同一套交互 */
   const [template, setTemplate] = useState<AlertTemplate | null>(null);
-  /* 模板当前停留在哪个指标页签：邮件正文 / 飞书卡片 / 右侧示例跟着一起切 */
-  const [tplMetric, setTplMetric] = useState<TplMetric>("mem");
-  /* 变量按钮插到哪里：记住最后一个获得焦点的输入框，点变量就追加到那儿 */
-  const [templateField, setTemplateField] = useState<TemplateField>("body");
+  /* 模板当前停留在哪个指标页签：邮件正文 / 飞书卡片 / 预览跟着一起切 */
+  const [tplMetric, setTplMetric] = useState<TplTab>("mem");
 
   /* ---- 页签：写进 URL（?tab=rules），刷新、分享、后退都能回到同一视图 ---- */
   const [searchParams, setSearchParams] = useSearchParams();
@@ -171,6 +178,20 @@ export function Alerts() {
     refetchInterval: refresh,
   });
 
+  /* 存储池与 PVE 连接只给管理员拉：这两类目标只出现在管理员能配的规则里 */
+  const storagesQuery = useQuery({
+    queryKey: ["storages"],
+    queryFn: () => storagesApi.list(),
+    staleTime: 60_000,
+    enabled: isAdmin,
+  });
+  const connectionsQuery = useQuery({
+    queryKey: ["connections"],
+    queryFn: () => connectionsApi.list(),
+    staleTime: 60_000,
+    enabled: isAdmin,
+  });
+
   /* 面板名称：告警卡片标题留空时用它（见后端 alerting.resolve_title_brand），
      具体预览在「通知渠道」页里算，容器不参与展示。 */
 
@@ -187,6 +208,24 @@ export function Alerts() {
     const all = [{ label: t("alerts.all"), value: "*" }];
     const hostLabel = (n: { node: string; connection_name?: string }) =>
       n.connection_name ? `${n.node}（${n.connection_name}）` : n.node;
+    /* 共享存储在每个节点都有一行、容量完全相同：只保留一条，否则同一个池会在
+       下拉里出现 N 次（选哪条后端都归到同一个 ref，看着像是选项重复了）。
+       本地存储（shared=false）按 id@节点 区分 —— 与后端 ref 口径一致。 */
+    const seenShared = new Set<string>();
+    const storageOptions = (storagesQuery.data ?? [])
+      .filter((s) => {
+        if (!s.shared) return true;
+        const key = `${s.connection_id ?? ""}|${s.storage}`;
+        if (seenShared.has(key)) return false;
+        seenShared.add(key);
+        return true;
+      })
+      .map((s) => ({
+        label: s.shared
+          ? `${s.storage}（${s.type}）`
+          : `${s.storage}@${s.node}（${s.type}）`,
+        value: storageRef(s.connection_id, s.storage, s.shared, s.node),
+      }));
     return {
       node: [
         ...all,
@@ -206,8 +245,22 @@ export function Alerts() {
             value: targetRef(vm.connection_id, vm.node, vm.vmid),
           })),
       ],
+      storage: [...all, ...storageOptions],
+      connection: [
+        ...all,
+        ...(connectionsQuery.data ?? []).map((c) => ({
+          label: c.name || c.id,
+          value: connectionRef(c.id),
+        })),
+      ],
     };
-  }, [nodesQuery.data, vmsQuery.data, t]);
+  }, [
+    nodesQuery.data,
+    vmsQuery.data,
+    storagesQuery.data,
+    connectionsQuery.data,
+    t,
+  ]);
 
   useEffect(() => {
     if (!query.data) return;
@@ -336,39 +389,18 @@ export function Alerts() {
     }
   }
 
-  /** 把 {变量} 追加到当前正在编辑的那一格（变量名是后端注册的固定集合）。
-   *  正文 / 飞书是按指标分页签的，插进**当前页签**那一节。 */
-  function insertTemplateVar(name: string) {
-    setTemplate((prev) => {
-      if (!prev) return prev;
-      if (templateField === "subject") {
-        return { ...prev, subject: `${prev.subject}{${name}}` };
-      }
-      const sections = prev[templateField] ?? {};
-      return {
-        ...prev,
-        [templateField]: {
-          ...sections,
-          [tplMetric]: `${sections[tplMetric] ?? ""}{${name}}`,
-        },
-      };
-    });
-  }
-
   /**
-   * 复制右侧示例。写剪贴板只在一处：非 HTTPS / 老浏览器下会抛错，那时给一句
-   * 失败提示，而不是静默什么都不发生 —— 用户会以为按钮坏了。
+   * 规则排序是「视图偏好」，和规则内容不同步保存：拖完立即写库，
+   * 不弹成功提示（拖动本身就是反馈），失败才回滚并报错。
    */
-  async function copyTemplateGuide(kind: "mail" | "feishu") {
-    const example =
-      kind === "mail"
-        ? t(TPL_MAIL_GUIDE_KEYS[tplMetric])
-        : t(TPL_FEISHU_GUIDE_KEYS[tplMetric]);
+  async function saveRuleOrder(order: string[]) {
+    const previous = ruleOrder;
+    setRuleOrder(order);
     try {
-      await navigator.clipboard.writeText(example);
-      toast.success(t("alerts.templateGuideCopied"));
+      await alertsApi.saveRuleOrder(order);
     } catch {
-      toast.error(t("common.opFailed"));
+      setRuleOrder((current) => (current === order ? previous : current));
+      toast.error(t("alerts.rulesOrderSaveFailed"));
     }
   }
 
@@ -379,7 +411,7 @@ export function Alerts() {
     await run(
       "tpltest",
       // 用户明确点了「测试」，传 false 才会真实投递；默认 dry_run 只渲染。
-      () => alertsApi.testTemplate({ ...template, metric: tplMetric }, false),
+      () => alertsApi.testTemplate({ ...template, section: tplMetric }, false),
       t("alerts.templateTestSent"),
     );
   }
@@ -499,6 +531,9 @@ export function Alerts() {
     return JSON.stringify(rules) !== JSON.stringify(query.data?.rules ?? []);
   }, [rules, query.data?.rules]);
 
+  /* 拖动过就用本地那份；否则用服务端保存的顺序。 */
+  const effectiveRuleOrder = ruleOrder ?? query.data?.rule_order ?? [];
+
   /* 租户筛选只放在历史页的工具栏里；切到别的页签后它仍在生效（服务端同一份
      overview），必须在这里显式说明，否则规则页会「莫名只剩一个租户的规则」。 */
   const activeTenantName =
@@ -535,6 +570,8 @@ export function Alerts() {
     setRules,
     rulesDirty,
     saveRules,
+    ruleOrder: effectiveRuleOrder,
+    saveRuleOrder,
     lastDeletedRule,
     setLastDeletedRule,
     deleteRuleIndex,
@@ -580,12 +617,8 @@ export function Alerts() {
     setTemplate,
     tplMetric,
     setTplMetric,
-    templateField,
-    setTemplateField,
     saveTemplate,
     testTemplate,
-    insertTemplateVar,
-    copyTemplateGuide,
     searchInput,
     setSearchInput,
     search,

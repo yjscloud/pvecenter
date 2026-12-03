@@ -2028,6 +2028,7 @@ export function VmCreateWizard({
                     kind="vm"
                     items={clonePickItems}
                     value={form.cloneFrom}
+                    preferredNode={form.node}
                     onChange={(next) => update('cloneFrom', next)}
                   />
                 </Field>

@@ -2088,6 +2088,9 @@ async def save_connection_config(config: Dict[str, Any]) -> None:
     """
     conns = get_connections()
     cfg = {k: v for k, v in config.items() if v is not None}
+    # id 是连接的身份，不是可编辑字段：局部更新里误带 id 会把当前连接改成
+    # 另一个身份，后续 ref / 归属记录全部对不上。
+    cfg.pop("id", None)
 
     if not conns:
         profile = {"id": "default", "name": cfg.get("host") or "默认连接", **cfg}

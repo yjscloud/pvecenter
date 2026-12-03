@@ -24,6 +24,7 @@ export const PERMISSION_KEYS = [
   'alert.manage',
   'alert.view',
   'audit.view',
+  'backup.view',
   'baseline.manage',
   'baseline.view',
   'cert.export',

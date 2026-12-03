@@ -19,6 +19,7 @@
 
 import type { TFunc } from '../i18n';
 import { formatBytes } from './format';
+import { templateFamily, type OsFamily } from './osFamily';
 import { ctTemplateName } from './status';
 
 /** 一个可选项。字段刻意做成「已格式化好的文本」，组件只管摆位置。 */
@@ -313,4 +314,84 @@ export function ctTemplatePickItems(
     capacityBytes: tpl.size ?? null,
     keywords: `${tpl.volid} ${tpl.storage} ${tpl.node || ''}`,
   }));
+}
+
+/* ---------------------------------------------------------------------------
+   同一张镜像的多个副本
+   ---------------------------------------------------------------------------
+   模板在本地存储上时，同一个镜像在每个节点各有一份记录；`value` 又必须带节点
+   （否则选不中具体那份、克隆落点会错）。所以**不能删候选**，只能把「同一张
+   镜像的多份」在展示层收成一行：行上写副本/节点数，展开再按节点或存储挑。
+
+   聚合键 = 家族 + 归一化名称。家族来自名称（ostype 只兜底），所以同名但一个是
+   Windows、一个是 Linux 的两条记录不会被并到一起；名称里只抹掉节点/存储不会
+   改变的部分（大小写、`_`/空格、结尾的 `-template`），版本号与后缀照旧参与
+   比较 —— 「24.04」和「24.04-gpu」仍是两张不同的镜像。
+   --------------------------------------------------------------------------- */
+
+/** 聚合后的一行：同名镜像的全部副本 + 默认代表项 */
+export interface TemplateCluster {
+  /** 聚合键（家族 + 归一化名称），用作 React key 与展开状态 */
+  key: string;
+  /** 展示名（取代表项，名称本身已归一化视觉差异由各副本决定） */
+  name: string;
+  family: OsFamily;
+  /** 默认点选的那一份：优先目标节点，其次保持接口原序 */
+  representative: TemplatePickItem;
+  /** 全部副本，代表项排在最前 */
+  variants: TemplatePickItem[];
+}
+
+/** 结尾的克隆/模板后缀：`ubuntu-24.04-template` 与 `ubuntu-24.04` 是同一张 */
+const CLONE_SUFFIX = /-(?:template|tpl|clone)$/;
+
+/** 只抹掉不影响「装哪套系统」的写法差异，版本与变体后缀保持原样 */
+export function normalizedTemplateName(name: string): string {
+  return String(name ?? '')
+    .trim()
+    .toLowerCase()
+    .replace(/[\s_]+/g, '-')
+    .replace(/-{2,}/g, '-')
+    .replace(CLONE_SUFFIX, '')
+    .replace(/^-+|-+$/g, '');
+}
+
+/**
+ * 把候选按「同一张镜像」聚合成行。
+ *
+ * `preferredNode` 传入目标节点时，代表项优先取该节点上的那份 —— 快速部署默认
+ * 点一行就该选中本节点可直接克隆的副本，而不是列表里碰巧排在前面的别节点副本。
+ */
+export function clusterTemplateItems(
+  items: TemplatePickItem[],
+  preferredNode?: string,
+): TemplateCluster[] {
+  const buckets = new Map<string, TemplatePickItem[]>();
+  for (const item of items) {
+    const family = templateFamily(item);
+    const name = normalizedTemplateName(item.name);
+    /* 名称读不出来（只剩 `模板 9000` 这类兜底名）时不合并，按 value 各自成行 */
+    const key = `${family.key}|${name || item.value}`;
+    const list = buckets.get(key);
+    if (list) list.push(item);
+    else buckets.set(key, [item]);
+  }
+
+  const clusters: TemplateCluster[] = [];
+  for (const [key, variants] of buckets) {
+    const ordered = preferredNode
+      ? [...variants].sort(
+          (a, b) =>
+            Number(b.node === preferredNode) - Number(a.node === preferredNode),
+        )
+      : variants;
+    clusters.push({
+      key,
+      name: ordered[0].name,
+      family: templateFamily(ordered[0]),
+      representative: ordered[0],
+      variants: ordered,
+    });
+  }
+  return clusters;
 }

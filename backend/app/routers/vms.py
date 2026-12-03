@@ -195,6 +195,32 @@ def _same_vmid(value: Any, vmid: int) -> bool:
         return False
 
 
+def _raise_guest_delete_error(
+    node: str, vmid: int, kind: str, exc: ProxmoxError
+) -> None:
+    """删除接口的错误出口：不存在 → 404，其余 → 502 + trace，绝不透传 PVE 原文。
+
+    与 :func:`_raise_guest_read_error` 同一口径。PVE 的 destroy 报错里带着
+    ``nodes/<node>/qemu-server/<vmid>.conf`` 这类宿主机路径，原样回给前端
+    既是错误的语义码（500），也是一次目录结构泄露（测试缺陷 D2）。
+    """
+    trace = uuid.uuid4().hex[:12]
+    logger.warning(
+        "删除客户机失败 kind=%s node=%s vmid=%s trace=%s：%s",
+        kind, node, vmid, trace, getattr(exc, "message", exc),
+    )
+    if _looks_missing(exc):
+        label = "虚拟机" if kind == "qemu" else "容器"
+        raise HTTPException(status_code=404, detail=f"{label} {vmid} 不存在")
+    # 其余错误保留 PVE 的状态码（既有调用方/测试依赖 4xx/501 的语义），
+    # 但正文换成固定文案 + trace：原始报错可能带宿主机路径。
+    status = getattr(exc, "pve_status", None) or exc.status_code
+    raise HTTPException(
+        status_code=status if status < 600 else 500,
+        detail=i18n.t("pve.error.requestFailed", trace=trace),
+    )
+
+
 async def _raise_guest_read_error(
     client: Any, node: str, vmid: int, kind: str, exc: ProxmoxError
 ) -> None:
@@ -1158,9 +1184,10 @@ def _managed_host_name(payload: VmCreateRequest, vmid: int) -> str:
     """受管主机的显示名，形如 ``web01（pve/107）``。
 
     创建时与「等地址」时（后台任务 / 周期兜底）都要用到，所以抽出来 ——
-    两处拼得不一样的话，界面上同一台机器会换个名字出现。
+    两处拼得不一样的话，界面上同一台机器会换个名字出现。改名同步
+    （:func:`sshremote.rename_vm_hosts`）也按同一格式重拼，避免出现两种写法。
     """
-    return f"{payload.name}（{payload.node}/{vmid}）"
+    return sshremote.managed_host_name(payload.name, payload.node, vmid)
 
 
 async def _register_managed(
@@ -2234,6 +2261,15 @@ async def vm_power(
     payload = payload or PowerRequest()
     client = get_client()
 
+    # PVE 对不存在的 VMID 也会先受理 qmstop 成任务，HTTP 200 之后才在任务里
+    # 报「配置不存在」。先探一次状态，把这种情况统一成 404。
+    try:
+        await client.qemu_status(node, vmid)
+    except ProxmoxError as exc:
+        if _looks_missing(exc):
+            raise HTTPException(status_code=404, detail="资源不存在") from exc
+        _raise(exc)
+
     try:
         result = await client.qemu_power(
             node, vmid, action, timeout=payload.timeout, force_stop=payload.force_stop
@@ -2342,7 +2378,7 @@ async def delete_vm(
             request, user, "vm.delete", target=f"{node}/{vmid}",
             result="failed", detail=exc.message,
         )
-        _raise(exc)
+        _raise_guest_delete_error(node, vmid, "qemu", exc)
 
     task = result if isinstance(result, str) else (result or {}).get("task", "")
     await security.audit(request, user, "vm.delete", target=f"{node}/{vmid}")
@@ -2473,8 +2509,10 @@ async def set_vm_owner(
             raise HTTPException(status_code=404, detail=f"用户 {username} 不存在")
 
     # 租户管理员只能在本租户内改派（机器与目标人都要在本租户）。
+    # 区域管理员可见区域内全部租户的机器，但改派同样限制在本租户内，避免
+    # 变成跨租户搬运资源的通道（测试风险 R1）。
     # 放在写入之前：一旦 transfer_guest 跑完，机器已经换主人了再拒绝就晚了。
-    if security.is_tenant_admin(user):
+    if security.is_tenant_admin(user) or security.is_region_admin(user):
         security.ensure_can_assign_in_tenant(
             user, (current or {}).get("tenant_id"), target
         )
@@ -2586,6 +2624,18 @@ async def update_vm_config(
         _raise(exc)
 
     task = result if isinstance(result, str) else (result or {}).get("task", "")
+    # 改名同样要落到受管主机上：SSH 安全 / 端口进程 / 安全基线三页展示的都是
+    # ``ssh_hosts.name``，不同步的话那边会一直挂着旧名字。失败只记日志，
+    # 不影响改名本身（PVE 已经接受了这次配置）。
+    new_name = data.get("name")
+    if isinstance(new_name, str) and new_name.strip():
+        await sshremote.rename_vm_hosts(
+            vmid,
+            _managed_conn_id(),
+            node=node,
+            name=new_name,
+            actor=str(user.get("username") or ""),
+        )
     await security.audit(
         request, user, "vm.config.update", target=f"{node}/{vmid}", detail=data
     )
@@ -3231,6 +3281,31 @@ async def _require_snapshot_access(
         )
 
 
+async def _ensure_snapshot_exists(
+    client: Any, node: str, vmid: int, name: str, is_lxc: bool = False
+) -> None:
+    """快照不存在时统一 404。
+
+    PVE 的删除 / 回滚对不存在的快照名同样会先受理成任务，200 之后才失败；
+    不预检的话，批量结果会把「不存在」报成 ok=true。
+    """
+    # 测试替身 / 极简客户端可能没有快照列表方法；生产 ProxmoxClient 一定有。
+    # 缺失时跳过预检，交给删除接口自身报错，不把「无法预检」变成失败。
+    list_snaps = getattr(
+        client, "lxc_snapshots" if is_lxc else "qemu_snapshots", None
+    )
+    if list_snaps is None:
+        return
+    try:
+        snaps = await list_snaps(node, vmid)
+    except ProxmoxError as exc:
+        if _looks_missing(exc):
+            raise HTTPException(status_code=404, detail="资源不存在") from exc
+        _raise(exc)
+    if not any(str(item.get("name") or "") == name for item in snaps or []):
+        raise HTTPException(status_code=404, detail="快照不存在")
+
+
 async def _filter_snapshots(
     user: Dict[str, Any],
     node: str,
@@ -3291,6 +3366,15 @@ async def create_snapshot(
 ) -> Dict[str, Any]:
     client = get_client()
 
+    # 先确认虚拟机存在：PVE 对不存在的 VMID 创建快照会返回 500 + 配置不存在，
+    # 直接透传会变成「服务器错误」，与其它接口的 404 口径不一致。
+    try:
+        await client.qemu_status(node, vmid)
+    except ProxmoxError as exc:
+        if _looks_missing(exc):
+            raise HTTPException(status_code=404, detail="资源不存在") from exc
+        _raise(exc)
+
     # 快照额度（总数 / 单机上限）：与建机那套分开记账，只看 snapshot 这一组
     await quota.enforce_snapshot(user, request, "snapshot.create", "qemu", node, vmid)
 
@@ -3330,6 +3414,7 @@ async def rollback_snapshot(
 ) -> Dict[str, Any]:
     await _require_snapshot_access(user, node, vmid, name)
     client = get_client()
+    await _ensure_snapshot_exists(client, node, vmid, name)
     try:
         result = await client.qemu_snapshot_rollback(node, vmid, name)
     except ProxmoxError as exc:
@@ -3391,6 +3476,7 @@ async def delete_snapshot(
 ) -> Dict[str, Any]:
     await _require_snapshot_access(user, node, vmid, name)
     client = get_client()
+    await _ensure_snapshot_exists(client, node, vmid, name)
     try:
         result = await client.qemu_snapshot_delete(node, vmid, name)
     except ProxmoxError as exc:
@@ -3510,6 +3596,7 @@ async def bulk_delete_snapshots(
                 ownership.KIND_CT if is_lxc else ownership.KIND_VM,
                 conn_id,
             )
+            await _ensure_snapshot_exists(client, node, vmid, name, is_lxc=is_lxc)
             delete = (
                 client.lxc_snapshot_delete if is_lxc else client.qemu_snapshot_delete
             )

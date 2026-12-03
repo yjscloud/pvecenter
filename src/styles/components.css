@@ -958,6 +958,103 @@
 }
 
 /* ---------------------------------------------------------------------------
+   内网穿透：frps 服务端 + 运行状态并排
+   ---------------------------------------------------------------------------
+   两张卡等宽等高：表单在左，状态在右。状态卡内容比表单少，所以让指标行
+   等分剩下的高度、自动拉起一行压在卡片底部 —— 多出来的空间变成行距，
+   不再在卡片末尾空出一块。
+   宽度判断用容器查询：侧边栏收起与否会让同一块内容区的宽度差近 200px。 */
+.frp-page {
+  container-type: inline-size;
+}
+
+.frp-top {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  align-items: stretch;
+  gap: 16px;
+}
+
+.frp-status-card {
+  display: flex;
+  flex-direction: column;
+}
+
+/* 指标行等分卡片剩余高度，行间用细线隔开：卡片和表单等高时，多出的高度
+   摊进每一行，读起来是「一张状态清单」，而不是底部空一块 */
+.frp-status-list {
+  flex: 1 1 auto;
+  display: flex;
+  flex-direction: column;
+}
+
+.frp-status-row {
+  flex: 1 1 0;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  min-width: 0;
+  min-height: 44px;
+}
+
+.frp-status-row + .frp-status-row {
+  border-top: 1px solid var(--border-muted);
+}
+
+.frp-status-label {
+  flex: 0 0 auto;
+  white-space: nowrap;
+}
+
+/* 地址一类的值允许在任意位置折行，宁可两行也不横向溢出 */
+.frp-status-value {
+  min-width: 0;
+  text-align: right;
+  overflow-wrap: anywhere;
+}
+
+@container (max-width: 900px) {
+  .frp-top {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+/* 未安装提示与「自动拉起」同处一卡：各自与上面的指标留出同样的间距 */
+.frp-status-card > .notice {
+  margin-top: 14px;
+}
+
+/* 安装完成后的下一步说明是注释，跟在正文后面另起一行、降一档颜色 */
+.frp-notice-next {
+  display: block;
+  margin-top: 4px;
+  color: var(--text-muted);
+}
+
+.frp-notice-btn {
+  margin-top: 10px;
+}
+
+/* 标题与开关同一行、说明另起一行：卡片窄，硬把说明塞进标题行会把标题
+   压成两行，开关还会被挤到下一行去 */
+.frp-auto-restart {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 14px;
+  padding-top: 14px;
+  border-top: 1px solid var(--border-muted);
+}
+
+.frp-auto-restart-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+/* ---------------------------------------------------------------------------
    内网穿透：服务端配置的分区表单
    ---------------------------------------------------------------------------
    原先四个字段一路平铺，地址 / 端口 / token / 对外地址看起来是同一层的四件事；
@@ -1108,10 +1205,10 @@
   color: var(--text-muted);
 }
 
-/* 「窄」的判断按**卡片的宽度**，不按窗口宽度：这张卡在 768–1000px 的窗口里
-   跟「frpc 客户端」并排，自己只有三百来像素，而窗口远没到手机尺寸。只写媒体
-   查询时标题栏不会折行，「未保存 / 撤销 / 保存修改」三个东西会把标题挤成
-   一列单字。container query 让卡片自己决定 —— 这也正是它比媒体查询准的地方。 */
+/* 「窄」的判断按**卡片的宽度**，不按窗口宽度：这张卡平时铺满内容区，但在手机
+   与窄侧边栏里可能只剩三百来像素，而窗口远没到手机尺寸。只写媒体查询时标题栏
+   不会折行，「未保存 / 撤销 / 保存修改」三个东西会把标题挤成一列单字。
+   container query 让卡片自己决定 —— 这也正是它比媒体查询准的地方。 */
 @container (max-width: 430px) {
   .frp-server-card .card-header {
     flex-wrap: wrap;
@@ -5744,329 +5841,6 @@ body.is-col-resizing * {
   transition: width var(--transition), background var(--transition);
 }
 
-/* ---------------------------------------------------------------------------
-   告警历史（表格）
-   ---------------------------------------------------------------------------
-   原来是几十张卡片堆成网格。卡片要一屏放得下才划算，可告警恰恰是「越堆越多」的
-   数据 —— 要找某一条只能一路滚到底，也没法横向比「哪台机器反复在告警」。
-   下面这几个格子都压在一行内，行高只由 .table-dense 的 6px 内边距决定。 */
-
-/* 时间：绝对时间常显、相对时间退成第二行小字。
-   绝对时间原先挂在 title 上，等于藏起来 —— 复盘时最常问的恰恰是「这条哪一刻
-   发的」，而且触屏设备根本没有 hover。两行都不换行，宽度由列宽兜住。 */
-.alert-hist-time {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  font-size: var(--font-size-sm);
-  color: var(--text-secondary);
-  white-space: nowrap;
-}
-
-.alert-hist-clock {
-  display: inline-flex;
-  flex-direction: column;
-  line-height: 1.3;
-}
-
-.alert-hist-abs {
-  color: var(--text-primary);
-  font-family: var(--font-mono);
-  font-variant-numeric: tabular-nums;
-}
-
-.alert-hist-rel {
-  font-size: var(--font-size-xs);
-  color: var(--text-muted);
-}
-
-/* 状态 + 「重复提醒」标记：竖排。两个徽章并排会把这一格撑爆，
-   竖排还能让「已发送 / 重复提醒」读成一句话。 */
-.alert-hist-status {
-  display: inline-flex;
-  flex-direction: column;
-  align-items: flex-start;
-  gap: 3px;
-}
-
-.alert-hist-repeat {
-  font-size: var(--font-size-xs);
-  color: var(--text-muted);
-}
-
-/* 发送渠道：一排小徽章。可能同时有「飞书 + 邮件 + 站内信」，横排比竖排省高度，
-   徽章之间留 4px 断行也自然。 */
-.alert-hist-channels {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  flex-wrap: wrap;
-}
-
-/* 通知模板的变量：一排可点的 {token}，点一下追加到正在编辑的那一格。
-   mono 字体是为了让「{target}」和正文里的中文一眼分得开。 */
-.alert-tpl-vars {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
-}
-
-.alert-tpl-var {
-  font-family: var(--font-mono);
-  font-size: var(--font-size-xs);
-  padding: 2px 8px;
-  border-radius: var(--radius-pill);
-  border: 1px solid var(--border);
-  background: var(--bg-hover);
-  color: var(--text-secondary);
-  cursor: pointer;
-}
-
-.alert-tpl-var:hover {
-  color: var(--accent);
-  border-color: var(--accent);
-}
-
-/* 告警页的密度比别的设置页高一档（三块通道 + 模板 + 规则 + 历史），
-   卡片之间的 20px 收一档到 16px；只作用于本页，别把全站的呼吸感一起改掉。 */
-.page-alerts {
-  --page-gap: 16px;
-}
-
-/* 本页字段网格也收一档（全局 16px）：飞书那条通道是 2×2 的小网格，
-   16px 的行距让它在卡片里显得散。 */
-.page-alerts .form-grid {
-  gap: 12px;
-}
-
-/* 规则表里一个单元格就是一个输入框：34px 控件 + 上下 12px 内边距 = 每条规则
-   46px，八列一排看下来很占地方。本页压到 32px（不是 30px：30px 下数字与
-   下拉箭头贴边，点起来也偏紧），一屏仍然能多放规则。 */
-.page-alerts .table-dense .input-wrap,
-.page-alerts .table-dense .select {
-  height: 32px;
-}
-
-/* 通知模板：正文与样例**逐行并排**。
-   没有做成「左边一整列表单、右边一整列指引」—— 那样两列高度必然不一致，
-   短的那一列会在底部留出一块空白。现在每个 textarea 和它自己的样例同处
-   一个栅格行，默认 stretch，右栏永远与左侧输入框等高。 */
-.alert-tpl-form {
-  display: flex;
-  flex-direction: column;
-  gap: 12px;
-}
-
-.alert-tpl-pair {
-  display: grid;
-  grid-template-columns: minmax(0, 1.55fr) minmax(280px, 1fr);
-  gap: 12px;
-  align-items: stretch;
-}
-
-@media (max-width: 1080px) {
-  .alert-tpl-pair {
-    grid-template-columns: minmax(0, 1fr);
-  }
-
-  /* 单列时右栏不再与左栏同行，绝对定位会让它塌成 0 高 —— 恢复成常规流、
-     按内容撑开。 */
-  .alert-tpl-guide {
-    padding-top: 0;
-  }
-
-  .alert-tpl-guide-label {
-    position: static;
-    height: auto;
-  }
-
-  .alert-tpl-sample {
-    position: static;
-    inset: auto;
-    overflow: visible;
-  }
-}
-
-/* 指标页签：邮件正文与飞书卡片各按指标分五页，页签横排在正文区上方。
-   邮件与飞书共用同一个当前页签，所以两排页签的选中态永远一致。 */
-.alert-tpl-tabs {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 4px;
-  margin-bottom: 8px;
-}
-
-.alert-tpl-tab {
-  appearance: none;
-  border: 1px solid transparent;
-  background: transparent;
-  color: var(--text-secondary);
-  font-size: var(--font-size-xs);
-  line-height: 1;
-  padding: 5px 10px;
-  border-radius: 999px;
-  cursor: pointer;
-}
-
-.alert-tpl-tab:hover {
-  background: var(--bg-hover);
-}
-
-.alert-tpl-tab.is-active {
-  background: var(--bg-hover);
-  border-color: var(--border);
-  color: var(--text-primary);
-  font-weight: 500;
-}
-
-/* 右栏：标题 + 样例。
-   样例用**绝对定位**撑满右栏剩余高度，而不是 flex 子项：flex 布局下样例自身
-   的内容高度仍会参与父容器的固有高度，示例比输入框长一行就把整行撑高，右边
-   又比左边多出一截。绝对定位后这一栏的高度完全由左栏的 textarea 决定。 */
-.alert-tpl-guide {
-  position: relative;
-  min-width: 0;
-  min-height: 0;
-  /* 24px = 标题行（18px）+ 6px 间距，给绝对定位的样例让出顶部 */
-  padding-top: 24px;
-}
-
-/* 复用 .field-label 的字号与行高，左右两栏的标题才会在同一条基线上 */
-.alert-tpl-guide-label {
-  position: absolute;
-  top: 0;
-  left: 0;
-  right: 0;
-  height: 18px;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  line-height: 18px;
-  color: var(--text-muted);
-}
-
-/* 「复制」做成文字按钮而不是 Button 组件：Button 最小号也有 26px 高，
-   会把这一行撑得比左侧字段标签高，两栏标题就对不齐了。 */
-.alert-tpl-copy {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  padding: 0;
-  border: none;
-  background: none;
-  font: inherit;
-  font-size: var(--font-size-xs);
-  line-height: inherit;
-  color: var(--text-muted);
-  cursor: pointer;
-}
-
-.alert-tpl-copy:hover {
-  color: var(--accent);
-}
-
-/* 样例原样展示：pre 保留换行，长行折行而不是横向滚动（用户是要照着抄的） */
-.alert-tpl-sample {
-  position: absolute;
-  inset: 24px 0 0 0;
-  margin: 0;
-  padding: 10px 12px;
-  background: var(--bg-hover);
-  border-radius: var(--radius);
-  font-family: var(--font-mono);
-  font-size: var(--font-size-xs);
-  line-height: 1.6;
-  color: var(--text-secondary);
-  white-space: pre-wrap;
-  word-break: break-word;
-  user-select: text;
-  overflow: auto;
-}
-
-.alert-tpl-guide-note {
-  margin: 0;
-  font-size: var(--font-size-xs);
-  line-height: 1.6;
-  color: var(--text-muted);
-}
-
-/* 规则名 + 归属用户徽章，超长省略。间隙给到 8px：12px 字号下规则名与徽章
-   贴在一起会读成一句话（「虚拟机CPU告警admin」） */
-.alert-hist-rule {
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
-  min-width: 0;
-  max-width: 100%;
-}
-
-.alert-hist-metric {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  white-space: nowrap;
-}
-
-.alert-hist-metric-icon {
-  display: inline-flex;
-  color: var(--accent);
-}
-
-/* 数值：一条 4px 占比 + 阈值刻度 + 数字，压在一行里。
-   刻度是这一格的灵魂 —— 「92%，阈值 85%」读成一句话，条形只负责给出直观印象。 */
-.alert-hist-value {
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
-  min-width: 0;
-}
-
-.alert-hist-bar {
-  position: relative;
-  /* 基准取 96px 而不是 auto：条里没有内容，basis 给 auto 会直接缩到
-     min-width，表格里那条永远是最短的 40px，刻度位置根本看不清。
-
-     max-width 放到 160px：定宽布局下「数值」列会按比例变宽（见 hostColumns 的
-     注释），宽屏上多出来的那一截由这根条吸收，格子右边不会又空出一块。 */
-  flex: 1 1 96px;
-  min-width: 40px;
-  max-width: 160px;
-  height: 4px;
-  border-radius: var(--radius-pill);
-  background: var(--bg-hover);
-}
-
-.alert-hist-bar-fill {
-  position: absolute;
-  inset: 0 auto 0 0;
-  border-radius: inherit;
-}
-
-/* 阈值刻度：细条上的深色刻度在深色填充上会糊掉，改成一道亮缺口 + 一圈暗边 ——
-   无论填充是绿是橙是红都能看清刻度在哪 */
-.alert-hist-bar-threshold {
-  position: absolute;
-  top: -2px;
-  bottom: -2px;
-  width: 2px;
-  border-radius: 2px;
-  background: var(--bg-elevated);
-  box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.22);
-}
-
-.alert-hist-num {
-  font-family: var(--font-mono);
-  font-weight: 600;
-  font-variant-numeric: tabular-nums;
-  white-space: nowrap;
-}
-
-.alert-hist-thr {
-  font-size: var(--font-size-xs);
-  color: var(--text-muted);
-  white-space: nowrap;
-}
 
 /* ---------------------------------------------------------------------------
    告警通知渠道：渠道标题行 + 渠道内的表单呼吸感
@@ -8820,9 +8594,6 @@ body.is-col-resizing * {
 /* 5) 关键辅助文字提对比度：#8c8c8c 在白底约 3.5:1，12px 下难以辨认。
       历史表的阈值文案与相对时间同属一类，必须一起抬，否则只修一半。
       :not(.field-message-error) 是为了不把真正的错误红字一起盖掉。 */
-.page-alerts .alert-hist-rel,
-.page-alerts .alert-hist-repeat,
-.page-alerts .alert-hist-thr,
 .page-alerts .field-message:not(.field-message-error),
 .page-alerts .alc-mail-desc {
   color: var(--text-secondary);
@@ -8851,28 +8622,8 @@ body.is-col-resizing * {
   text-align: center;
 }
 
-/* 历史表每行的指标图标原来是品牌蓝：刚删掉蓝色竖条，别让蓝色噪音从图标回来。 */
-.page-alerts .alert-hist-metric-icon {
-  color: var(--text-secondary);
-}
-
 /* 控件高度统一在文件前部的 .page-alerts .table-dense 一处定义（32px），
    这里不再重复声明，避免同一选择器出现两个值。 */
-
-/* 7) 历史表的时间/数值列本来就是等宽数字（.alert-hist-num / .alert-hist-abs），
-      不再重复声明。 */
-
-/* 8) 失败原因可见：贴在「投递状态」徽章下方，失败时才渲染。
-      触屏没有 hover、键盘也读不到 title，这一行必须真实存在于文档流里。 */
-.page-alerts .alert-hist-detail {
-  display: block;
-  max-width: 100%;
-  margin-top: 2px;
-  font-size: var(--font-size-xs);
-  line-height: 1.5;
-  color: var(--text-secondary);
-  overflow-wrap: anywhere;
-}
 
 /* 9) 规则删除后的撤销条 */
 .page-alerts .alert-undo-row {
@@ -9078,25 +8829,15 @@ body.is-col-resizing * {
   background: var(--bg-hover);
 }
 
-/* 推送来源开关：默认两列、宽屏三列的紧凑开关格。
-   10 个来源排成一列时这张卡会占掉大半屏，而它们只是「发不发」的布尔开关；
-   两列后仍是同一组配置，但高度减半。 */
+/* 推送来源开关：每格 300px 起步、按容器宽度自动开列。
+   10 个来源排成一列会占掉大半屏，而它们只是「发不发」的布尔开关；
+   固定三列时，宽屏上一格能到 500px 以上，文案却只有一半宽，开关前面
+   就拖出一大片空白。改成 auto-fill 后列数跟着容器走，宽屏自动多开一列，
+   卡片回到「文案 + 开关」的距离，不再靠右对齐硬撑宽度。 */
 .page-alerts .alert-switch-grid {
   display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(300px, 1fr));
   gap: 8px;
-}
-
-@media (min-width: 1280px) {
-  .page-alerts .alert-switch-grid {
-    grid-template-columns: repeat(3, minmax(0, 1fr));
-  }
-}
-
-@media (max-width: 600px) {
-  .page-alerts .alert-switch-grid {
-    grid-template-columns: minmax(0, 1fr);
-  }
 }
 
 /* 设置行统一「文案在左、开关在右」；Switch 组件本身是开关在前，
@@ -9138,11 +8879,12 @@ body.is-col-resizing * {
   color: var(--text-secondary);
 }
 
-/* 格子只有一行的宽度，长说明最多两行，免得一行文字把整格撑高 */
+/* 格子变窄后长说明会折到第三行（含「已停止推送 ·」前缀的最长几条），
+   截在第三行既不会把整格撑高，也不至于把说明末尾的括注切掉 */
 .page-alerts .alert-switch-grid .switch-hint {
   display: -webkit-box;
   -webkit-box-orient: vertical;
-  -webkit-line-clamp: 2;
+  -webkit-line-clamp: 3;
   overflow: hidden;
   line-height: 1.45;
 }
@@ -9176,8 +8918,22 @@ body.is-col-resizing * {
   grid-column: 1 / -1;
 }
 
+/* 邮件渠道：收件地址、重复提醒间隔、最多提醒次数同排，
+   地址拿宽一些，两个数字框等分剩余空间 */
+.page-alerts .alert-form-grid--email {
+  grid-template-columns: minmax(0, 2fr) repeat(2, minmax(0, 1fr));
+}
+
+/* 通用 Webhook：签名密钥、钉钉加签密钥、冷却时间同排 —— 三者都是
+   「这条请求怎么签、多久发一次」的可选参数，等分即可 */
+.page-alerts .alert-form-grid--hook {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+
 @media (max-width: 900px) {
-  .page-alerts .alert-form-grid {
+  .page-alerts .alert-form-grid,
+  .page-alerts .alert-form-grid--email,
+  .page-alerts .alert-form-grid--hook {
     grid-template-columns: minmax(0, 1fr);
   }
 }
@@ -9325,6 +9081,23 @@ body.is-col-resizing * {
   margin-bottom: 10px;
   font-size: var(--font-size-sm);
   color: var(--text-secondary);
+}
+
+/* 阈值输入 + 单位：单位要贴着数字，否则「168」会被当成百分比读 */
+.page-alerts .alert-rule-threshold {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.page-alerts .alert-rule-threshold .input {
+  min-width: 0;
+}
+
+.page-alerts .alert-rule-unit {
+  flex-shrink: 0;
+  font-size: var(--font-size-xs);
+  color: var(--text-muted);
 }
 
 /* 11) 窄屏规则表：8 列横滚改成一条规则一张卡。
@@ -13676,6 +13449,21 @@ button.pbs-task-row:focus-visible {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+/* 同一镜像展开成多份副本时，每行要在窄屏也能分出「在哪」：
+   840px 以下第三列（适用场景）整列收起，节点就补在名称后面；
+   宽屏第三列已经写了「节点 x」，这里不再重复。 */
+.os-row-variant-node {
+  display: none;
+  font-weight: 500;
+  color: var(--text-muted);
+}
+
+@media (max-width: 840px) {
+  .os-row-variant-node {
+    display: inline;
+  }
 }
 
 /* 数字列：12px 等宽、tabular-nums —— 一列数字纵向对齐，扫读时不用逐个对位。

@@ -393,6 +393,9 @@ async def evaluate(owner: Optional[str] = None) -> List[Dict[str, Any]]:
             "result": "sent" if ok else "failed",
             "detail": detail,
             "kind": "alarm",
+            # 容量将满还能腾空间（重要）；GC / 磁盘异常已经是故障（严重）
+            "severity": "major" if item["kind"] == "capacity" else "critical",
+            "message": text,
         }
         await alerting.record(
             entry,
@@ -441,6 +444,10 @@ async def evaluate(owner: Optional[str] = None) -> List[Dict[str, Any]]:
                 "result": "sent" if ok else "failed",
                 "detail": detail,
                 "kind": "recovery",
+                "severity": "major"
+                if str(row.get("metric")) == "pbs_capacity"
+                else "critical",
+                "message": text,
             },
             source=alerting.SOURCE_PBSGUARD,
             channels=alerting.channel_ids(feishu, email_cfg, webhook_cfg),

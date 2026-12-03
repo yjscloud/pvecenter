@@ -462,7 +462,16 @@ export function VmDetail() {
       await runner.run(vmsApi.updateConfig(node, vmid, { name }), {
         title: t('vmDetail.renameTask', { name }),
         node,
-        invalidate: [['vm', node, vmid], ['vms']],
+        // 受管主机名由后端跟着改（SSH 安全 / 端口进程 / 安全基线共用一份），
+        // 同时作废这几页的查询，避免用户切过去时还看到缓存里的旧名字。
+        invalidate: [
+          ['vm', node, vmid],
+          ['vms'],
+          ['ssh'],
+          ['ports'],
+          ['baseline'],
+          ['host-audit'],
+        ],
       });
       setRenameOpen(false);
     } catch {
@@ -918,7 +927,17 @@ export function VmDetail() {
             await runner.run(vmsApi.delete(node, vmid, true), {
               title: t('vmDetail.deleteTask', { name: vm.name || vmid }),
               node,
-              invalidate: [['vms'], ['cluster'], ['storages']],
+              invalidate: [
+                ['vms'],
+                ['cluster'],
+                ['storages'],
+                /* 这台机器若登记成了受管主机，后端已清掉四套安全数据；页面
+                   缓存不失效的话，切回安全页还会看到它。 */
+                ['ports'],
+                ['baseline'],
+                ['ssh'],
+                ['host-audit'],
+              ],
               destructive: true,
             });
             setDeleteOpen(false);

@@ -184,6 +184,17 @@ async def put_config(
     user: Dict[str, Any] = Depends(ADMIN),
 ) -> Dict[str, Any]:
     """保存配置。``api_key`` 留空表示沿用旧密钥（与腾讯云那套约定一致）。"""
+    # 显式清空模型列表时必须同时停用 AI 助手；否则一次空提交就会让
+    # 「已启用但没有任何模型」的半残状态上线。
+    if (
+        "providers" in payload
+        and not payload.get("providers")
+        and payload.get("enabled", True)
+    ):
+        raise HTTPException(
+            status_code=400,
+            detail="至少保留一个 AI 模型；如要停用 AI 助手，请同时关闭「启用」开关",
+        )
     saved = await ai.save_config(payload)
     await security.audit(
         request,

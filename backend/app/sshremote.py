@@ -345,6 +345,11 @@ async def save_host(raw: Dict[str, Any], username: str = "") -> Dict[str, Any]:
         await ownership.set_owner(
             ownership.KIND_SSH_HOST, str(item.get("id") or ""), username
         )
+    # 绑定到虚拟机就等于认领了这个 VMID：撤掉「已回收」墓碑。少了这一步，
+    # 手工添加并绑定的主机一旦撞上删除容器（或删了再建）留下的墓碑，会被对账
+    # 当成「回收后复用」的残留清掉 —— 刚接入的服务器过几分钟自己消失。
+    if _has_guest_binding(item):
+        await forget_reclaimed(str(item.get("conn_id") or ""), item.get("vmid"))
     # 新建 / 编辑（含「刚接入、指纹已采纳」）之后，总览缓存里的机器清单已经过时
     await _invalidate_report_cache(str(item.get("id") or ""))
     # 地址 / 凭据可能变了：把池里的旧连接丢掉，下次用新配置重连
@@ -449,18 +454,45 @@ async def purge_host(host_id: str) -> int:
     return removed
 
 
-def _is_vm_host(row: Dict[str, Any], vmid: int, conn_id: str = "") -> bool:
-    """这一行是不是「面板为某台虚拟机登记」的主机（且是那一台）。
+def _has_guest_binding(row: Dict[str, Any]) -> bool:
+    """这台主机是否被**显式绑定**到某台虚拟机（连接 + VMID 都齐全）。
 
-    只认 ``origin=panel``：手工添加的主机与虚拟机的生命周期无关，即便凑巧
-    写了同一个 VMID 也不该被面板的删除动作牵连。
+    与 ``origin=panel`` 分开看：手工添加的主机也可以在表单里选「对应的虚拟机」，
+    那时它就不再是「一台与虚拟机无关的机器」—— 虚拟机被删掉后，这条记录只会
+    变成每轮巡检都白拨 SSH 的幽灵。只绑了一半（缺连接 id 或缺 VMID）的不算：
+    那种记录无法可靠地认定属于哪台机器，猜错会误删用户手工添加的主机。
+    """
+    return (
+        _as_vmid(row.get("vmid")) is not None
+        and bool(str(row.get("conn_id") or "").strip())
+    )
+
+
+def _is_vm_host(row: Dict[str, Any], vmid: int, conn_id: str = "") -> bool:
+    """这一行是不是「登记在某台虚拟机上」的主机（且是那一台）。
+
+    认两种行：``origin=panel``（面板下发时自动登记），以及显式绑定了
+    ``(conn_id, vmid)`` 的手工主机（见 :func:`_has_guest_binding`）。
+
+    **手工主机必须连接 id 完全一致**才认：库里存量的手工主机有不少
+    ``conn_id='default'`` 这类历史值（连接删除重建后留下的），拿它去和当前连接
+    比对只会得出「不属于这台机器」的结论。宁可漏清理一条，也不能把用户的
+    手工记录当成别的机器的残留删掉。面板下发的行保持原来的宽松口径（任一侧
+    为空就只比 VMID），因为它的关联由面板自己维护。
 
     匹配**只看连接 + VMID，不看节点名**：PVE 的 VMID 在集群内唯一，而节点名
     会在迁移之后变得过时 —— 按 ``node`` 匹配的话，机器一迁移，它上面登记的
     受管主机就会被当成「虚拟机已不存在」误删。
     """
-    if not is_panel_managed(row):
-        return False
+    panel = is_panel_managed(row)
+    if not panel:
+        if not _has_guest_binding(row):
+            return False
+        # 手工主机只在「删除请求明确指向同一条连接」时才跟着清理；缺连接 id
+        # （老数据 / 未指定）一律不猜 —— 多套 PVE 里 VMID 会重复。
+        asked = str(conn_id or "").strip()
+        if not asked or str(row.get("conn_id") or "").strip() != asked:
+            return False
     if _as_vmid(row.get("vmid")) != int(vmid):
         return False
     stored = str(row.get("conn_id") or "")
@@ -472,10 +504,11 @@ def _is_vm_host(row: Dict[str, Any], vmid: int, conn_id: str = "") -> bool:
 async def purge_vm_hosts(
     vmid: int, conn_id: str = "", *, node: str = "", name: str = ""
 ) -> List[str]:
-    """虚拟机被删除后，清掉面板登记在它上面的受管主机，返回已清理的 host_id。
+    """虚拟机被删除后，清掉登记/绑定在它上面的受管主机，返回已清理的 host_id。
 
-    由 ``DELETE /api/vms/{node}/{vmid}`` 与批量删除（``app.bulk``）调用。VMID 在
-    面板之外被删掉的情况走 :func:`reconcile_panel_hosts` 兜底。
+    由虚拟机 / 容器的单机删除与批量删除调用（``app.routers.vms``、
+    ``app.routers.lxc``、``app.bulk``）。VMID 在面板之外被删掉的情况走
+    :func:`reconcile_panel_hosts` 兜底。
 
     三件事的顺序是有讲究的：
 
@@ -506,6 +539,151 @@ async def purge_vm_hosts(
 
     await forget_pending_registration(conn_id, stored_node, vmid)
     return removed
+
+
+# --------------------------------------------------------------- 虚拟机改名同步
+#: 面板下发主机的显示名格式：``web01（pve/107）``。创建时按虚拟机名拼出来，
+#: 改名时也要按同一格式重拼 —— 否则同一台机器在界面上会换一种写法出现。
+_AUTO_HOST_NAME_RE = re.compile(r"（[^（）]*/(?P<vmid>\d+)）$")
+
+
+def managed_host_name(vm_name: str, node: Any, vmid: Any) -> str:
+    """面板下发主机的显示名：``<虚拟机名>（<节点>/<VMID>）``。"""
+    return f"{str(vm_name or '').strip()}（{str(node or '').strip()}/{vmid}）"
+
+
+def _is_auto_host_name(name: Any, vmid: Any) -> bool:
+    """这个显示名是不是登记时按「虚拟机名（节点/VMID）」自动拼出来的。
+
+    只有自动命名的行才跟着虚拟机改名：用户手工改过的名字（不含 VMID 后缀、
+    或后缀对不上）是用户自己的命名，不该被面板覆盖。
+    """
+    match = _AUTO_HOST_NAME_RE.search(str(name or ""))
+    return bool(match) and _as_vmid(match.group("vmid")) == _as_vmid(vmid)
+
+
+async def _rename_report_cache(host_id: str, name: str) -> None:
+    """主机改名后同步巡检快照里的名字（不删快照、不清缓存）。
+
+    以前这里调 :func:`_invalidate_report_cache`：它按「主机已变」的语义删掉
+    落库快照并清空内存缓存。改名并没有换主机，删快照只会让「端口进程 / 安全
+    基线」的总览少这一台，等后台重扫或强制刷新才回来 —— 正是用户看到的
+    「改名后服务器列表暂时消失」。原地改名字即可。
+    """
+    try:
+        from . import inspection, reportcache
+    except Exception:  # noqa: BLE001
+        logger.debug("加载巡检报告缓存模块失败", exc_info=True)
+        return
+    try:
+        await inspection.rename_host(host_id, name)
+    except Exception:  # noqa: BLE001 - 改名已经成功，快照同步失败只影响显示
+        logger.warning("同步主机 %s 的巡检快照名称失败", host_id, exc_info=True)
+    try:
+        reportcache.rename_host(host_id, name)
+    except Exception:  # noqa: BLE001
+        logger.debug("同步主机 %s 的内存报告名称失败", host_id, exc_info=True)
+
+
+async def _set_managed_host_name(host_id: str, name: str, actor: str = "") -> bool:
+    """更新一台受管主机的显示名，并同步巡检快照里的名字。失败只记日志。"""
+    if not host_id or not name:
+        return False
+    try:
+        async with database.connect() as db:
+            await db.execute(
+                "UPDATE ssh_hosts SET name = ?, updated = ?, updated_by = ? WHERE id = ?",
+                (name, int(time.time()), str(actor or "")[:64], host_id),
+            )
+            await db.commit()
+    except Exception:  # noqa: BLE001 - 改名本身已经成功，同步失败不该让接口报错
+        logger.warning("同步受管主机 %s 的名称失败", host_id, exc_info=True)
+        return False
+    # 「SSH 安全 / 端口进程 / 安全基线」里的旧名字一并换掉：只改快照内容，
+    # 不删快照，避免改名瞬间列表少一台（见 _rename_report_cache）。
+    await _rename_report_cache(host_id, name)
+    return True
+
+
+async def _rename_pending_host(conn_id: str, vmid: int, name: str, node: str = "") -> int:
+    """待登记队列里的机器还没落主机行，把队列里的名字也一起改掉。
+
+    否则 DHCP 机器在「改名前已入队、改名后才自报地址」这条路径上，登记时又会
+    用回旧名字 —— 看起来就像本次同步没生效。
+    """
+    data = await _load_pending()
+    if not data:
+        return 0
+    changed = 0
+    for item in data.values():
+        if _as_vmid(item.get("vmid")) != vmid:
+            continue
+        stored_conn = str(item.get("conn_id") or "")
+        asked_conn = str(conn_id or "")
+        if stored_conn and asked_conn and stored_conn != asked_conn:
+            continue
+        target = managed_host_name(name, node or item.get("node") or "", vmid)
+        if str(item.get("name") or "") == target:
+            continue
+        item["name"] = target
+        changed += 1
+    if changed:
+        try:
+            await store.set_setting(PENDING_KEY, json.dumps(data, ensure_ascii=False))
+        except Exception:  # noqa: BLE001
+            logger.warning("同步待登记主机名称失败（%s/%s）", conn_id, vmid, exc_info=True)
+            return 0
+    return changed
+
+
+async def rename_vm_hosts(
+    vmid: Any, conn_id: str = "", *, node: str = "", name: str = "", actor: str = ""
+) -> int:
+    """虚拟机改名后，把面板为它登记的受管主机名一起改掉。
+
+    「SSH 安全 / 端口进程 / 安全基线」三页展示的都是 ``ssh_hosts.name``，而它是
+    创建虚拟机时复制过来的。改名只改 PVE 配置的话，那三页会一直显示旧名字，
+    看起来像另一台机器。这里按 ``(连接, VMID)`` 找到同一台机器的登记行同步过去。
+
+    只改 ``origin=panel`` 且名字还是自动格式的行：手工添加的主机、以及用户手工
+    改过名字的主机保持原样。返回实际更新的登记数（含「等地址」队列项）；
+    失败只记日志。
+    """
+    vmid_value = _as_vmid(vmid)
+    target = str(name or "").strip()
+    if vmid_value is None or not target:
+        return 0
+    try:
+        rows = await list_hosts()
+    except Exception:  # noqa: BLE001 - 同步失败不影响改名结果
+        logger.warning("读取受管主机失败，跳过名称同步（%s/%s）", conn_id, vmid_value, exc_info=True)
+        return 0
+
+    changed = 0
+    for row in rows:
+        # 只有面板下发的行跟着虚拟机改名：手工添加的主机即便绑定了这台机器，
+        # 名字也是用户自己起的（清理时仍按绑定关系处理，见 _is_vm_host）。
+        if not is_panel_managed(row) or not _is_vm_host(row, vmid_value, conn_id):
+            continue
+        current = str(row.get("name") or "")
+        if not _is_auto_host_name(current, vmid_value):
+            continue  # 用户手工命名的行不覆盖
+        new_name = managed_host_name(target, node or row.get("node") or "", vmid_value)
+        if new_name == current:
+            continue
+        if await _set_managed_host_name(str(row.get("id") or ""), new_name, actor):
+            changed += 1
+
+    changed += await _rename_pending_host(conn_id, vmid_value, target, node)
+    if changed:
+        logger.info(
+            "虚拟机 %s/%s 已改名为 %s，%d 台受管主机名称同步完成",
+            node or "-",
+            vmid_value,
+            target,
+            changed,
+        )
+    return changed
 
 
 # ------------------------------------------------- 「已回收」墓碑与补偿队列
@@ -920,6 +1098,12 @@ async def reconcile_panel_hosts() -> Dict[str, Any]:
     :func:`purge_vm_hosts` 根本没机会执行 —— 没有这一步，那台机器会永远留在
     四套安全数据里，每轮巡检都往一个不存在的地址拨 SSH。
 
+    **只核对 ``origin=panel``。** 手工添加（即便绑定了虚拟机）的主机归用户所有，
+    后台作业不做删除：库里有大量 ``conn_id='default'`` 这类连接删除重建后留下
+    的历史值，拿它去对账会被判成「所属连接已删除」，一觉醒来少几台机器。
+    手工主机只在用户**显式删除虚拟机**时按当前连接精确匹配清理（见
+    :func:`_is_vm_host`）。
+
     三条判定（按优先级），避免一次网络抖动变成批量误删：
 
     1. **墓碑优先**：``(连接, VMID)`` 出现在墓碑里，说明面板删过这台机器 ——
@@ -952,6 +1136,7 @@ async def reconcile_panel_hosts() -> Dict[str, Any]:
         retried = {"checked": 0, "removed": 0, "pending": 0}
 
     rows = await list_hosts()
+    # 只核对面板下发的行：手工主机归用户所有，后台作业不替用户删（见函数说明）。
     hosts = [
         row
         for row in rows
@@ -970,6 +1155,7 @@ async def reconcile_panel_hosts() -> Dict[str, Any]:
             "checked": 0,
             "removed": 0,
             "hosts": [],
+            "renamed": [],
             "pending": pending,
             "retried": retried,
             "tombstoned": 0,
@@ -985,6 +1171,7 @@ async def reconcile_panel_hosts() -> Dict[str, Any]:
             "checked": 0,
             "removed": 0,
             "hosts": [],
+            "renamed": [],
             "pending": pending,
             "retried": retried,
             "tombstoned": 0,
@@ -993,7 +1180,7 @@ async def reconcile_panel_hosts() -> Dict[str, Any]:
             "unresolved": unresolved,
         }
 
-    inventory: Dict[str, set] = {}
+    inventory: Dict[str, Dict[int, Dict[str, str]]] = {}
     for profile, client in all_connection_clients():
         cid = str(profile.get("id") or "")
         try:
@@ -1003,12 +1190,19 @@ async def reconcile_panel_hosts() -> Dict[str, Any]:
                 "读取 PVE 连接 %s 的虚拟机清单失败，本轮跳过其受管主机：%s", cid, exc
             )
             continue
-        # 只留 vmid：见 _is_vm_host 里「为什么不比节点名」的说明
+        # 只留 vmid + 名称 / 节点：见 _is_vm_host 里「为什么不比节点名」的说明。
+        # 名称用来顺手修掉「虚拟机在面板外改过名」的受管主机显示名。
         inventory[cid] = {
-            int(vm["vmid"]) for vm in (resources or []) if vm.get("vmid") is not None
+            int(vm["vmid"]): {
+                "name": str(vm.get("name") or ""),
+                "node": str(vm.get("node") or ""),
+            }
+            for vm in (resources or [])
+            if vm.get("vmid") is not None
         }
 
     removed: List[str] = []
+    renamed: List[str] = []
     skipped: List[str] = []
     failed: List[str] = []
     tombstoned = 0
@@ -1027,7 +1221,23 @@ async def reconcile_panel_hosts() -> Dict[str, Any]:
             elif cid not in known_conns:
                 reason = "所属 PVE 连接已被删除"
             elif cid in inventory:
-                if vmid in inventory[cid]:
+                seen = inventory[cid].get(vmid)
+                if seen is not None:
+                    # 虚拟机改名（面板外改的 / 面板重启期间改的）也在这里补齐：
+                    # 只同步自动命名的行，用户手工起的名字保持原样。
+                    current = str(row.get("name") or "")
+                    if (
+                        is_panel_managed(row)
+                        and seen["name"]
+                        and _is_auto_host_name(current, vmid)
+                    ):
+                        target = managed_host_name(
+                            seen["name"], seen["node"] or row.get("node") or "", vmid
+                        )
+                        if target != current and await _set_managed_host_name(
+                            host_id, target
+                        ):
+                            renamed.append(host_id)
                     continue
                 reason = "虚拟机已不存在"
             else:
@@ -1059,10 +1269,17 @@ async def reconcile_panel_hosts() -> Dict[str, Any]:
             len(unresolved),
             ", ".join(unresolved[:10]),
         )
+    if renamed:
+        logger.info(
+            "受管主机核对：%d 台的显示名已跟随虚拟机改名：%s",
+            len(renamed),
+            ", ".join(renamed[:10]),
+        )
     return {
         "checked": len(hosts),
         "removed": len(removed),
         "hosts": removed,
+        "renamed": renamed,
         "pending": pending,
         "retried": retried,
         "tombstoned": tombstoned,
@@ -2283,6 +2500,9 @@ async def evaluate_fleet() -> List[Dict[str, Any]]:
                 "result": "sent" if ok else "failed",
                 "detail": detail,
                 "kind": "alarm",
+                # 远程主机登录爆破属于安全事件，按「严重」归档
+                "severity": "critical",
+                "message": text,
             }
             await alerting.record(
                 entry,
@@ -2333,6 +2553,8 @@ async def evaluate_fleet() -> List[Dict[str, Any]]:
                 "result": "sent" if ok else "failed",
                 "detail": detail,
                 "kind": "recovery",
+                "severity": "critical",
+                "message": text,
             },
             source=alerting.SOURCE_SSHREMOTE,
             channels=alerting.channel_ids(

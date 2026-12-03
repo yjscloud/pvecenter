@@ -64,6 +64,12 @@ router = APIRouter(prefix="/api", tags=["backups"])
 
 logger = logging.getLogger(__name__)
 
+#: 备份页的**只读**入口：归档列表 / 统计 / 受保护清单 / 计划。
+#: ``backup.view`` 给只读角色；创建 / 恢复 / 删除仍要求 vm.backup / ct.backup。
+BACKUP_VIEW = security.require_any_permission(
+    "backup.view", "vm.backup", "ct.backup"
+)
+
 
 # ================================================================ 备份统计
 # 备份失败的杀伤力在于「事前不知道」：备份页只有归档列表，没人盯着任务
@@ -78,7 +84,7 @@ BACKUP_STATS_TTL = 30.0
 async def backup_stats(
     days: int = Query(default=7, ge=1, le=90),
     fresh: bool = Query(False, description="绕过 30 秒统计缓存，立刻重新向 PVE 取数"),
-    user: Dict[str, Any] = Depends(security.require_any_permission("vm.backup", "ct.backup")),
+    user: Dict[str, Any] = Depends(BACKUP_VIEW),
 ) -> Dict[str, Any]:
     """最近 N 天的备份任务成败统计，跨所有已保存的 PVE。
 
@@ -287,6 +293,19 @@ def _connection_scope() -> str:
     return requested_connection() or str(store.get_active_connection_id() or "")
 
 
+def _region_backup_visible(user: Dict[str, Any], connection_id: str) -> bool:
+    """区域管理员对**本区域连接**的备份是否整体可见。
+
+    区域管理员的职责是「管理指派区域内的全部机器」，备份跟着机器走，不能因为
+    归档 owner 是别人就整页空白 —— 统计接口早已按区域放行，列表 / 计划 /
+    受保护备份此前仍按归属人过滤，导致「能看到机器却看不到它的备份」（测试
+    缺陷 D3）。这里把口径统一成：区域管理员的可见范围 = 区域内的连接。
+    """
+    if not security.is_region_admin(user):
+        return False
+    return security.region_in_scope(user, store.connection_region(connection_id))
+
+
 async def _require_backup_targets(
     user: Dict[str, Any],
     node: Optional[str],
@@ -395,6 +414,13 @@ async def assert_backup_access(
     is_backup = bool(item) and (
         str(item.get("type") or "") == "backup" or "vzdump" in volid
     )
+    # 区域管理员对本区域的备份与机器一视同仁：能看列表，也要能下载 / 删除 /
+    # 恢复，否则「可见不可操作」只是把 403 从列表搬到了按钮上。
+    # strict_missing=False 是通用存储卷删除，只对确认是备份归档的卷放行。
+    if _region_backup_visible(user, _connection_scope()) and (
+        strict_missing or is_backup
+    ):
+        return
 
     marker = _owner_of(str((item or {}).get("notes") or ""))
     vmid = (item or {}).get("vmid") or _vmid_from_volid(volid)
@@ -459,13 +485,16 @@ async def _visible_protected(
         return None, records
     vm_owners = await ownership.guest_owners_map()
     connection_id = _connection_scope()
-    return scope, [
-        r
-        for r in records
-        if ownership.sees(
-            scope, _protected_record_owner(r, vm_owners, connection_id)
+
+    def _visible(record: Dict[str, Any]) -> bool:
+        # 记录自带 connection 时以它为准：同一区域可能有多条连接，不能拿当前
+        # 作用域去判另一条连接上的归档。
+        rid = str(record.get("connection") or connection_id)
+        return _region_backup_visible(user, rid) or ownership.sees(
+            scope, _protected_record_owner(record, vm_owners, rid)
         )
-    ]
+
+    return scope, [r for r in records if _visible(r)]
 
 
 async def assert_protected_access(user: Dict[str, Any], record: Dict[str, Any]) -> None:
@@ -473,9 +502,12 @@ async def assert_protected_access(user: Dict[str, Any], record: Dict[str, Any]) 
     scope = await security.visible_owners(user)
     if scope is None:
         return
+    record_conn = str(record.get("connection") or _connection_scope())
+    if _region_backup_visible(user, record_conn):
+        return
     vm_owners = await ownership.guest_owners_map()
     if not ownership.sees(
-        scope, _protected_record_owner(record, vm_owners, _connection_scope())
+        scope, _protected_record_owner(record, vm_owners, record_conn)
     ):
         raise HTTPException(
             status_code=403,
@@ -654,7 +686,7 @@ async def list_backups(
     limit: Optional[int] = Query(
         None, ge=1, description="只返回前 N 条（默认全量）；总数见 X-Total-Count"
     ),
-    user: Dict[str, Any] = Depends(security.require_any_permission("vm.backup", "ct.backup")),
+    user: Dict[str, Any] = Depends(BACKUP_VIEW),
 ) -> List[Dict[str, Any]]:
     """List backup archives across the cluster (or one node/storage/VM)."""
     # 指定了节点就必须查那台 PVE：节点名在每套集群上都是本地的，落到「当前
@@ -719,6 +751,7 @@ async def list_backups(
     #   2. 按 (连接, 节点, 存储, vmid) 缓存 20 秒，与 /storages/content 同一口径。
     # 缓存只存 PVE 的原始条目；归属过滤仍按当前用户现算，缓存不会成为越权通道。
     cid = _connection_scope()
+    region_ok = _region_backup_visible(user, cid)
 
     async def _content(target_node: str, target_storage: str) -> Any:
         async def _load() -> Any:
@@ -766,8 +799,9 @@ async def list_backups(
                 item.get("vmid"),
                 _connection_scope(),
             )
-            # 三态判定：scope 可能是 None（管理员）/ 用户名集合（租户视角）
-            if not ownership.sees(scope, owner):
+            # 三态判定：scope 可能是 None（管理员）/ 用户名集合（租户视角）；
+            # 区域管理员在区域内整体放行，否则备份页会与机器列表口径不一致。
+            if not (region_ok or ownership.sees(scope, owner)):
                 continue
             output.append(
                 {
@@ -1168,7 +1202,7 @@ async def download_backup(
     connection: Optional[str] = Query(
         None, description="目标 PVE 连接 id（浏览器直接开链接，带不了请求头）"
     ),
-    user: Dict[str, Any] = Depends(security.require_any_permission("vm.backup", "ct.backup")),
+    user: Dict[str, Any] = Depends(BACKUP_VIEW),
 ) -> StreamingResponse:
     """把归档文件流给浏览器下载。
 
@@ -1333,7 +1367,7 @@ async def download_backup(
 async def list_protected_backups(
     request: Request,
     verify: bool = Query(False, description="是否顺带与 PVE 实际内容核对一次"),
-    user: Dict[str, Any] = Depends(security.require_any_permission("vm.backup", "ct.backup")),
+    user: Dict[str, Any] = Depends(BACKUP_VIEW),
 ) -> Dict[str, Any]:
     """受保护备份清单（可选现场核对，核对结果会刷新每条的状态）。
 
@@ -1496,7 +1530,7 @@ def _prune_string(value: Any) -> str:
 
 @router.get("/backups/jobs")
 async def list_backup_jobs(
-    user: Dict[str, Any] = Depends(security.require_any_permission("vm.backup", "ct.backup")),
+    user: Dict[str, Any] = Depends(BACKUP_VIEW),
 ) -> List[Dict[str, Any]]:
     client = get_client()
     try:
@@ -1505,6 +1539,8 @@ async def list_backup_jobs(
         _raise(exc)
 
     scope = await security.visible_owners(user)
+    # 区域管理员：本区域的备份计划整体可见（与列表 / 统计同一口径，见 D3）。
+    region_ok = _region_backup_visible(user, _connection_scope())
     # 计划里 vmid 所属机器的**当前**归属优先；机器已删除 / 无主时回落到创建者标记
     vm_owners = await ownership.guest_owners_map()
     output: List[Dict[str, Any]] = []
@@ -1518,7 +1554,7 @@ async def list_backup_jobs(
             _connection_scope(),
         )
         # 用户隔离：普通用户只保留生效归属为自己的计划（三态：None / 集合 / 单值）
-        if not ownership.sees(scope, owner):
+        if not (region_ok or ownership.sees(scope, owner)):
             continue
         output.append(
             {
@@ -1623,6 +1659,8 @@ async def _require_job_access(
     回落到 comment 里的创建者标记，两者都不是则拒绝。"""
     scope = await security.visible_owners(user)
     if scope is None:
+        return
+    if _region_backup_visible(user, _connection_scope()):
         return
     owner = _owner_of(str((job or {}).get("comment") or ""))
     if job:

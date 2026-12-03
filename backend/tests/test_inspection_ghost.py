@@ -18,11 +18,33 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 os.environ.setdefault("SECRET_KEY", "test-secret-key-for-unit-tests-only")
 
-from app import inspection, localhost, sshremote  # noqa: E402
+from app import inspection, localhost, reportcache, sshremote  # noqa: E402
 
 
 def run(coro):
     return asyncio.run(coro)
+
+
+class TestRenameReportPayload:
+    """改名只改快照里的名字，不能把整台主机从列表里删掉。"""
+
+    def test_renames_nested_reports_in_place(self) -> None:
+        payload = {
+            "hosts": [
+                {"host_id": "h1", "name": "web1（pve/100）", "score": 80},
+                {"host_id": "h2", "name": "db（pve/101）", "score": 90},
+            ]
+        }
+
+        assert reportcache._rename_in(payload, "h1", "prod-web（pve/100）") is True
+        assert payload["hosts"][0]["name"] == "prod-web（pve/100）"
+        assert payload["hosts"][0]["host_id"] == "h1"
+        assert payload["hosts"][1]["name"] == "db（pve/101）"
+
+    def test_ignores_other_hosts(self) -> None:
+        payload = {"hosts": [{"host_id": "h2", "name": "db"}]}
+        assert reportcache._rename_in(payload, "h1", "new") is False
+        assert payload["hosts"][0]["name"] == "db"
 
 
 class TestGhostHostIds:

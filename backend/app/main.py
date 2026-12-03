@@ -2042,10 +2042,11 @@ def _host_sync_summary(result: Any) -> str:
     removed = int(result.get("removed") or 0)
     reused = int(result.get("tombstoned") or 0)
     retried = int((result.get("retried") or {}).get("removed") or 0)
+    renamed = len(result.get("renamed") or [])
     skipped = len(result.get("skipped") or [])
     failed = len(result.get("failed") or [])
     unresolved = len(result.get("unresolved") or [])
-    if not (removed or retried or skipped or failed or unresolved):
+    if not (removed or retried or skipped or failed or unresolved or renamed):
         return "无变化"
     parts = []
     if removed:
@@ -2054,6 +2055,8 @@ def _host_sync_summary(result: Any) -> str:
         parts.append(f"其中 {reused} 台因 VMID 被复用而识别")
     if retried:
         parts.append(f"补偿清理 {retried} 台")
+    if renamed:
+        parts.append(f"同步 {renamed} 台主机名称")
     if failed:
         parts.append(f"{failed} 台清理失败待重试")
     if skipped:
@@ -2396,7 +2399,7 @@ scheduler.register(
         "host_sync",
         "受管主机核对",
         "数据清理",
-        "核对「面板下发」的受管主机与 PVE 上的虚拟机是否一致，清掉已删除机器留下的安全数据",
+        "核对面板登记 / 绑定到虚拟机的受管主机与 PVE 上的机器是否一致，清掉已删除机器留下的安全数据",
         sshremote.reconcile_panel_hosts,
         HOST_SYNC_INTERVAL,
         summarize=_host_sync_summary,

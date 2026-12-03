@@ -71,6 +71,9 @@ def _localized_notify_sources() -> List[Dict[str, str]]:
             "id": item["id"],
             "label": i18n.tr(item["label"]),
             "description": i18n.tr(item["description"]),
+            # 资源子域带 group，前端据此把父开关与分项收在一组；
+            # 其余来源没有该字段，保持原来的平铺。
+            "group": item.get("group", ""),
         }
         for item in alerting.NOTIFY_SOURCES
     ]
@@ -89,15 +92,89 @@ def _localized_metrics() -> Dict[str, str]:
     return {key: i18n.tr(value) for key, value in alerting.METRIC_LABELS.items()}
 
 
-def _localized_history(rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+def _localized_severities() -> List[Dict[str, str]]:
+    return [
+        {"id": severity, "label": i18n.tr(alerting.SEVERITY_LABELS[severity])}
+        for severity in alerting.SEVERITIES
+    ]
+
+
+def _rule_override_diff(
+    before: List[Dict[str, Any]], after: List[Dict[str, Any]], username: str
+) -> List[Dict[str, Any]]:
+    """规则保存时真正变化的「通知相关」字段。
+
+    以前审计只记「保存了 N 条」——出问题时回答不了「谁把这条规则的邮件关了」。
+    这里按规则给出 before→after，内容只包含开关/级别/静默/模板引用，**不记模板
+    正文**（可能含业务信息），也不记 Webhook 地址/密钥。
+    """
+    old = {
+        str(rule.get("id")): rule
+        for rule in before
+        if alerting.owner_of(rule) == username
+    }
+    changes: List[Dict[str, Any]] = []
+    for rule in after:
+        if alerting.owner_of(rule) != username:
+            continue
+        rid = str(rule.get("id"))
+        previous = old.get(rid)
+        if previous is None:
+            changes.append({"rule": str(rule.get("name") or rid), "created": True})
+            continue
+        item: Dict[str, Any] = {}
+        old_channels = alerting.normalise_rule_channels(previous.get("channels"))
+        new_channels = alerting.normalise_rule_channels(rule.get("channels"))
+        channel_diff = {
+            channel: f"{old_channels[channel]}->{new_channels[channel]}"
+            for channel in alerting.RULE_CHANNELS
+            if old_channels[channel] != new_channels[channel]
+        }
+        if channel_diff:
+            item["channels"] = channel_diff
+        for field in (
+            "severity",
+            "silence_until",
+            "maintenance",
+            "template_id",
+        ):
+            if previous.get(field) != rule.get(field):
+                item[field] = {"before": previous.get(field), "after": rule.get(field)}
+        old_tpl = alerting.normalise_rule_template(previous.get("template"))
+        new_tpl = alerting.normalise_rule_template(rule.get("template"))
+        if old_tpl != new_tpl:
+            item["template"] = {
+                "before_enabled": old_tpl["enabled"],
+                "after_enabled": new_tpl["enabled"],
+                "changed": True,
+            }
+        if item:
+            changes.append({"rule": str(rule.get("name") or rid), **item})
+    # 审计是给人看的，不是数据备份：最多列 20 条变化，其余用数量交代
+    return changes[:20]
+
+
+def _localized_history(
+    rows: List[Dict[str, Any]], *, include_message: bool = False
+) -> List[Dict[str, Any]]:
     """历史行的 ``detail`` 是投递结果文本。
 
     它在写入时就被拼成了整句（「飞书：已发送；邮件：SMTP 未配置」），这里再兜
     一次翻译：整句能命中译表的（如「已发送」「告警通知已停用，仅记录」）跟着
     界面语言走，命中不了的（含网关返回的动态原因）原样保留 —— 宁可露中文细节，
     也不要吞掉失败原因。
+
+    ``message`` 是当时发出的告警正文，可能很长（自定义模板上限 4000 字）。
+    总览接口不带它，只在 :func:`get_history_record` 取单条时下发，避免每轮
+    轮询都把几十条正文一起重传。
     """
-    return [{**row, "detail": i18n.tr(str(row.get("detail") or ""))} for row in rows]
+    out: List[Dict[str, Any]] = []
+    for row in rows:
+        item = {**row, "detail": i18n.tr(str(row.get("detail") or ""))}
+        if not include_message:
+            item.pop("message", None)
+        out.append(item)
+    return out
 
 
 @router.get("")
@@ -136,12 +213,24 @@ async def get_alerts(
         "account_email": (await store.get_user(_own(user)) or {}).get("email") or "",
         "template": template,
         "template_placeholders": alerting.ALERT_TEMPLATE_PLACEHOLDERS,
+        # 内置文案（双语）：模板页在字段留空时直接预览它，切界面语言也不用重拉
+        "template_builtin": alerting.builtin_catalog(),
         "rules": alerting.visible_rules(await alerting.load_rules(), scope),
         "history": _localized_history(await alerting.history(80, scope, q=q)),
         # 此刻还没恢复的告警。与 history 的区别：history 是「发生过什么」，
         # 这里是「还有几件事没解决」—— 首页工作台的待办数量以它为准。
         "active": await alerting.visible_active(scope),
         "metrics": _localized_metrics(),
+        # 规则级通知覆盖：总开关（管理员可回滚）、本人级别路由、本人命名模板库。
+        # 模板库只返回**自己**那一份：规则引用的是规则所有者的库，管理员查看
+        # 别人的规则时也无法解析别人的库名，界面上会显示为「已引用的模板」。
+        "rule_overrides_enabled": await alerting.load_rule_overrides(),
+        "severity_levels": _localized_severities(),
+        "severity_routing": await alerting.load_severity_routing(_own(user)),
+        "template_library": await alerting.load_template_library(_own(user)),
+        # 规则列表的自定义顺序：只对本人生效，管理员看到的「全部规则」也按
+        # 自己的偏好排；前端按 id 应用，缺失的规则保持服务端顺序。
+        "rule_order": await alerting.load_rule_order(_own(user)),
         # 推送来源开关是**全局**（跨用户）设置，读取不设门槛 —— 每个能看告警页的
         # 人都该知道「现在这类告警是被关掉的」，否则会误以为系统没告警能力。
         # 改是管理员权限，见 PUT /notify-sources。
@@ -196,6 +285,106 @@ async def save_notify_sources(
         "notify_sources": _localized_notify_sources(),
         "notify_enabled": saved,
     }
+
+
+@router.put("/rule-overrides")
+async def save_rule_overrides(
+    payload: Dict[str, Any],
+    request: Request,
+    # 规则级覆盖一旦出问题需要**整体回滚**，与全局推送策略同一档权限。
+    user: Dict[str, Any] = Depends(security.require_permission("settings.manage")),
+) -> Dict[str, Any]:
+    """规则级通知覆盖的总开关（回滚用）。
+
+    关掉后所有规则退回升级前的行为：渠道只看账号级开关，模板只看用户模板。
+    已存的覆盖配置原样保留，重新打开即恢复 —— 回滚不该毁掉用户的配置。
+    """
+    enabled = await alerting.save_rule_overrides(payload.get("enabled", True))
+    await security.audit(
+        request,
+        user,
+        "alert.rule_overrides",
+        "alerts",
+        "success",
+        "规则级通知覆盖：" + ("启用" if enabled else "停用（回滚）"),
+    )
+    return {"rule_overrides_enabled": enabled}
+
+
+@router.put("/severity-routing")
+async def save_severity_routing(
+    payload: Dict[str, Any],
+    request: Request,
+    user: Dict[str, Any] = Depends(ALERT_MANAGE),
+) -> Dict[str, Any]:
+    """保存当前用户的「按级别走哪些渠道」。
+
+    路由只能收窄：规则把它设为 ``on`` 时可以绕过路由，但仍受账号级渠道开关
+    约束。默认全部放行，所以升级后行为不变。
+    """
+    saved = await alerting.save_severity_routing(payload, _own(user))
+    await security.audit(
+        request,
+        user,
+        "alert.severity_routing",
+        "alerts",
+        "success",
+        {
+            "message": "更新告警级别路由（本人）",
+            "routing": saved,
+        },
+    )
+    return {"severity_routing": saved}
+
+
+@router.put("/template-library")
+async def save_template_library(
+    payload: Dict[str, Any],
+    request: Request,
+    user: Dict[str, Any] = Depends(ALERT_MANAGE),
+) -> Dict[str, Any]:
+    """保存当前用户的命名模板库（规则可引用其中一项）。"""
+    raw = payload.get("templates") if isinstance(payload, dict) else payload
+    saved = await alerting.save_template_library(raw, _own(user))
+    await security.audit(
+        request,
+        user,
+        "alert.template_library",
+        "alerts",
+        "success",
+        {
+            "message": "更新告警模板库（本人）",
+            "count": len(saved),
+            "names": [entry["name"] for entry in saved[:20]],
+        },
+    )
+    return {"template_library": saved}
+
+
+@router.post("/rules/preview")
+async def preview_rule(
+    payload: Dict[str, Any],
+    user: Dict[str, Any] = Depends(ALERT_MANAGE),
+) -> Dict[str, Any]:
+    """用编辑中的规则预览最终文案（不投递、不落库）。
+
+    复用真实投递的模板合并与渲染函数；``rule`` 里可以带还没保存的模板 / 模板库
+    引用，方便「改完立刻看效果」。
+    """
+    raw = payload.get("rule") if isinstance(payload.get("rule"), dict) else payload
+    rule = alerting.normalise_rule(raw, _own(user))
+    entry = None
+    if rule.get("template_id"):
+        library = await alerting.load_template_library(_own(user))
+        entry = next(
+            (item for item in library if item["id"] == rule["template_id"]), None
+        )
+    return await alerting.preview_rule_template(
+        rule,
+        _own(user),
+        entry,
+        level=str(payload.get("level") or "alarm"),
+    )
 
 
 @router.put("/feishu")
@@ -334,16 +523,40 @@ async def save_rule_list(
 ) -> Dict[str, Any]:
     """保存规则：只覆盖自己名下的规则，别人的规则原样保留。"""
     scope = await security.visible_owners(user)
+    before = await alerting.load_rules()
     saved = await alerting.save_rules_for(payload, _own(user))
+    changes = _rule_override_diff(before, saved, _own(user))
     await security.audit(
         request,
         user,
         "alert.rules",
         "alerts",
         "success",
-        "保存告警规则 " + str(len(alerting.visible_rules(saved, scope))) + " 条",
+        {
+            "message": "保存告警规则 "
+            + str(len(alerting.visible_rules(saved, scope)))
+            + " 条",
+            # 只记录通知相关的变化；规则的阈值/目标等本就由「保存规则」概括，
+            # 这里补的是旧审计缺的那一半：谁关了哪条规则的哪个渠道。
+            "notification_changes": changes,
+        },
     )
     return {"rules": alerting.visible_rules(saved, scope)}
+
+
+@router.put("/rules/order")
+async def save_rule_order(
+    payload: Dict[str, Any],
+    user: Dict[str, Any] = Depends(ALERT_VIEW),
+) -> Dict[str, Any]:
+    """保存当前用户的规则排序。
+
+    这是**展示偏好**而不是规则内容：不改任何规则，也不需要 alert.manage ——
+    只读账号同样可以按自己的习惯排。顺序按用户存，别人（包括管理员的视角）
+    不受影响。
+    """
+    saved = await alerting.save_rule_order(payload.get("order"), _own(user))
+    return {"rule_order": saved}
 
 
 @router.post("/test")
@@ -414,6 +627,24 @@ async def check_now(
         request, user, "alert.check", "alerts", "success", "手动检测命中 " + str(len(fired)) + " 条"
     )
     return {"fired": fired, "count": len(fired)}
+
+
+@router.get("/history/{record_id}")
+async def get_history_record(
+    record_id: int,
+    user: Dict[str, Any] = Depends(ALERT_VIEW),
+) -> Dict[str, Any]:
+    """单条历史详情，带当时发出的告警正文。
+
+    正文可能很长，不随总览轮询下发；前端展开某一行时才请求这一条。
+    看不到的记录与不存在的记录统一返回 404，不暴露别人的记录 id。
+    """
+    row = await alerting.history_record(
+        record_id, await security.visible_owners(user)
+    )
+    if row is None:
+        raise HTTPException(status_code=404, detail=i18n.tr("告警记录不存在"))
+    return _localized_history([row], include_message=True)[0]
 
 
 @router.delete("/history")

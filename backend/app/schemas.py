@@ -923,6 +923,10 @@ class VmConfigUpdate(BaseModel):
 class VmOwnerIn(BaseModel):
     """把虚拟机指派给某个用户。"""
 
+    # 字段名是 username，不是 owner。未知字段必须直接报错：拼成 owner 时
+    # 以前会被静默忽略、username 保持空，结果把归属清空了却返回 200。
+    model_config = {"extra": "forbid"}
+
     # 空字符串 / null 表示清除归属（回到无主状态）
     username: Optional[str] = None
     # 这次写的是哪个角色：``owner``（默认，改归属）或 ``steward``（只设运维代管）。
@@ -948,6 +952,24 @@ class VmOwnerIn(BaseModel):
     # 变更理由 / 工单号：**只写进审计**，不参与任何判定。改派是覆盖式写入，
     # 事后能回答「谁改的、从谁到谁」，但答不了「为什么改」—— 那只能靠这个字段。
     reason: Optional[str] = None
+
+    @model_validator(mode="after")
+    def _require_target_field(self) -> "VmOwnerIn":
+        """归属 / 代管必须明确点名，不能用空请求体「顺手清空」。
+
+        清除归属仍是合法操作，但要显式传 ``username: null``（前端本来就会带
+        这个字段）；完全没带的请求体一律拒绝，避免客户端字段拼错时静默清空。
+        """
+        role = str(self.role or "owner").strip().lower()
+        if role == "steward":
+            if "steward" not in self.model_fields_set:
+                raise ValueError("role=steward 时必须提供 steward 字段")
+            return self
+        if "username" not in self.model_fields_set:
+            raise ValueError(
+                "请提供 username；如要清除归属，请显式传 username=null"
+            )
+        return self
 
 
 class ResizeRequest(BaseModel):

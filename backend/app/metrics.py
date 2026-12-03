@@ -862,3 +862,91 @@ async def capacity_series(start: int, step: int = 3600) -> Dict[str, Any]:
         total = max(total, _num(row["total"]) or 0.0)
         points.append((int(row["bucket"]), _num(row["used"]) or 0.0))
     return {"points": points, "total": total}
+
+
+# ---------------------------------------------------------------- 告警读侧
+# 下面两个函数只服务告警巡检：它需要的是「最近一段读数的变化量」，与界面画
+# 曲线要的聚合口径不同（曲线要平滑，告警要真实速率），因此不放进 query()。
+async def recent_rates(
+    since: int,
+) -> Dict[Tuple[str, str, int], Dict[str, float]]:
+    """最近一次采样区间的网络 / 磁盘速率（**字节/秒**）。
+
+    ``netin`` / ``netout`` / ``diskread`` / ``diskwrite`` 都是累计计数器：
+    直接用绝对值没有意义，必须取同一个对象相邻两点做差。计数器回退（机器重启、
+    迁移）时差值会变负，这时整段丢弃而不是取绝对值 —— 把重启当成一次巨大的
+    IO 尖峰，是这类告警最常见的误报来源。
+
+    返回 ``{(connection, node, vmid): {"net": B/s, "io": B/s}}``。
+    不足两个点、或计数器回退的对象不会出现在结果里，调用方按「本轮没有数据」处理。
+    """
+    async with database.connect() as db:
+        cursor = await db.execute(
+            "SELECT connection_id, node, vmid, ts, netin, netout, diskread, diskwrite"
+            "  FROM metrics_history WHERE ts >= ? ORDER BY ts ASC",
+            (int(since),),
+        )
+        rows = await cursor.fetchall()
+
+    out: Dict[Tuple[str, str, int], Dict[str, float]] = {}
+    prev: Dict[Tuple[str, str, int], Tuple[int, float, float, float, float]] = {}
+    for row in rows:
+        key = (
+            str(row["connection_id"] or ""),
+            str(row["node"] or ""),
+            int(row["vmid"] or 0),
+        )
+        netin = _int(row["netin"])
+        netout = _int(row["netout"])
+        read = _int(row["diskread"])
+        write = _int(row["diskwrite"])
+        if None in (netin, netout, read, write):
+            continue
+        ts = int(row["ts"] or 0)
+        last = prev.get(key)
+        prev[key] = (ts, float(netin), float(netout), float(read), float(write))
+        if last is None:
+            continue
+        span = ts - last[0]
+        if span <= 0:
+            continue
+        d_net = (netin - last[1]) + (netout - last[2])
+        d_io = (read - last[3]) + (write - last[4])
+        if d_net < 0 or d_io < 0:
+            # 计数器回退：重启 / 迁移，这一段不可用
+            continue
+        out[key] = {"net": d_net / span, "io": d_io / span}
+    return out
+
+
+async def node_disk_points(
+    start: int, step: int = 3600
+) -> Dict[Tuple[str, str], List[Tuple[int, float, float]]]:
+    """每个节点根分区的 ``(ts, 已用字节, 容量字节)`` 时间线（容量预测用）。
+
+    与 :func:`capacity_series` 的区别：那个把整集群求和（首页要「集群还剩多久」），
+    这里按节点分开（告警要指出是哪台机器快满了）。只读原始层：预测窗口默认 7 天，
+    正好落在原始层的保留期内，不必再去碰小时聚合。
+    """
+    async with database.connect() as db:
+        cursor = await db.execute(
+            "SELECT connection_id, node,"
+            "       FLOOR(ts / ?) * ? AS bucket,"
+            "       AVG(disk) AS used, MAX(maxdisk) AS total"
+            "  FROM metrics_history"
+            " WHERE scope = ? AND ts >= ?"
+            " GROUP BY connection_id, node, bucket"
+            " ORDER BY bucket ASC",
+            (int(step), int(step), SCOPE_NODE, int(start)),
+        )
+        rows = await cursor.fetchall()
+
+    out: Dict[Tuple[str, str], List[Tuple[int, float, float]]] = {}
+    for row in rows:
+        used = _num(row["used"])
+        total = _num(row["total"])
+        if used is None or not total:
+            continue
+        key = (str(row["connection_id"] or ""), str(row["node"] or ""))
+        out.setdefault(key, []).append((int(row["bucket"]), used, total))
+    return out

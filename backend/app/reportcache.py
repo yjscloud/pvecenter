@@ -105,6 +105,41 @@ def store(key: ScopeKey, payload: Any) -> None:
     _cache[key] = (time.time(), payload)
 
 
+def _rename_in(payload: Any, host_id: str, name: str) -> bool:
+    """递归找 ``host_id`` 匹配的报告并改 ``name``，返回是否改过。"""
+    changed = False
+    if isinstance(payload, dict):
+        if str(payload.get("host_id") or "") == host_id and payload.get("name") != name:
+            payload["name"] = name
+            changed = True
+        for value in payload.values():
+            if _rename_in(value, host_id, name):
+                changed = True
+    elif isinstance(payload, list):
+        for item in payload:
+            if _rename_in(item, host_id, name):
+                changed = True
+    return changed
+
+
+def rename_host(host_id: str, name: str) -> int:
+    """内存缓存里的报告同样原地改名，返回改过的缓存条目数。
+
+    为什么不能 ``clear_memory()``：清掉之后下一次读只能拿落库快照，而某些刚
+    扫出来、还没落库的主机只存在于内存里 —— 改名反而会让它从列表上消失一阵。
+    原地改名字只影响显示，不碰巡检结论。
+    """
+    wanted = str(host_id or "")
+    new_name = str(name or "").strip()
+    if not wanted or not new_name:
+        return 0
+    changed = 0
+    for _, payload in _cache.values():
+        if _rename_in(payload, wanted, new_name):
+            changed += 1
+    return changed
+
+
 def peek_stale(key: ScopeKey, max_age: float = 0.0) -> Optional[Any]:
     """取**任意**缓存值，包括已经过期的；一条都没有返回 ``None``。
 

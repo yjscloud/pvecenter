@@ -583,9 +583,27 @@ class TestManagedHostPurge:
         assert not sshremote._is_vm_host(self._row(), 101, "c1")
         assert not sshremote._is_vm_host(self._row(), 100, "c2")
 
-    def test_manual_hosts_are_never_touched(self) -> None:
-        """手工添加的主机与虚拟机的生命周期无关。"""
-        assert not sshremote._is_vm_host(self._row(origin="manual"), 100, "c1")
+    def test_unbound_manual_hosts_are_never_touched(self) -> None:
+        """没绑定虚拟机的手工主机与虚拟机的生命周期无关。"""
+        assert not sshremote._is_vm_host(
+            self._row(origin="manual", vmid=None, conn_id=""), 100, "c1"
+        )
+
+    def test_bound_manual_host_follows_its_vm(self) -> None:
+        """手工添加但显式绑定了虚拟机的行，删除虚拟机时要一起清掉。
+
+        回归：用户手工把 docker 服务器加进「SSH 安全」并绑定了那台虚拟机，
+        删除虚拟机后它仍留在四页里；原先只认 origin=panel，这类行永远不清理。
+        """
+        assert sshremote._is_vm_host(self._row(origin="manual"), 100, "c1")
+        # 绑定不完整（缺连接 id）时不猜，避免误删用户的手工主机
+        assert not sshremote._is_vm_host(
+            self._row(origin="manual", conn_id=""), 100, "c1"
+        )
+        # 存的是历史连接 id（连接删除重建后留下的 default / 旧 id）：不匹配
+        assert not sshremote._is_vm_host(
+            self._row(origin="manual", conn_id="default"), 100, "c1"
+        )
 
     def test_empty_connection_id_on_either_side_still_matches(self) -> None:
         """老数据 / 未指定连接时不能因为连接 id 是空串就把该清的主机漏掉。"""
@@ -618,7 +636,7 @@ class TestManagedHostPurge:
             [
                 self._row(),
                 self._row(id="h2", vmid=101),
-                self._row(id="h3", origin="manual"),
+                self._row(id="h3", origin="manual", vmid=None, conn_id=""),
                 self._row(id="h4", conn_id="c2"),
             ],
         )
@@ -719,6 +737,35 @@ class TestManagedHostPurge:
 
         assert result["removed"] == 1
         assert purged == ["h2"]
+
+    def test_reconcile_never_drops_manual_hosts(self, monkeypatch, purged) -> None:
+        """回归：自动对账不能删手工主机 —— 哪怕它绑了 VMID、连接 id 还是旧值。
+
+        线上真实事故：三台手工主机里有两条存着 ``conn_id='default'``（连接删除
+        重建后留下的历史值），对账把它们判成「所属连接已删除」直接清掉。手工
+        主机归用户所有，后台作业只核对 ``origin=panel`` 的行。
+        """
+        self._stub_hosts(
+            monkeypatch,
+            [
+                self._row(id="h1", origin="manual", name="Hermes-100", conn_id="default"),
+                self._row(id="h2", origin="manual", vmid=None, conn_id="", name="物理机"),
+            ],
+        )
+
+        class FakeClient:
+            async def cluster_resources(self, rtype=None):  # noqa: ANN001
+                return []  # 虚拟机在面板外被删掉了
+
+        monkeypatch.setattr(
+            pve, "all_connection_clients", lambda: [({"id": "c1"}, FakeClient())]
+        )
+        monkeypatch.setattr(store, "get_connections", lambda: [{"id": "c1"}])
+
+        result = run(sshremote.reconcile_panel_hosts())
+
+        assert result["removed"] == 0
+        assert purged == []
 
     def test_reconcile_drops_hosts_even_if_the_vmid_was_reused(
         self, monkeypatch, purged
@@ -832,6 +879,150 @@ class TestManagedHostPurge:
 
         assert run(sshremote.reconcile_panel_hosts())["removed"] == 0
         assert purged == []
+
+
+# ------------------------------------------- 改名同步：虚拟机名跟着受管主机走
+class TestManagedHostRename:
+    """虚拟机改名后，受管主机的显示名要跟着改。
+
+    「SSH 安全 / 端口进程 / 安全基线」三页展示的都是 ``ssh_hosts.name``，它由
+    创建虚拟机时复制而来。改名只改 PVE 配置、不同步这张表的话，那三页会一直
+    显示旧名字 —— 用户看到的就是「改了名但安全数据还挂在原来那台机器上」。
+    """
+
+    def _row(self, **kwargs: Any) -> Dict[str, Any]:
+        row = {
+            "id": "h1",
+            "name": "web1（pve/100）",
+            "host": "10.0.0.1",
+            "origin": sshremote.ORIGIN_PANEL,
+            "node": "pve",
+            "vmid": 100,
+            "conn_id": "c1",
+        }
+        row.update(kwargs)
+        return row
+
+    @pytest.fixture(autouse=True)
+    def settings_store(self, monkeypatch) -> Dict[str, str]:
+        data: Dict[str, str] = {}
+
+        async def _get(key: str, default: Any = None) -> Any:
+            return data.get(key, default)
+
+        async def _set(key: str, value: str) -> None:
+            data[key] = value
+
+        monkeypatch.setattr(sshremote.store, "get_setting", _get)
+        monkeypatch.setattr(sshremote.store, "set_setting", _set)
+        return data
+
+    @pytest.fixture()
+    def sql_writes(self, monkeypatch):
+        """库换成记录桩：断言改的是哪一行、写成什么名字；快照改名也换成记录。"""
+        writes: List[tuple] = []
+        invalidated: List[tuple] = []
+
+        class _Cursor:
+            rowcount = 1
+
+        class _DB:
+            async def execute(self, sql: str, params: Any = None) -> _Cursor:
+                writes.append((sql, params))
+                return _Cursor()
+
+            async def commit(self) -> None:
+                return None
+
+        class _Connect:
+            async def __aenter__(self) -> _DB:
+                return _DB()
+
+            async def __aexit__(self, *exc: Any) -> bool:
+                return False
+
+        async def fake_rename(host_id: str, name: str) -> None:
+            invalidated.append((host_id, name))
+
+        monkeypatch.setattr(sshremote.database, "connect", lambda: _Connect())
+        monkeypatch.setattr(sshremote, "_rename_report_cache", fake_rename)
+        return writes, invalidated
+
+    def _stub_hosts(self, monkeypatch, rows: List[Dict[str, Any]]) -> None:
+        async def fake_list(include_disabled: bool = True) -> List[Dict[str, Any]]:
+            return rows
+
+        monkeypatch.setattr(sshremote, "list_hosts", fake_list)
+
+    def test_rename_updates_the_panel_host_of_that_vm(self, monkeypatch, sql_writes) -> None:
+        writes, invalidated = sql_writes
+        self._stub_hosts(
+            monkeypatch,
+            [
+                self._row(),
+                self._row(id="h2", vmid=101, name="db（pve/101）"),
+                self._row(id="h3", origin="manual", name="手工主机"),
+            ],
+        )
+
+        changed = run(sshremote.rename_vm_hosts(100, "c1", node="pve", name="prod-web"))
+
+        assert changed == 1
+        assert len(writes) == 1
+        sql, params = writes[0]
+        assert "UPDATE ssh_hosts" in sql and "WHERE id = ?" in sql
+        assert params[0] == "prod-web（pve/100）"
+        assert params[-1] == "h1"
+        # 快照/内存缓存里的名字要原地改掉；删除快照会让这两页暂时少一台
+        assert invalidated == [("h1", "prod-web（pve/100）")]
+
+    def test_manual_host_names_are_not_overwritten(self, monkeypatch, sql_writes) -> None:
+        """用户手工改过名的受管主机保持原样：那是用户自己的命名。"""
+        writes, _ = sql_writes
+        self._stub_hosts(monkeypatch, [self._row(name="生产库")])
+
+        assert run(sshremote.rename_vm_hosts(100, "c1", node="pve", name="prod-web")) == 0
+        assert writes == []
+
+    def test_pending_registration_is_renamed_too(self, monkeypatch, sql_writes) -> None:
+        """DHCP 机器还没登记时改了名：队列里的名字也要改，否则登记时又用回旧名。"""
+        self._stub_hosts(monkeypatch, [])
+        run(
+            sshremote.remember_pending_registration(
+                {
+                    "conn_id": "c1",
+                    "node": "pve",
+                    "vmid": 107,
+                    "name": "web1（pve/107）",
+                }
+            )
+        )
+
+        assert run(sshremote.rename_vm_hosts(107, "c1", node="pve", name="prod-web")) == 1
+        pending = run(sshremote._load_pending())
+        assert pending["c1|pve|107"]["name"] == "prod-web（pve/107）"
+
+    def test_reconcile_backfills_names_changed_outside_the_panel(
+        self, monkeypatch, sql_writes
+    ) -> None:
+        """存量数据 / PVE 界面改的名：对账作业每 5 分钟补齐一次。"""
+        writes, _ = sql_writes
+        self._stub_hosts(monkeypatch, [self._row(name="web1（pve/100）")])
+
+        class FakeClient:
+            async def cluster_resources(self, rtype=None):  # noqa: ANN001
+                return [{"node": "pve9", "vmid": 100, "name": "prod-web"}]
+
+        monkeypatch.setattr(
+            pve, "all_connection_clients", lambda: [({"id": "c1"}, FakeClient())]
+        )
+        monkeypatch.setattr(store, "get_connections", lambda: [{"id": "c1"}])
+
+        result = run(sshremote.reconcile_panel_hosts())
+
+        assert result["renamed"] == ["h1"]
+        assert result["removed"] == 0
+        assert writes[0][1][0] == "prod-web（pve9/100）"
 
 
 class TestPendingRegistration:

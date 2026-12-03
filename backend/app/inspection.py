@@ -484,6 +484,65 @@ async def _purge_hosts(host_ids: Iterable[str], namespace: Optional[str] = None)
     return max(removed, 0)
 
 
+async def rename_host(host_id: str, name: str) -> int:
+    """把已落库的巡检快照里的主机显示名改掉，返回更新行数。
+
+    改名只改 ``ssh_hosts.name`` 的话，「端口进程 / 安全基线」的总览会继续用
+    快照里的旧名字；以前这里走的是 :func:`purge_host`（先删快照），于是改名后
+    那两页会**少一台**，直到后台重扫或强制刷新才回来。改名不改变巡检结论，
+    原地改 ``payload.name`` 即可：清单不断、名字立即生效，别的机器也不用重扫。
+    """
+    wanted = str(host_id or "")
+    new_name = str(name or "").strip()
+    if not wanted or not new_name:
+        return 0
+    try:
+        async with database.connect() as db:
+            cursor = await db.execute(
+                "SELECT namespace, payload FROM inspection_host_report WHERE host_id = ?",
+                (wanted,),
+            )
+            rows = await cursor.fetchall()
+    except Exception:  # noqa: BLE001 - 读不出来就当没快照，下一次巡检会重建
+        logger.warning("读取主机 %s 的巡检快照失败（跳过改名）", wanted, exc_info=True)
+        return 0
+
+    changed = 0
+    for row in rows:
+        namespace = str(row["namespace"] or "")
+        try:
+            payload = json.loads(row["payload"])
+        except (TypeError, ValueError):
+            continue
+        if not isinstance(payload, dict):
+            continue
+        if str(payload.get("host_id") or "") != wanted:
+            continue
+        if payload.get("name") == new_name:
+            continue
+        payload["name"] = new_name
+        try:
+            async with database.connect() as db:
+                await db.execute(
+                    "UPDATE inspection_host_report SET payload = ?, updated_at = ? "
+                    "WHERE namespace = ? AND host_id = ?",
+                    (
+                        json.dumps(payload, ensure_ascii=False),
+                        int(time.time()),
+                        namespace,
+                        wanted,
+                    ),
+                )
+                await db.commit()
+        except Exception:  # noqa: BLE001 - 单行失败不影响其它语言 / 功能
+            logger.warning(
+                "更新主机 %s 的巡检快照名称失败（%s）", wanted, namespace, exc_info=True
+            )
+            continue
+        changed += 1
+    return changed
+
+
 async def purge_snapshots(namespace: Optional[str] = None) -> int:
     """清空快照（``namespace`` 为空则全清）。
 

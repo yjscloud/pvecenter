@@ -875,33 +875,30 @@ def stop() -> None:
     PID_PATH.unlink(missing_ok=True)
 
 
-def status(
-    cfg: Dict[str, Any], *, include_server: bool = True
-) -> Dict[str, Any]:
+def status(cfg: Dict[str, Any]) -> Dict[str, Any]:
     """进程级状态。
 
-    两个刻意的取舍（外部拿到它们只多一条情报，对使用毫无帮助）：
+    一个刻意的取舍：
 
     * **不下发 ``binary``**：安装路径是面板的实现细节，谁看过一眼就知道
       这台机器上装了什么、目录怎么摆。前端只需要「装没装」→ ``available``。
-    * ``include_server=False`` 时连 ``server_addr`` / ``server_port`` 也不给：
-      普通用户只需要知道「在不在跑 / 有几条规则」，frps 地址是管理员那边的事。
+
+    服务端地址 / 端口对所有能看 frp 的用户下发：界面上它出现在「frpc 客户端」
+    卡的「连接目标」一行（只读），排障时要能核对 frpc 连的是哪台 frps。
 
     ``version`` 是二进制自报的版本号（见 :func:`frpc_version`）：装没装之外，
     「装的是哪一版」同样是排障时要看的 —— 出问题的往往是某个旧版本，而
     界面上只说「已就绪」时没人知道它是不是那一版。拿不到时为空串。
     """
     available = bool(frpc_binary())
-    data: Dict[str, Any] = {
+    return {
         'running': is_running(),
         'available': available,
         'version': frpc_version() if available else '',
         'proxy_count': len(cfg.get('proxies', [])),
+        'server_addr': cfg.get('server_addr', ''),
+        'server_port': cfg.get('server_port', 7000),
     }
-    if include_server:
-        data['server_addr'] = cfg.get('server_addr', '')
-        data['server_port'] = cfg.get('server_port', 7000)
-    return data
 
 
 #: 发行包里 frpc 的大小上限（正常 ~15MB）。超了多半不是官方包。

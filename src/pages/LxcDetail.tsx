@@ -297,7 +297,16 @@ export function LxcDetail() {
       await runner.run(lxcApi.delete(node, ctId, true), {
         title: t('lxcDetail.deleteTask', { name: ct?.name ?? ctId }),
         node,
-        invalidate: [['vms'], ['lxc'], ['cluster']],
+        invalidate: [
+          ['vms'],
+          ['lxc'],
+          ['cluster'],
+          /* 容器若被手工绑成受管主机，后端已清掉四套安全数据；同步失效。 */
+          ['ports'],
+          ['baseline'],
+          ['ssh'],
+          ['host-audit'],
+        ],
         destructive: true,
       });
       toast.destructive(t('lxcDetail.deleted'), t('lxcDetail.deletedHint'));

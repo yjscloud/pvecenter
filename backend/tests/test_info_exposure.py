@@ -2,8 +2,9 @@
 
 单条看都不算严重，合起来却是一套「从普通账号到控制整个集群」的测绘材料：
 
-* ``/api/frp/status`` 把 frpc 的**安装路径**与 frps 地址一起交给任何 frp.view
-  用户 —— 前者说明面板装在哪、目录怎么摆，后者说明穿透到了哪台机器；
+* ``/api/frp/status`` 把 frpc 的**安装路径**交给任何 frp.view 用户 —— 说明面板
+  装在哪、目录怎么摆（frps 地址是有意下发的：界面上要只读展示「连接目标」，
+  但写入权限仍然只有管理员）；
 * ``/api/ai/capabilities`` 把**命令白名单 / 参数黑名单 / 路径白名单**整套下发，
   等于给探测者一份「哪条边最好绕」的清单；
 * ``/api/users/roles`` 对只要求登录，于是任何账号都能拿到完整的权限矩阵，
@@ -35,24 +36,26 @@ class TestFrpExposure:
         body = api.get("/api/frp/status", headers=admin).json()
         assert "binary" not in body
         assert body["available"] in (True, False)
-        # 管理员仍然拿得到服务端信息（排障要用）
+        # 服务端信息对管理员可见（排障要用）
         assert "server_addr" in body
 
-    def test_status_hides_server_from_ordinary_users(self, api) -> None:
+    def test_status_shows_server_to_ordinary_users(self, api) -> None:
+        """连接目标对普通用户只读可见：界面上的「frpc 客户端」卡要显示它。"""
         admin = auth_headers(api)
         assert api.put("/api/frp/server", headers=admin, json=SERVER).status_code == 200
 
         user = user_with_permissions(api, ["frp.view"], "frp-viewer")
         body = api.get("/api/frp/status", headers=user).json()
         assert "binary" not in body
-        assert "server_addr" not in body
-        assert "server_port" not in body
+        assert body["server_addr"] == "frp.example.com"
+        assert body["server_port"] == 7000
         # 用户要的信息还在：在不在跑、客户端装没装、自己有几条规则
         assert body["running"] is False
         assert body["available"] in (True, False)
         assert body["proxy_count"] == 0
 
-    def test_server_endpoint_hides_address_from_ordinary_users(self, api) -> None:
+    def test_server_endpoint_is_readonly_complete_for_ordinary_users(self, api) -> None:
+        """普通用户能看到服务端配置，但拿不到明文 token、也改不了它。"""
         admin = auth_headers(api)
         assert api.put("/api/frp/server", headers=admin, json=SERVER).status_code == 200
         assert api.get("/api/frp/server", headers=admin).json()["server_addr"] == (
@@ -61,17 +64,23 @@ class TestFrpExposure:
 
         user = user_with_permissions(api, ["frp.view"], "frp-viewer2")
         body = api.get("/api/frp/server", headers=user).json()
-        assert body["server_addr"] == ""
+        assert body["server_addr"] == "frp.example.com"
         assert body["server_port"] == 7000
         assert body["token_set"] is False
+        assert "token" not in body
 
-    def test_effective_view_blurs_the_address_too(self, api) -> None:
+        # 只读：写入仍然只有管理员
+        assert (
+            api.put("/api/frp/server", headers=user, json=SERVER).status_code == 403
+        )
+
+    def test_effective_view_includes_address_but_no_token(self, api) -> None:
         admin = auth_headers(api)
         assert api.put("/api/frp/server", headers=admin, json=SERVER).status_code == 200
 
         user = user_with_permissions(api, ["frp.view"], "frp-viewer3")
         body = api.get("/api/frp/effective", headers=user).json()
-        assert body["config"]["server_addr"] == ""
+        assert body["config"]["server_addr"] == "frp.example.com"
         assert body["config"]["token"] == ""
 
 

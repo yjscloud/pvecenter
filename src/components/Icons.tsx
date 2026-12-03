@@ -578,6 +578,14 @@ export const IconMonitor = (p: IconProps) => (
   </Icon>
 );
 
+/* 预览宽度切换用：桌面 / 手机各一个，和 IconMonitor 成对出现 */
+export const IconPhone = (p: IconProps) => (
+  <Icon {...p}>
+    <rect x="7" y="2.5" width="10" height="19" rx="2.5" />
+    <path d="M10.5 18.5h3" />
+  </Icon>
+);
+
 export const IconKey = (p: IconProps) => (
   <Icon {...p}>
     <circle cx="7.5" cy="15.5" r="4" />

@@ -137,6 +137,34 @@ capacity is extrapolated linearly from root filesystem history to give daily gro
 and both nodes and guests get RRD charts. Alert rules take thresholds and durations, and notifications go
 to mail, Feishu group bots, generic webhooks and in-app messages, with per-source muting.
 
+Rules can narrow that further: each rule carries a severity (derived from metric and threshold when left
+empty) and tri-state switches (inherit / send / off) for Feishu, mail and webhooks. Rules can only turn
+things off, never force them on — the admin's per-source muting and the account-level channel switches
+always win, and "send" only bypasses severity routing; in-app messages are unaffected. The channels page
+lets each account mute channels per severity (all on by default) and lets an admin switch rule-level
+overrides off as a rollback, keeping the saved configuration. A rule can also carry a silence deadline or
+maintenance window: checks keep running, but nothing is sent or recorded, and the first alert after the
+window goes out as usual. Message templates can be saved per language, referenced by rules, overridden
+field by field and previewed against the current rule.
+
+Template tabs resolve in layers: metric exception → resource domain → source family → built-in copy →
+fallback.
+A specific metric wins first; otherwise the alert uses its resource domain (the same four groups as the
+push switches: availability / performance / capacity / backup freshness), while non-metric sources such
+as port and SSH alerts use the security, backup & platform, or quota & root-cause family. When none of
+those tabs is written, the category's built-in copy is sent — the same text the template page previews —
+and only metrics without built-in copy fall back to the generic "*" tab. Recovery
+notifications are their own layer and only fall back to the alert template when left empty. Named
+templates can carry scope tags for filtering and hints only — reuse is never blocked. The library
+supports one-click creation from the current category, duplication, inline preview and enable/disable;
+disabling only hides an entry from the rule picker, and rules already referencing it keep using the
+saved copy.
+
+Resource alerts are split into four independently mutable groups under their master switch:
+availability (offline / agent / PVE connection / disk health), performance (CPU / memory / swap / load /
+network / I/O), capacity (disk / root filesystem / storage pool / forecast) and backup freshness (failed /
+overdue backups). Muting one group only narrows that group's delivery, history and open items.
+
 ## Task queue and in-app notifications
 
 Tasks aggregate across connections, show the raw PVE log, can be stopped while running and cleared

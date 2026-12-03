@@ -367,6 +367,9 @@ async def evaluate(owner: Optional[str] = None) -> List[Dict[str, Any]]:
                 "result": "sent" if ok else "failed",
                 "detail": detail,
                 "kind": "alarm",
+                # 额度将满 / 超出会挡住创建与扩容，但还没到停机，按「重要」归档
+                "severity": "major",
+                "message": text,
             }
             await alerting.record(
                 entry,
@@ -437,6 +440,8 @@ async def evaluate(owner: Optional[str] = None) -> List[Dict[str, Any]]:
                     "result": "sent" if ok else "failed",
                     "detail": detail,
                     "kind": "recovery",
+                    "severity": "major",
+                    "message": text,
                 },
                 source=alerting.SOURCE_QUOTA,
                 channels=alerting.channel_ids(ch["feishu"], ch["email"], ch["hook"]),

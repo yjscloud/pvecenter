@@ -18,9 +18,11 @@
    （用户名随系统确定，密码在此设置）；完整克隆的开关放在镜像区标题栏右上角，
    打开后存储下拉直接出现在镜像下方，不再有「高级选项」折叠。
 
-   规格默认选中推荐档并收成一行摘要，点「更换」才展开三张卡（推荐档 + 前后
-   各一档），「查看全部」再打开完整选择器；镜像未选时先给四张快捷卡，选中后
-   收成摘要卡。镜像**不沿用上次的选择**：每次打开都是未选状态，由用户自己确认。
+   规格首屏按容器宽度自适应：先每档一张入口，再补上各档的下一档，张数正好铺满
+   一行（最多 8 张），标题栏「查看更多规格」再打开完整选择器；镜像未选时最多
+   先给 5 张快捷卡（每个系统最多一张、同一镜像的多个节点副本只占一张），行尾一张
+   同高的「更多模板」卡展开完整列表，选中后就地打勾、不再收成摘要卡。镜像**不沿用上次的选择**：
+   每次打开都是未选状态，由用户自己确认。
 
    顺序按运维的实际填写习惯排：**先起名，再选规格与位置，最后选镜像与网络**。
    规格由管理员在「设置 → 资源规格」里定义，用户不必自己算核数与内存。
@@ -45,7 +47,7 @@
    「创建虚拟机」或「创建容器」。
    ========================================================================== */
 
-import { useEffect, useId, useMemo, useRef, useState } from 'react';
+import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
@@ -79,6 +81,7 @@ import {
 } from './ExtraDiskSection';
 import {
   clonePlacement,
+  clusterTemplateItems,
   ctTemplatePickItems,
   elsewhereTemplatesHint,
   vmTemplatePickItems,
@@ -86,6 +89,7 @@ import {
 import { isPathDisabled, SSH_SECURITY_NAV_PATH } from './Sidebar';
 import {
   IconCheck,
+  IconChevronDown,
   IconCloud,
   IconCpu,
   IconEye,
@@ -105,7 +109,13 @@ import { useUiPrefs } from '../hooks/useUiPrefs';
 import { useAuth } from '../hooks/useAuth';
 import { useNodeStorages } from '../hooks/useNodeStorages';
 import { useT, type MessageKey } from '../i18n';
-import { DEFAULT_TIERS, tierOf } from '../utils/specTier';
+import {
+  DEFAULT_TIERS,
+  specPreviewPicks,
+  tierLabel,
+  tierOf,
+} from '../utils/specTier';
+import { ipv4InCidr, isIpv4 } from '../utils/ippool';
 import { formatBytes, normalizeSizeText } from '../utils/format';
 import { parseVlan } from '../utils/vlan';
 import { BatchCreateProgress } from './BatchCreateProgress';
@@ -137,8 +147,45 @@ export const QUICK_SECTION_IDS = [
 /** GB → MB（规格里存 MB，界面上说 GB） */
 const gb = (mb: number) => Math.round(mb / 1024);
 
-/** 首屏铺几张规格卡：再多就换行成一片，找起来反而累（完整列表走「查看更多规格」） */
-const DEFAULT_SPEC_CARDS = 6;
+/** 首屏最多铺几张规格卡（容器再宽也不超过；其余走「查看更多规格」）。 */
+const SPEC_PREVIEW_MAX = 8;
+
+/** 首屏一张规格卡的合理最小宽度与卡间距：用来按容器宽度算出「这一行能放几张」，
+    宁可估窄一点 —— 卡片不参与收缩，估宽了只会让最后一张被滚动容器切开。 */
+const SPEC_CARD_MIN_WIDTH = 172;
+const SPEC_CARD_GAP = 8;
+
+/** 首屏最多铺几张镜像快捷卡（卡片按内容收窄；同发行版只出一张）。 */
+const IMAGE_PREVIEW_MAX = 5;
+
+/** 镜像卡里「非文字」部分的宽度：左右内边距 22 + 边框 2 + 图标 34 + 图文间距 10 */
+const IMAGE_CARD_CHROME = 68;
+
+/** 选中时名称后的勾选圆点：15px 圆点 + 6px 间距（估算卡宽时预留） */
+const IMAGE_CARD_CHECK = 21;
+
+/** 名称 / 读数文字列的宽度上限：再长就让名称省略、读数折成两行，卡片不无限变宽 */
+const IMAGE_TEXT_MAX = 190;
+
+/** 卡片间距 */
+const IMAGE_GAP = 8;
+
+/** 「更多模板」卡的最小宽度：比文字宽一点，和旁边的镜像卡才成比例（与 CSS 同值） */
+const IMAGE_MORE_MIN_WIDTH = 132;
+
+/** 卡片宽度按文字实际宽度算，用 canvas 量最省事；没有 canvas 时按字符数粗估 */
+let measureCanvas: CanvasRenderingContext2D | null | undefined;
+function textWidth(text: string, font: string): number {
+  if (measureCanvas === undefined) {
+    measureCanvas =
+      typeof document === 'undefined'
+        ? null
+        : document.createElement('canvas').getContext('2d');
+  }
+  if (!measureCanvas) return text.length * 7;
+  measureCanvas.font = font;
+  return measureCanvas.measureText(text).width;
+}
 
 /**
  * 越界维度 → 界面词条。
@@ -283,6 +330,18 @@ export function QuickDeployForm({
   /* 密码默认遮住；合并到「实例名称与登录」后它是这一段里唯一需要核对的
      敏感值，给一个显隐按钮比让人盲打好 */
   const [showPassword, setShowPassword] = useState(false);
+  /* 自动生成一个强随机初始密码。去掉 0/O/1/l/I 这类易混字符；生成后直接
+     亮出明文 —— 密码看不见的话，用户没法抄下来，也判断不了它够不够强。 */
+  const generatePassword = () => {
+    const alphabet =
+      'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789!@#$%^&*';
+    const bytes = new Uint32Array(16);
+    crypto.getRandomValues(bytes);
+    setPassword(
+      Array.from(bytes, (n) => alphabet[n % alphabet.length]).join(''),
+    );
+    setShowPassword(true);
+  };
   /* 「初始登录」子块的组标签 id：视觉上是子块，语义上也得是一个命名的 group */
   const loginGroupId = useId();
   /* 接入安全管控：把面板公钥写进 cloud-init，机器起来后自动登记为受管主机。
@@ -662,6 +721,8 @@ export function QuickDeployForm({
       ? (poolsQuery.data?.pools ?? []).find((p) => p.id === primaryNic.poolId)
       : undefined;
   const batchIps = batchPool ? batchPool.free.slice(0, quantity) : [];
+  /** 批量静态：结果卡改成「本批共享配置 + 逐台地址卡」，不再展示单个 IP */
+  const batchStatic = batchMode && primaryNic?.ipMode === 'static';
 
   /** 逐台手改的地址：只记被改过的那几台，没改的继续用池子预填 */
   const [batchIpEdits, setBatchIpEdits] = useState<Record<number, string>>({});
@@ -801,20 +862,40 @@ export function QuickDeployForm({
     [specsQuery.data],
   );
 
-  /* 首屏摆出来的几张规格卡：没选时从最小的一档起排；选中的档不在这一屏里
-     （比如在完整列表里挑的）就把它挪进视野，别让用户看不到自己选了谁。 */
-  const quickSpecCards = useMemo(() => {
-    if (specs.length <= DEFAULT_SPEC_CARDS) return orderedSpecs;
-    const index = spec
-      ? orderedSpecs.findIndex((item) => item.id === spec.id)
-      : -1;
-    if (index < 0) return orderedSpecs.slice(0, DEFAULT_SPEC_CARDS);
-    const start = Math.min(
-      Math.max(index - 2, 0),
-      orderedSpecs.length - DEFAULT_SPEC_CARDS,
-    );
-    return orderedSpecs.slice(start, start + DEFAULT_SPEC_CARDS);
-  }, [specs.length, orderedSpecs, spec]);
+  /* 首屏规格卡：先每档一张入口，再按容器宽度补上各档的下一档 —— 宽屏多铺几张，
+     窄屏少铺几张，始终只占一行（张数 = 一行放得下的张数，见 SPEC_CARD_MIN_WIDTH）。
+     已选规格一定会出现在首屏（从完整列表挑的档不能被藏起来）。 */
+  const [specRowEl, setSpecRowEl] = useState<HTMLDivElement | null>(null);
+  const [specFit, setSpecFit] = useState(4);
+  useEffect(() => {
+    if (!specRowEl) return;
+    const measure = () => {
+      const width = specRowEl.clientWidth - 4; /* 去掉容器左右各 2px 内边距 */
+      const fit = Math.max(
+        1,
+        Math.min(
+          SPEC_PREVIEW_MAX,
+          Math.floor((width + SPEC_CARD_GAP) / (SPEC_CARD_MIN_WIDTH + SPEC_CARD_GAP)),
+        ),
+      );
+      /* 窄屏只算得出一两张时反而更难挑：退回 4 张、横向滚动（与移动端原来的
+         手感一致），而不是让一张卡把整行占满。 */
+      setSpecFit((prev) => {
+        const next = fit < 3 ? 4 : fit;
+        return prev === next ? prev : next;
+      });
+    };
+    measure();
+    if (typeof ResizeObserver === 'undefined') return;
+    const observer = new ResizeObserver(measure);
+    observer.observe(specRowEl);
+    return () => observer.disconnect();
+  }, [specRowEl]);
+
+  const quickSpecPicks = useMemo(
+    () => specPreviewPicks(orderedSpecs, tierConfig, spec?.id, specFit),
+    [orderedSpecs, tierConfig, spec?.id, specFit],
+  );
 
   /* 模板选择器的候选：只有「属于当前连接」这一层过滤是快速部署自己的业务，
      其余映射（名称 / 两列容量 / 标签 / 摘要说明）与自定义部署共用同一份
@@ -934,6 +1015,7 @@ export function QuickDeployForm({
       (a, b) => (a.capacityBytes ?? Infinity) - (b.capacityBytes ?? Infinity),
     );
   }, [isVm, vmPickItems, ctPickItems]);
+
   const templateValue = isVm ? templateRef : osTemplate;
   const pickTemplate = (value: string) => {
     if (isVm) setTemplateRef(value);
@@ -947,8 +1029,121 @@ export function QuickDeployForm({
     return (isVm ? vmPickItems : ctPickItems).find((item) => item.value === value);
   }, [isVm, templateRef, osTemplate, vmPickItems, ctPickItems]);
 
-  /* 未选镜像时的 4 张快捷卡；选中后由模板选择器收成摘要卡 */
-  const quickTemplateCards = tplItems.slice(0, 4);
+  /* 镜像快捷卡最多 5 张（窄屏按行宽更少）：同一张镜像只占一张（多节点副本
+     合成一行），且同发行版只出一张 —— CentOS10 和 CentOS7.9 不会同时占两格。
+     选中后这一行照旧保留、就地打勾。 */
+  const quickTemplateClusters = useMemo(
+    () => clusterTemplateItems(tplItems, node),
+    [tplItems, node],
+  );
+  const [imageRowEl, setImageRowEl] = useState<HTMLDivElement | null>(null);
+  const [imageRowWidth, setImageRowWidth] = useState(0);
+  useLayoutEffect(() => {
+    if (!imageRowEl) return;
+    const measure = () => setImageRowWidth(imageRowEl.clientWidth);
+    measure();
+    if (typeof ResizeObserver === 'undefined') return;
+    const observer = new ResizeObserver(measure);
+    observer.observe(imageRowEl);
+    return () => observer.disconnect();
+  }, [imageRowEl]);
+
+  /* 卡片宽度靠 canvas 量出的文字宽度估算，字体取主题里的 --font-sans（与卡片一致） */
+  const uiFont = useMemo(
+    () =>
+      (typeof document === 'undefined'
+        ? ''
+        : getComputedStyle(document.documentElement)
+            .getPropertyValue('--font-sans')
+            .trim()) || 'sans-serif',
+    [],
+  );
+
+  /* 快捷卡这一行是镜像区的常驻形态：每张卡的宽度由内容决定（名称、读数有多长
+     就多宽），张数由行宽决定 —— 不再把每张卡拉成等宽，短镜像卡右侧不会空出
+     一大片。同一张镜像只占一张（多节点副本合成一行），同发行版只出一张；选中
+     哪张都只就地打勾，**不重排**。 */
+  const quickImageOptions = useMemo(() => {
+    return quickTemplateClusters.map((cluster) => {
+      const item = cluster.representative;
+      const family = cluster.family;
+      const meta = isVm ? item.metaText : item.sizeText;
+      const nodes = new Set(
+        cluster.variants
+          .map((variant) => variant.node)
+          .filter((value): value is string => Boolean(value)),
+      );
+      const copies = cluster.variants.length;
+      const copyTag =
+        copies > 1
+          ? nodes.size > 1
+            ? t('templatePicker.clusterNodes', { n: nodes.size })
+            : t('templatePicker.clusterCopies', { n: copies })
+          : '';
+      const metaLine = `${osFamilyLabel(family, t)}${
+        meta ? ` · ${normalizeSizeText(meta)}` : ''
+      }${copyTag ? ` · ${copyTag}` : ''}`;
+      const nameW = textWidth(item.name, `600 13px ${uiFont}`);
+      const metaW = textWidth(metaLine, `400 12px ${uiFont}`);
+      /* 读数折两行，所以只比一行；名称后的勾选圆点只在选中时占位 —— 只有
+         「名称+圆点比读数还宽」的那张卡会因此变宽，估宽按实际状态算。 */
+      const selected = cluster.variants.some(
+        (variant) => variant.value === templateValue,
+      );
+      const textW = Math.min(
+        IMAGE_TEXT_MAX,
+        Math.max(nameW + (selected ? IMAGE_CARD_CHECK : 0), metaW),
+      );
+      return {
+        cluster,
+        item,
+        family,
+        metaLine,
+        selected,
+        familyKey:
+          family.key === 'other' ? `other:${cluster.key}` : family.key,
+        width: Math.ceil(IMAGE_CARD_CHROME + textW),
+      };
+    });
+  }, [quickTemplateClusters, templateValue, isVm, t, uiFont]);
+
+  /* 按行宽挑出这一屏的卡：宽度=各自内容宽度之和，放不下就少一张。
+     行尾还要留「更多模板」那一格，放不下就让出最后一张卡。 */
+  const quickTemplateCards = useMemo(() => {
+    /* 去掉容器左右各 2px 内边距，再留 2px 余量吸收文字测量的误差 */
+    const budget =
+      imageRowWidth > 0 ? imageRowWidth - 6 : Number.POSITIVE_INFINITY;
+    const widthOf = (list: typeof quickImageOptions) =>
+      list.reduce((sum, opt, index) => sum + opt.width + (index ? IMAGE_GAP : 0), 0);
+    const picked: typeof quickImageOptions = [];
+    const seenFamilies = new Set<string>();
+    for (const opt of quickImageOptions) {
+      /* 认不出的系统都归在 other：它们之间没有「同系列」关系，不该互相挤掉 */
+      if (seenFamilies.has(opt.familyKey)) continue;
+      if (picked.length >= IMAGE_PREVIEW_MAX) break;
+      if (widthOf([...picked, opt]) > budget) break;
+      seenFamilies.add(opt.familyKey);
+      picked.push(opt);
+    }
+    /* 「更多模板」是打开完整列表的唯一入口，只要列表里有镜像就必须在 —— 不能
+       因为这一屏正好放得下所有卡就把入口省掉，否则用户再也打不开完整列表。 */
+    if (tplItems.length > 1) {
+      const moreW = Math.max(
+        IMAGE_MORE_MIN_WIDTH,
+        Math.ceil(
+          textWidth(t('quickDeploy.moreTemplates'), `400 12px ${uiFont}`),
+        ) + 48,
+      );
+      while (picked.length > 1 && widthOf(picked) + IMAGE_GAP + moreW > budget) {
+        picked.pop();
+      }
+    }
+    /* 容器窄到一张都放不下时也至少留一张（这一行本来就能横向滚动） */
+    if (!picked.length && quickImageOptions.length) {
+      picked.push(quickImageOptions[0]);
+    }
+    return picked;
+  }, [quickImageOptions, imageRowWidth, tplItems.length, t, uiFont]);
 
   /* 模板**不预选**：装哪套系统是要用户自己确认的决定，替他选第一张等于把
      「随机的默认值」当成答案 —— 选错了要到开机才发现。所以打开时模板为空，
@@ -996,6 +1191,54 @@ export function QuickDeployForm({
     );
   }, [name, quantity, namePattern]);
 
+  /** 这一台的地址是不是用户手改过的（与池子预填值不同） */
+  function batchIpEdited(index: number): boolean {
+    const manual = batchIpEdits[index];
+    return manual !== undefined && manual !== batchIps[index];
+  }
+
+  /**
+   * 逐台地址的即时校验：空 / 格式 / 与网关冲突 / 不在网段 / 与其他台重复。
+   * 返回 null 表示这一台可以下发；提交前的整单校验也复用这一份，避免
+   * 界面上不报错、提交时才被后端打回。
+   */
+  function batchIpRowError(index: number): string | null {
+    const raw = batchIpRaw(index).trim();
+    if (!raw) return t('quickDeploy.batchIpEmptyRow');
+    const ip = raw.split('/')[0].trim();
+    if (!isIpv4(ip)) return t('quickDeploy.batchIpInvalidRow');
+    if (batchPool) {
+      if (batchPool.gateway && ip === batchPool.gateway.trim()) {
+        return t('quickDeploy.batchIpGatewayRow');
+      }
+      /* 池子的网段写法不规范时返回 null：判不了就跳过，不误伤正常地址 */
+      if (ipv4InCidr(ip, batchPool.subnet) === false) {
+        return t('quickDeploy.batchIpOutsideRow');
+      }
+    }
+    for (let i = 0; i < quantity; i += 1) {
+      if (i === index) continue;
+      const other = batchIpRaw(i).trim().split('/')[0].trim();
+      if (isIpv4(other) && other === ip) return t('quickDeploy.batchIpDupRow');
+    }
+    return null;
+  }
+
+  /* 表格实际渲染多少行：数量输入可能是空的 / 小数，按有效台数展示（上限与
+     后端一致，50 台）。 */
+  const batchRowCount = Math.min(
+    50,
+    Math.max(1, Math.floor(Number(quantity) || 1)),
+  );
+  /* 这批里能直接下发的台数：空地址、越界、撞网关、与别台重复都不算 */
+  const batchIpReady = batchStatic
+    ? Array.from({ length: batchRowCount }, (_, index) =>
+        batchIpRowError(index),
+      ).filter((problem) => !problem).length
+    : 0;
+  /** 有没有哪台被手改过：有才需要「重新按空闲地址填充」这个回头路 */
+  const hasBatchIpEdits = Object.keys(batchIpEdits).length > 0;
+
   const error = useMemo(() => {
     if (!name.trim()) return t('quickDeploy.errName');
     if (!Number.isInteger(quantity) || quantity < 1 || quantity > 50) {
@@ -1009,18 +1252,17 @@ export function QuickDeployForm({
         return t('batchCreate.errPattern');
       }
       /* 批量可以静态，但每台必须拿到不同地址：默认由池子预填、用户可逐台改，
-         所以这里校验最终名单 —— 有空位或两台撞同一地址都不放行。 */
+         所以这里校验最终名单 —— 空地址、格式不对、越界、撞网关或两台撞同一
+         地址都不放行。 */
       if (primaryNic?.ipMode === 'static') {
         if (!primaryNic.poolId) return t('quickDeploy.errBatchPool');
-        const ips = Array.from({ length: quantity }, (_, i) =>
-          batchIpRaw(i).trim(),
-        );
-        const emptyAt = ips.findIndex((ip) => !ip);
-        if (emptyAt >= 0) {
-          return t('quickDeploy.errBatchIpEmpty', { n: emptyAt + 1 });
-        }
-        if (new Set(ips).size !== ips.length) {
-          return t('quickDeploy.errBatchIpDup');
+        for (let i = 0; i < quantity; i += 1) {
+          const problem = batchIpRowError(i);
+          if (problem) {
+            const who =
+              batchNames[i] || t('quickDeploy.batchIpGuest', { n: i + 1 });
+            return t('quickDeploy.batchIpErrorFor', { who, problem });
+          }
         }
       }
       const remaining = quota?.remaining;
@@ -1051,8 +1293,14 @@ export function QuickDeployForm({
       return t('quickDeploy.errDiskInvalid');
     }
     /* 静态模式下没有可用地址（没有池 / 池已满）：让用户切回 DHCP，
-       而不是把空地址按 DHCP 悄悄提交。 */
-    if (primaryNic?.ipMode === 'static' && !primaryNic.ip.trim()) {
+       而不是把空地址按 DHCP 悄悄提交。批量走的是逐台地址卡，上面已经
+       逐台校验过，这里不能再看主网卡那一个地址 —— 池子一个空闲都没有、
+       用户却手填了 N 个合法地址时，这条会误拦。 */
+    if (
+      !batchStatic &&
+      primaryNic?.ipMode === 'static' &&
+      !primaryNic.ip.trim()
+    ) {
       return t('quickDeploy.errStaticIpUnavailable');
     }
     if (quotaBlocked) {
@@ -1083,6 +1331,7 @@ export function QuickDeployForm({
     quota,
     /* 批量静态的最终名单参与校验：换网段、改数量、手改地址都要重算 */
     primaryNic,
+    batchPool,
     batchIps.length,
     batchIpEdits,
     t,
@@ -1370,8 +1619,10 @@ export function QuickDeployForm({
   );
   /* 摘要报当前模式下的实际地址；静态却挑不出地址时明说，不再假装是 DHCP */
   /* 静态且没有地址：只有「连可分配的池都没有」才警示；
-     池里有空闲但预填还没跑完的那一帧不误报 */
+     池里有空闲但预填还没跑完的那一帧不误报。批量时地址分散在逐台表里，
+     这张卡的结论是「共几台」，不能因为第一台没拿到就把整块转成警示色。 */
   const netMissing =
+    !batchStatic &&
     primaryNic?.ipMode === 'static' &&
     !primaryIp &&
     !(primaryPool && primaryPool.free.length > 0);
@@ -1789,85 +2040,93 @@ export function QuickDeployForm({
             名称、数量、初始凭据都是「整批共用」的属性：这批机器叫什么、用
             什么密码，在这里一次定完。原先登录单独占一段，只有一两个输入框，
             夹在表单里像一段没收尾的内容。 */}
-        <section className="create-section" id={QUICK_SECTION_IDS[0]}>
+        <section
+          className="create-section quick-identity-section"
+          id={QUICK_SECTION_IDS[0]}
+        >
           <CreateSectionHead
             index={1}
             title={t('quickDeploy.sectionNameLogin')}
           />
-          {/* 这一列里分两组：上面「叫什么」（名称 / 数量 / 标签），
-              下面「怎么登」（初始凭据）。整列封顶 900px —— 字段不跟着卡片
-              无限拉长，一行里的两个端点才不用来回扫。 */}
+          {/* 这一列里分两组：左边「叫什么」（名称 / 数量，命名模板 / 标签），
+              右边「怎么登」（初始凭据）。够宽时两组左右并排（见
+              create-page.css 的 @container quick-identity），窄屏才上下叠。 */}
           <div className="quick-identity">
-            {/* 名称 / 数量 / 标签同一行：数量决定批量命名，标签是可选短串 */}
-            <div className="quick-name-row">
-              <Input
-                label={t('quickDeploy.labelName')}
-                required
-                value={name}
-                onChange={(e) => setName(e.target.value)}
-                placeholder={
-                  isVm
-                    ? t('quickDeploy.namePlaceholderVm')
-                    : t('quickDeploy.namePlaceholderLxc')
-                }
-              />
-              <Input
-                label={t('batchCreate.quantity')}
-                type="number"
-                min={1}
-                max={50}
-                value={quantity}
-                onChange={(e) => {
-                  const next = Number(e.target.value);
-                  setQuantity(Number.isFinite(next) ? Math.floor(next) : 1);
-                }}
-                /* 加减步进：触屏上比原生的两个小箭头好按，也让这一行有个
-                   看得出来的「可调」控件；直接输入仍然照常可用 */
-                className="quick-qty-input"
-                prefix={
-                  <IconButton
-                    className="quick-qty-btn"
-                    label={t('quickDeploy.qtyDecrease')}
-                    disabled={quantity <= 1}
-                    onClick={() => setQuantity((n) => Math.max(1, n - 1))}
-                  >
-                    <IconMinus size={13} />
-                  </IconButton>
-                }
-                suffix={
-                  <IconButton
-                    className="quick-qty-btn"
-                    label={t('quickDeploy.qtyIncrease')}
-                    disabled={quantity >= 50}
-                    onClick={() => setQuantity((n) => Math.min(50, n + 1))}
-                  >
-                    <IconPlus size={13} />
-                  </IconButton>
-                }
-              />
-              <Input
-                label={t('quickDeploy.labelTags')}
-                value={tags}
-                onChange={(e) => setTags(e.target.value)}
-                placeholder={t('quickDeploy.tagsPlaceholder')}
-              />
-            </div>
-            {/* 批量命名紧贴名称：数量 > 1 才出现，不占单台用户的版面 */}
-            {quantity > 1 ? (
-              <div className="quick-batch">
+            <div className="quick-identity-main">
+              {/* 名称 / 数量同一行：数量决定批量命名 */}
+              <div className="quick-name-row">
                 <Input
-                  label={t('batchCreate.pattern')}
-                  value={namePattern}
-                  onChange={(e) => setNamePattern(e.target.value)}
-                  hint={t('batchCreate.patternHint')}
+                  label={t('quickDeploy.labelName')}
+                  required
+                  value={name}
+                  onChange={(e) => setName(e.target.value)}
+                  placeholder={
+                    isVm
+                      ? t('quickDeploy.namePlaceholderVm')
+                      : t('quickDeploy.namePlaceholderLxc')
+                  }
                 />
-                <div className="quick-batch-preview">
-                  {t('batchCreate.preview', {
-                    names: batchNames.join(', '),
-                  })}
-                </div>
+                <Input
+                  label={t('batchCreate.quantity')}
+                  type="number"
+                  min={1}
+                  max={50}
+                  value={quantity}
+                  onChange={(e) => {
+                    const next = Number(e.target.value);
+                    setQuantity(Number.isFinite(next) ? Math.floor(next) : 1);
+                  }}
+                  /* 加减步进：触屏上比原生的两个小箭头好按，也让这一行有个
+                     看得出来的「可调」控件；直接输入仍然照常可用 */
+                  className="quick-qty-input"
+                  prefix={
+                    <IconButton
+                      className="quick-qty-btn"
+                      label={t('quickDeploy.qtyDecrease')}
+                      disabled={quantity <= 1}
+                      onClick={() => setQuantity((n) => Math.max(1, n - 1))}
+                    >
+                      <IconMinus size={13} />
+                    </IconButton>
+                  }
+                  suffix={
+                    <IconButton
+                      className="quick-qty-btn"
+                      label={t('quickDeploy.qtyIncrease')}
+                      disabled={quantity >= 50}
+                      onClick={() => setQuantity((n) => Math.min(50, n + 1))}
+                    >
+                      <IconPlus size={13} />
+                    </IconButton>
+                  }
+                />
               </div>
-            ) : null}
+              {/* 命名模板与标签同一行：数量 > 1 时模板排在标签前面；
+                  单台部署时这一行只剩标签 */}
+              <div className="quick-name-foot">
+                {quantity > 1 ? (
+                  <Input
+                    label={t('batchCreate.pattern')}
+                    value={namePattern}
+                    onChange={(e) => setNamePattern(e.target.value)}
+                    hint={t('batchCreate.patternHint')}
+                  />
+                ) : null}
+                <Input
+                  label={t('quickDeploy.labelTags')}
+                  value={tags}
+                  onChange={(e) => setTags(e.target.value)}
+                  placeholder={t('quickDeploy.tagsPlaceholder')}
+                />
+                {quantity > 1 ? (
+                  <div className="quick-batch-preview">
+                    {t('batchCreate.preview', {
+                      names: batchNames.join(', '),
+                    })}
+                  </div>
+                ) : null}
+              </div>
+            </div>
 
             {/* 登录凭据：与名称同一列里的第二组 —— 浅底一张面板，标题行说明
                 「写到哪里」，说明文字统一收在字段下方一行（原先挂在密码框上，
@@ -1913,6 +2172,15 @@ export function QuickDeployForm({
                     isVm
                       ? t('quickDeploy.labelPassword')
                       : t('quickDeploy.labelRootPassword')
+                  }
+                  labelExtra={
+                    <button
+                      type="button"
+                      className="quick-login-generate"
+                      onClick={generatePassword}
+                    >
+                      {t('quickDeploy.generatePassword')}
+                    </button>
                   }
                   type={showPassword ? 'text' : 'password'}
                   value={password}
@@ -2136,7 +2404,7 @@ export function QuickDeployForm({
                   {t('specPicker.count', { n: specs.length })}
                 </span>
               ) : null}
-              {specs.length > DEFAULT_SPEC_CARDS || specAllOpen ? (
+              {specs.length > quickSpecPicks.length || specAllOpen ? (
                 <button
                   type="button"
                   className="quick-subhead-link"
@@ -2146,7 +2414,7 @@ export function QuickDeployForm({
                 >
                   {specAllOpen
                     ? t('quickDeploy.collapse')
-                    : t('quickDeploy.moreSpecs')}
+                    : t('quickDeploy.allSpecs')}
                 </button>
               ) : null}
             </span>
@@ -2170,72 +2438,80 @@ export function QuickDeployForm({
               disabled={!canCreate}
             />
           ) : (
-            /* 预设卡片：只放名称与用途，读数留给完整列表，卡片才放得下大字号 */
-            <div
-              className="quick-spec-cards"
-              role="radiogroup"
-              aria-label={t('quickDeploy.sectionSpec')}
-            >
-              {quickSpecCards.map((item) => {
-                const blocked = blockedSpecIds.has(item.id);
-                const unfit = diskUnfitReasons[item.id];
-                const selected = item.id === specId;
-                const tier = tierOf(item.cores, item.memory, item.disk, tierConfig);
-                const Glyph = specTierGlyph(tier.icon);
-                return (
-                  <button
-                    key={item.id}
-                    type="button"
-                    role="radio"
-                    aria-checked={selected}
-                    className={`quick-spec-card${selected ? ' is-on' : ''}${
-                      blocked || unfit ? ' is-off' : ''
-                    }`}
-                    disabled={Boolean(unfit) || !canCreate}
-                    title={
-                      unfit ??
-                      (blocked ? t('vmCreate.quotaSpecOver') : item.description)
-                    }
-                    onClick={() => setSpecId(item.id)}
-                  >
-                    {/* 档位图标：左边一块浅色方块，卡片因此有视觉锚点，
-                        也与「查看更多规格」里按档位分组的那套图形一致 */}
-                    <span
-                      className="quick-spec-card-mark"
-                      data-palette={tier.palette}
-                      aria-hidden="true"
+            /* 预设卡片：每档先给一张入口，再按一行放得下的张数补上后面的档；
+               卡片上写「档位 · 共 N 档」，整排始终只有一行，读数的完整比较
+               留给标题栏的「查看更多规格」。 */
+            <>
+              <div
+                className="quick-spec-cards"
+                ref={setSpecRowEl}
+                role="radiogroup"
+                aria-label={t('quickDeploy.sectionSpec')}
+              >
+                {quickSpecPicks.map(({ spec: item, tier, tierCount }) => {
+                  const blocked = blockedSpecIds.has(item.id);
+                  const unfit = diskUnfitReasons[item.id];
+                  const selected = item.id === specId;
+                  const Glyph = specTierGlyph(tier.icon);
+                  return (
+                    <button
+                      key={item.id}
+                      type="button"
+                      role="radio"
+                      aria-checked={selected}
+                      className={`quick-spec-card${selected ? ' is-on' : ''}${
+                        blocked || unfit ? ' is-off' : ''
+                      }`}
+                      disabled={Boolean(unfit) || !canCreate}
+                      title={
+                        unfit ??
+                        (blocked ? t('vmCreate.quotaSpecOver') : item.description)
+                      }
+                      onClick={() => setSpecId(item.id)}
                     >
-                      <Glyph size={16} />
-                    </span>
-                    <span className="quick-spec-card-body">
-                      <span className="quick-spec-card-head">
-                        <span className="quick-spec-card-name">{item.name}</span>
-                        {selected ? (
-                          <span
-                            className="quick-spec-card-check"
-                            aria-hidden="true"
-                          >
-                            <IconCheck size={9} />
-                          </span>
-                        ) : null}
-                        {unfit ? (
-                          <span className="quick-spec-card-flag is-warn">
-                            {t('specPicker.diskTooSmall')}
-                          </span>
-                        ) : blocked ? (
-                          <span className="quick-spec-card-flag is-warn">
-                            {t('specPicker.overQuota')}
-                          </span>
-                        ) : null}
+                      {/* 档位图标：左边一块浅色方块，卡片因此有视觉锚点，
+                          也与「全部规格」里按档位分组的那套图形一致 */}
+                      <span
+                        className="quick-spec-card-mark"
+                        data-palette={tier.palette}
+                        aria-hidden="true"
+                      >
+                        <Glyph size={16} />
                       </span>
-                      <span className="quick-spec-card-desc">
-                        {unfit ?? item.description ?? '—'}
+                      <span className="quick-spec-card-body">
+                        <span className="quick-spec-card-head">
+                          <span className="quick-spec-card-name">{item.name}</span>
+                          {selected ? (
+                            <span
+                              className="quick-spec-card-check"
+                              aria-hidden="true"
+                            >
+                              <IconCheck size={9} />
+                            </span>
+                          ) : null}
+                          {unfit ? (
+                            <span className="quick-spec-card-flag is-warn">
+                              {t('specPicker.diskTooSmall')}
+                            </span>
+                          ) : blocked ? (
+                            <span className="quick-spec-card-flag is-warn">
+                              {t('specPicker.overQuota')}
+                            </span>
+                          ) : null}
+                        </span>
+                        <span className="quick-spec-card-desc">
+                          {unfit ??
+                            t('quickDeploy.specTierMeta', {
+                              tier: tierLabel(tier, t),
+                              n: tierCount,
+                            })}
+                        </span>
                       </span>
-                    </span>
-                  </button>
-                );
-              })}
-            </div>
+                    </button>
+                  );
+                })}
+              </div>
+            </>
           )}
 
           </div>
@@ -2248,7 +2524,7 @@ export function QuickDeployForm({
               </span>
               {t('quickDeploy.sectionImage')}
             </span>
-            {!templateValue && imageOpen ? (
+            {imageOpen ? (
               <button
                 type="button"
                 className="quick-subhead-link"
@@ -2257,15 +2533,6 @@ export function QuickDeployForm({
                 onClick={() => setImageOpen(false)}
               >
                 {t('quickDeploy.collapse')}
-              </button>
-            ) : !templateValue && tplItems.length > quickTemplateCards.length ? (
-              <button
-                type="button"
-                className="quick-subhead-link"
-                aria-expanded={false}
-                onClick={() => setImageOpen(true)}
-              >
-                {t('quickDeploy.viewAllImages', { n: tplItems.length })}
               </button>
             ) : null}
           </div>
@@ -2288,42 +2555,70 @@ export function QuickDeployForm({
                     : t('templatePicker.ctEmptyOnNode', { node })
             }
           >
-            {templateValue || imageOpen || !tplItems.length ? (
+            {imageOpen || !tplItems.length ? (
               <SystemTemplatePicker
                 kind={isVm ? 'vm' : 'ct'}
                 items={tplItems}
                 value={templateValue}
-                /* 选中后直接收成「将使用此模板」摘要卡 */
+                /* 同一张镜像的多个副本默认选中目标节点上的那份 */
+                preferredNode={node}
+                /* 点「更多模板」要直接看到完整列表，而不是先收成摘要卡 */
+                initialListOpen
+                /* 完整列表是「更多模板」展开的临时视图：选完就回到快捷卡这一行 */
                 collapseOnSelect
                 onChange={pickTemplate}
               />
             ) : (
-              /* 没选镜像时先给 4 张快捷卡；选中后收成摘要卡 */
-              <div className="quick-image-cards">
-                {quickTemplateCards.map((item) => {
-                  const family = templateFamily(item);
-                  const meta = isVm ? item.metaText : item.sizeText;
-                  return (
+              /* 快捷卡这一行是镜像区的常驻形态：没选时四张入口，选中后就地打勾
+                 （与规格卡同一套选中样式），不再收成「将使用此模板」摘要卡 ——
+                 换一张只要点旁边的卡，不必先把已选的收起来。 */
+              <div
+                className="quick-image-cards"
+                ref={setImageRowEl}
+                role="radiogroup"
+                aria-label={t('quickDeploy.sectionImage')}
+              >
+                {quickTemplateCards.map(
+                  ({ cluster, item, family, metaLine, selected }) => (
                     <button
-                      key={item.value}
+                      key={cluster.key}
                       type="button"
-                      className="quick-image-card"
+                      role="radio"
+                      aria-checked={selected}
+                      className={`quick-image-card${selected ? ' is-on' : ''}`}
+                      data-os={family.key}
                       title={item.name}
                       onClick={() => pickTemplate(item.value)}
                     >
-                      <span className="quick-image-logo">
+                      <span className="quick-image-logo" aria-hidden="true">
                         <OsLogo family={family} />
                       </span>
                       <span className="quick-image-text">
-                        <span className="quick-image-name">{item.name}</span>
-                        <span className="quick-image-meta">
-                          {osFamilyLabel(family, t)}
-                          {meta ? ` · ${normalizeSizeText(meta)}` : ''}
+                        <span className="quick-image-head">
+                          <span className="quick-image-name">{item.name}</span>
+                          {selected ? (
+                            <span className="quick-image-check" aria-hidden="true">
+                              <IconCheck size={9} />
+                            </span>
+                          ) : null}
                         </span>
+                        <span className="quick-image-meta">{metaLine}</span>
                       </span>
                     </button>
-                  );
-                })}
+                  ),
+                )}
+                {tplItems.length > 1 ? (
+                  <button
+                    type="button"
+                    className="quick-image-more"
+                    onClick={() => setImageOpen(true)}
+                  >
+                    <span>{t('quickDeploy.moreTemplates')}</span>
+                    <span className="quick-image-more-icon" aria-hidden="true">
+                      <IconChevronDown size={12} />
+                    </span>
+                  </button>
+                ) : null}
               </div>
             )}
           </Field>
@@ -2409,9 +2704,13 @@ export function QuickDeployForm({
               />
             </div>
 
-            {/* 结果条：横跨整块面板，地址是主角，二层网络与地址池信息排在
-                右侧做核对项；批量时本批地址直接接在下面同一张卡里 */}
-            <div className={`quick-net-result${netMissing ? ' is-missing' : ''}`}>
+            {/* 结果条：单台时地址是主角；批量静态时换成两层 —— 上面是本批共享
+                的网络配置（模式 / 网段 / 网桥 / VLAN / 网关 / 空闲 / 台数），
+                下面是逐台地址卡。批量真会下发 N 个不同地址，把其中第一个放大
+                当「当前配置」会让人以为只有这一台有地址。 */}
+            <div
+              className={`quick-net-result${netMissing ? ' is-missing' : ''}`}
+            >
               <div className="quick-net-result-main">
                 <div className="quick-net-hero">
                   <span className="quick-net-hero-icon" aria-hidden="true">
@@ -2419,7 +2718,9 @@ export function QuickDeployForm({
                   </span>
                   <span className="quick-net-hero-text">
                     <span className="quick-net-hero-label">
-                      {t('quickDeploy.currentConfig')}
+                      {batchStatic
+                        ? t('quickDeploy.batchNetTitle')
+                        : t('quickDeploy.currentConfig')}
                       <span className="quick-net-result-mode">
                         {primaryNic?.ipMode === 'dhcp'
                           ? 'DHCP'
@@ -2428,10 +2729,14 @@ export function QuickDeployForm({
                     </span>
                     <span
                       className={`quick-net-hero-ip${
-                        netAddressIsIp ? '' : ' is-text'
+                        batchStatic || !netAddressIsIp ? ' is-text' : ''
                       }`}
                     >
-                      {netAddress}
+                      {batchStatic
+                        ? t('quickDeploy.batchNetCount', {
+                            n: batchRowCount,
+                          })
+                        : netAddress}
                     </span>
                     <span className="quick-net-hero-sub">
                       {primaryPool
@@ -2463,22 +2768,120 @@ export function QuickDeployForm({
                 </dl>
               </div>
 
-              {batchMode && primaryNic?.ipMode === 'static' ? (
-                <div className="quick-ip-list">
-                  <span className="quick-ip-list-label">
-                    {t('quickDeploy.batchIpAuto')}
-                  </span>
-                  <span className="quick-ip-chips">
-                    {batchIps.map((ip) => (
-                      <code key={ip}>{ip}</code>
-                    ))}
-                  </span>
-                  {batchIps.length < quantity ? (
-                    <span className="quick-ip-warn">
-                      {t('quickDeploy.batchIpScarce', { n: batchIps.length })}
-                    </span>
-                  ) : null}
-                </div>
+              {batchStatic ? (
+                batchPool ? (
+                  <div className="quick-ip-table">
+                    <div className="quick-ip-table-head">
+                      <span className="quick-ip-table-title">
+                        {t('quickDeploy.batchIpTableTitle')}
+                      </span>
+                      <span className="quick-ip-table-side">
+                        <span
+                          className={`quick-ip-count${
+                            batchIpReady < batchRowCount ? ' is-partial' : ''
+                          }`}
+                        >
+                          {t('quickDeploy.batchIpAssigned', {
+                            done: batchIpReady,
+                            total: batchRowCount,
+                          })}
+                        </span>
+                        {hasBatchIpEdits ? (
+                          <Button
+                            variant="ghost"
+                            size="sm"
+                            className="quick-ip-refill"
+                            onClick={() => setBatchIpEdits({})}
+                          >
+                            {t('quickDeploy.batchIpRefill')}
+                          </Button>
+                        ) : null}
+                      </span>
+                    </div>
+                    {batchIps.length ? (
+                      <p className="quick-ip-table-hint">
+                        {t('quickDeploy.batchIpHint')}
+                      </p>
+                    ) : null}
+
+                    <ul className="quick-ip-rows">
+                      {Array.from({ length: batchRowCount }, (_, index) => {
+                        const problem = batchIpRowError(index);
+                        const edited = batchIpEdited(index);
+                        return (
+                          <li
+                            key={index}
+                            className={`quick-ip-row${problem ? ' has-error' : ''}`}
+                          >
+                            <span className="quick-ip-index">{index + 1}</span>
+                            <span
+                              className="quick-ip-name"
+                              title={batchNames[index] || undefined}
+                            >
+                              {batchNames[index] ||
+                                t('quickDeploy.batchIpGuest', { n: index + 1 })}
+                            </span>
+                            <Input
+                              mono
+                              block
+                              value={batchIpRaw(index)}
+                              onChange={(e) => {
+                                const value = e.target.value;
+                                setBatchIpEdits((prev) => ({
+                                  ...prev,
+                                  [index]: value,
+                                }));
+                              }}
+                              placeholder={t('quickDeploy.ipPlaceholder')}
+                              aria-label={t('quickDeploy.batchIpInput', {
+                                n: index + 1,
+                              })}
+                              className="quick-ip-input"
+                              autoComplete="off"
+                              spellCheck={false}
+                            />
+                            <span
+                              className={`quick-ip-state${
+                                problem
+                                  ? ' is-error'
+                                  : edited
+                                    ? ' is-manual'
+                                    : ''
+                              }`}
+                            >
+                              {problem
+                                ? t('quickDeploy.batchIpStateError')
+                                : edited
+                                  ? t('quickDeploy.batchIpStateManual')
+                                  : t('quickDeploy.batchIpStateAuto')}
+                            </span>
+                            {problem ? (
+                              <span className="quick-ip-msg" role="alert">
+                                {problem}
+                              </span>
+                            ) : null}
+                          </li>
+                        );
+                      })}
+                    </ul>
+
+                    {batchIps.length < batchRowCount ? (
+                      <p className="quick-ip-warn">
+                        {t('quickDeploy.batchIpScarce', {
+                          n: batchIps.length,
+                          need: batchRowCount,
+                        })}
+                      </p>
+                    ) : null}
+                  </div>
+                ) : (
+                  /* 没选网段时列空表格只会看到一列「请填写地址」；先说清下一步 */
+                  <p className="quick-ip-empty">
+                    {t('quickDeploy.batchIpPickPool', {
+                      count: batchRowCount,
+                    })}
+                  </p>
+                )
               ) : null}
             </div>
           </div>

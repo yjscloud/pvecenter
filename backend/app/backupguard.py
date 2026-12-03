@@ -511,7 +511,15 @@ async def evaluate(owner: Optional[str] = None) -> List[Dict[str, Any]]:
         }
         await alerting.mark_active(key, state)
         active[key] = dict(state, alarm_key=key)
-        entry = {**state, "result": "sent" if ok else "failed", "detail": detail, "kind": "alarm"}
+        entry = {
+            **state,
+            "result": "sent" if ok else "failed",
+            "detail": detail,
+            "kind": "alarm",
+            # 备份缺失 / 不可核对 = 保护失效，按「严重」归档
+            "severity": "critical",
+            "message": text,
+        }
         await alerting.record(
             entry,
             source=alerting.SOURCE_BACKUPGUARD,
@@ -558,6 +566,8 @@ async def evaluate(owner: Optional[str] = None) -> List[Dict[str, Any]]:
                 "result": "sent" if ok else "failed",
                 "detail": detail,
                 "kind": "recovery",
+                "severity": "critical",
+                "message": text,
             },
             source=alerting.SOURCE_BACKUPGUARD,
             channels=alerting.channel_ids(feishu, email_cfg, webhook_cfg),

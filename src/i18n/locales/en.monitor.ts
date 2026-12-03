@@ -288,21 +288,23 @@ export const enMonitor: Partial<Record<MessageKey, string>> = {
   'frp.stopped': 'Tunnel stopped',
   'frp.stoppedDetail': 'Auto-restart was turned off as well',
   'frp.started': 'frpc started',
-  'frp.statusTitle': 'Status',
+  'frp.clientTitle': 'frpc client',
+  'frp.clientSubtitle': 'The frpc process managed by the panel: version, connection and loaded rules',
   'frp.statProcess': 'frpc process',
   'frp.running': 'Running',
   'frp.stoppedState': 'Stopped',
-  'frp.statClient': 'Client binary',
+  /* The version comes from the binary itself (frpc -v), not the bundled target */
+  'frp.statVersion': 'Version',
   'frp.installed': 'Installed',
   'frp.notInstalled': 'Not installed',
-  /* The version comes from the binary itself (frpc -v), not the bundled target */
-  'frp.installedWithVersion': 'Installed · v{version}',
-  'frp.versionUnknown': 'Version unknown',
-  'frp.statServer': 'frps server',
+  'frp.statTarget': 'Connection target',
   'frp.notConfigured': 'Not configured',
-  /* The server address is only sent to administrators (V2-04) */
-  'frp.serverManagedByAdmin': 'Managed by an administrator',
-  'frp.statRules': 'Active rules',
+  'frp.statPublicAddr': 'Public entry',
+  'frp.statRules': 'Loaded rules',
+  'frp.statPortUsage': 'Port usage',
+  'frp.statPolicy': 'Panel policy',
+  'frp.policyBlockPanelOn': 'Panel subnet blocked',
+  'frp.policyBlockPanelOff': 'Panel subnet allowed',
   'frp.ruleCount': '{n}',
   'frp.serverTitle': 'frps server',
   'frp.serverSubtitleAdmin':
@@ -334,6 +336,8 @@ export const enMonitor: Partial<Record<MessageKey, string>> = {
     'Stored encrypted and never echoed to the UI; enter a new value to replace it, or leave it empty to keep the current one.',
   'frp.tokenHintUnset':
     'Leave empty if the server has none. Once saved it is shown as **** and the plain text is never returned.',
+  'frp.tokenHintReadonly':
+    'Stored encrypted and never echoed to the UI; only administrators can change it.',
   'frp.tokenPlaceholder': '**** (already set)',
   'frp.tokenPlaceholderNew': 'Same as the server\u2019s auth.token',
   'frp.clear': 'Clear',
@@ -355,9 +359,6 @@ export const enMonitor: Partial<Record<MessageKey, string>> = {
   'frp.saveFailed': 'Save failed',
   'frp.tokenCleared': 'Token cleared',
   'frp.clearFailed': 'Could not clear',
-  'frp.clientTitle': 'frpc client',
-  'frp.clientVersion': 'Client version',
-  'frp.missing': 'Missing',
   'frp.notInstalledTitle': 'frpc is not installed yet',
   'frp.notInstalledBody':
     'No frpc binary was found in the panel\u2019s own directory or on the system PATH.',

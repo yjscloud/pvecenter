@@ -497,8 +497,8 @@ class TestDelete:
         assert _PURGES == [(100, "conn-1", "pve")]
         assert _ENQUEUED == []
 
-    def test_container_delete_does_not_touch_managed_hosts(self, monkeypatch) -> None:
-        """容器不会被登记成受管主机：别拿同号去误删虚拟机的登记。"""
+    def test_container_delete_also_purges_the_managed_host(self, monkeypatch) -> None:
+        """容器也要清：docker 常跑在 LXC 里，手工绑定的服务器行同样会变幽灵。"""
         client = FakeClient(kind="lxc", status="stopped")
         _install(monkeypatch, client)
 
@@ -520,7 +520,7 @@ class TestDelete:
         )
 
         assert item["ok"] is True
-        assert _PURGES == []
+        assert _PURGES == [(101, "conn-1", "pve")]
 
 
 # --------------------------------------------------------------- 归属隔离

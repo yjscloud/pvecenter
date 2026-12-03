@@ -1256,15 +1256,28 @@ export interface AlertEmailConfig {
  */
 export interface AlertTemplate {
   enabled: boolean;
-  /** 邮件主题；留空 = 内置的「虚拟机：xxx」 */
+  /** 邮件主题；留空 = 用该分类的内置主题（如「【严重】虚拟机 web-1 内存使用率 88.0%」） */
   subject: string;
-  /** 邮件正文（纯文本，换行保留），按指标分页签：mem/cpu/disk/offline/backup，
-   * 另有 "*" 兜底（端口 / SSH / 备份核对等来源）。页签留空 = 内置文案 */
+  /** 邮件正文（纯文本，换行保留），按页签存：五个指标例外 + 四个资源域 +
+   *  三个来源族 + "*" 兜底。页签留空 = 继续往下一层回落 */
   body: Record<string, string>;
-  /** 飞书卡片正文（markdown），与 body 同样按指标分页签 */
+  /** 飞书卡片正文（markdown），与 body 同样按页签存 */
   feishu: Record<string, string>;
-  /** 发送测试时按哪个指标页签渲染（不落库） */
+  /** 恢复通知的独立措辞；留空 = 沿用告警模板对应页签 */
+  recovery_subject?: string;
+  recovery_body?: string;
+  recovery_feishu?: string;
+  /** 发送测试时按哪个页签渲染（不落库） */
+  section?: string;
+  /** 旧字段，兼容仍在传 metric 的客户端 */
   metric?: string;
+}
+
+/** 一个模板页签的内置文案（后端 alertcopy 提供，中英双语） */
+export interface AlertBuiltinCopy {
+  subject: string;
+  body: string;
+  feishu: string;
 }
 
 /**
@@ -4030,7 +4043,7 @@ export type BadgeVariant =
    frpc 实际渲染时是两者合并后的结果（见 ``FrpEffective``）。 */
 
 export interface FrpServer {
-  /** 普通用户拿到的是空串（地址仅管理员可见，见 /api/frp/server） */
+  /** 连接用的 frps 地址；**所有能看 frp 的用户都能读到**，界面上只读展示 */
   server_addr: string;
   server_port: number;
   /**
@@ -4246,8 +4259,9 @@ export interface FrpStatus {
    */
   version?: string;
   /**
-   * 实际连接的服务端 —— **仅管理员可见**。普通用户的响应里没有这两个字段：
-   * frps 地址对他们没有用处，却能用来测绘「面板把哪台机器穿透到了公网」。
+   * 实际连接的服务端。**对所有能看 frp 的用户下发**：界面在「frpc 客户端」
+   * 卡里把它显示成只读的「连接目标」，排障时要能核对连的是哪台 frps。
+   * 写入仍然只有管理员（见 /api/frp/server）。
    */
   server_addr?: string;
   server_port?: number;
@@ -4276,6 +4290,62 @@ export interface FrpConfig {
   proxies: FrpProxy[];
 }
 
+export type AlertRuleChannelState = "inherit" | "on" | "off";
+export type AlertSeverity = "critical" | "major" | "info";
+
+/** 规则级渠道三态：inherit = 跟随账号开关 / 级别路由；on = 绕过级别路由；off = 关闭 */
+export interface AlertRuleChannels {
+  feishu: AlertRuleChannelState;
+  email: AlertRuleChannelState;
+  webhook: AlertRuleChannelState;
+}
+
+/** 规则级维护窗口（epoch 秒）；start/end 任一为 0 表示未配置 */
+export interface AlertRuleMaintenance {
+  start: number;
+  end: number;
+}
+
+/** 规则级模板覆盖；字段留空继续用用户模板 / 内置文案 */
+export interface AlertRuleTemplate {
+  enabled: boolean;
+  subject: string;
+  body: Record<string, string>;
+  feishu: Record<string, string>;
+  recovery_subject?: string;
+  recovery_body?: string;
+  recovery_feishu?: string;
+}
+
+/** 命名模板库里的一个语言变体 */
+export interface AlertTemplateVariant {
+  subject: string;
+  body: Record<string, string>;
+  feishu: Record<string, string>;
+  /** 恢复通知覆盖；留空继承告警模板 */
+  recovery_subject?: string;
+  recovery_body?: string;
+  recovery_feishu?: string;
+}
+
+/** 命名模板库条目：规则用 template_id 引用，按收件人语言取 variant */
+export interface AlertTemplateLibraryEntry {
+  id: string;
+  name: string;
+  variants: Record<string, AlertTemplateVariant>;
+  /** 适用域标签（只用于筛选与提示，不限制复用） */
+  scopes?: string[];
+  /** 停用后从规则的可选清单隐藏；已引用的规则继续生效 */
+  enabled?: boolean;
+  updated_at?: number;
+}
+
+/** 按严重级别收窄渠道（每级每渠道一个布尔） */
+export type AlertSeverityRouting = Record<
+  AlertSeverity,
+  Record<"feishu" | "email" | "webhook", boolean>
+>;
+
 export interface AlertRule {
   id: string;
   name: string;
@@ -4286,6 +4356,18 @@ export interface AlertRule {
   enabled: boolean;
   /** 归属用户：规则按用户隔离，管理员可以看到并区分多个用户的规则 */
   username?: string;
+  /** 显式严重级别；留空 = 按指标与阈值自动推导 */
+  severity?: AlertSeverity | "";
+  /** 规则级渠道三态；缺省 = 全部 inherit（与升级前行为一致） */
+  channels?: AlertRuleChannels;
+  /** 静默截止时间（epoch 秒），到点自动恢复 */
+  silence_until?: number;
+  /** 维护窗口：巡检照跑、通知不发 */
+  maintenance?: AlertRuleMaintenance;
+  /** 规则级模板覆盖 */
+  template?: AlertRuleTemplate;
+  /** 引用命名模板库中的一项 */
+  template_id?: string;
 }
 
 export interface AlertRecord {
@@ -4298,6 +4380,17 @@ export interface AlertRecord {
   threshold: number;
   result: string;
   detail: string;
+  /**
+   * 触发时的严重级别（critical / major / info），与当时规则路由用的是同一级。
+   * 升级前的历史没有这一列，会是空串 —— 界面按指标推导展示级别，
+   * 不要把它当成「提示」处理。
+   */
+  severity?: 'critical' | 'major' | 'info' | '';
+  /**
+   * 当时发出的告警正文（与订阅者收到的同一段话）。规则之后改了文案，
+   * 历史仍然保留当时那一版。升级前的历史为 null。
+   */
+  message?: string | null;
   /**
    * 这条告警**尝试过**的投递渠道，逗号分隔（见后端 alerting.CHANNEL_IDS）：
    * feishu / email / webhook / inbox（站内信）。
@@ -4369,15 +4462,27 @@ export interface AlertsOverview {
   template: AlertTemplate;
   /** 模板里可用的变量名（后端注册表，前端列出来供点击插入） */
   template_placeholders: string[];
+  /** 各分类的内置文案（中英双语）：字段留空时模板页直接预览这一份 */
+  template_builtin: Record<"zh" | "en", Record<string, AlertBuiltinCopy>>;
   /** 全局 SMTP 是否已配好；没配好时邮件通道发不出去 */
   mail_ready: boolean;
   /** 账号邮箱，收件人留空时用它 */
   account_email: string;
   rules: AlertRule[];
+  /** 当前用户的自定义规则顺序（id 列表）；未记录的规则保持服务端顺序 */
+  rule_order: string[];
   history: AlertRecord[];
   /** 尚未恢复的告警（待办数量看这个，不是 history 的条数） */
   active: AlertActiveItem[];
   metrics: Record<string, string>;
+  /** 规则级通知覆盖的总开关（管理员可回滚；关闭后规则退回升级前行为） */
+  rule_overrides_enabled: boolean;
+  /** 严重级别清单（id + 展示名） */
+  severity_levels: Array<{ id: AlertSeverity; label: string }>;
+  /** 当前用户「按级别走哪些渠道」的路由 */
+  severity_routing: AlertSeverityRouting;
+  /** 当前用户的命名模板库 */
+  template_library: AlertTemplateLibraryEntry[];
   /** 可开关的告警来源清单（后端注册表，前端照着渲染开关） */
   notify_sources: AlertNotifySource[];
   /** 各来源当前是否允许推送 */
@@ -4399,6 +4504,8 @@ export interface AlertNotifySource {
   id: string;
   label: string;
   description: string;
+  /** 来源分组：资源告警的父开关与子域同属 "resource"，其余为空 */
+  group?: string;
 }
 
 /* ---- 证书管理（云厂商 + ACME + 托管证书） ---- */

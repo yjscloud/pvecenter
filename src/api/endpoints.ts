@@ -110,6 +110,8 @@ import type {
   IpPoolStatus,
   AlertEmailConfig,
   AlertTemplate,
+  AlertTemplateLibraryEntry,
+  AlertSeverityRouting,
   MaintenanceState,
   ApiTokenCreated,
   ApiTokenList,
@@ -2511,6 +2513,8 @@ export const alertsApi = {
         ...(tenantId ? { tenant_id: tenantId } : {}),
       },
     }),
+  /** 单条告警历史（含当时发出的正文）：正文可能很长，展开时才取 */
+  historyRecord: (id: number) => get<AlertRecord>(`/alerts/history/${id}`),
   /** 保存当前用户的邮件 / 飞书文案模板 */
   saveTemplate: (cfg: AlertTemplate) =>
     put<{ template: AlertTemplate; template_placeholders: string[] }>(
@@ -2539,6 +2543,33 @@ export const alertsApi = {
   saveEmail: (cfg: AlertEmailConfig) =>
     put<{ email: AlertEmailConfig; mail_ready: boolean }>("/alerts/email", cfg),
   saveRules: (rules: AlertRule[]) => put<{ rules: AlertRule[] }>("/alerts/rules", rules),
+  /** 保存当前用户的规则显示顺序（纯展示偏好，不改规则内容） */
+  saveRuleOrder: (order: string[]) =>
+    put<{ rule_order: string[] }>("/alerts/rules/order", { order }),
+  /** 规则级通知覆盖的总开关（管理员 / settings.manage）：停用即整体回滚。 */
+  saveRuleOverrides: (enabled: boolean) =>
+    put<{ rule_overrides_enabled: boolean }>("/alerts/rule-overrides", { enabled }),
+  /** 当前用户按严重级别收窄渠道 */
+  saveSeverityRouting: (routing: AlertSeverityRouting) =>
+    put<{ severity_routing: AlertSeverityRouting }>(
+      "/alerts/severity-routing",
+      routing,
+    ),
+  /** 当前用户的命名模板库（规则通过 template_id 引用） */
+  saveTemplateLibrary: (templates: AlertTemplateLibraryEntry[]) =>
+    put<{ template_library: AlertTemplateLibraryEntry[] }>(
+      "/alerts/template-library",
+      { templates },
+    ),
+  /** 用编辑中的规则预览最终文案（不投递、不落库） */
+  previewRule: (rule: AlertRule) =>
+    post<{
+      subject: string;
+      text: string;
+      feishu: string;
+      severity: string;
+      template_enabled: boolean;
+    }>("/alerts/rules/preview", { rule }),
   /**
    * 发测试通知；channel 默认飞书，通用 Webhook 传 "webhook"。
    * `dryRun` 默认 true：只检查通道配置、不实际推送；确认要真发时传 false。

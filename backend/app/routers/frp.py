@@ -67,18 +67,14 @@ async def _load_rules() -> List[Dict[str, Any]]:
     return await frp.load_rules()
 
 
-def _public_server(
-    server: Dict[str, Any], *, include_addr: bool = True
-) -> Dict[str, Any]:
+def _public_server(server: Dict[str, Any]) -> Dict[str, Any]:
     """对前端只暴露地址 / 端口 / token 是否设置 —— token 不回显。
 
-    ``include_addr=False``（普通用户）时把 **frps 连接地址**抹成空串：那是
-    frpc 连服务端用的，与用户自己的规则无关（V2-04）。但 ``public_addr``
-    （用户访问穿透服务时该连的地址）必须下发 —— 否则建完规则根本不知道
-    从哪儿访问，这个功能等于没用。
+    地址对**所有能看 frp 的用户**可见（页面上只读展示，便于核对连的是哪台
+    frps）；写入仍然只有管理员。明文 token 始终不下发，只给 ``token_set``。
     """
     return {
-        "server_addr": server.get("server_addr", "") if include_addr else "",
+        "server_addr": server.get("server_addr", ""),
         "server_port": server.get("server_port", 7000),
         "public_addr": str(server.get("public_addr") or ""),
         "token_set": bool(server.get("token")),
@@ -173,12 +169,12 @@ async def get_server(
 ) -> Dict[str, Any]:
     """服务端配置（脱敏）。
 
-    服务端地址只对管理员可见：普通用户建规则填的是**自己的**内网 IP 与公网
-    端口，frps 地址对他来说没有用途，却能用来判断这套面板穿透到了哪台机器。
-    ``token_set`` 仍然下发（前端要据此显示「已设置 token」），明文从不下发。
+    地址 / 端口 / 对外地址对**所有 frp.view 用户**可见：页面上的「frps 服务端」
+    卡片对普通用户只读展示同样的内容，方便核对连的是哪台机器、token 配没配。
+    写入仍然只有管理员（见 :func:`save_server`），明文 token 从不下发。
     """
     server = await _load_server()
-    return _public_server(server, include_addr=_is_admin(user))
+    return _public_server(server)
 
 
 @router.put("/server")
@@ -191,6 +187,15 @@ async def save_server(
     current = await _load_server()
     raw_public = str(payload.get("public_addr") or "").strip()
     cleaned = frp.normalise_server(payload)
+    # 空请求体不能把已保存的 frps 地址清空：清空后所有穿透规则立即失效，
+    # 而调用方只看到 200。要清空必须显式带 server_clear=true。
+    if not str(cleaned.get("server_addr") or "").strip() and not payload.get(
+        "server_clear"
+    ):
+        raise HTTPException(
+            status_code=400,
+            detail="请填写 frps 服务端地址；如要清空配置，请显式传 server_clear=true",
+        )
     if raw_public and not cleaned.get("public_addr"):
         raise HTTPException(
             status_code=400,
@@ -793,9 +798,6 @@ async def get_effective(
     cfg = frp.effective_config(server, scoped, names=frp.proxy_names(rules))
     safe = dict(cfg)
     safe["token"] = ""
-    if not _is_admin(user):
-        # 与 /server 同一口径：地址不下发给普通用户（proxies 才是他们要看的）
-        safe["server_addr"] = ""
     return {
         "config": safe,
         "token_set": bool(server.get("token")),
@@ -810,10 +812,11 @@ async def get_effective(
 async def get_status(
     user: Dict[str, Any] = Depends(security.require_permission(_PERM_VIEW)),
 ) -> Dict[str, Any]:
-    """进程级状态：是否在跑 / frpc 是否可用 /（仅管理员）连接的服务端。
+    """进程级状态：是否在跑 / frpc 是否可用 / 连接的服务端。
 
-    刻意不下发 ``binary``（安装路径是实现细节），``server_addr`` 也只给管理员
-    —— 普通用户需要的是「在不在跑、有几条规则」，不是 frps 连到哪台机器。
+    刻意不下发 ``binary``（安装路径是实现细节）。``server_addr`` / ``server_port``
+    对所有能看 frp 的用户下发：界面上的「frpc 客户端」卡会把它显示成只读的
+    「连接目标」，排障时要能核对 frpc 连的是哪台 frps。
     ``proxy_count`` 只统计当前用户可见的规则，不暴露全局规则数量。
     """
     await frp.migrate_legacy()
@@ -822,7 +825,7 @@ async def get_status(
     scoped = await frp.annotate_rules(_scope_rules(rules, _visible_username(user)))
     cfg = frp.effective_config(server, scoped, names=frp.proxy_names(rules))
     return {
-        **frp.status(cfg, include_server=_is_admin(user)),
+        **frp.status(cfg),
         "auto_restart": await frp.auto_restart_enabled(),
     }
 
@@ -858,16 +861,13 @@ async def legacy_config(
     safe = dict(cfg)
     safe["token"] = ""
     is_admin = _is_admin(user)
-    if not is_admin:
-        # 兼容端点与 /server、/effective 同一口径：普通用户拿不到 frps 地址
-        safe["server_addr"] = ""
     return {
         "config": safe,
         "token_set": bool(server.get("token")),
         # 旧前端会从这个合并视图里读日志；非管理员一律给空数组，语义与
         # /api/frp/logs（仅 admin）保持一致 —— 不能因为走兼容端点就绕过限制。
         "logs": _visible_logs(frp.read_logs(150), rules, username) if is_admin else [],
-        **frp.status(cfg, include_server=is_admin),
+        **frp.status(cfg),
     }
 
 

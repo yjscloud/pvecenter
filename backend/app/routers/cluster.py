@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import asyncio
+import logging
+import uuid
 from typing import Any, Dict, List, Optional, Tuple
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
@@ -9,7 +11,9 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from .. import (
     fleetstatus,
     guestguard,
+    i18n,
     ownership,
+    pve_errors,
     pvecache,
     security,
     store,
@@ -39,6 +43,49 @@ def _raise(exc: ProxmoxError) -> None:
     raise HTTPException(
         status_code=exc.status_code if exc.status_code < 600 else 500,
         detail=exc.message,
+    )
+
+
+logger = logging.getLogger(__name__)
+
+#: PVE 对「节点不存在」的典型说法（除了 unresolved，还有直接的 not found）
+_NODE_MISSING_MARKERS = (
+    "does not exist",
+    "not found",
+    "no such",
+    "unable to find",
+)
+
+
+def _raise_node_error(node: str, exc: ProxmoxError) -> None:
+    """节点详情类接口的错误出口：不存在 → 404，其余 → 502 + trace。
+
+    请求只带节点名时，PVE 会把它当主机名解析，回 ``hostname lookup 'node01'
+    failed``。此前这里按原状态码透传成 500，既暴露了 PVE 的解析细节，也让
+    「节点不存在」看起来像面板故障（测试缺陷 D4）。与 pve_errors 的既有口径
+    一致：识别出来后返回 404 + 可操作文案，其余未知错误只回 trace。
+    """
+    trace = uuid.uuid4().hex[:12]
+    raw = str(getattr(exc, "message", "") or exc)
+    logger.warning("读取节点失败 node=%s trace=%s：%s", node, trace, raw)
+    if pve_errors.is_unresolved(raw):
+        raise HTTPException(
+            status_code=404,
+            detail=i18n.t(
+                "pve.error.nodeUnresolved",
+                node=pve_errors.unresolved_node(raw) or node,
+            ),
+        )
+    status = getattr(exc, "pve_status", None) or exc.status_code
+    lowered = raw.lower()
+    if status == 404 or (
+        status in (500, 502)
+        and any(marker in lowered for marker in _NODE_MISSING_MARKERS)
+    ):
+        raise HTTPException(status_code=404, detail=f"节点 {node} 不存在")
+    raise HTTPException(
+        status_code=502,
+        detail=i18n.t("pve.error.requestFailed", trace=trace),
     )
 
 
@@ -587,7 +634,7 @@ async def node_status(
     try:
         return await client.node_status(node)
     except ProxmoxError as exc:
-        _raise(exc)
+        _raise_node_error(node, exc)
 
 
 @router.get("/nodes/{node}/rrddata", dependencies=bound_dependencies())
@@ -601,7 +648,7 @@ async def node_rrddata(
     try:
         return await client.node_rrddata(node, timeframe)
     except ProxmoxError as exc:
-        _raise(exc)
+        _raise_node_error(node, exc)
 
 
 @router.get("/nodes/{node}/network", dependencies=bound_dependencies())
@@ -614,4 +661,4 @@ async def node_network(
     try:
         return await client.node_network(node)
     except ProxmoxError as exc:
-        _raise(exc)
+        _raise_node_error(node, exc)

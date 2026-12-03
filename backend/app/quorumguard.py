@@ -149,6 +149,9 @@ async def evaluate(owner: Optional[str] = None) -> List[Dict[str, Any]]:
             "result": "sent" if ok else "failed",
             "detail": detail,
             "kind": "alarm",
+            # 集群失去仲裁会让写入停摆，按「严重」归档
+            "severity": "critical",
+            "message": text,
         }
         await alerting.record(
             entry,
@@ -193,6 +196,8 @@ async def evaluate(owner: Optional[str] = None) -> List[Dict[str, Any]]:
                 "result": "sent" if ok else "failed",
                 "detail": detail,
                 "kind": "recovery",
+                "severity": "critical",
+                "message": text,
             },
             source=alerting.SOURCE_QUORUM,
             channels=alerting.channel_ids(feishu, email_cfg, webhook_cfg),

@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import uuid
 from typing import Any, Dict, List, Optional
 
 logger = logging.getLogger(__name__)
@@ -79,6 +80,7 @@ from .vm_meta import drop_entry as drop_vm_meta, manual_ip_index, set_template
 from .vms import (
     _filter_snapshots,
     _op_connection,
+    _purge_managed_vm,
     _raise,
     _raise_guest_read_error,
     _require_snapshot_access,
@@ -105,6 +107,44 @@ router = APIRouter(
     # 与 vms 同一顺序：先绑定连接，再做归属校验（容器用 KIND_CT）
     dependencies=[Depends(bind_vm_connection), Depends(require_ct_access)],
 )
+
+
+#: PVE 对「容器不存在」的典型说法（配置 / 状态接口返回 500 + 这段正文）
+_MISSING_MARKERS = (
+    "does not exist",
+    "not found",
+    "no such",
+    "unable to find",
+)
+
+
+def _looks_missing(exc: ProxmoxError) -> bool:
+    status = getattr(exc, "pve_status", None) or exc.status_code
+    if status == 404:
+        return True
+    text = str(getattr(exc, "message", "") or "").lower()
+    return status in (500, 502) and any(marker in text for marker in _MISSING_MARKERS)
+
+
+def _raise_guest_delete_error(node: str, vmid: int, exc: ProxmoxError) -> None:
+    """删除容器的错误出口：不存在 → 404，其余 → 502 + trace，不透传 PVE 原文。
+
+    与 vms 侧同一口径（测试缺陷 D2）：PVE 的报错里带
+    ``nodes/<node>/lxc/<vmid>.conf``，原样返回既是错误码也是路径泄露。
+    """
+    trace = uuid.uuid4().hex[:12]
+    logger.warning(
+        "删除容器失败 node=%s vmid=%s trace=%s：%s",
+        node, vmid, trace, getattr(exc, "message", exc),
+    )
+    if _looks_missing(exc):
+        raise HTTPException(status_code=404, detail=f"容器 {vmid} 不存在")
+    # 与 vms 侧一致：保留上游状态码，正文脱敏（不把 PVE 路径回给前端）。
+    status = getattr(exc, "pve_status", None) or exc.status_code
+    raise HTTPException(
+        status_code=status if status < 600 else 500,
+        detail=i18n.t("pve.error.requestFailed", trace=trace),
+    )
 
 
 # =============================================================== read paths
@@ -899,10 +939,15 @@ async def delete_container(
             request, user, "ct.delete", target=f"{node}/{vmid}",
             result="failed", detail=exc.message,
         )
-        _raise(exc)
+        _raise_guest_delete_error(node, vmid, exc)
 
     task = result if isinstance(result, str) else (result or {}).get("task", "")
     await security.audit(request, user, "ct.delete", target=f"{node}/{vmid}")
+    # 容器同样可能被登记成受管主机（手工添加并绑定了这台容器的场景）：机器已经
+    # 没了，它在「SSH 安全 / 登录审计 / 端口进程 / 安全基线」里的数据也一并清掉。
+    # 与虚拟机一样紧贴 destroy 之后执行 —— 后面的善后步骤任何一步抛错都不该让
+    # 这一步走不到（容器没清理掉的接口以前根本没有这一步）。
+    await _purge_managed_vm(vmid, node)
     # 连同创建时间记录一起删：VMID 回收后旧记录会贴到新建的同号容器上
     await guest_created.drop_record(_op_connection(), node, vmid, "lxc")
     # 同虚拟机：IP 缓存一并清掉，免得贴在重建的同号容器上
@@ -996,8 +1041,9 @@ async def set_container_owner(
             raise HTTPException(status_code=404, detail=f"用户 {username} 不存在")
 
     # 租户管理员只能在本租户内改派（机器与目标人都要在本租户），
+    # 区域管理员同理（可见区域内其它租户的机器，但不能跨租户搬运）；
     # 且必须在 transfer 之前判定 —— 写完再拒绝机器已经换主人了。
-    if security.is_tenant_admin(user):
+    if security.is_tenant_admin(user) or security.is_region_admin(user):
         security.ensure_can_assign_in_tenant(
             user, (current or {}).get("tenant_id"), target
         )

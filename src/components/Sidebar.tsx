@@ -289,7 +289,7 @@ export const NAV_SECTIONS: NavSection[] = [
         to: '/backups',
         labelKey: 'nav.backups',
         icon: <IconBackup size={18} />,
-        permissions: ['vm.backup', 'ct.backup'],
+        permissions: ['backup.view', 'vm.backup', 'ct.backup'],
       },
       {
         to: '/incident',

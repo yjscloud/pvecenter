@@ -118,3 +118,47 @@ export function poolOwnerIsAll(pool: { owners?: string[] }): boolean {
 export function poolOwnerIsPublic(pool: { owners?: string[] }): boolean {
   return (pool.owners ?? []).length === 0;
 }
+
+/* ---------------------------------------------------------------------------
+   批量地址校验（纯字符串运算，不引第三方依赖）
+   --------------------------------------------------------------------------- */
+
+/** 点分十进制 IPv4 → 32 位无符号整数；格式不合法返回 null。 */
+function ipv4ToInt(value: string): number | null {
+  const parts = value.trim().split('.');
+  if (parts.length !== 4) return null;
+  let out = 0;
+  for (const part of parts) {
+    if (!/^\d{1,3}$/.test(part)) return null;
+    const octet = Number(part);
+    if (octet > 255) return null;
+    out = out * 256 + octet;
+  }
+  return out >>> 0;
+}
+
+/** 是不是一个合法的点分十进制 IPv4（不接受掩码写法）。 */
+export function isIpv4(value: string): boolean {
+  return ipv4ToInt(value) !== null;
+}
+
+/**
+ * IPv4 是否落在 CIDR 网段内。
+ *
+ * 网段写法非法时返回 null：这是「判不了」，调用方应跳过这一层校验，
+ * 而不是把正常地址判成越界。批量下发里池子的 subnet 由管理员填写，
+ * 历史数据可能不规范，不能因此挡住用户。
+ */
+export function ipv4InCidr(ip: string, cidr: string): boolean | null {
+  const target = ipv4ToInt(ip);
+  if (target === null) return null;
+  const [base, bitsRaw] = cidr.trim().split('/');
+  const baseInt = ipv4ToInt(base || '');
+  const bits = Number(bitsRaw);
+  if (baseInt === null || !Number.isInteger(bits) || bits < 0 || bits > 32) {
+    return null;
+  }
+  if (bits === 0) return true;
+  const mask = (0xffffffff << (32 - bits)) >>> 0;
+  return (target & mask) === (baseInt & mask);
+}

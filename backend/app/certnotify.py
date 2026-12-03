@@ -192,6 +192,9 @@ async def _record_history(
             "result": alerting.RESULT_SENT,
             "detail": detail,
             "kind": "recovery" if event in _RECOVERY_EVENTS else "alarm",
+            # 证书事件自带的 error / warning / info 映射到统一的三个级别
+            "severity": {"error": "critical", "warning": "major"}.get(level, "info"),
+            "message": detail,
             "ts": int(time.time()),
             "site_id": str(site.get("id") or ""),
         }

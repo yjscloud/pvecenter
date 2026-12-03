@@ -1445,6 +1445,21 @@ async def save_acme(raw: Dict[str, Any], owner: str = "") -> Dict[str, Any]:
             block.setdefault(key, str(incoming.get(key) or ""))
         cfg[name] = block
 
+    # 空请求体不能悄悄落一份空配置：对没有历史配置的账号，这等于把 ACME
+    # 页面初始化成「已保存但什么都签发不了」。至少要有一种可用凭据。
+    has_credential = any(
+        str(cfg.get(key) or "").strip()
+        for key in ("email", "account_key", "eab_kid", "eab_hmac_key", "dns_provider")
+    ) or any(
+        str((cfg.get(name) or {}).get(field) or "").strip()
+        for name, fields in ACME_SECRET_FIELDS.items()
+        for field in fields
+    )
+    if not has_credential:
+        raise CertError(
+            "请填写 ACME 邮箱、账号密钥或 DNS 服务商凭据；空配置不会保存"
+        )
+
     stored = json.loads(json.dumps(cfg))
     stored["account_key"] = crypto.encrypt(str(cfg["account_key"]))
     stored["eab_hmac_key"] = crypto.encrypt(str(cfg["eab_hmac_key"]))

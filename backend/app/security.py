@@ -68,6 +68,7 @@ ROLE_PERMISSIONS: Dict[str, List[str]] = {
         "vm.console",
         "vm.snapshot",
         "vm.backup",
+        "backup.view",
         "vm.create",
         "vm.clone",
         "vm.config",
@@ -134,6 +135,9 @@ ROLE_PERMISSIONS: Dict[str, List[str]] = {
         "frp.view",
         "alert.view",
         "cert.view",
+        # 备份归档是只读资源：只读用户应能查看统计、列表与计划，但不能创建 /
+        # 恢复 / 删除。写入仍由 vm.backup / ct.backup 把关（见 backups.py）。
+        "backup.view",
         # ssh.view / baseline.view / ports.view 是主机级数据，默认仅管理员，
         # 理由见 operator 段；普通用户需要时可由管理员在自定义角色里单独授予。
     ],
@@ -316,6 +320,18 @@ PERMISSION_CATALOG: List[Dict[str, Any]] = [
         ],
     },
     {
+        "key": "backup",
+        "label": "备份",
+        "permissions": [
+            {
+                "key": "backup.view",
+                "label": "查看",
+                "desc": "只读查看备份归档、统计、受保护备份与备份计划；"
+                "创建 / 恢复 / 删除仍需要虚拟机或容器的「备份」权限",
+            },
+        ],
+    },
+    {
         "key": "network",
         "label": "网络",
         "permissions": [
@@ -398,7 +414,8 @@ PERMISSION_CATALOG: List[Dict[str, Any]] = [
             {
                 "key": "ssh.view",
                 "label": "查看",
-                "desc": "查看 SSH 登录失败统计与 fail2ban。默认仅管理员：面板本机与别人的受管主机都不对普通用户开放，授予后只看到自己添加的主机",
+                "desc": "查看自己添加的受管主机的 SSH 登录失败统计与 fail2ban；"
+                "面板本机的概览 / 失败明细仍仅管理员可见（普通用户走受管主机视图）",
             },
             {"key": "ssh.manage", "label": "管理", "desc": "封禁 / 解封 IP、调整封禁与异常登录告警策略"},
         ],
@@ -639,6 +656,18 @@ _BUILTIN_ROLE_ROUNDS: List[Tuple[str, Dict[str, List[str]]]] = [
         "roles_builtin_custom_spec_split",
         {"region_admin": ["vm.config.custom", "ct.config.custom"]},
     ),
+    (
+        # 第四轮：备份归档只读权限。viewer 原先完全没有备份读权限，导致
+        # 「只读用户可查看自己名下资源」与备份页 403 冲突；其余非管理员角色
+        # 也补上，避免租户管理员因为 viewer 多这一项而无法管理其账号。
+        "roles_backup_view_v2",
+        {
+            "operator": ["backup.view"],
+            "region_admin": ["backup.view"],
+            "tenant_admin": ["backup.view"],
+            "viewer": ["backup.view"],
+        },
+    ),
 ]
 
 # 内置角色的**权限回收**轮次（与上面的增量合并分开记标记）。
@@ -663,6 +692,34 @@ _BUILTIN_ROLE_REVOCATIONS: List[Tuple[str, Dict[str, List[str]]]] = [
                 "ai.terminal",
                 "ai.vm.read",
                 "ai.vm.write",
+                "firewall.manage",
+                "ct.firewall.manage",
+            ],
+        },
+    ),
+    (
+        # 第二轮回收（2026-12）：上一轮只摘了 ssh / baseline / ports / ai 的
+        # 一部分，现网 operator 行里仍留着审计、证书导出、自定义规格与重装等
+        # 基础设施级权限。再跑一轮，把内置 operator 拉回代码默认的最小集合；
+        # 需要这些能力的账号应改用自定义角色。
+        "roles_operator_infra_revoke_v2",
+        {
+            "operator": [
+                "ssh.view",
+                "ssh.manage",
+                "baseline.view",
+                "baseline.manage",
+                "ports.view",
+                "ports.manage",
+                "ai.exec",
+                "ai.terminal",
+                "ai.vm.read",
+                "ai.vm.write",
+                "audit.view",
+                "cert.export",
+                "ct.config.custom",
+                "vm.config.custom",
+                "vm.reinstall",
                 "firewall.manage",
                 "ct.firewall.manage",
             ],
@@ -1041,12 +1098,32 @@ def ensure_can_assign_in_tenant(
     guest_tenant: Optional[str],
     target: Optional[Dict[str, Any]],
 ) -> None:
-    """租户管理员的归属改派边界：机器与目标人都必须在本租户。
+    """租户管理员 / 区域管理员的归属改派边界：目标必须落在允许的租户内。
+
+    * 租户管理员：机器与目标人都必须在本租户；
+    * 区域管理员：虽然可见区域内**全部租户**的机器，但改派只能在本租户内进行
+      —— 否则「区域管理员」就成了跨租户搬运资源的通道（测试风险 R1）。
+      机器属于其它租户时直接拒绝；无主机器（``guest_tenant`` 为空）允许收编到
+      本租户，与租户管理员的存量收编口径一致。
 
     ``guest_tenant`` 为空表示存量无归属机器 —— 允许收编（否则租户管理员永远
     没法把老机器接进自己的租户），但「清空归属」同样受这条约束：不能把别的
     租户的机器释放成无主，那等于替他租户制造一台谁都看不见的孤儿机。
     """
+    if is_region_admin(actor):
+        mine = tenant_of(actor)
+        owner_tenant = str(guest_tenant or "").strip()
+        if owner_tenant and owner_tenant != mine:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="该机器不属于本租户，区域管理员不能改派",
+            )
+        if target is not None and tenant_of(target) != mine:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="区域管理员只能指派给本租户的成员",
+            )
+        return
     if not is_tenant_admin(actor):
         return
     mine = tenant_of(actor)

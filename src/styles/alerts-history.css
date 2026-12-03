@@ -1,0 +1,659 @@
+/* ==========================================================================
+   监控告警 — 告警历史页（列表 + 展开详情）
+
+   只被 /alerts?tab=history 用到，跟着 Alerts 这条懒加载路由走。
+   思路：一行是一条「事件摘要」，点开在同一位置展开完整详情 —— 桌面和手机
+   同一套结构，不用为窄屏再造一个抽屉或弹层。
+   ========================================================================== */
+
+/* ---- 筛选与排序 ---------------------------------------------------------
+   搜索、租户、四个筛选、计数与清空共用一行：找东西时视线不用在两行之间跳。
+   宽度收紧到刚好放得下中文标签，窄屏再整体折行。 */
+.alert-history-filters {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+
+.alert-history-filters .field {
+  flex: 0 1 auto;
+  min-width: 0;
+  margin: 0;
+}
+
+.alert-history-filters .select-wrap {
+  width: 118px;
+}
+
+.alert-history-filters .select {
+  height: 32px;
+  font-size: var(--font-size-sm);
+  border-radius: var(--radius);
+}
+
+.alert-history-count {
+  margin-left: auto;
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+
+/* ---- 列表 --------------------------------------------------------------- */
+/* 一页几十条历史时用「一张表」而不是「一串卡片」：每条只留一条发丝线，
+   既不靠圆角和阴影堆体积，也能把整屏能看的行数翻倍。 */
+.alert-history-list {
+  margin: 4px 0 0;
+  padding: 0;
+  border: 1px solid var(--border-muted);
+  border-top: 0;
+  border-radius: 0 0 var(--radius) var(--radius);
+  background: var(--bg-surface);
+  list-style: none;
+  overflow: hidden;
+}
+
+/* 列头与数据行共用一套网格，列宽不会各行漂移；窄屏整体隐藏 */
+.alert-history-head {
+  display: grid;
+  grid-template-columns:
+    88px
+    minmax(120px, 0.8fr)
+    minmax(170px, 1.2fr)
+    minmax(130px, 0.9fr)
+    minmax(140px, 0.9fr)
+    78px
+    minmax(150px, 1fr)
+    16px;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 12px;
+  border: 1px solid var(--border-muted);
+  border-bottom: 0;
+  border-radius: var(--radius) var(--radius) 0 0;
+  background: var(--bg-elevated);
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--text-muted);
+}
+
+.alert-history-item {
+  border-bottom: 1px solid var(--border-muted);
+  background: var(--bg-surface);
+  overflow: hidden;
+  transition: background var(--transition-fast);
+}
+
+.alert-history-item:last-child {
+  border-bottom: 0;
+}
+
+.alert-history-item:hover {
+  background: var(--bg-hover);
+}
+
+/* 展开态用整圈淡描边 + 底色区分，不加侧边色条：那条「AI 味」的竖线太抢眼 */
+.alert-history-item.is-open {
+  background: var(--bg-elevated);
+  box-shadow: inset 0 0 0 1px var(--accent-border);
+}
+
+.alert-history-row {
+  display: grid;
+  grid-template-columns:
+    88px
+    minmax(120px, 0.8fr)
+    minmax(170px, 1.2fr)
+    minmax(130px, 0.9fr)
+    minmax(140px, 0.9fr)
+    78px
+    minmax(150px, 1fr)
+    16px;
+  grid-template-areas: "level name object metric channels delivery time chevron";
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  min-height: 44px;
+  padding: 7px 12px;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.alert-history-row:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+
+/* ---- 级别胶囊 ----------------------------------------------------------- */
+.alert-history-level {
+  grid-area: level;
+  justify-self: start;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 1px 8px 1px 7px;
+  border: 1px solid var(--border-muted);
+  border-radius: var(--radius-pill);
+  background: var(--bg-elevated);
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.4;
+  color: var(--text-secondary);
+  white-space: nowrap;
+}
+
+.alert-history-level-dot {
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: currentColor;
+  flex-shrink: 0;
+}
+
+.alert-history-level.is-critical {
+  border-color: color-mix(in srgb, var(--danger) 32%, var(--border));
+  background: var(--danger-dim);
+  color: var(--danger);
+}
+
+.alert-history-level.is-major {
+  border-color: color-mix(in srgb, var(--warning) 32%, var(--border));
+  background: var(--warning-dim);
+  color: var(--warning);
+}
+
+.alert-history-level.is-info {
+  border-color: var(--border-muted);
+  background: var(--bg-elevated);
+  color: var(--text-secondary);
+}
+
+/* ---- 各列 --------------------------------------------------------------- */
+/* 让两层包装盒退出布局，名字 / 对象 / 指标 / 渠道直接落在行网格的列里 */
+.alert-history-summary,
+.alert-history-meta {
+  display: contents;
+}
+
+.alert-history-name-row {
+  grid-area: name;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+}
+
+.alert-history-name {
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-primary);
+  transition: color var(--transition-fast);
+}
+
+.alert-history-row:hover .alert-history-name {
+  color: var(--accent);
+}
+
+/* 重复提醒是「同一事件又发了一次」，用文字标出而不是再加一枚徽章 */
+.alert-history-repeat {
+  padding: 1px 6px;
+  border-radius: var(--radius-pill);
+  background: var(--warning-dim);
+  font-size: 10.5px;
+  line-height: 1.5;
+  color: var(--warning);
+  white-space: nowrap;
+}
+
+.alert-history-object {
+  grid-area: object;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+.alert-history-metric {
+  grid-area: metric;
+  display: inline-flex;
+  align-items: baseline;
+  gap: 6px;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+.alert-history-value {
+  font-variant-numeric: tabular-nums;
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+
+.alert-history-channels {
+  grid-area: channels;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  white-space: nowrap;
+}
+
+/* ---- 右侧：投递状态 + 时间 ---------------------------------------------
+   两个字段各自占一列，列头才能压在自己的内容上；外层包装盒退出布局。 */
+.alert-history-side {
+  display: contents;
+}
+
+.alert-history-side > .badge {
+  grid-area: delivery;
+  justify-self: start;
+}
+
+/* 时间值靠右贴着箭头，列头也靠右，标题才正好压在内容上方 */
+.alert-history-head .alert-history-time-head {
+  text-align: right;
+}
+
+.alert-history-time {
+  grid-area: time;
+  display: flex;
+  align-items: baseline;
+  justify-content: flex-end;
+  gap: 6px;
+  min-width: 0;
+}
+
+/* 相对时间在展开详情里有，行内再放一遍就把本已紧凑的一行撑成两行 */
+.alert-history-rel {
+  display: none;
+}
+
+.alert-history-abs {
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-secondary);
+  white-space: nowrap;
+}
+
+.alert-history-rel {
+  font-size: 10.5px;
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+
+.alert-history-chevron {
+  grid-area: chevron;
+  display: grid;
+  place-items: center;
+  color: var(--text-muted);
+  transition:
+    transform var(--transition),
+    color var(--transition-fast);
+}
+
+.alert-history-item.is-open .alert-history-chevron {
+  transform: rotate(180deg);
+  color: var(--accent);
+}
+
+/* ---- 展开详情 ----------------------------------------------------------- */
+.alert-history-detail {
+  padding: 12px 14px 14px;
+  border-top: 1px solid var(--border-muted);
+  background: color-mix(in srgb, var(--bg-elevated) 62%, var(--bg-surface));
+  animation: alert-history-expand 160ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+@keyframes alert-history-expand {
+  from {
+    opacity: 0;
+    transform: translateY(-3px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+/* 详情按「标题 → 两组字段 → 指标 → 投递」自上而下排，不再把五个字段
+   散到四列里；标签与值成对出现，扫读时不用横向找对应关系。 */
+.alert-history-facts {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px 24px;
+  margin: 0;
+}
+
+.alert-history-facts > div {
+  min-width: 0;
+}
+
+.alert-history-facts .is-wide {
+  grid-column: span 2;
+}
+
+.alert-history-facts .is-full {
+  grid-column: 1 / -1;
+}
+
+.alert-history-facts dt {
+  margin-bottom: 2px;
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.alert-history-facts dd {
+  margin: 0;
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--text-primary);
+  word-break: break-word;
+}
+
+.alert-history-fact-sub {
+  margin-left: 8px;
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+/* 名称是详情的标题行：字号提一档，恢复 / 重复提醒的标记跟在后面 */
+.alert-history-name-fact {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.alert-history-name-fact strong {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-primary);
+  word-break: break-word;
+}
+
+.alert-history-metric-fact {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.alert-history-metric-fact > span:first-child {
+  color: var(--text-secondary);
+}
+
+.alert-history-thr {
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.alert-history-bar {
+  position: relative;
+  flex: 1 1 120px;
+  min-width: 96px;
+  height: 6px;
+  border-radius: var(--radius-pill);
+  background: var(--border-muted);
+  overflow: hidden;
+}
+
+.alert-history-bar-fill {
+  position: absolute;
+  inset-block: 0;
+  left: 0;
+  border-radius: inherit;
+}
+
+.alert-history-bar-mark {
+  position: absolute;
+  top: -2px;
+  bottom: -2px;
+  width: 2px;
+  background: var(--text-secondary);
+  opacity: 0.55;
+}
+
+.alert-history-delivery {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.alert-history-detail-text {
+  flex-basis: 100%;
+  font-size: 11.5px;
+  line-height: 1.55;
+  color: var(--text-secondary);
+}
+
+/* ---- 告警正文 ----------------------------------------------------------- */
+.alert-history-content {
+  margin-top: 10px;
+  padding: 10px 12px;
+  border: 1px solid var(--border-muted);
+  border-radius: 8px;
+  background: var(--bg-surface);
+}
+
+.alert-history-content-label {
+  display: block;
+  margin-bottom: 6px;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.03em;
+  color: var(--text-muted);
+}
+
+.alert-history-content p {
+  margin: 0;
+  font-size: 12.5px;
+  line-height: 1.75;
+  color: var(--text-secondary);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.alert-history-content p.is-muted {
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+/* 正文载入失败时的重试入口：链接样式，不和主按钮抢注意力 */
+.alert-history-linkbtn {
+  padding: 0;
+  border: 0;
+  background: none;
+  font: inherit;
+  font-size: inherit;
+  color: var(--accent);
+  text-decoration: underline;
+  text-underline-offset: 3px;
+  cursor: pointer;
+}
+
+/* ---- 空状态 / 骨架 ----------------------------------------------------- */
+.alert-history-empty {
+  display: grid;
+  justify-items: center;
+  gap: 6px;
+  margin-top: 4px;
+  padding: 34px 16px;
+  border: 1px dashed var(--border);
+  border-radius: var(--radius-lg);
+  background: var(--bg-elevated);
+  text-align: center;
+}
+
+.alert-history-empty-icon {
+  display: grid;
+  place-items: center;
+  width: 36px;
+  height: 36px;
+  margin-bottom: 2px;
+  border-radius: 50%;
+  background: var(--bg-surface);
+  color: var(--text-muted);
+  box-shadow: var(--shadow-sm);
+}
+
+.alert-history-empty strong {
+  font-size: var(--font-size-base);
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+
+.alert-history-empty > span:not(.alert-history-empty-icon) {
+  max-width: 46ch;
+  font-size: 12px;
+  line-height: 1.6;
+  color: var(--text-muted);
+}
+
+.alert-history-empty .btn {
+  margin-top: 6px;
+}
+
+.alert-history-skeleton {
+  height: 36px;
+  border-radius: 8px;
+  overflow: hidden;
+}
+
+.alert-history-skeleton .skeleton {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+
+/* ---- 窄屏 --------------------------------------------------------------- */
+@media (max-width: 960px) {
+  .alert-history-facts {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .alert-history-facts .is-wide,
+  .alert-history-facts .is-full {
+    grid-column: 1 / -1;
+  }
+
+  .alert-history-filters .field {
+    flex: 1 1 150px;
+  }
+
+  .alert-history-filters .select-wrap {
+    width: 100%;
+  }
+
+  /* 窄屏收掉渠道列，其余列仍严格对齐 */
+  .alert-history-head,
+  .alert-history-row {
+    grid-template-columns:
+      72px
+      minmax(120px, 0.8fr)
+      minmax(160px, 1.2fr)
+      minmax(130px, 0.9fr)
+      78px
+      minmax(150px, 1fr)
+      16px;
+    grid-template-areas: "level name object metric delivery time chevron";
+  }
+
+  .alert-history-head > :nth-child(5),
+  .alert-history-row .alert-history-channels {
+    display: none;
+  }
+}
+
+/* 手机：列头隐藏，行内两行 —— 名称一行，对象 / 指标 / 状态一行 */
+@media (max-width: 700px) {
+  .alert-history-head {
+    display: none;
+  }
+
+  .alert-history-list {
+    border-top: 1px solid var(--border-muted);
+    border-radius: var(--radius);
+  }
+
+  .alert-history-row {
+    grid-template-columns: auto minmax(0, 1fr) auto;
+    grid-template-areas:
+      "level name chevron"
+      "object metric side";
+    align-items: center;
+    gap: 6px 10px;
+    padding: 8px 12px;
+  }
+
+  .alert-history-object {
+    max-width: 160px;
+  }
+
+  /* 窄屏没有列头，状态与时间回到同一格里，避免两个字段各占一列挤扁 */
+  .alert-history-side {
+    grid-area: side;
+    display: flex;
+    align-items: center;
+    justify-content: flex-end;
+    gap: 8px;
+  }
+
+  .alert-history-time {
+    grid-area: auto;
+    gap: 6px;
+  }
+
+  .alert-history-detail {
+    padding: 12px 12px 14px;
+  }
+
+  .alert-history-count {
+    flex-basis: 100%;
+    margin-left: 0;
+  }
+}
+
+@media (max-width: 520px) {
+  .alert-history-facts {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .alert-history-facts .is-wide,
+  .alert-history-facts .is-full {
+    grid-column: auto;
+  }
+
+  .alert-history-abs {
+    font-size: 10.5px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .alert-history-detail {
+    animation: none;
+  }
+
+  .alert-history-chevron {
+    transition: none;
+  }
+}

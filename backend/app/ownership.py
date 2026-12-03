@@ -1322,3 +1322,156 @@ async def migrate_guest_kinds() -> int:
     if moved:
         logger.info("容器归属迁移完成：%d 条记录已改记到 %s", moved, KIND_CT)
     return moved
+
+
+# --------------------------------------------------------- 孤儿归属（运维工具）
+#: 会引用 ``<连接>:<节点>:<vmid>`` 的类别。``ssh_host`` / ``import`` 的 ref 不是
+#: 这个格式，不能按连接前缀清理。
+_REF_CONNECTION_KINDS = (*GUEST_KINDS, KIND_SNAPSHOT)
+
+
+def _ref_connection(ref: Any) -> str:
+    """从归属 ref 里取连接 id；不是客户机 / 快照 ref 时返回空串。"""
+    parts = _guest_ref_parts(ref)
+    return parts[0] if parts else ""
+
+
+async def _all_owner_and_steward_rows() -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+    async with database.connect() as db:
+        owner_cursor = await db.execute(
+            "SELECT kind, ref, username, tenant_id FROM resource_owner"
+        )
+        owners = [dict(row) for row in await owner_cursor.fetchall()]
+        steward_cursor = await db.execute(
+            "SELECT kind, ref, username, created_by FROM resource_steward"
+        )
+        stewards = [dict(row) for row in await steward_cursor.fetchall()]
+    return owners, stewards
+
+
+async def orphan_guest_refs(
+    valid_connection_ids: Iterable[str],
+) -> Dict[str, Any]:
+    """列出引用了「已不存在的连接」的归属 / 代管记录（只读）。
+
+    典型来源：PVE 连接被删除或重新注册后换了 id，``resource_owner`` 仍指向旧
+    id。这些记录不会让用户凭空看到机器（列表是「归属表 ∩ PVE 实时清单」的
+    交集），但会让归属数据与连接清单长期不一致，也让排查「为什么我名下 0 台」
+    多绕一圈（测试风险 R3）。
+
+    返回按连接分组的明细，供管理员核对后再清理；连接 id 为空 / ``-``（单连接
+    时代的存量写法）不在这里判定，避免误伤仍可回落的旧记录。
+    """
+    valid = {str(item).strip() for item in valid_connection_ids if str(item).strip()}
+    owners, stewards = await _all_owner_and_steward_rows()
+    grouped: Dict[str, Dict[str, Any]] = {}
+
+    def _bucket(connection_id: str) -> Dict[str, Any]:
+        return grouped.setdefault(
+            connection_id,
+            {"connection_id": connection_id, "owners": [], "stewards": []},
+        )
+
+    for row in owners:
+        if str(row.get("kind") or "") not in _REF_CONNECTION_KINDS:
+            continue
+        cid = _ref_connection(row.get("ref"))
+        if not cid or cid == "-" or cid in valid:
+            continue
+        _bucket(cid)["owners"].append(
+            {
+                "kind": row.get("kind"),
+                "ref": row.get("ref"),
+                "username": row.get("username"),
+                "tenant_id": row.get("tenant_id"),
+            }
+        )
+    for row in stewards:
+        if str(row.get("kind") or "") not in GUEST_KINDS:
+            continue
+        cid = _ref_connection(row.get("ref"))
+        if not cid or cid == "-" or cid in valid:
+            continue
+        _bucket(cid)["stewards"].append(
+            {
+                "kind": row.get("kind"),
+                "ref": row.get("ref"),
+                "username": row.get("username"),
+                "created_by": row.get("created_by"),
+            }
+        )
+
+    total_owners = sum(len(item["owners"]) for item in grouped.values())
+    total_stewards = sum(len(item["stewards"]) for item in grouped.values())
+    return {
+        "valid_connection_ids": sorted(valid),
+        "connections": [grouped[key] for key in sorted(grouped)],
+        "owner_rows": total_owners,
+        "steward_rows": total_stewards,
+    }
+
+
+async def purge_orphan_guests(
+    connection_ids: Iterable[str],
+) -> Dict[str, Any]:
+    """删除指定「已失效连接」名下的归属与代管记录。
+
+    只接受调用方显式列出的连接 id，不提供 ``all``：这是不可逆的删除，宁可让
+    管理员先看 :func:`orphan_guest_refs` 的明细再逐条确认。删除前把完整 ref
+    列表返回，调用方应写入审计（便于事后恢复 / 对账）。
+    """
+    targets = {
+        str(item).strip() for item in connection_ids if str(item).strip()
+    }
+    if not targets:
+        return {
+            "connection_ids": [],
+            "owner_rows": 0,
+            "steward_rows": 0,
+            "deleted_refs": [],
+        }
+
+    owners, stewards = await _all_owner_and_steward_rows()
+    doomed_owners = [
+        row
+        for row in owners
+        if str(row.get("kind") or "") in _REF_CONNECTION_KINDS
+        and _ref_connection(row.get("ref")) in targets
+    ]
+    doomed_stewards = [
+        row
+        for row in stewards
+        if str(row.get("kind") or "") in GUEST_KINDS
+        and _ref_connection(row.get("ref")) in targets
+    ]
+
+    async with database.connect() as db:
+        for row in doomed_owners:
+            await db.execute(
+                "DELETE FROM resource_owner WHERE kind = ? AND ref = ?",
+                (row.get("kind"), row.get("ref")),
+            )
+        for row in doomed_stewards:
+            await db.execute(
+                "DELETE FROM resource_steward WHERE kind = ? AND ref = ?",
+                (row.get("kind"), row.get("ref")),
+            )
+        await db.commit()
+
+    deleted_refs = sorted(
+        {
+            str(row.get("ref"))
+            for row in (*doomed_owners, *doomed_stewards)
+            if row.get("ref")
+        }
+    )
+    logger.info(
+        "清理孤儿归属：连接 %s，owner %d 条，steward %d 条",
+        ",".join(sorted(targets)), len(doomed_owners), len(doomed_stewards),
+    )
+    return {
+        "connection_ids": sorted(targets),
+        "owner_rows": len(doomed_owners),
+        "steward_rows": len(doomed_stewards),
+        "deleted_refs": deleted_refs,
+    }

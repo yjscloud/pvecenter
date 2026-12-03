@@ -621,8 +621,15 @@ async def save_config(raw: Dict[str, Any]) -> Dict[str, Any]:
     old_by_id = {str(p.get("id")): p for p in current.get("providers") or []}
     item = raw if isinstance(raw, dict) else {}
 
+    # 没带 providers 字段 = 这次不碰模型列表，沿用现有配置。以前这里会按
+    # ``item.get("providers") or []`` 处理，空请求体（例如只改 temperature 的
+    # 调用、或前端漏发字段）会把所有模型静默清空，AI 助手直接不可用。
+    raw_providers = item.get("providers")
+    if raw_providers is None:
+        raw_providers = current.get("providers") or []
+
     providers: List[Dict[str, Any]] = []
-    for entry in item.get("providers") or []:
+    for entry in raw_providers or []:
         if not isinstance(entry, dict):
             continue
         prov = normalise_provider(entry)

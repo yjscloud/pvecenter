@@ -26,6 +26,7 @@ from .. import (
     invites,
     mailer,
     onboard,
+    ownership,
     panel_url,
     quota,
     quota_bulk,
@@ -215,13 +216,20 @@ async def update_connection(
     # 这里能写入 PVE 的 API Token（等于集群权限）：必须二次确认身份
     _step_up: Dict[str, Any] = Depends(security.require_step_up()),
 ) -> Dict[str, Any]:
-    await store.save_connection_config(payload.model_dump(exclude_none=True))
+    # 只合并**显式提交**的字段：schema 里 host/name/region/token_id 等都有空串
+    # 默认值，用 exclude_none 会把没传的字段一并写成空，等于一次局部更新就把
+    # 连接清空（见 2026-12-03 的五角色测试 D1）。exclude_unset 让「没传」与
+    # 「显式传空」区分开，前端整表单提交的行为保持不变。
+    await store.save_connection_config(payload.model_dump(exclude_unset=True))
     rebuild_client()
+    saved = store.public_connection_config()
     await security.audit(
         request, user, "config.update", target="pve_connection",
-        detail={"host": payload.host, "port": payload.port},
+        # 记**合并后**的实际值：局部更新时 payload.host 是空串，写进审计会
+        # 让人误以为连接被清空了。
+        detail={"host": saved.get("host"), "port": saved.get("port")},
     )
-    return store.public_connection_config()
+    return saved
 
 
 # ================================================================= multi-PVE
@@ -313,7 +321,23 @@ async def create_connection(
     was_empty = len(conns) == 0
     data = payload.model_dump(exclude_none=True)
     data.pop("id", None)
-    name = str(data.pop("name", "") or "") or str(data.get("host") or "") or "未命名连接"
+    # 空表单会生成一条 host / token 都为空的「未命名连接」：它永远连不上，
+    # 却会混进连接下拉与批量接入结果里。新建必须把端点与凭据填全。
+    host = str(data.get("host") or "").strip()
+    token_id = str(data.get("token_id") or "").strip()
+    token_secret = str(data.get("token_secret") or "").strip()
+    if not host:
+        raise HTTPException(status_code=400, detail="请填写 PVE 地址（host）")
+    if not token_id:
+        raise HTTPException(status_code=400, detail="请填写 PVE API Token ID")
+    if not token_secret:
+        raise HTTPException(status_code=400, detail="请填写 PVE API Token 密钥")
+    port = int(data.get("port") or 8006)
+    if not 1 <= port <= 65535:
+        raise HTTPException(status_code=400, detail="PVE 端口必须在 1-65535 之间")
+    data["host"] = host
+    data["token_id"] = token_id
+    name = str(data.pop("name", "") or "") or host or "未命名连接"
     cid = secrets.token_hex(4)
     profile: Dict[str, Any] = {"id": cid, "name": name, **data}
     conns.append(profile)
@@ -1074,7 +1098,7 @@ async def update_connection_profile(
     if _find_connection(conns, conn_id) is None:
         raise HTTPException(status_code=404, detail="连接不存在")
 
-    data = payload.model_dump(exclude_none=True)
+    data = payload.model_dump(exclude_unset=True)
     data.pop("id", None)
     name = str(data.pop("name", "") or "")
     # 密钥单独处理：留空表示保留原值
@@ -2763,3 +2787,63 @@ async def test_mail_config(
     if not ok:
         raise HTTPException(status_code=400, detail=detail)
     return {"ok": True, "detail": detail, "dry_run": payload.dry_run}
+
+
+# ------------------------------------------------------ 孤儿归属（诊断 / 清理）
+@router.get("/config/ownership/orphans")
+async def list_ownership_orphans(
+    user: Dict[str, Any] = Depends(security.require_permission("settings.manage")),
+) -> Dict[str, Any]:
+    """列出引用了已删除连接的归属 / 代管记录。
+
+    连接被删除或重新注册换 id 后，``resource_owner`` 会留下指向旧 id 的行。
+    它们不会造成越权（列表是「归属表 ∩ PVE 实时清单」的交集），但会让
+    「用户名下 0 台」难以解释，也会让归属对账长期不一致（测试风险 R3）。
+    这里只做只读盘点，清理必须显式提交连接 id。
+    """
+    return await ownership.orphan_guest_refs(store.connection_ids())
+
+
+@router.post("/config/ownership/orphans/cleanup")
+async def cleanup_ownership_orphans(
+    payload: Dict[str, Any],
+    request: Request,
+    user: Dict[str, Any] = Depends(security.require_permission("settings.manage")),
+    _step_up: Dict[str, Any] = Depends(security.require_step_up()),
+) -> Dict[str, Any]:
+    """删除指定失效连接名下的归属 / 代管记录（不可逆，需二次确认）。
+
+    只接受显式的 ``connection_ids`` 列表，不提供「清理全部」：先 GET 看明细，
+    确认这些连接确实不会再回来，再逐条提交。删除的 ref 会完整写进审计。
+    """
+    raw = payload.get("connection_ids")
+    if not isinstance(raw, list):
+        raise HTTPException(status_code=400, detail="connection_ids 必须是数组")
+    ids = [str(item).strip() for item in raw if str(item).strip()]
+    if not ids:
+        raise HTTPException(status_code=400, detail="至少提供一个连接 id")
+    if len(ids) > 50:
+        raise HTTPException(status_code=400, detail="一次最多清理 50 个连接")
+    valid = set(store.connection_ids())
+    still_valid = sorted(set(ids) & valid)
+    if still_valid:
+        raise HTTPException(
+            status_code=400,
+            detail=f"连接仍然存在，不能当作孤儿清理：{', '.join(still_valid)}",
+        )
+
+    result = await ownership.purge_orphan_guests(ids)
+    await security.audit(
+        request,
+        user,
+        "config.ownership.cleanup",
+        target="resource_owner",
+        detail={
+            "connection_ids": result["connection_ids"],
+            "owner_rows": result["owner_rows"],
+            "steward_rows": result["steward_rows"],
+            # ref 列表可能较长，但这是唯一能事后恢复的信息；审计表 detail 是 TEXT
+            "refs": result["deleted_refs"],
+        },
+    )
+    return result

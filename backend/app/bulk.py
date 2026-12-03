@@ -278,6 +278,14 @@ async def _ensure_access(
 
     ``kind`` 是归属类别（虚拟机 ``KIND_VM`` / 容器 ``KIND_CT``），由目标类型决定。
     """
+    # 区域管理员：本区域内全部机器都可操作，与单台接口 / 列表口径一致。
+    # 不能退回 visible_owners（它只返回本人），否则区域管理员在批量页会对
+    # 区域内所有非本人机器报「不属于当前用户」——单台能关、批量关不了。
+    if security.is_region_admin(user):
+        if security.region_in_scope(user, store.connection_region(conn_id)):
+            return
+        raise PermissionError("该机器不在你负责的区域内，无权操作")
+
     owner = await security.visible_owners(user)
     if owner is None:
         return
@@ -346,6 +354,16 @@ async def _run_one(
         if action != "assign":
             await _ensure_access(user, node, vmid, conn_id, ownership.kind_for_type(gtype))
 
+        # 目标存在性：PVE 的电源 / 快照接口对不存在的 VMID 也会先受理成任务，
+        # 返回 200 后才在任务结果里失败。批量结果必须当场报 404，不能让调用方
+        # 把「已提交」当成成功。
+        status_getter = client.qemu_status if gtype == "qemu" else client.lxc_status
+        try:
+            await status_getter(node, vmid)
+        except ProxmoxError as exc:
+            noun = "容器" if gtype == "lxc" else "虚拟机"
+            raise ProxmoxError(f"{noun} {node}/{vmid} 不存在", 404) from exc
+
         result: Any = None
         if action in POWER_ACTIONS:
             power = client.qemu_power if gtype == "qemu" else client.lxc_power
@@ -373,29 +391,31 @@ async def _run_one(
                 raise ProxmoxError(f"{vmid} 正在运行，请先关机后再删除", 409)
             destroy = client.qemu_destroy if gtype == "qemu" else client.lxc_destroy
             result = await destroy(node, vmid, purge=params.purge)
-            # 面板为这台机器登记的受管主机（勾了「接入安全管控」才会有）要**立刻**
-            # 清掉：它就是「端口进程」页里的那台服务器。批量删除曾经漏了这一步，
-            # 只能等 host_sync 兜底 —— 而兜底只认 (连接, VMID)，PVE 又是「最小空闲
-            # 号」复用，同号的新机器一出现，残留就再也认不出来（永远连不上的服务器）。
+            # 面板登记 / 显式绑定到这台的受管主机要**立刻**清掉：它就是「端口进程」
+            # 页里的那台服务器。以前这里只处理 qemu，容器（docker 常跑在 LXC 里）
+            # 被批量删除后，主机行和四套安全数据会一直留着，界面上就是一台永远
+            # 连不上的服务器。批量删除曾经漏了这一步，只能等 host_sync 兜底 ——
+            # 而兜底只认 (连接, VMID)，PVE 又是「最小空闲号」复用，同号的新机器
+            # 一出现，残留就再也认不出来。
             # 延迟导入：sshremote 会反向牵到告警 / 巡检，顶层导入容易绕成环。
-            if gtype == "qemu":
-                from . import sshremote
+            from . import sshremote
 
-                try:
-                    removed = await sshremote.purge_vm_hosts(vmid, conn_id, node=node)
-                    if removed:
-                        logger.info(
-                            "批量删除：虚拟机 %s 的受管主机登记一并移除：%s",
-                            vmid,
-                            ", ".join(removed),
-                        )
-                except Exception:  # noqa: BLE001 - 机器已经删了，不能让这一台报失败
-                    # 不往上抛：抛了会让这一台显示「删除失败」，运维会重试并得到
-                    # 「不存在」，反而更难查。留一条补偿项，由 host_sync 重试。
-                    logger.warning(
-                        "批量删除：清理虚拟机 %s 的受管主机登记失败", vmid, exc_info=True
+            try:
+                removed = await sshremote.purge_vm_hosts(vmid, conn_id, node=node)
+                if removed:
+                    logger.info(
+                        "批量删除：%s %s 的受管主机登记一并移除：%s",
+                        "虚拟机" if gtype == "qemu" else "容器",
+                        vmid,
+                        ", ".join(removed),
                     )
-                    await sshremote.enqueue_cleanup(vmid, conn_id, node)
+            except Exception:  # noqa: BLE001 - 机器已经删了，不能让这一台报失败
+                # 不往上抛：抛了会让这一台显示「删除失败」，运维会重试并得到
+                # 「不存在」，反而更难查。留一条补偿项，由 host_sync 重试。
+                logger.warning(
+                    "批量删除：清理 %s 的受管主机登记失败", vmid, exc_info=True
+                )
+                await sshremote.enqueue_cleanup(vmid, conn_id, node)
             # 与单机删除同一口径：归属记录要清，否则额度不会还给用户
             # （PVE 会回收空闲 VMID，旧记录会撞上重建的同号机器）。
             # 这里不吞异常 —— 批量操作本来就要逐台给出结果，清理失败同样该让

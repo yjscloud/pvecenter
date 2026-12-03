@@ -19,13 +19,11 @@ import type {
   TenantOut,
 } from "../../api/types";
 import type { TFunc } from "../../i18n";
-import type { TplMetric } from "./shared";
+import type { TplTab } from "./shared";
 
 export type AlertsTabKey = "history" | "rules" | "channels" | "templates";
 
 export type AlertsMessage = { tone: "success" | "danger"; text: string };
-
-export type TemplateField = "subject" | "body" | "feishu";
 
 export interface TargetOption {
   label: string;
@@ -35,6 +33,9 @@ export interface TargetOption {
 export interface TargetOptions {
   node: TargetOption[];
   vm: TargetOption[];
+  /* 存储池与 PVE 连接：这两类对象只对管理员有意义（配额 / 可达性是集群级监控） */
+  storage: TargetOption[];
+  connection: TargetOption[];
 }
 
 export interface LastDeletedRule {
@@ -66,6 +67,10 @@ export interface AlertsPageState {
   /** 本地规则与服务端是否已有差异（用于「未保存」提示） */
   rulesDirty: boolean;
   saveRules: () => Promise<void>;
+  /** 当前用户的规则显示顺序（id 列表，跨会话保存在服务端） */
+  ruleOrder: string[];
+  /** 拖动 / 键盘调整后立即保存顺序；失败时回滚到上一份 */
+  saveRuleOrder: (order: string[]) => Promise<void>;
   lastDeletedRule: LastDeletedRule | null;
   setLastDeletedRule: Dispatch<SetStateAction<LastDeletedRule | null>>;
   deleteRuleIndex: number | null;
@@ -114,14 +119,10 @@ export interface AlertsPageState {
   /* ---- 通知模板 ---- */
   template: AlertTemplate | null;
   setTemplate: Dispatch<SetStateAction<AlertTemplate | null>>;
-  tplMetric: TplMetric;
-  setTplMetric: Dispatch<SetStateAction<TplMetric>>;
-  templateField: TemplateField;
-  setTemplateField: Dispatch<SetStateAction<TemplateField>>;
+  tplMetric: TplTab;
+  setTplMetric: Dispatch<SetStateAction<TplTab>>;
   saveTemplate: () => Promise<void>;
   testTemplate: () => Promise<void>;
-  insertTemplateVar: (name: string) => void;
-  copyTemplateGuide: (kind: "mail" | "feishu") => Promise<void>;
 
   /* ---- 告警历史 ---- */
   searchInput: string;
