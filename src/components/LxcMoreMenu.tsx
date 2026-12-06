@@ -335,6 +335,7 @@ function CloneMiniDialog({
             hostname: hostname || undefined,
             target_storage: storage || undefined,
             target_node: targetNode || undefined,
+            confirm: true,
           },
           connectionId,
         ),

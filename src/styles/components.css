@@ -662,717 +662,6 @@
   opacity: 1;
 }
 
-/* --- 用户授权（内网穿透）：一行式添加区 + 按用户分组的 chip ---
-   原来是一张「一人一条」的表格，同一个用户的多条授权散在各行；现在按人分组，
-   一个目标是一个 chip，撤销就是点 chip 上的 × —— 看得见「谁被放行了什么」。 */
-.grant-compose {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: flex-start;
-  gap: 8px;
-}
-
-/* 选人固定宽、目标框吃掉剩余空间、按钮贴右 */
-.grant-compose-user {
-  flex: 0 1 200px;
-  min-width: 160px;
-}
-
-.grant-compose-value {
-  flex: 1 1 260px;
-  min-width: 200px;
-}
-
-/* .field 没有标签时高度就是 34px 的输入框，顶层对齐即可与按钮齐平 */
-.grant-compose-actions {
-  flex: 0 0 auto;
-  display: flex;
-  align-items: flex-start;
-}
-
-.grant-compose-hint {
-  margin-top: 6px;
-}
-
-.grant-groups {
-  /* 授权的用户一多，单列会把卡片拉得很长：改成自适应多列网格 + 限高滚动，
-     宽屏一行并排看到更多的人，超出高度在卡片区内滚动 */
-  display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(280px, 1fr));
-  gap: 10px;
-  align-content: start;
-  max-height: 380px;
-  overflow-y: auto;
-  padding-right: 4px; /* 给滚动条留一点空隙，不压住卡片边框 */
-}
-
-.grant-group {
-  padding: 10px 12px;
-  border: 1px solid var(--border-muted);
-  border-radius: var(--radius);
-  background: var(--bg-base);
-  min-width: 0;
-}
-
-.grant-group-head {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  margin-bottom: 8px;
-}
-
-.grant-group-user {
-  font-size: var(--font-size-sm);
-  font-weight: 600;
-  color: var(--text-primary);
-  overflow-wrap: anywhere;
-}
-
-.grant-chips {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
-}
-
-.grant-chip {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  height: 28px;
-  padding: 0 4px 0 10px;
-  border: 1px solid var(--border-muted);
-  border-radius: var(--radius-sm);
-  background: var(--bg-hover);
-  color: var(--text-primary);
-  font-size: var(--font-size-xs);
-  white-space: nowrap;
-}
-
-.grant-chip.is-busy {
-  opacity: 0.5;
-}
-
-.grant-chip-kind {
-  color: var(--text-muted);
-}
-
-/* 撤销按钮落在 chip 内部：不用整行悬停才出现，触屏上也点得到 */
-.grant-chip-remove {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 22px;
-  height: 22px;
-  padding: 0;
-  border: none;
-  border-radius: var(--radius-sm);
-  background: transparent;
-  color: var(--text-muted);
-  font-size: 14px;
-  line-height: 1;
-  cursor: pointer;
-  transition:
-    background var(--transition-fast),
-    color var(--transition-fast);
-}
-
-.grant-chip-remove:hover:not(:disabled) {
-  background: var(--danger-dim);
-  color: var(--danger);
-}
-
-.grant-chip-remove:disabled {
-  opacity: 0.4;
-  cursor: not-allowed;
-}
-
-.grant-empty {
-  padding: 12px 14px;
-  border: 1px dashed var(--border);
-  border-radius: var(--radius);
-  background: var(--bg-base);
-}
-
-.grant-empty p + p {
-  margin-top: 4px;
-}
-
-/* ---------------------------------------------------------------------------
-   内网穿透：策略面板（端口区间 / 面板网段拦截）
-   ---------------------------------------------------------------------------
-   这些是「管理员设定」的全局策略。原先只是几行说明文字直接摊在卡片里、控件
-   甩到最右侧，看不出它们属于同一组，也读不出谁控制谁。这里收成一块带标题栏
-   的面板：一行一个设置，左边名称 + 说明、右边控件，行间用细线分隔。 */
-
-.frp-policy {
-  margin: 12px 0 14px;
-  border: 1px solid var(--border-muted);
-  border-radius: var(--radius);
-  background: var(--bg-base);
-  overflow: hidden;
-}
-
-.frp-policy-head {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  padding: 8px 14px;
-  background: var(--bg-elevated);
-  border-bottom: 1px solid var(--border-muted);
-  color: var(--text-muted);
-}
-
-.frp-policy-title {
-  font-size: var(--font-size-xs);
-  font-weight: 600;
-  letter-spacing: 0.05em;
-  text-transform: uppercase;
-  color: var(--text-secondary);
-}
-
-/* 两项策略并排填满整行：之前每项独占一行、右侧留一大片空白 */
-.frp-policy-body {
-  display: grid;
-  grid-template-columns: minmax(0, 1.2fr) minmax(0, 1fr);
-}
-
-.frp-policy-item {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  min-width: 0;
-  padding: 12px 14px;
-}
-
-.frp-policy-item + .frp-policy-item {
-  border-left: 1px solid var(--border-muted);
-}
-
-/* 标题与控件同一行：控件紧跟着标题，不再被推到卡片最右边 */
-.frp-policy-item-head {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px 16px;
-  min-height: 34px;
-}
-
-.frp-policy-label {
-  font-size: var(--font-size-sm);
-  font-weight: 500;
-  color: var(--text-primary);
-}
-
-/* 说明文字限宽：一行读七十多个字符要来回扫，眼睛很累 */
-.frp-policy-hint {
-  max-width: 72ch;
-  font-size: var(--font-size-xs);
-  line-height: 1.6;
-  color: var(--text-muted);
-}
-
-.frp-policy-error {
-  margin-top: 2px;
-  font-size: var(--font-size-xs);
-  color: var(--danger);
-}
-
-.frp-policy-control {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  flex: 0 0 auto;
-}
-
-/* 起止端口共用一个外框：读起来是「一个区间」，而不是两个互不相干的字段 */
-.frp-port-range {
-  display: inline-flex;
-  align-items: center;
-  gap: 2px;
-  height: 34px;
-  padding: 0 6px;
-  border: 1px solid var(--border);
-  border-radius: var(--radius-sm);
-  background: var(--bg-surface);
-  transition:
-    border-color var(--transition-fast),
-    box-shadow var(--transition-fast);
-}
-
-.frp-port-range:focus-within {
-  border-color: var(--accent);
-  box-shadow: 0 0 0 3px var(--focus-ring);
-}
-
-.frp-port-range.is-invalid {
-  border-color: var(--danger);
-}
-
-.frp-port-range input {
-  width: 76px;
-  height: 100%;
-  padding: 0 4px;
-  border: none;
-  outline: none;
-  background: transparent;
-  color: var(--text-primary);
-  font-family: var(--font-mono);
-  font-size: var(--font-size-base);
-  text-align: center;
-  appearance: textfield;
-  -moz-appearance: textfield;
-}
-
-/* 去掉 number 的上下小箭头：区间接键盘输入，箭头只会把数字挤到一边 */
-.frp-port-range input::-webkit-outer-spin-button,
-.frp-port-range input::-webkit-inner-spin-button {
-  -webkit-appearance: none;
-  margin: 0;
-}
-
-.frp-port-range input:disabled {
-  color: var(--text-muted);
-}
-
-.frp-port-range-sep {
-  font-size: var(--font-size-sm);
-  color: var(--text-muted);
-  user-select: none;
-}
-
-.frp-policy-control {
-  flex-wrap: wrap;
-}
-
-/* 窄屏：两项改成上下堆叠，分隔线由竖线换成横线 */
-@media (max-width: 900px) {
-  .frp-policy-body {
-    grid-template-columns: 1fr;
-  }
-
-  .frp-policy-item + .frp-policy-item {
-    border-left: none;
-    border-top: 1px solid var(--border-muted);
-  }
-}
-
-/* ---------------------------------------------------------------------------
-   内网穿透：frps 服务端 + 运行状态并排
-   ---------------------------------------------------------------------------
-   两张卡等宽等高：表单在左，状态在右。状态卡内容比表单少，所以让指标行
-   等分剩下的高度、自动拉起一行压在卡片底部 —— 多出来的空间变成行距，
-   不再在卡片末尾空出一块。
-   宽度判断用容器查询：侧边栏收起与否会让同一块内容区的宽度差近 200px。 */
-.frp-page {
-  container-type: inline-size;
-}
-
-.frp-top {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  align-items: stretch;
-  gap: 16px;
-}
-
-.frp-status-card {
-  display: flex;
-  flex-direction: column;
-}
-
-/* 指标行等分卡片剩余高度，行间用细线隔开：卡片和表单等高时，多出的高度
-   摊进每一行，读起来是「一张状态清单」，而不是底部空一块 */
-.frp-status-list {
-  flex: 1 1 auto;
-  display: flex;
-  flex-direction: column;
-}
-
-.frp-status-row {
-  flex: 1 1 0;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  min-width: 0;
-  min-height: 44px;
-}
-
-.frp-status-row + .frp-status-row {
-  border-top: 1px solid var(--border-muted);
-}
-
-.frp-status-label {
-  flex: 0 0 auto;
-  white-space: nowrap;
-}
-
-/* 地址一类的值允许在任意位置折行，宁可两行也不横向溢出 */
-.frp-status-value {
-  min-width: 0;
-  text-align: right;
-  overflow-wrap: anywhere;
-}
-
-@container (max-width: 900px) {
-  .frp-top {
-    grid-template-columns: minmax(0, 1fr);
-  }
-}
-
-/* 未安装提示与「自动拉起」同处一卡：各自与上面的指标留出同样的间距 */
-.frp-status-card > .notice {
-  margin-top: 14px;
-}
-
-/* 安装完成后的下一步说明是注释，跟在正文后面另起一行、降一档颜色 */
-.frp-notice-next {
-  display: block;
-  margin-top: 4px;
-  color: var(--text-muted);
-}
-
-.frp-notice-btn {
-  margin-top: 10px;
-}
-
-/* 标题与开关同一行、说明另起一行：卡片窄，硬把说明塞进标题行会把标题
-   压成两行，开关还会被挤到下一行去 */
-.frp-auto-restart {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  margin-top: 14px;
-  padding-top: 14px;
-  border-top: 1px solid var(--border-muted);
-}
-
-.frp-auto-restart-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-}
-
-/* ---------------------------------------------------------------------------
-   内网穿透：服务端配置的分区表单
-   ---------------------------------------------------------------------------
-   原先四个字段一路平铺，地址 / 端口 / token / 对外地址看起来是同一层的四件事；
-   实际上前两项决定「连不连得上」，第三项决定「连上了会不会被拒」，第四项多数
-   部署根本用不到。这里按语义分三段：段标题 + 一句说明，段间一条细线；用不到
-   的那段收进 <details>，收起时标题行右侧直接显示当前值 —— 不展开也知道配没配过。 */
-
-/* 卡片自己作为容器：标题栏与段说明的换行看的是卡片宽度（见下方 @container） */
-.frp-server-card {
-  container-type: inline-size;
-}
-
-.frp-form {
-  display: flex;
-  flex-direction: column;
-  gap: 18px;
-}
-
-.frp-form-section {
-  display: flex;
-  flex-direction: column;
-  gap: 12px;
-  min-width: 0;
-}
-
-/* 段与段之间用一条横线分开：比加方框轻，卡片本身已经是一层容器了 */
-.frp-form-section + .frp-form-section,
-.frp-form-section + .frp-advanced {
-  padding-top: 18px;
-  border-top: 1px solid var(--border-muted);
-}
-
-.frp-form-legend {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: baseline;
-  gap: 2px 10px;
-}
-
-.frp-form-legend-title {
-  position: relative;
-  margin: 0;
-  padding-left: 9px;
-  font-size: var(--font-size-sm);
-  font-weight: 600;
-  line-height: 1.5;
-  color: var(--text-primary);
-}
-
-/* 标题前那根竖条：三段共用同一枚标记，扫视时先看见分段再看见字段 */
-.frp-form-legend-title::before {
-  content: '';
-  position: absolute;
-  left: 0;
-  top: 50%;
-  width: 3px;
-  height: 12px;
-  border-radius: 2px;
-  background: var(--accent);
-  transform: translateY(-50%);
-}
-
-.frp-form-legend-hint {
-  flex: 1 1 16rem;
-  min-width: 0;
-  font-size: var(--font-size-xs);
-  line-height: 1.6;
-  color: var(--text-muted);
-}
-
-/* 标签 + 状态徽章：紧挨着标签，而不是甩到行尾（Field 的 labelExtra 是给
-   「忘记密码？」这类右侧链接用的，一条状态跟着跑会隔着半张卡） */
-.frp-field-label-state {
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
-}
-
-/* token 输入框 +「清空」按钮：按钮与输入框同一条中线，而不是跟着标签走。
-   Input 自己会包一层 .field，这里让它吃掉剩余宽度，按钮保持原尺寸。 */
-.frp-token-row {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-}
-
-.frp-token-row > .field {
-  flex: 1 1 auto;
-  min-width: 0;
-}
-
-.frp-token-row > .btn {
-  flex: 0 0 auto;
-}
-
-/* 高级选项：与上面两段同一套标题字号，但用折叠箭头当标记（没有竖条） */
-.frp-advanced > summary {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  font-size: var(--font-size-sm);
-  font-weight: 600;
-  line-height: 1.5;
-  color: var(--text-primary);
-  cursor: pointer;
-  list-style: none;
-}
-
-.frp-advanced > summary::-webkit-details-marker {
-  display: none;
-}
-
-.frp-advanced-chevron {
-  display: inline-flex;
-  flex: none;
-  color: var(--text-muted);
-  transition: transform var(--transition-fast);
-}
-
-.frp-advanced[open] .frp-advanced-chevron {
-  transform: rotate(180deg);
-}
-
-/* 收起状态下的当前值：等宽 + 省略号，长域名不会把标题行撑开 */
-.frp-advanced-state {
-  min-width: 0;
-  margin-left: auto;
-  overflow: hidden;
-  font-family: var(--font-mono);
-  font-size: var(--font-size-xs);
-  font-weight: 400;
-  color: var(--text-muted);
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.frp-advanced-body {
-  display: flex;
-  flex-direction: column;
-  gap: 12px;
-  padding-top: 12px;
-}
-
-/* 结尾那句「保存后会自动重启」属于注释，不该和字段说明抢同一档字号 */
-.frp-form-footnote {
-  font-size: var(--font-size-xs);
-  line-height: 1.6;
-  color: var(--text-muted);
-}
-
-/* 「窄」的判断按**卡片的宽度**，不按窗口宽度：这张卡平时铺满内容区，但在手机
-   与窄侧边栏里可能只剩三百来像素，而窗口远没到手机尺寸。只写媒体查询时标题栏
-   不会折行，「未保存 / 撤销 / 保存修改」三个东西会把标题挤成一列单字。
-   container query 让卡片自己决定 —— 这也正是它比媒体查询准的地方。 */
-@container (max-width: 430px) {
-  .frp-server-card .card-header {
-    flex-wrap: wrap;
-    row-gap: 10px;
-  }
-
-  .frp-server-card .card-header-main {
-    flex: 1 1 12rem;
-  }
-
-  .frp-server-card .card-header-actions {
-    margin-left: auto;
-    flex: 1 1 auto;
-    min-width: 0;
-    flex-wrap: wrap;
-    row-gap: 6px;
-    justify-content: flex-end;
-  }
-
-  .frp-form-legend {
-    gap: 4px;
-  }
-
-  .frp-form-legend-hint {
-    flex-basis: 100%;
-    padding-left: 9px;
-  }
-}
-
-/* 同一套规则给不认 container query 的浏览器兜底（视口已经很小，卡片必然更小） */
-@media (max-width: 640px) {
-  .frp-form-legend {
-    gap: 4px;
-  }
-
-  .frp-form-legend-hint {
-    flex-basis: 100%;
-    padding-left: 9px;
-  }
-
-  .frp-server-card .card-header-actions {
-    row-gap: 6px;
-  }
-}
-
-/* 卡片里的提示条与表格之间统一留白（原先 Notice 与相邻区块贴在一起） */
-.frp-rules-card > .notice {
-  margin: 12px 0;
-}
-
-/* 规则为空时别只挂一句光秃秃的文字，看着像没渲染完 */
-.frp-rules-empty {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  margin-top: 14px;
-  padding: 18px 16px;
-  border: 1px dashed var(--border);
-  border-radius: var(--radius);
-  background: var(--bg-base);
-  color: var(--text-muted);
-}
-
-/* --- 表格里的「只读复制框」（frp 公网访问地址等） ---
-   复用 .input-wrap 的外框，与同行的可编辑输入框保持同一套风格；但内容不可
-   编辑：文字占满剩余宽度、超长省略号，点右侧按钮（或直接拖选文字）复制。
-   user-select:all 让单击就整段选中，手抄也只点一下。 */
-.copy-cell {
-  cursor: default;
-}
-
-.copy-cell .copy-cell-text {
-  flex: 1;
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  font-size: var(--font-size-sm);
-  color: var(--text-primary);
-  user-select: all;
-}
-
-.copy-cell .btn-icon-only {
-  flex-shrink: 0;
-  width: 24px;
-  height: 24px;
-  color: var(--text-muted);
-}
-
-/* --- 内网穿透：规则表 ---
-   每一格都是行内可编辑的输入框。若全部常显边框，整张表看起来像一片表单、
-   数据本身反而读不清；默认透明、悬停 / 聚焦再浮现边框，行读起来是数据，
-   需要改的时候又明确可点。 */
-.frp-rules-table-wrap {
-  margin-top: 14px;
-}
-
-.frp-rules-table .input-wrap {
-  background: transparent;
-  border-color: transparent;
-  padding: 0 6px;
-}
-
-.frp-rules-table tbody tr:hover .input-wrap,
-.frp-rules-table .input-wrap:focus-within {
-  background: var(--bg-base);
-  border-color: var(--border);
-}
-
-/* 固定列宽：这张表有五列是行内输入框，auto 布局会按输入框的固有宽度把表格
-   撑出卡片，把「状态」和操作列挤出可视区。fixed 下按比例分配、内容自己截断，
-   IP / 地址本来就该用省略号兜底。窄窗口交给横向滚动（min-width）。 */
-.frp-rules-table {
-  table-layout: fixed;
-  min-width: 840px;
-}
-
-.frp-rules-table thead th,
-.frp-rules-table tbody td {
-  padding-left: 10px;
-  padding-right: 10px;
-  overflow: hidden;
-}
-
-.frp-rules-table th:nth-child(1),
-.frp-rules-table td:nth-child(1) {
-  width: 10%;
-}
-
-.frp-rules-table th:nth-child(2),
-.frp-rules-table td:nth-child(2) {
-  width: 15%;
-}
-
-.frp-rules-table th:nth-child(3),
-.frp-rules-table td:nth-child(3) {
-  width: 17%;
-}
-
-.frp-rules-table th:nth-child(4),
-.frp-rules-table td:nth-child(4) {
-  width: 12%;
-}
-
-.frp-rules-table th:nth-child(5),
-.frp-rules-table td:nth-child(5) {
-  width: 12%;
-}
-
-.frp-rules-table th:nth-child(6),
-.frp-rules-table td:nth-child(6) {
-  width: 18%;
-}
-
-.frp-rules-table th:nth-child(7),
-.frp-rules-table td:nth-child(7) {
-  width: 10%;
-}
-
-.frp-rules-table th:nth-child(8),
-.frp-rules-table td:nth-child(8) {
-  width: 6%;
-}
-
 /* ---------------------------------------------------------------------------
    Spinner / Skeleton
    --------------------------------------------------------------------------- */
@@ -1958,6 +1247,159 @@
 }
 
 .user-select-empty {
+  padding: 8px;
+  font-size: var(--font-size-sm);
+  color: var(--text-muted);
+}
+
+/* --- SearchMultiSelect（可搜索的多选添加器，见 ui/SearchMultiSelect.tsx） ---
+   已选项在框内以 chip 呈现，输入框与它们同处一条边框里；菜单内联展开，
+   理由与 UserSelect 相同（Modal 的滚动容器会裁掉浮层）。 */
+.search-multi {
+  min-width: 0;
+}
+
+.search-multi-box {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  min-height: 38px;
+  padding: 5px 6px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--bg-surface);
+  transition:
+    border-color var(--transition-fast),
+    box-shadow var(--transition-fast);
+}
+
+.search-multi.is-open .search-multi-box,
+.search-multi-box:focus-within {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px var(--focus-ring);
+}
+
+.search-multi.is-disabled .search-multi-box {
+  background: var(--bg-elevated);
+  opacity: 0.65;
+}
+
+.search-multi-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  max-width: 100%;
+  padding: 3px 4px 3px 9px;
+  border: 1px solid var(--accent-border);
+  border-radius: var(--radius-pill);
+  background: var(--accent-dim);
+  color: var(--text-primary);
+  font-size: 12px;
+  line-height: 1.4;
+}
+
+.search-multi-chip-label {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 5px;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.search-multi-chip-label em {
+  flex: none;
+  color: var(--text-muted);
+  font-style: normal;
+  font-size: 10.5px;
+}
+
+.search-multi-remove {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 14px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.search-multi-remove:hover {
+  background: var(--bg-hover);
+  color: var(--danger);
+}
+
+.search-multi-remove:focus-visible {
+  outline: none;
+  box-shadow: 0 0 0 2px var(--focus-ring);
+}
+
+.search-multi-input {
+  flex: 1 1 120px;
+  min-width: 80px;
+  height: 26px;
+  padding: 0 2px;
+  border: 0;
+  outline: 0;
+  background: transparent;
+  color: var(--text-primary);
+  font-family: inherit;
+  font-size: var(--font-size-sm);
+}
+
+.search-multi-input::placeholder {
+  color: var(--text-muted);
+}
+
+.search-multi-menu {
+  margin-top: 4px;
+  max-height: 220px;
+  overflow-y: auto;
+  padding: 4px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  box-shadow: var(--shadow-md);
+}
+
+.search-multi-option {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 6px 8px;
+  border-radius: var(--radius-sm);
+  font-size: var(--font-size-sm);
+  cursor: pointer;
+}
+
+.search-multi-option.is-active {
+  background: var(--bg-hover);
+}
+
+.search-multi-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.search-multi-hint {
+  flex: none;
+  font-size: var(--font-size-xs);
+  color: var(--text-muted);
+}
+
+.search-multi-empty {
   padding: 8px;
   font-size: var(--font-size-sm);
   color: var(--text-muted);
@@ -2565,6 +2007,29 @@
 
 .modal-header-text {
   min-width: 0;
+}
+
+.modal-header-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+/* 「批量接入」与副标题同一行：标题 24px + 4px 间距，按钮 28px 高，
+   下移半个行高即可让两者视觉居中对齐；用 transform 不动布局，
+   所以右上角关闭按钮仍与主标题齐平。 */
+.conn-onboard-header-btn {
+  transform: translateY(24px);
+  background: var(--accent-dim);
+  border-color: var(--accent-border);
+  color: var(--accent);
+  font-weight: 600;
+}
+.conn-onboard-header-btn:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--accent) 18%, var(--bg-surface));
+  border-color: var(--accent);
+  color: var(--accent);
 }
 
 .modal-title {
@@ -17343,4 +16808,100 @@ button.pbs-task-row:focus-visible {
 
 .user-picker-skeleton {
   padding: 10px 12px;
+}
+
+/* ---------------------------------------------------------------------------
+   主机来源说明（ManagedSourcesHint）
+   折叠态只是副标题后的一枚小胶囊；点开是浮层卡片，不参与布局 —— 页头高度恒定，
+   带子页面切换的页面不会因为这一块而上下跳。
+   --------------------------------------------------------------------------- */
+
+.sources-link {
+  display: inline-flex;
+  align-items: center;
+}
+
+.sources-trigger {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 9px 1px 25px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-pill);
+  background: var(--bg-surface);
+  color: var(--text-secondary);
+  font-family: inherit;
+  font-size: 11px;
+  line-height: 1.6;
+  cursor: pointer;
+  transition: color var(--transition-fast), background var(--transition-fast),
+    border-color var(--transition-fast);
+}
+
+/* 图标绝对定位，不参与按钮的基线计算 —— 否则按钮基线取图标底边，与副标题
+   同行时文字会浮高一两像素，看起来「没对齐」 */
+.sources-icon {
+  position: absolute;
+  top: 50%;
+  left: 8px;
+  display: inline-flex;
+  transform: translateY(-50%);
+}
+
+.sources-trigger:hover,
+.sources-trigger[aria-expanded='true'] {
+  color: var(--accent);
+  background: var(--accent-dim);
+  border-color: color-mix(in srgb, var(--accent) 26%, transparent);
+}
+
+.sources-trigger:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+/* 定位祖先刻意留给 .page-subtitle.has-extra：胶囊跟着副标题长度在行内左右漂，
+   浮层若跟着它走，中等宽度下会顶出页面右边缘。 */
+.sources-pop {
+  position: absolute;
+  top: calc(100% + 10px);
+  left: 0;
+  z-index: 60;
+  width: max-content;
+  min-width: 280px;
+  max-width: min(380px, calc(100vw - 40px));
+  padding: 12px 14px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  box-shadow: var(--shadow-lg);
+  color: var(--text-secondary);
+  font-size: var(--font-size-sm);
+  line-height: 1.7;
+  text-align: left;
+}
+
+/* 打开时焦点进浮层是为了让读屏软件念出这段说明；卡片本身就是可见的提示，
+   不必再描一圈焦点框 */
+.sources-pop:focus {
+  outline: none;
+}
+
+.sources-pop-title {
+  margin-bottom: 6px;
+  color: var(--text-primary);
+  font-size: var(--font-size-sm);
+  font-weight: 600;
+}
+
+.sources-pop-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin: 0;
+  padding-left: 16px;
+}
+
+.sources-pop-list li::marker {
+  color: var(--accent);
 }

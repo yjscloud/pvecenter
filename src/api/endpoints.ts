@@ -97,6 +97,12 @@ import type {
   ImportStorage,
   ImportWarning,
   FrpEffective,
+  FrpGatewayCommand,
+  FrpGatewayAutoEnrollment,
+  FrpGatewayDetail,
+  FrpGatewayEnrollment,
+  FrpGatewayHistory,
+  FrpGatewayMonitors,
   FrpGrantList,
   FrpPolicy,
   FrpRule,
@@ -265,6 +271,9 @@ import type {
   ConsoleFileUpload,
   CloudInitConfig,
   TemplateItem,
+  FeaturedTemplate,
+  FeaturedTemplateKind,
+  FeaturedTemplates,
   CtSystemTemplate,
   CloudImageItem,
   TemplateFromImageRequest,
@@ -2217,6 +2226,23 @@ export const templatesApi = {
    * 「模板」——模板页原先只统计前者，于是「我有 2 个容器模板」显示成 0。
    */
   vztmpl: () => get<CtSystemTemplate[]>('/templates/vztmpl'),
+  /**
+   * 快速部署首屏要显示的镜像集合（管理员在系统模板页勾选）。
+   *
+   * 空数组 = 没配过，快速部署按现有规则自动显示；不是「一个都不显示」。
+   */
+  featured: (kind: FeaturedTemplateKind = 'qemu') =>
+    get<FeaturedTemplates>('/templates/featured', { params: { kind } }),
+  /** 整份替换快速部署默认镜像（需要 template.manage）；两类配置分开存 */
+  setFeatured: (
+    templates: FeaturedTemplate[],
+    kind: FeaturedTemplateKind = 'qemu',
+  ) =>
+    put<FeaturedTemplates>(
+      '/templates/featured',
+      { templates },
+      { params: { kind } },
+    ),
   /** 某节点上可用的 cloud 镜像（.img/.qcow2）*/
   images: (node: string, connectionId?: unknown) =>
     get<CloudImageItem[]>('/templates/images', {
@@ -2399,30 +2425,59 @@ export const api = {
    那是「存在这台浏览器里」的偏好，不是接口，放在这一层只会让人觉得它没人用。 */
 
 /* ---------------------------------------------------------------------------
-   内网穿透（frp 客户端）—— 按职责拆为服务端（admin）+ 规则（按用户归属）
+   内网穿透 —— 按职责拆成两个维度：
 
-   - frpApi.server.{get,save,start,stop,install}: 仅 admin 可写
-   - frpApi.rules.{list,create,update,remove}: 任何 frp.manage 用户可写自己的
-   - frpApi.effective(): 任何人可读，查看 server + 所有规则的合并渲染
-   - frpApi.status() / logs(): 进程级状态与日志
+   - frpApi.servers.*: 多台 frps 服务端的增删查改（写仅 admin），每台一个 frpc
+   - frpApi.rules.*: 规则按用户归属，且每条带 server_id
+   - frpApi.server.start/stop/autoRestart/install: 全局进程控制（仅 admin）
+   - frpApi.effective() / status() / logs(): 合并渲染与进程状态
    --------------------------------------------------------------------------- */
 
+export interface FrpServerList {
+  servers: FrpServer[];
+  is_admin: boolean;
+  available: boolean;
+  version: string;
+  /** 管理员：授权弹窗的候选用户名；普通用户为空数组 */
+  users: string[];
+  /** 管理员：授权弹窗的候选租户；普通用户为空数组 */
+  tenants?: Array<{ id: string; name: string }>;
+}
+
+export interface FrpServerInput {
+  name?: string;
+  server_addr: string;
+  server_port: number;
+  public_addr?: string;
+  token?: string;
+  token_clear?: boolean;
+  /** 节点开放范围；不传 = 保持原值（新建默认全部用户） */
+  open_to_all?: boolean;
+  allowed_users?: string[];
+  /** 按租户开放（与 allowed_users 并集）；界面一次只配一种 */
+  allowed_tenants?: string[];
+}
+
 export const frpApi = {
+  servers: {
+    /** 所有 frp.view 用户可读（token 只回显 token_set） */
+    list: () => get<FrpServerList>("/frp/servers"),
+    create: (payload: FrpServerInput) => post<FrpServer>("/frp/servers", payload),
+    update: (id: string, payload: FrpServerInput) =>
+      put<FrpServer & { restarted?: boolean; restart_error?: string }>(
+        `/frp/servers/${id}`,
+        payload,
+      ),
+    remove: (id: string) => del<{ deleted: string }>(`/frp/servers/${id}`),
+    start: (id: string) => post<FrpStatus>(`/frp/servers/${id}/start`),
+    /** 停止这台服务端的 frpc，同时关掉全局「自动拉起」 */
+    stop: (id: string) => post<FrpStatus>(`/frp/servers/${id}/stop`),
+  },
   server: {
-    get: () => get<FrpServer>("/frp/server"),
-    save: (payload: {
-      server_addr?: string;
-      server_port?: number;
-      public_addr?: string;
-      token?: string;
-      token_clear?: boolean;
-    }) =>
-      put<
-        FrpServer & { restarted?: boolean; restart_error?: string }
-      >("/frp/server", payload),
+    /** 启动 / 停止所有有规则的服务端（保留旧端点的全局语义） */
     start: () => post<FrpStatus>("/frp/server/start"),
-    /** 停止 frpc。后端会同时关掉「自动拉起」，返回值里的 auto_restart 即最新状态 */
     stop: () => post<FrpStatus>("/frp/server/stop"),
+    /** frpc 二进制只有一份，所有服务端共用 */
     install: () => post<{ binary: string }>("/frp/server/install"),
     /**
      * 开关「frpc 停止后自动拉起」。开启时若 frpc 当前没在跑会**立刻**拉起一次，
@@ -2432,6 +2487,39 @@ export const frpApi = {
       post<FrpStatus & { started?: boolean; start_error?: string }>(
         "/frp/server/auto-restart",
         { enabled },
+      ),
+  },
+  /**
+   * frps 只读 API 网关（Nginx）的安装命令（仅管理员）。
+   *
+   * 脚本由面板按「设置里的对外地址」分发，frps 主机要能访问那个地址；命令里
+   * 不带口令，执行时脚本会交互询问。见 backend/app/frpgateway.py。
+   */
+  gateway: {
+    installCommand: () =>
+      get<FrpGatewayCommand>("/frp/gateway/install-command"),
+    /** 给某台 frps 签登记码，返回「装网关 + 自动登记」的一条命令 */
+    enroll: (serverId: string) =>
+      post<FrpGatewayEnrollment>(
+        `/frp/servers/${serverId}/gateway/enrollment`,
+      ),
+    /** 还没有这台 frps 时：签建机券，脚本跑完自动创建记录（无需手填） */
+    autoEnroll: (installFrps = false) =>
+      post<FrpGatewayAutoEnrollment>("/frp/gateway/enrollment", {
+        install_frps: installFrps,
+      }),
+    /** 所有已接入网关的 frps 概览（管理员） */
+    monitors: () => get<FrpGatewayMonitors>("/frp/gateway/monitors"),
+    /** 趋势曲线：累计流量差分后的速率 + 连接 / 代理数（管理员） */
+    history: (hours: number, serverId?: string) => {
+      const search = new URLSearchParams({ hours: String(hours) });
+      if (serverId) search.set("server_id", serverId);
+      return get<FrpGatewayHistory>(`/frp/gateway/history?${search.toString()}`);
+    },
+    /** 单台明细：客户端、代理、进程指标、配置快照与漂移（管理员） */
+    detail: (serverId: string) =>
+      get<FrpGatewayDetail>(
+        `/frp/gateway/detail?${new URLSearchParams({ server_id: serverId }).toString()}`,
       ),
   },
   rules: {
@@ -2476,11 +2564,13 @@ export const frpApi = {
    * 策略快照。`withTargets` 只对管理员有意义：带上它才会计算「全平台目标清单」
    * （逐连接读 PVE，离线连接会拖到超时），所以只在新建规则弹窗打开时按需取。
    */
-  policy: (opts?: { withTargets?: boolean }) =>
-    get<FrpPolicy>(
-      "/frp/policy",
-      opts?.withTargets ? { params: { with_targets: true } } : undefined,
-    ),
+  policy: (opts?: { withTargets?: boolean; serverId?: string }) =>
+    get<FrpPolicy>("/frp/policy", {
+      params: {
+        ...(opts?.withTargets ? { with_targets: true } : {}),
+        ...(opts?.serverId ? { server_id: opts.serverId } : {}),
+      },
+    }),
   /** 开关「阻止把穿透目标指向面板所在网段」（admin only，需二次确认） */
   setBlockPanelSubnet: (enabled: boolean) =>
     put<{ block_panel_subnet: boolean }>("/frp/policy/panel-subnet", {
@@ -2500,7 +2590,12 @@ export const frpApi = {
     }>("/frp/policy/port-range", { remote_port_min, remote_port_max }),
   effective: () => get<FrpEffective>("/frp/effective"),
   status: () => get<FrpStatus>("/frp/status"),
-  logs: () => get<{ logs: string[] }>("/frp/logs"),
+  logs: (serverId?: string) =>
+    get<{
+      logs: string[];
+      server_id: string;
+      servers: Array<{ id: string; name: string }>;
+    }>("/frp/logs", serverId ? { params: { server_id: serverId } } : undefined),
 };
 
 export const alertsApi = {
@@ -3539,6 +3634,12 @@ export const portsApi = {
   host: (hostId: string, refresh = false) =>
     get<PortReport>(
       `/ports/hosts/${encodeURIComponent(hostId)}${refresh ? '?refresh=1' : ''}`,
+    ),
+  /** 手动结束一条已巡检出的可疑进程（后端会再次核对 PID 与进程名） */
+  killProcess: (hostId: string, pid: number, name: string) =>
+    post<{ ok: boolean; pid: number; name: string }>(
+      `/ports/hosts/${encodeURIComponent(hostId)}/processes/${pid}/kill?name=${encodeURIComponent(name)}`,
+      {},
     ),
   policy: () => get<{ policy: PortPolicy }>('/ports/policy'),
   savePolicy: (policy: PortPolicy) =>

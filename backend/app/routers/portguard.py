@@ -8,6 +8,7 @@
 * ``GET  /api/ports/dispositions``     —— 某台主机的人工处置记录（确认 / 忽略 / 加白）
 * ``POST /api/ports/dispositions``     —— 对一条发现做处置
 * ``DELETE /api/ports/dispositions``   —— 撤销处置
+* ``POST /api/ports/hosts/{host_id}/processes/{pid}/kill`` —— 手动结束可疑进程
 * ``POST /api/ports/check``            —— 立即巡检并推送告警
 
 巡检本身是只读的（``ports.view``）；策略与「立即检测」会触发通知，要
@@ -16,12 +17,14 @@
 from __future__ import annotations
 
 import json
+import os
+import signal
 from typing import Any, AsyncIterator, Dict
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import StreamingResponse
 
-from .. import baseline, hostscope, inspection, portguard, reportcache, security
+from .. import baseline, hostscope, inspection, portguard, reportcache, security, sshremote
 from ..schemas import PortDispositionIn, PortPolicyIn
 
 router = APIRouter(prefix="/api/ports", tags=["ports"])
@@ -234,6 +237,68 @@ async def host_detail(
         ),
     )
     return payload
+
+
+@router.post(
+    "/hosts/{host_id}/processes/{pid}/kill",
+    dependencies=[Depends(hostscope.require_host_access)],
+)
+async def kill_process(
+    host_id: str,
+    pid: int,
+    request: Request,
+    name: str = "",
+    user: Dict[str, Any] = Depends(MANAGE),
+) -> Dict[str, Any]:
+    """结束一条已巡检出的可疑进程（需人工确认，写入审计）。
+
+    只允许结束**当前巡检报告里确实列出的可疑进程**：PID 会随进程重启被复用，
+    因此还要核对进程名。命令里的 pid 先转成 int，杜绝把用户输入拼进 shell。
+    """
+    if pid <= 1 or pid > 4_194_304:
+        raise HTTPException(status_code=400, detail="PID 不在允许范围内")
+
+    report = await inspection.load_host_report("ports", host_id)
+    match = next(
+        (
+            item
+            for item in (report or {}).get("suspicious") or []
+            if int(item.get("pid") or 0) == pid
+            and (not name or str(item.get("name") or "") == name)
+        ),
+        None,
+    )
+    if match is None:
+        raise HTTPException(
+            status_code=409,
+            detail="这条进程不在最新巡检结果里，请先刷新后再操作",
+        )
+
+    target_name = str(match.get("name") or name or pid)
+    if host_id in ("", "local"):
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except ProcessLookupError as exc:
+            raise HTTPException(status_code=409, detail="进程已经退出") from exc
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail="权限不足，无法结束该进程") from exc
+    else:
+        row = await baseline._sshremote().get_host(host_id)
+        if not row:
+            raise HTTPException(status_code=404, detail="受管主机不存在")
+        ok, output = await sshremote.run_command(row, f"kill -TERM {pid}", timeout=10)
+        if not ok:
+            raise HTTPException(status_code=502, detail=output.strip() or "远程结束进程失败")
+
+    await reportcache.clear()
+    await security.audit(
+        request,
+        user,
+        "ports.process_kill",
+        target=f"{host_id}:{pid}",
+        detail=f"手动结束可疑进程 {target_name}（PID {pid}）",
+    )
+    return {"ok": True, "pid": pid, "name": target_name}
 
 
 @router.get("/dispositions")

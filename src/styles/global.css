@@ -303,6 +303,36 @@ a:focus:not(:focus-visible) {
   margin-top: 4px;
 }
 
+/* 标题 + 副标题这一列：占满页头剩余宽度（操作区不收缩）。副标题旁可能要放
+   附加说明，这一列如果只有 shrink-to-fit 的宽度，说明会被挤到下一行。 */
+.page-heading {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+/* 操作区不参与收缩：宽度不够时整块折到下一行，而不是把按钮挤扁 */
+.page-header > .page-actions {
+  flex: 0 0 auto;
+}
+
+/* 副标题旁的附加说明（「主机来源与纳管方式」这类）：与副标题同一行。
+   放正文里会占掉一行，而带子页面切换的页面并不是每个子页面都有这一行，
+   切换时下面的页签会上下跳。 */
+.page-subtitle.has-extra {
+  position: relative;
+  display: flex;
+  align-items: baseline;
+  gap: 0 12px;
+  flex-wrap: wrap;
+}
+
+/* 说明自己带浮层，宽度按内容走；定位祖先交给 .page-subtitle，浮层从左边界
+   展开，不会跟着胶囊在行内左右漂 */
+.page-subtitle-extra {
+  flex: 0 0 auto;
+  min-width: 0;
+}
+
 .page-actions {
   display: flex;
   align-items: center;

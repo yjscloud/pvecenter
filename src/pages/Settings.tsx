@@ -751,6 +751,8 @@ function VMCreateDefaultsSection() {
      它只是各创建入口的**初值** —— 快速部署、自定义部署、模板页克隆都会按它预选，
      用户在那些页面上仍可单独改。 */
   const [fullClone, setFullClone] = useState(false);
+  /* 默认「接入安全管控」：各创建入口按它预选开关，用户仍可单独覆盖 */
+  const [manage, setManage] = useState(false);
   /* 下发总额度用字符串存：空串 = 不限制，与「填了 0」是两回事 */
   const [quotaText, setQuotaText] = useState('');
   const [lxcQuotaText, setLxcQuotaText] = useState('');
@@ -786,6 +788,7 @@ function VMCreateDefaultsSection() {
     loadedRef.current = true;
     setDns(query.data.dns ?? '');
     setFullClone(Boolean(query.data.full_clone));
+    setManage(Boolean(query.data.manage));
   }, [query.data]);
 
   useEffect(() => {
@@ -819,16 +822,18 @@ function VMCreateDefaultsSection() {
       const saved = await configApi.saveVmDefaults({
         dns,
         full_clone: fullClone,
+        manage,
       });
       setDns(saved.dns ?? '');
       setFullClone(Boolean(saved.full_clone));
+      setManage(Boolean(saved.manage));
       const savedQuota = await configApi.saveVmQuota(text === '' ? null : Number(text));
       setQuotaText(savedQuota.quota == null ? '' : String(savedQuota.quota));
       const savedLxc = await configApi.saveLxcQuota(
         lxcText === '' ? null : Number(lxcText),
       );
       setLxcQuotaText(savedLxc.quota == null ? '' : String(savedLxc.quota));
-      /* 两项都报出来：这张卡保存的是两份设置，只说 DNS 会让人以为克隆方式没生效 */
+      /* 三项都报出来：这张卡保存的是同一份设置，只说 DNS 会让人以为别的没生效 */
       toast.success(
         t('profile.saved'),
         `${
@@ -839,6 +844,10 @@ function VMCreateDefaultsSection() {
           saved.full_clone
             ? t('settings.vmCloneSavedFull')
             : t('settings.vmCloneSavedLinked')
+        } · ${
+          saved.manage
+            ? t('settings.vmManageSavedOn')
+            : t('settings.vmManageSavedOff')
         }`,
       );
       void queryClient.invalidateQueries({ queryKey: ['config', 'vm-defaults'] });
@@ -997,29 +1006,58 @@ function VMCreateDefaultsSection() {
           ) : null}
         </div>
 
-        {/* ---- 默认克隆方式 ------------------------------------------------
-            它是上面三栏的**同级设置**，所以排进同一个栅格、横跨整行（见
-            .set-clone-default）—— 排在栅格外面时，它与网格之间只有 16px 的
+        {/* ---- 默认克隆方式 / 默认接入安全管控 --------------------------------
+            两者是上面三栏的**同级设置**，所以排进同一个栅格、横跨整行（见
+            .set-default-row）—— 排在栅格外面时，它与网格之间只有 16px 的
             固定外距，比网格内部 22px 的行距还小，看着就像挂在第三栏下面。
-            横跨整行而不是占 1/3：提示是一整句话，塞进一列要折成五行。 */}
-        <div className="set-col set-clone-default">
-          <div className="set-form-block-head">
-            <span className="set-form-block-icon">
-              <IconLayers size={15} />
-            </span>
-            <span className="set-form-block-title">{t('settings.vmCloneBlock')}</span>
-            <span className="set-form-block-hint">
-              {t('settings.vmCloneBlockHint')}
-            </span>
-          </div>
+            两栏并排（见 .set-default-grid）：它们定的是同一件事的两个默认值
+            （建出来的机器怎么克隆、要不要纳管），摆在一行才好对照着设。 */}
+        <div className="set-col set-default-row">
+          <div className="set-default-grid">
+            <div className="set-default-item">
+              <div className="set-form-block-head">
+                <span className="set-form-block-icon">
+                  <IconLayers size={15} />
+                </span>
+                <span className="set-form-block-title">
+                  {t('settings.vmCloneBlock')}
+                </span>
+                <span className="set-form-block-hint">
+                  {t('settings.vmCloneBlockHint')}
+                </span>
+              </div>
 
-          <Switch
-            checked={fullClone}
-            onChange={setFullClone}
-            label={t('settings.vmCloneFull')}
-            hint={t('settings.vmCloneFullHint')}
-            disabled={!canManage}
-          />
+              <Switch
+                checked={fullClone}
+                onChange={setFullClone}
+                label={t('settings.vmCloneFull')}
+                hint={t('settings.vmCloneFullHint')}
+                disabled={!canManage}
+              />
+            </div>
+
+            <div className="set-default-item">
+              <div className="set-form-block-head">
+                <span className="set-form-block-icon">
+                  <IconShield size={15} />
+                </span>
+                <span className="set-form-block-title">
+                  {t('settings.vmManageBlock')}
+                </span>
+                <span className="set-form-block-hint">
+                  {t('settings.vmManageBlockHint')}
+                </span>
+              </div>
+
+              <Switch
+                checked={manage}
+                onChange={setManage}
+                label={t('settings.vmManageSwitch')}
+                hint={t('settings.vmManageSwitchHint')}
+                disabled={!canManage}
+              />
+            </div>
+          </div>
         </div>
       </div>
 

@@ -269,7 +269,7 @@ def test_vm_clone_records_ownership(monkeypatch) -> None:
     monkeypatch.setattr(vms.ownership, "set_owner", _fake_set_owner)
     monkeypatch.setattr(vms.security, "audit", _noop)
 
-    payload = vms.CloneRequest(newid=201, full=True)
+    payload = vms.CloneRequest(newid=201, full=True, confirm=True)
 
     out = _run(
         vms.clone_vm(

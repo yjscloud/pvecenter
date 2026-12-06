@@ -16,14 +16,18 @@
 from __future__ import annotations
 
 import asyncio
+import ipaddress
 import json
+import time
 import uuid
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from fastapi.responses import PlainTextResponse
 
-from .. import frp, frpguard, security, store
+from .. import frp, frpgateway, frpguard, frpmon, panel_url, security, store, tenants
 from ..schemas import (
+    FrpAutoEnrollIn,
     FrpGrantIn,
     FrpPanelSubnetIn,
     FrpPortRangeIn,
@@ -56,29 +60,155 @@ def _visible_username(user: Dict[str, Any]) -> Optional[str]:
     return None if _is_admin(user) else str(user.get("username") or "")
 
 
+def _servers_for_user(
+    servers: List[Dict[str, Any]], user: Dict[str, Any]
+) -> List[Dict[str, Any]]:
+    """当前用户可用的服务端：管理员看全部，普通用户只看对其开放的节点。
+
+    管理员仍能看到全部节点，因为「frps 服务端」页要能管理（包括授权）每一台；
+    但节点是否对其开放只影响**规则与运行视图**，见 :func:`app.frp.server_allows`。
+    """
+    if _is_admin(user):
+        return list(servers)
+    username = str(user.get("username") or "")
+    tenant_id = security.tenant_of(user)
+    return [s for s in servers if frp.server_allows(s, username, tenant_id)]
+
+
+def _usable_servers(
+    servers: List[Dict[str, Any]], user: Dict[str, Any]
+) -> List[Dict[str, Any]]:
+    """按节点授权过滤：用于「建规则能选哪台」。管理员也不自动例外。"""
+    username = str(user.get("username") or "")
+    tenant_id = security.tenant_of(user)
+    return [s for s in servers if frp.server_allows(s, username, tenant_id)]
+
+
+async def _tenant_of(username: str, user: Dict[str, Any]) -> str:
+    """规则归属者的租户：本人直接用会话里的值，管理员代建时查一次账号。
+
+    查不到账号（已被删除）时返回空串，而不是 ``security.tenant_of(None)`` 的
+    default —— 后者会让一个不存在的用户名借默认租户白名单通过校验。
+    """
+    name = str(username or "")
+    if not name:
+        return ""
+    if name == str(user.get("username") or ""):
+        return security.tenant_of(user)
+    found = await store.get_user(name)
+    return security.tenant_of(found) if found else ""
+
+
 # ---------------------------------------------------------------------------
 # 内部：读写持久化的辅助
 # ---------------------------------------------------------------------------
-async def _load_server() -> Dict[str, Any]:
-    return await frp.load_server()
+async def _load_servers() -> List[Dict[str, Any]]:
+    return await frp.load_servers()
 
 
 async def _load_rules() -> List[Dict[str, Any]]:
     return await frp.load_rules()
 
 
-def _public_server(server: Dict[str, Any]) -> Dict[str, Any]:
+def _public_server(
+    server: Dict[str, Any], with_access: bool = False
+) -> Dict[str, Any]:
     """对前端只暴露地址 / 端口 / token 是否设置 —— token 不回显。
 
     地址对**所有能看 frp 的用户**可见（页面上只读展示，便于核对连的是哪台
     frps）；写入仍然只有管理员。明文 token 始终不下发，只给 ``token_set``。
+
+    ``with_access`` 只在管理员视角附带开放名单（弹窗回填要用）；普通用户
+    只会拿到开放状态，避免把同平台其他用户名 / 租户名透出去。
     """
-    return {
+    data: Dict[str, Any] = {
+        "id": server.get("id", frp.DEFAULT_SERVER_ID),
+        "name": frp.server_label(server),
         "server_addr": server.get("server_addr", ""),
         "server_port": server.get("server_port", 7000),
         "public_addr": str(server.get("public_addr") or ""),
         "token_set": bool(server.get("token")),
+        "open_to_all": bool(server.get("open_to_all", True)),
+        # 添加日期：0 表示旧数据没有记录，前端显示“—”
+        "created_at": int(server.get("created_at") or 0),
     }
+    if with_access:
+        data["allowed_users"] = list(server.get("allowed_users") or [])
+        data["allowed_tenants"] = list(server.get("allowed_tenants") or [])
+        # 网关只给管理员看：地址 / 是否接入 / metrics 是否暴露。令牌与证书
+        # 永远不出现在任何接口响应里。
+        data["gateway_url"] = str(server.get("gateway_url") or "")
+        data["gateway_set"] = bool(server.get("gateway_token"))
+        data["gateway_metrics"] = bool(server.get("gateway_metrics"))
+        data["gateway_registered_at"] = int(server.get("gateway_registered_at") or 0)
+    return data
+
+
+def _public_server_row(
+    server: Dict[str, Any],
+    rules: List[Dict[str, Any]],
+    username: Optional[str],
+    *,
+    with_access: bool = False,
+    with_runtime: bool = False,
+    with_logs: bool = False,
+    port_range: Optional[Tuple[int, int]] = None,
+) -> Dict[str, Any]:
+    """服务端列表的一行：配置 + 运行状态 + 可见规则数。
+
+    规则数按当前用户可见范围统计（普通用户只看自己的），避免把别人的隧道数量
+    当成本页的读数。
+
+    ``with_runtime`` 额外带上「这台现在怎么样」的读数（端口占用 / 进程运行时长 /
+    今日被看护拉起几次 / 最近一次报错）。这些都要读 /proc 和日志文件，只在列表
+    页开；创建 / 更新接口的响应只要配置本身，不必为一次弹窗去扫日志。
+
+    ``with_logs`` 控制日志摘要：普通用户拿不到（日志里有连不上 frps 的真实原因
+    和每次代理的起停顺序），与 ``/logs`` 的门保持一致。
+    """
+    sid = str(server.get("id") or frp.DEFAULT_SERVER_ID)
+    scoped = frp.rules_for_server(rules, sid)
+    own = _scope_rules(scoped, username)
+    row: Dict[str, Any] = {
+        **_public_server(server, with_access=with_access),
+        "running": frp.is_running(sid),
+        "rule_count": len(own),
+    }
+    if not with_runtime:
+        return row
+    # 端口占用按「这台」算：不同 frps 的公网端口空间互相独立（与写入校验同口径）
+    used = frpguard.used_remote_ports(scoped)
+    row["used_ports"] = used
+    if port_range is not None:
+        row["port_min"], row["port_max"] = port_range
+    row["uptime_seconds"] = frp.process_uptime(sid)
+    if with_logs:
+        row.update(frp.log_summary(sid))
+    return row
+
+
+def _server_map(servers: List[Dict[str, Any]]) -> Dict[str, Dict[str, Any]]:
+    return {str(s.get("id") or ""): s for s in servers}
+
+
+def _resolve_server_id(
+    raw: Any, servers: List[Dict[str, Any]], fallback: str = ""
+) -> str:
+    """规则要落到哪台服务端。
+
+    显式指定时必须是已有服务端（否则 404，别把规则塞给一个不存在的目标）；
+    没指定时沿用旧值 / 落到第一台，兼容升级前不带 server_id 的调用方。
+    """
+    wanted = frp.normalise_server_id(raw)
+    if wanted:
+        if any(str(s.get("id")) == wanted for s in servers):
+            return wanted
+        raise HTTPException(status_code=404, detail="选择的服务端不存在")
+    if fallback and any(str(s.get("id")) == fallback for s in servers):
+        return fallback
+    if servers:
+        return str(servers[0].get("id"))
+    return frp.DEFAULT_SERVER_ID
 
 
 def _public_host(server: Dict[str, Any]) -> str:
@@ -90,7 +220,11 @@ def _public_host(server: Dict[str, Any]) -> str:
     return str(server.get("public_addr") or server.get("server_addr") or "").strip()
 
 
-def _public_rule(rule: Dict[str, Any], proxy_name: str = "") -> Dict[str, Any]:
+def _public_rule(
+    rule: Dict[str, Any],
+    proxy_name: str = "",
+    server: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
     return {
         "id": rule.get("id"),
         "username": rule.get("username", ""),
@@ -103,13 +237,26 @@ def _public_rule(rule: Dict[str, Any], proxy_name: str = "") -> Dict[str, Any]:
         "local_ip": rule.get("local_ip", "127.0.0.1"),
         "local_port": rule.get("local_port", 80),
         "remote_port": rule.get("remote_port", 10000),
+        # 这条规则挂在哪台 frps 上：客户端页面按它显示服务端名称，新建 / 编辑
+        # 时用它预选下拉项。
+        "server_id": rule.get("server_id", frp.DEFAULT_SERVER_ID),
+        "server_name": frp.server_label(server) if server else "",
+        # 该服务端的对外访问地址（public_addr 回落 server_addr）。
+        # 多服务端下每条规则的公网入口可能不同，所以按规则下发。
+        "public_host": _public_host(server) if server else "",
         # 关联到哪台机器 + 是否因改派而失效（见 frp.annotate_rules）。
         # 失效只是「不参与 frpc 渲染」，规则本身还在，作者能看到原因。
         "guest_ref": rule.get("guest_ref", ""),
         "stale": bool(rule.get("stale")),
+        # 失效来源：guest = 目标机器改派 / 无主；access = 所在节点未对作者开放。
+        # 界面据此选不同的说明，不再去解析中文 stale_reason。
+        "stale_kind": rule.get("stale_kind", ""),
         "stale_reason": rule.get("stale_reason", ""),
         # 目标机器现在归谁（空串 = 无主）：界面按语言自行组织原因文案
         "stale_owner": rule.get("stale_owner", ""),
+        # 创建时间（Unix 秒；0 = 加这个字段之前建的旧规则，界面显示「—」）。
+        # 只读字段：接口写入不接受它，改规则也不会动它（见 frp.normalise_rule）。
+        "created_at": float(rule.get("created_at") or 0),
     }
 
 
@@ -123,7 +270,9 @@ def _scope_rules(
 
 
 async def _visible_rules(
-    rules: List[Dict[str, Any]], username: Optional[str]
+    rules: List[Dict[str, Any]],
+    username: Optional[str],
+    servers: List[Dict[str, Any]],
 ) -> List[Dict[str, Any]]:
     """按当前用户过滤规则：admin 见全部，普通用户只看到自己 username 的。
 
@@ -134,8 +283,13 @@ async def _visible_rules(
     # 名字按**全部**规则算：只拿自己的那几条算，撞名兜底的序号可能和真正渲染
     # 出去的不一样（见 frp.proxy_names）
     names = frp.proxy_names(rules)
+    by_id = _server_map(servers)
     return [
-        _public_rule(r, names.get(str(r.get("id") or ""), ""))
+        _public_rule(
+            r,
+            names.get(str(r.get("id") or ""), ""),
+            by_id.get(str(r.get("server_id") or "")),
+        )
         for r in await frp.annotate_rules(scoped)
     ]
 
@@ -161,73 +315,243 @@ def _visible_logs(
 
 
 # ===========================================================================
-# 服务端 —— 仅 admin（settings.manage）能读写
+# 服务端 —— 仅 admin（settings.manage）能读写；其他 frp.view 用户只读
 # ===========================================================================
-@router.get("/server")
-async def get_server(
+async def _status_payload(user: Dict[str, Any]) -> Dict[str, Any]:
+    """全局运行状态 + 每台服务端一行。
+
+    顶层字段保留旧口径（``running`` = 任意一台在跑、地址取第一台），让旧的
+    页头 / 兼容调用方不至于读不到值；新界面读 ``servers`` 逐台展示。
+    """
+    await frp.migrate_legacy()
+    servers = _servers_for_user(await _load_servers(), user)
+    rules = await _load_rules()
+    username = _visible_username(user)
+    names = frp.proxy_names(rules)
+    # 归属复核只做一次（每做一次都要读本地归属表），再按服务端分组
+    annotated_all = await frp.annotate_rules(rules)
+    rows: List[Dict[str, Any]] = []
+    any_running = False
+    total = 0
+    for server in servers:
+        scoped = _scope_rules(
+            frp.rules_for_server(rules, str(server.get("id"))), username
+        )
+        annotated = _scope_rules(
+            frp.rules_for_server(annotated_all, str(server.get("id"))), username
+        )
+        cfg = frp.effective_config(server, annotated, names=names)
+        state = frp.status(cfg, str(server.get("id")))
+        any_running = any_running or state["running"]
+        total += state["proxy_count"]
+        rows.append(
+            {
+                **state,
+                "id": str(server.get("id")),
+                "name": frp.server_label(server),
+                "token_set": bool(server.get("token")),
+                "rule_count": len(scoped),
+            }
+        )
+    available = bool(frp.frpc_binary())
+    first = servers[0] if servers else None
+    return {
+        "running": any_running,
+        "available": available,
+        "version": frp.frpc_version() if available else "",
+        "proxy_count": total,
+        "server_addr": (first or {}).get("server_addr", ""),
+        "server_port": (first or {}).get("server_port", 7000),
+        "auto_restart": await frp.auto_restart_enabled(),
+        "servers": rows,
+    }
+
+
+@router.get("/servers")
+async def list_servers(
     user: Dict[str, Any] = Depends(security.require_permission(_PERM_VIEW)),
 ) -> Dict[str, Any]:
-    """服务端配置（脱敏）。
+    """全部 frps 服务端（脱敏）+ 运行状态 + 可见规则数。
 
-    地址 / 端口 / 对外地址对**所有 frp.view 用户**可见：页面上的「frps 服务端」
-    卡片对普通用户只读展示同样的内容，方便核对连的是哪台机器、token 配没配。
-    写入仍然只有管理员（见 :func:`save_server`），明文 token 从不下发。
+    地址 / 对外地址对**所有 frp.view 用户**可见：普通用户在「frps 服务端」
+    页面只读展示同样的内容，方便核对规则连的是哪台机器。写入只有管理员。
+    普通用户只拿到对其开放的节点；管理员拿到全部（含开放名单，供弹窗回填）。
     """
-    server = await _load_server()
-    return _public_server(server)
+    await frp.migrate_legacy()
+    servers = _servers_for_user(await _load_servers(), user)
+    rules = await _load_rules()
+    username = _visible_username(user)
+    is_admin = _is_admin(user)
+    visible = _servers_for_user(servers, user)
+    # 端口占用按台算，但区间是全局一份：一次读出来，别每行都去读设置
+    port_range = await frpguard.remote_port_range()
+    users = (
+        sorted(
+            str(item.get("username") or "")
+            for item in await store.list_users()
+            if str(item.get("username") or "")
+        )
+        if is_admin
+        else []
+    )
+    # 授权弹窗的候选租户：与用户名一样只给管理员。停用的租户成员根本登不进来，
+    # 把它们列出来只会让人以为「选了就能用」。默认租户在前（后端已排序）。
+    tenant_rows = (
+        [
+            {"id": str(item.get("id") or ""), "name": str(item.get("name") or item.get("id") or "")}
+            for item in await tenants.list_tenants(include_disabled=False)
+        ]
+        if is_admin
+        else []
+    )
+    return {
+        "servers": [
+            _public_server_row(
+                s,
+                rules,
+                username,
+                with_access=is_admin,
+                # 列表页才需要「这台现在怎么样」：端口占用 / 运行时长 / 今日重启
+                with_runtime=True,
+                # 日志摘要与 /logs 同一道门：普通用户看不到
+                with_logs=is_admin,
+                port_range=port_range,
+            )
+            for s in visible
+        ],
+        "is_admin": is_admin,
+        # 授权弹窗的候选用户 / 租户：仅管理员需要，非管理员留空数组
+        "users": users,
+        "tenants": tenant_rows,
+        "available": bool(frp.frpc_binary()),
+        "version": frp.frpc_version(),
+    }
 
 
-@router.put("/server")
-async def save_server(
+@router.post("/servers")
+async def create_server(
     payload: Dict[str, Any],
     request: Request,
     user: Dict[str, Any] = Depends(security.require_permission(_PERM_ADMIN)),
 ) -> Dict[str, Any]:
-    """保存服务端配置（admin only）。"""
-    current = await _load_server()
-    raw_public = str(payload.get("public_addr") or "").strip()
-    cleaned = frp.normalise_server(payload)
-    # 空请求体不能把已保存的 frps 地址清空：清空后所有穿透规则立即失效，
-    # 而调用方只看到 200。要清空必须显式带 server_clear=true。
-    if not str(cleaned.get("server_addr") or "").strip() and not payload.get(
-        "server_clear"
-    ):
+    """新增一台 frps 服务端（admin only）。"""
+    raw = {key: value for key, value in payload.items() if key != "id"}
+    cleaned = frp.normalise_server(raw, fallback_id="")
+    # 添加时间由服务端写：不信任请求里的创稿时间，改配置时也不会被刷新
+    cleaned["created_at"] = int(time.time())
+    if not cleaned.get("server_addr"):
+        raise HTTPException(status_code=400, detail="请填写 frps 服务端地址")
+    if str(payload.get("public_addr") or "").strip() and not cleaned.get("public_addr"):
         raise HTTPException(
             status_code=400,
-            detail="请填写 frps 服务端地址；如要清空配置，请显式传 server_clear=true",
+            detail="对外访问地址格式不对：只填域名或 IP，不要带路径、空格或逗号",
         )
-    if raw_public and not cleaned.get("public_addr"):
+    servers = await _load_servers()
+    if any(s["server_addr"] == cleaned["server_addr"] and s["server_port"] == cleaned["server_port"] for s in servers):
+        raise HTTPException(status_code=400, detail="相同地址与端口的服务端已存在")
+    servers.append(cleaned)
+    await frp.save_servers(servers)
+    await security.audit(
+        request, user, "frp.server.create", f"frp/server/{cleaned['id']}",
+        "success", f"name={frp.server_label(cleaned)} addr={cleaned['server_addr']}:{cleaned['server_port']}",
+    )
+    return _public_server_row(cleaned, await _load_rules(), None)
+
+
+@router.put("/servers/{server_id}")
+async def update_server(
+    server_id: str,
+    payload: Dict[str, Any],
+    request: Request,
+    user: Dict[str, Any] = Depends(security.require_permission(_PERM_ADMIN)),
+) -> Dict[str, Any]:
+    """修改一台 frps 服务端（admin only）。"""
+    servers = await _load_servers()
+    index = next(
+        (i for i, s in enumerate(servers) if str(s.get("id")) == frp.normalise_server_id(server_id)),
+        None,
+    )
+    if index is None:
+        raise HTTPException(status_code=404, detail="服务端不存在")
+    current = servers[index]
+    merged = {**current, **payload, "id": current["id"]}
+    cleaned = frp.normalise_server(merged, fallback_id=current["id"])
+    if not cleaned.get("server_addr"):
+        raise HTTPException(status_code=400, detail="请填写 frps 服务端地址")
+    if str(payload.get("public_addr") or "").strip() and not cleaned.get("public_addr"):
         raise HTTPException(
             status_code=400,
             detail="对外访问地址格式不对：只填域名或 IP，不要带路径、空格或逗号",
         )
     # 不传 token / token_clear 视为保持原值 —— 前端从来拿不到明文
     if not cleaned.get("token"):
-        if payload.get("token_clear"):
-            cleaned["token"] = ""
-        else:
-            cleaned["token"] = current.get("token", "")
-    await frp.save_server(cleaned)
-    # 保存后若 frpc 在跑，立即重启使其生效
-    was_running = frp.is_running()
+        cleaned["token"] = "" if payload.get("token_clear") else current.get("token", "")
+    if any(
+        i != index
+        and s["server_addr"] == cleaned["server_addr"]
+        and s["server_port"] == cleaned["server_port"]
+        for i, s in enumerate(servers)
+    ):
+        raise HTTPException(status_code=400, detail="相同地址与端口的服务端已存在")
+    servers[index] = cleaned
+    await frp.save_servers(servers)
+
+    # 保存后若这台正跑着，立即按新配置重启
     restart_error = ""
+    was_running = frp.is_running(cleaned["id"])
     if was_running:
-        frp.stop()
+        rules = await frp.annotate_rules(await _load_rules())
+        cfg = frp.effective_config(
+            cleaned,
+            frp.rules_for_server(rules, cleaned["id"]),
+            names=frp.proxy_names(await _load_rules()),
+        )
         try:
-            cfg = frp.effective_config(cleaned, await _load_rules())
-            frp.start(cfg)
+            await asyncio.to_thread(frp.start, cfg, cleaned["id"])
         except frp.FrpError as exc:
             restart_error = str(exc)
     await security.audit(
-        request, user, "frp.server.update", "frp/server",
+        request, user, "frp.server.update", f"frp/server/{cleaned['id']}",
         "success" if not restart_error else "partial",
         f"更新服务端配置{'；重启失败：' + restart_error if restart_error else ''}",
     )
     return {
-        **_public_server(cleaned),
+        **_public_server_row(cleaned, await _load_rules(), None),
         "restarted": was_running and not restart_error,
         "restart_error": restart_error,
     }
+
+
+@router.delete("/servers/{server_id}")
+async def delete_server(
+    server_id: str,
+    request: Request,
+    user: Dict[str, Any] = Depends(security.require_permission(_PERM_ADMIN)),
+) -> Dict[str, Any]:
+    """删除一台服务端（admin only）。
+
+    名下还有规则时拒绝：直接删会让那些规则变成「指向不存在服务端的孤儿」，
+    用户看到的隧道会无声失效。先把规则迁到别的服务端或删掉，再删服务端。
+    """
+    servers = await _load_servers()
+    wanted = frp.normalise_server_id(server_id)
+    target = next((s for s in servers if str(s.get("id")) == wanted), None)
+    if target is None:
+        raise HTTPException(status_code=404, detail="服务端不存在")
+    rules = await _load_rules()
+    owned = frp.rules_for_server(rules, wanted)
+    if owned:
+        raise HTTPException(
+            status_code=400,
+            detail=f"该服务端下还有 {len(owned)} 条规则，请先迁移或删除这些规则",
+        )
+    frp.stop(wanted)
+    await frp.save_servers([s for s in servers if str(s.get("id")) != wanted])
+    await security.audit(
+        request, user, "frp.server.delete", f"frp/server/{wanted}",
+        "success", f"name={frp.server_label(target)}",
+    )
+    return {"deleted": wanted}
 
 
 @router.post("/server/install")
@@ -244,41 +568,578 @@ async def install_frpc(
     return {"binary": path}
 
 
-@router.post("/server/start")
-async def start_frpc(
+@router.get("/gateway/install-command")
+async def gateway_install_command(
+    request: Request,
+    _user: Dict[str, Any] = Depends(security.require_permission(_PERM_ADMIN)),
+) -> Dict[str, Any]:
+    """「复制安装网关命令」按钮取的命令（admin only）。
+
+    命令必须由后端拼：管理员可能从内网 IP 打开面板，而 frps 主机只认对外域名。
+    ``panel_url.resolve`` 优先用设置里配置的对外地址（发信与接入脚本也是这一套），
+    没配置才退回本次请求的 Host。
+    """
+    meta = frpgateway.meta()
+    if not meta.get("available"):
+        raise HTTPException(
+            status_code=503,
+            detail="当前部署没有附带网关安装脚本（scripts/setup-frps-api-gateway.sh）",
+        )
+    base = (await panel_url.resolve(request) or str(request.base_url)).rstrip("/")
+    # 子路径部署时 request.url.path 自带前缀；与 config._onboard_path 同一取法
+    path = request.url.path
+    if path.endswith("/install-command"):
+        path = path[: -len("/install-command")] + "/install.sh"
+    url = f"{base}{path}"
+    return {
+        "url": url,
+        "command": frpgateway.install_command(url),
+        "script": meta,
+    }
+
+
+@router.get("/gateway/install.sh", include_in_schema=False)
+async def gateway_install_script() -> PlainTextResponse:
+    """把网关脚本原样发给 frps 主机（免鉴权）。
+
+    命令是 ``bash -c "$(curl -fsSL '.../gateway/install.sh')"``：frps 主机跑 curl
+    时不可能带着面板会话，所以这个端点必须匿名。脚本里没有任何凭据 —— Dashboard
+    与 metrics 口令由脚本在 frps 主机上从 ``frps.toml`` 直接读取，因此匿名下发
+    不泄露什么。
+
+    ``no-store`` 是必须的：脚本随面板升级，中间缓存 / CDN 存住旧版本会让人
+    「命令跑了，配置却还是旧的」。脚本缺失时回一段正常退出的说明脚本，而不是
+    JSON —— 调用方的终端在执行它。
+    """
+    headers = {"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"}
+    body = frpgateway.read_script()
+    if body is None:
+        return PlainTextResponse(frpgateway.missing_script(), headers=headers)
+    return PlainTextResponse(body.decode("utf-8", "replace"), headers=headers)
+
+
+@router.post("/servers/{server_id}/gateway/enrollment")
+async def enroll_gateway(
+    server_id: str,
     request: Request,
     user: Dict[str, Any] = Depends(security.require_permission(_PERM_ADMIN)),
 ) -> Dict[str, Any]:
-    """用 server + 全部规则合并后的配置启动 frpc。"""
-    await frp.migrate_legacy()  # 兼容期：自动把旧 frp_config 拆过来
-    cfg = await frp.effective()
+    """给「安装监控网关」按钮签一张短期登记码，返回可直接复制的命令。
+
+    登记码是 HMAC 签名的 ``server_id + 过期时间``，15 分钟有效、无状态；脚本装完
+    网关后带着它回调 :func:`gateway_register`，面板据此把地址 / 令牌 / 证书存到
+    这台 frps 的记录上。命令里的网关地址按服务端的对外地址拼，脚本再把它写进
+    自签证书的 SAN，面板按同一个名字校验证书。
+    """
+    servers = await _load_servers()
+    wanted = frp.normalise_server_id(server_id)
+    server = next((s for s in servers if str(s.get("id")) == wanted), None)
+    if server is None:
+        raise HTTPException(status_code=404, detail="服务端不存在")
+    if not str(server.get("server_addr") or "").strip():
+        raise HTTPException(status_code=400, detail="请先填写这台 frps 的地址")
+
+    meta = frpgateway.meta()
+    if not meta.get("available"):
+        raise HTTPException(
+            status_code=503,
+            detail="当前部署没有附带网关安装脚本（scripts/setup-frps-api-gateway.sh）",
+        )
+
+    base = (await panel_url.resolve(request) or str(request.base_url)).rstrip("/")
+    script_path = str(request.url_for("gateway_install_script").path)
+    register_path = str(request.url_for("gateway_register").path)
+    gateway_url = frpgateway.gateway_url_for(str(server["server_addr"]))
+    code = frpgateway.issue_enroll_code(wanted)
+    command = frpgateway.enroll_command(
+        script_url=f"{base}{script_path}",
+        register_url=f"{base}{register_path}",
+        code=code,
+        gateway_url=gateway_url,
+    )
+    await security.audit(
+        request,
+        user,
+        "frp.gateway.enroll",
+        f"frp/server/{wanted}",
+        "success",
+        {"gateway_url": gateway_url, "expires_in": frpgateway.ENROLL_TTL},
+    )
+    return {
+        "server_id": wanted,
+        "code": code,
+        "command": command,
+        "gateway_url": gateway_url,
+        "expires_at": int(time.time()) + frpgateway.ENROLL_TTL,
+        "script": meta,
+    }
+
+
+@router.post("/gateway/enrollment")
+async def enroll_new_server(
+    request: Request,
+    payload: Optional[FrpAutoEnrollIn] = None,
+    user: Dict[str, Any] = Depends(security.require_permission(_PERM_ADMIN)),
+) -> Dict[str, Any]:
+    """签一张「建机券」：面板上还没有这台 frps，命令跑完它自己出现。
+
+    与 :func:`enroll_gateway` 的区别只有两点：命令里不带 ``--gateway-url``
+    （地址由脚本探测 / ``--server-addr`` 指定），登记时面板按上报的地址、端口、
+    token **新建**一条服务端记录。管理员因此不用先手填任何字段。
+
+    ``payload.install_frps`` 打开时命令多带 ``--install-frps``：脚本先把 frps
+    对齐到 GitHub 最新版本（含首次安装），再装网关。默认不动主机上的 frps。
+    """
+    install_frps = bool(payload and payload.install_frps)
+    meta = frpgateway.meta()
+    if not meta.get("available"):
+        raise HTTPException(
+            status_code=503,
+            detail="当前部署没有附带网关安装脚本（scripts/setup-frps-api-gateway.sh）",
+        )
+
+    base = (await panel_url.resolve(request) or str(request.base_url)).rstrip("/")
+    script_path = str(request.url_for("gateway_install_script").path)
+    register_path = str(request.url_for("gateway_register").path)
+    code = frpgateway.issue_enroll_code("")
+    command = frpgateway.enroll_command(
+        script_url=f"{base}{script_path}",
+        register_url=f"{base}{register_path}",
+        code=code,
+        install_frps=install_frps,
+    )
+    await security.audit(
+        request,
+        user,
+        "frp.gateway.enroll",
+        "frp/server/new",
+        "success",
+        {
+            "mode": "auto-create",
+            "install_frps": install_frps,
+            "expires_in": frpgateway.ENROLL_TTL,
+        },
+    )
+    return {
+        "code": code,
+        "command": command,
+        "install_frps": install_frps,
+        "expires_at": int(time.time()) + frpgateway.ENROLL_TTL,
+        "script": meta,
+    }
+
+
+def _peer_ip(request: Request) -> str:
+    """面板看到的调用方 IP：直连取 socket，反代后取 X-Forwarded-For 第一跳。"""
+    peer = request.client.host if request.client else ""
+    if not peer:
+        return ""
     try:
-        frp.start(cfg)
+        addr = ipaddress.ip_address(peer)
+    except ValueError:
+        return peer
+    if not (addr.is_private or addr.is_loopback or addr.is_link_local):
+        return peer
+    forwarded = (request.headers.get("x-forwarded-for") or "").split(",")[0].strip()
+    return forwarded or peer
+
+
+async def _register_new_server(request: Request, form: Any) -> Dict[str, Any]:
+    """建机券的登记：用脚本上报的地址 / 端口 / token 新建（或补全）服务端。
+
+    「按地址+端口去重」让重跑同一条命令变成幂等更新，而不是造出一堆重复节点。
+    """
+    url = str(form.get("url") or "").strip()
+    token = str(form.get("token") or "")
+    cert = str(form.get("cert") or "")
+
+    error = frpgateway.check_token(token)
+    if error:
+        raise HTTPException(status_code=400, detail=error)
+    error = frpgateway.check_cert(cert)
+    if error:
+        raise HTTPException(status_code=400, detail=error)
+
+    addr = str(form.get("addr") or "").strip() or _peer_ip(request)
+    error = frpgateway.check_server_addr(addr)
+    if error:
+        raise HTTPException(status_code=400, detail=error)
+    error = frpgateway.check_gateway_url(url, addr)
+    if error:
+        raise HTTPException(
+            status_code=400,
+            detail=f"{error}（脚本探测到的地址与网关地址不一致时，用 --server-addr 指定）",
+        )
+
+    port_text = str(form.get("port") or "").strip()
+    try:
+        port = int(port_text) if port_text else 7000
+    except ValueError:
+        raise HTTPException(status_code=400, detail="frps bindPort 不是数字")
+    if not 1 <= port <= 65535:
+        raise HTTPException(status_code=400, detail="frps bindPort 超出 1-65535")
+
+    name = str(form.get("name") or "").strip()[:64]
+    frp_token = str(form.get("frp_token") or "")[:256]
+    metrics = str(form.get("metrics") or "").strip().lower() in ("1", "true", "yes", "on")
+    now = int(time.time())
+    gateway = {
+        "gateway_url": url,
+        "gateway_token": token,
+        "gateway_cert": cert,
+        "gateway_metrics": metrics,
+        "gateway_registered_at": now,
+    }
+
+    servers = await _load_servers()
+    index = next(
+        (
+            i
+            for i, s in enumerate(servers)
+            if str(s.get("server_addr") or "") == addr
+            and int(s.get("server_port") or 0) == port
+        ),
+        None,
+    )
+    if index is not None:
+        existing = servers[index]
+        sid = str(existing.get("id") or "")
+        existing.update(gateway)
+        if not existing.get("token") and frp_token:
+            existing["token"] = frp_token
+        if name and not existing.get("name"):
+            existing["name"] = name
+        servers[index] = frp.normalise_server(existing, fallback_id=sid)
+        created = False
+    else:
+        cleaned = frp.normalise_server(
+            {
+                "name": name,
+                "server_addr": addr,
+                "server_port": port,
+                "token": frp_token,
+                "created_at": now,
+                **gateway,
+            },
+            fallback_id="",
+        )
+        sid = str(cleaned["id"])
+        servers.append(cleaned)
+        created = True
+    await frp.save_servers(servers)
+    frpmon.invalidate(sid)
+    await security.audit(
+        request,
+        {"username": "frps-gateway"},
+        "frp.server.auto-create" if created else "frp.gateway.register",
+        f"frp/server/{sid}",
+        "success",
+        {"addr": addr, "port": port, "url": url, "metrics": metrics},
+    )
+    return {
+        "ok": True,
+        "server_id": sid,
+        "created": created,
+        "gateway_url": url,
+    }
+
+
+@router.post("/gateway/register", include_in_schema=False)
+async def gateway_register(request: Request) -> Dict[str, Any]:
+    """网关安装脚本的回调（免登录，凭据是登记码）。
+
+    脚本在 frps 主机上跑，拿不到面板会话，所以只能用登记码证明「面板管理员刚刚
+    为这台 frps 授权过」。三道校验缺一不可：
+
+    * 登记码签名与有效期；
+    * 网关地址必须是 https，且主机名等于这台 frps 的 ``server_addr`` —— 否则这个
+      匿名接口就成了「让面板去连任意地址」的 SSRF；
+    * 令牌格式与 PEM 证书格式。
+
+    证书只做格式校验；真正的信任在采集时由 :mod:`app.frpmon` 把它当唯一信任锚
+    完成（证书不对就只是这台显示离线，不会把数据发错地方）。
+    """
+    form = await request.form()
+    verdict = frpgateway.verify_enroll_code(str(form.get("code") or ""))
+    if verdict is None:
+        raise HTTPException(
+            status_code=400, detail="登记码无效或已过期，请回到面板重新复制安装命令"
+        )
+    sid, _exp = verdict
+    if not sid:
+        # 建机券：面板上还没有这台 frps，用脚本上报的地址 / 端口 / token 新建。
+        return await _register_new_server(request, form)
+
+    servers = await _load_servers()
+    index = next(
+        (i for i, s in enumerate(servers) if str(s.get("id")) == sid), None
+    )
+    if index is None:
+        raise HTTPException(status_code=404, detail="服务端已被删除，登记失败")
+    server = servers[index]
+
+    url = str(form.get("url") or "").strip()
+    error = frpgateway.check_gateway_url(url, str(server.get("server_addr") or ""))
+    if error:
+        raise HTTPException(status_code=400, detail=error)
+    token = str(form.get("token") or "")
+    error = frpgateway.check_token(token)
+    if error:
+        raise HTTPException(status_code=400, detail=error)
+    cert = str(form.get("cert") or "")
+    error = frpgateway.check_cert(cert)
+    if error:
+        raise HTTPException(status_code=400, detail=error)
+    metrics = str(form.get("metrics") or "").strip().lower() in ("1", "true", "yes", "on")
+
+    server.update(
+        {
+            "gateway_url": url,
+            "gateway_token": token,
+            "gateway_cert": cert,
+            "gateway_metrics": metrics,
+            "gateway_registered_at": int(time.time()),
+        }
+    )
+    servers[index] = frp.normalise_server(server, fallback_id=sid)
+    await frp.save_servers(servers)
+    frpmon.invalidate(sid)
+    await security.audit(
+        request,
+        {"username": "frps-gateway"},
+        "frp.gateway.register",
+        f"frp/server/{sid}",
+        "success",
+        {"url": url, "metrics": metrics},
+    )
+    return {"ok": True, "server_id": sid, "gateway_url": url}
+
+
+@router.get("/gateway/monitors")
+async def gateway_monitors(
+    _user: Dict[str, Any] = Depends(security.require_permission(_PERM_ADMIN)),
+) -> Dict[str, Any]:
+    """所有已接入网关的 frps 概览（在线客户端 / 代理 / 连接 / 累计流量）。
+
+    只给管理员：流量与连接数加起来就是整台 frps 的负载画像，普通用户只需要知道
+    自己那条规则的状态。结果在 :mod:`app.frpmon` 里缓存 10 秒，前端按刷新间隔
+    轮询不会把 frps 打爆。
+    """
+    servers = await _load_servers()
+    targets = [
+        s for s in servers if s.get("gateway_url") and s.get("gateway_token")
+    ]
+    monitors = await frpmon.probe_many(targets)
+    return {"monitors": monitors, "checked_at": int(time.time())}
+
+
+@router.get("/gateway/history")
+async def gateway_history(
+    hours: int = Query(24, ge=1, le=168),
+    server_id: str = "",
+    _user: Dict[str, Any] = Depends(security.require_permission(_PERM_ADMIN)),
+) -> Dict[str, Any]:
+    """网关历史曲线：累计流量差分后的实时速率 + 连接 / 在线代理数。
+
+    采样作业每 60 秒落一点（见 :func:`app.frpmon.sample_once`），这里按区间
+    返回并抽稀到最多 240 点。``server_id`` 留空 = 所有已接入网关的服务端，
+    前端一次拿齐用于「总览对比」。
+    """
+    servers = await _load_servers()
+    wanted = str(server_id or "").strip()
+    ids = [
+        str(s.get("id") or "")
+        for s in servers
+        if s.get("gateway_url")
+        and s.get("gateway_token")
+        and (not wanted or str(s.get("id") or "") == wanted)
+    ]
+    return await frpmon.history(ids, hours=hours)
+
+
+@router.get("/gateway/detail")
+async def gateway_detail(
+    server_id: str = Query("", description="服务端 id"),
+    _user: Dict[str, Any] = Depends(security.require_permission(_PERM_ADMIN)),
+) -> Dict[str, Any]:
+    """单台 frps 的明细：客户端、代理、进程指标、网关健康与配置漂移。
+
+    与 ``/gateway/monitors`` 的分工：那边是总览（10 秒缓存、只读一个接口），
+    这里给单机页用，连 2～3 个接口。漂移只报「面板登记了、frps 上没生效」的
+    方向 —— frps 上还可能有别人直连的 frpc，反过来报「多出来的代理」会天天误报。
+    """
+    sid = str(server_id or "").strip()
+    server = await frp.find_server(sid) if sid else None
+    if server is None:
+        raise HTTPException(status_code=404, detail="服务端不存在")
+
+    data = await frpmon.detail(server)
+    health = await frpmon.latest_health(sid) if data.get("configured") else {}
+    if health:
+        metrics = data.setdefault("metrics", {})
+        metrics["cpu_percent"] = health.get("cpu_percent") or 0
+        metrics["sampled_at"] = health.get("ts") or 0
+
+    rules = await frp.load_rules()
+    names = frp.proxy_names(rules)
+    server_rules = frp.rules_for_server(rules, sid)
+    proxies = data.get("proxies") or []
+    online = {str(item.get("name") or "") for item in proxies if item.get("online")}
+    known = {str(item.get("name") or "") for item in proxies}
+    expected = {
+        names[str(rule.get("id") or "")]
+        for rule in server_rules
+        if str(rule.get("id") or "") in names
+    }
+    missing: List[Dict[str, Any]] = []
+    for rule in server_rules:
+        proxy = names.get(str(rule.get("id") or ""), "")
+        if not proxy or proxy in online:
+            continue
+        phase = next(
+            (
+                str(item.get("phase") or "")
+                for item in proxies
+                if str(item.get("name") or "") == proxy
+            ),
+            "",
+        )
+        missing.append(
+            {
+                "rule_id": str(rule.get("id") or ""),
+                "rule_name": str(rule.get("name") or ""),
+                "proxy": proxy,
+                "username": str(rule.get("username") or ""),
+                "type": str(rule.get("type") or ""),
+                "phase": phase or "missing",
+            }
+        )
+
+    data["drift"] = {
+        "expected": len(expected),
+        "missing": missing[:50],
+        "unknown": sorted(known - expected)[:20],
+    }
+    # 突增按「近 15 分钟 vs 昨日同时段」算，和告警共用同一份判定；
+    # 单机页只展示这台服务端的条目。
+    data["spikes"] = [
+        item
+        for item in await frpmon.proxy_spikes()
+        if str(item.get("server_id") or "") == sid
+    ]
+    data["checked_at"] = int(time.time())
+    return data
+
+
+@router.post("/servers/{server_id}/start")
+async def start_server(
+    server_id: str,
+    request: Request,
+    user: Dict[str, Any] = Depends(security.require_permission(_PERM_ADMIN)),
+) -> Dict[str, Any]:
+    """启动一台服务端的 frpc。"""
+    server = await frp.find_server(server_id)
+    if server is None:
+        raise HTTPException(status_code=404, detail="服务端不存在")
+    rules = await frp.annotate_rules(await _load_rules())
+    cfg = frp.effective_config(
+        server,
+        frp.rules_for_server(rules, server["id"]),
+        names=frp.proxy_names(await _load_rules()),
+    )
+    try:
+        await asyncio.to_thread(frp.start, cfg, server["id"])
     except frp.FrpError as exc:
-        await security.audit(request, user, "frp.server.start", "frp/server", "failed", str(exc))
+        await security.audit(
+            request, user, "frp.server.start", f"frp/server/{server['id']}", "failed", str(exc)
+        )
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-    await security.audit(request, user, "frp.server.start", "frp/server", "success", "启动 frpc")
-    return {**frp.status(cfg), "auto_restart": await frp.auto_restart_enabled()}
+    await security.audit(
+        request, user, "frp.server.start", f"frp/server/{server['id']}", "success",
+        f"启动 frpc（{frp.server_label(server)}）",
+    )
+    return {**frp.status(cfg, server["id"]), "auto_restart": await frp.auto_restart_enabled()}
+
+
+@router.post("/servers/{server_id}/stop")
+async def stop_server(
+    server_id: str,
+    request: Request,
+    user: Dict[str, Any] = Depends(security.require_permission(_PERM_ADMIN)),
+) -> Dict[str, Any]:
+    """停止一台服务端的 frpc。
+
+    与「全部停止」一致：手动停止同时关掉「自动拉起」，否则看护会在一分钟内
+    又把它拉起来 —— 用户明明点了停止却停不掉，比没有看护更让人困惑。
+    """
+    server = await frp.find_server(server_id)
+    if server is None:
+        raise HTTPException(status_code=404, detail="服务端不存在")
+    frp.stop(server["id"])
+    await frp.set_auto_restart(False)
+    await security.audit(
+        request, user, "frp.server.stop", f"frp/server/{server['id']}", "success",
+        f"停止 frpc（{frp.server_label(server)}），并关闭自动拉起",
+    )
+    cfg = frp.effective_config(
+        server,
+        frp.rules_for_server(await frp.annotate_rules(await _load_rules()), server["id"]),
+        names=frp.proxy_names(await _load_rules()),
+    )
+    return {**frp.status(cfg, server["id"]), "auto_restart": False}
+
+
+@router.post("/server/start")
+async def start_all(
+    request: Request,
+    user: Dict[str, Any] = Depends(security.require_permission(_PERM_ADMIN)),
+) -> Dict[str, Any]:
+    """启动全部服务端（没有规则的服务端跳过）。"""
+    await frp.migrate_legacy()
+    servers = await _load_servers()
+    rules = await frp.annotate_rules(await _load_rules())
+    names = frp.proxy_names(await _load_rules())
+    started: List[str] = []
+    errors: List[str] = []
+    for server in servers:
+        cfg = frp.effective_config(server, frp.rules_for_server(rules, server["id"]), names=names)
+        if not cfg.get("proxies"):
+            continue
+        try:
+            await asyncio.to_thread(frp.start, cfg, server["id"])
+            started.append(frp.server_label(server))
+        except frp.FrpError as exc:
+            errors.append(f"{frp.server_label(server)}：{exc}")
+    error = "；".join(errors)
+    await security.audit(
+        request, user, "frp.server.start", "frp/server",
+        "failed" if error else "success",
+        f"启动 {len(started)} 台服务端" + (f"；失败：{error}" if error else ""),
+    )
+    if error and not started:
+        raise HTTPException(status_code=400, detail=error)
+    return {
+        **(await _status_payload(user)),
+        "started": started,
+        "start_error": error,
+    }
 
 
 @router.post("/server/stop")
-async def stop_frpc(
+async def stop_all(
     request: Request,
     user: Dict[str, Any] = Depends(security.require_permission(_PERM_ADMIN)),
 ) -> Dict[str, Any]:
-    """停止 frpc。
-
-    手动停止**同时关掉「自动拉起」**：否则看护会在一分钟内又把它拉起来 ——
-    用户明明点了停止却停不掉，比没有看护更让人困惑。要恢复就再把开关打开。
-    """
-    frp.stop()
+    """停止全部服务端，并关闭自动拉起（原因见单台停止）。"""
+    await frp.migrate_legacy()
+    for server in await _load_servers():
+        frp.stop(server["id"])
     await frp.set_auto_restart(False)
     await security.audit(
         request, user, "frp.server.stop", "frp/server", "success",
-        "停止 frpc，并关闭自动拉起",
+        "停止全部 frpc，并关闭自动拉起",
     )
-    cfg = await frp.effective()
-    return {**frp.status(cfg), "auto_restart": False}
+    return {**(await _status_payload(user)), "auto_restart": False}
 
 
 @router.post("/server/auto-restart")
@@ -289,24 +1150,34 @@ async def set_auto_restart(
 ) -> Dict[str, Any]:
     """开关「frpc 停止后自动拉起」。
 
-    开启后由调度器的 frp_watchdog 作业看护；而开启这一下如果 frpc 当前没在跑，
-    就**立刻**拉一次 —— 用户按了开关却要等一分钟才看到效果，不像话。
+    开启后由调度器的 frp_watchdog 作业看护；而开启这一下如果某台有规则却
+    没在跑，就**立刻**拉一次 —— 用户按了开关却要等一分钟才看到效果，不像话。
     """
     enabled = str(payload.get("enabled", False)).strip().lower() in (
         "1", "true", "yes", "on",
     )
     await frp.set_auto_restart(enabled)
 
-    started = False
+    started: List[str] = []
     error = ""
-    if enabled and not frp.is_running():
-        cfg = await frp.effective()
-        try:
-            # start() 里有一段探活等待，放进线程，别堵住事件循环
-            await asyncio.to_thread(frp.start, cfg)
-            started = True
-        except frp.FrpError as exc:
-            error = str(exc)
+    if enabled:
+        rules = await frp.annotate_rules(await _load_rules())
+        names = frp.proxy_names(await _load_rules())
+        for server in await _load_servers():
+            if frp.is_running(server["id"]):
+                continue
+            cfg = frp.effective_config(
+                server, frp.rules_for_server(rules, server["id"]), names=names
+            )
+            if not cfg.get("proxies"):
+                continue
+            try:
+                # start() 里有一段探活等待，放进线程，别堵住事件循环
+                await asyncio.to_thread(frp.start, cfg, server["id"])
+                started.append(frp.server_label(server))
+            except frp.FrpError as exc:
+                error = f"{frp.server_label(server)}：{exc}"
+                break
 
     await security.audit(
         request, user, "frp.server.auto_restart", "frp/server",
@@ -314,9 +1185,8 @@ async def set_auto_restart(
         f"{'开启' if enabled else '关闭'}自动拉起"
         + (f"；立即启动失败：{error}" if error else ("；已立即启动" if started else "")),
     )
-    cfg = await frp.effective()
     return {
-        **frp.status(cfg),
+        **(await _status_payload(user)),
         "auto_restart": enabled,
         "started": started,
         "start_error": error,
@@ -339,13 +1209,22 @@ async def list_rules(
     建完规则却不知道从哪儿访问，等于没建 —— 这个字段对 frp.view 用户必须给。
     """
     rules = await _load_rules()
-    server = await _load_server()
+    servers = await _load_servers()
     username = _visible_username(user)
     return {
-        "rules": await _visible_rules(rules, username),
+        "rules": await _visible_rules(rules, username, servers),
         "own_username": str(user.get("username") or ""),
         "is_admin": _is_admin(user),
-        "public_host": _public_host(server),
+        # 建规则时只能从**自己可用**的服务端里选（管理员同样按授权过滤：
+        # 管理员可随时在服务端页把节点开放给自己，免得建完规则才发现被暂停）。
+        # 带上 running：规则行要标出「所属服务端没在跑」，否则一条停着的隧道
+        # 看起来和正常规则没区别。
+        "servers": [
+            _public_server_row(server, rules, username)
+            for server in _usable_servers(servers, user)
+        ],
+        # 旧口径：第一台的对外访问地址（新的逐条规则自带 public_host）
+        "public_host": _public_host(servers[0]) if servers else "",
     }
 
 
@@ -354,6 +1233,10 @@ async def get_policy(
     with_targets: bool = Query(
         default=False,
         description="管理员：附带全平台目标清单（逐连接读 PVE，较慢）",
+    ),
+    server_id: Optional[str] = Query(
+        default=None,
+        description="按某台服务端计算端口占用；不传时沿用第一台",
     ),
     user: Dict[str, Any] = Depends(security.require_permission(_PERM_VIEW)),
 ) -> Dict[str, Any]:
@@ -381,6 +1264,17 @@ async def get_policy(
     ``targets`` 一样可以直接作为下拉选项 / 手动输入的依据。
     """
     rules = await _load_rules()
+    servers = _servers_for_user(await _load_servers(), user)
+    wanted = frp.normalise_server_id(server_id)
+    server = next((s for s in servers if str(s.get("id")) == wanted), None)
+    if server is None:
+        server = servers[0] if servers else None
+    # 端口占用只在同一台服务端上互相冲突：不同 frps 可以复用同一个公网端口
+    scoped_rules = (
+        frp.rules_for_server(rules, str(server.get("id")))
+        if server is not None
+        else rules
+    )
     is_admin = _is_admin(user)
     username = str(user.get("username") or "")
     data: Dict[str, Any] = await frpguard.policy()
@@ -397,17 +1291,35 @@ async def get_policy(
         except Exception as exc:  # noqa: BLE001 - 只影响提示，不影响写入判定
             own_ips_error = str(exc)
     grants = {} if is_admin else await frp.load_grants()
+    # 端口占用要分两个口径：
+    #
+    # * ``used_remote_ports`` —— 单台口径，只看 ``server``。新建 / 编辑规则时
+    #   拿它判冲突，而不同 frps 各自有独立的公网端口空间，只有同台才互斥。
+    # * ``port_usage`` —— 全局口径，运行概况的 KPI 用。必须按「服务端 + 端口」
+    #   逐台累加：直接把端口号求并集时，两台各占 40000 会被算成「只占 1 个」，
+    #   而在两台上这是两个互不相干的端口。容量同理按台数倍增（每台区间一样）。
+    span = max(data["remote_port_max"] - data["remote_port_min"] + 1, 0)
+    port_usage = {"servers": 0, "used": 0, "capacity": 0}
+    for item in servers:
+        ports = frpguard.used_remote_ports(
+            frp.rules_for_server(rules, str(item.get("id")))
+        )
+        port_usage["servers"] += 1
+        port_usage["used"] += len(ports)
+        port_usage["capacity"] += span
     data.update(
         {
             "restricted": not is_admin,
             "granted": grants.get(username, []),
-            "public_host": _public_host(await _load_server()),
+            "public_host": _public_host(server) if server else "",
+            "server_id": str(server.get("id")) if server else "",
             "targets": targets,
             "own_ips": [item["ip"] for item in targets],
             "own_ips_error": own_ips_error,
-            "used_remote_ports": frpguard.used_remote_ports(rules),
+            "used_remote_ports": frpguard.used_remote_ports(scoped_rules),
+            "port_usage": port_usage,
             "default_remote_port": frpguard.first_free_port(
-                rules, (data["remote_port_min"], data["remote_port_max"])
+                scoped_rules, (data["remote_port_min"], data["remote_port_max"])
             ),
         }
     )
@@ -506,11 +1418,34 @@ async def create_rule(
     二次确认（step-up）与防火墙保持一致 —— 这条规则一落库就会被 frpc 生效。
     """
     rules = await _load_rules()
+    servers = await _load_servers()
     target_user = str(user.get("username") or "")
     if _is_admin(user) and payload.username:
         target_user = str(payload.username or "")
     if not target_user:
         raise HTTPException(status_code=400, detail="无法确定规则归属用户")
+
+    # 规则必须落到一台具体的服务端：客户端页面建规则时从下拉里选。
+    # 没传（旧前端 / 旧测试）则用第一台；一台都没配时保留 default 占位，
+    # 规则仍可先建好，等管理员配上服务端后再生效。
+    server_id = _resolve_server_id(payload.server_id, servers)
+    # 节点授权：规则归属的用户必须在该 frps 的开放名单里，否则建了也不会生效
+    target_server = next(
+        (s for s in servers if str(s.get("id")) == server_id), None
+    )
+    if target_server is not None and not frp.server_allows(
+        target_server, target_user, await _tenant_of(target_user, user)
+    ):
+        message = (
+            f"服务端「{frp.server_label(target_server)}」未对用户 {target_user} 开放，"
+            "请联系管理员调整节点授权"
+        )
+        await security.audit(
+            request, user, "frp.rule.create", "frp/rule", "denied",
+            f"username={target_user} server={server_id}：节点未开放",
+        )
+        raise HTTPException(status_code=403, detail=message)
+    siblings = frp.rules_for_server(rules, server_id)
 
     grants = await frp.load_grants()
     port_range = await frpguard.remote_port_range()
@@ -521,13 +1456,14 @@ async def create_rule(
             is_admin=_is_admin(user),
             granted=grants.get(target_user, []),
         )
+        # 端口冲突只在**同一台** frps 上成立：不同服务端各自有独立的公网端口空间
         remote_port = frpguard.check_remote_port(
-            payload.remote_port, rules, port_range=port_range
+            payload.remote_port, siblings, port_range=port_range
         )
     except frpguard.PolicyError as exc:
         await security.audit(
             request, user, "frp.rule.create", "frp/rule", "denied",
-            f"username={target_user} name={payload.name} "
+            f"username={target_user} name={payload.name} server={server_id} "
             f"local_ip={payload.local_ip} remote_port={payload.remote_port}：{exc.message}",
         )
         raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
@@ -540,26 +1476,38 @@ async def create_rule(
             "local_port": payload.local_port,
             "remote_port": remote_port,
             "username": target_user,
+            "server_id": server_id,
             # 记下这条隧道指向哪台机器：改派之后要靠它判断该不该继续生效
             "guest_ref": await frpguard.guest_ref_for_ip(target_user, local_ip),
+            # 创建时间只在这里写一次；之后的每次保存都原样带回去
+            "created_at": time.time(),
         },
         username=target_user,
     )
-    # 防重名（不同用户允许同名，相同用户内不允许）—— 跨用户的同名不会互相
-    # 干扰：渲染时每个代理名都带归属前缀（见 frp.proxy_names）
-    if any(r.get("username") == rule["username"] and r.get("name") == rule["name"] for r in rules):
+    # 防重名（同一服务端 + 同一用户内不允许）—— 跨服务端 / 跨用户的同名不会
+    # 互相干扰：各台 frpc 的配置互相独立，渲染名还带归属前缀。
+    if any(
+        r.get("username") == rule["username"]
+        and r.get("name") == rule["name"]
+        and frp.normalise_server_id(r.get("server_id")) == server_id
+        for r in rules
+    ):
         raise HTTPException(
             status_code=400,
-            detail=f"用户 {rule['username']} 下已存在同名规则 {rule['name']}",
+            detail=f"该服务端下用户 {rule['username']} 已存在同名规则 {rule['name']}",
         )
     rules.append(rule)
     await frp.save_rules(rules)
     await _restart_if_running()
     await security.audit(
         request, user, "frp.rule.create", f"frp/rule/{rule['id']}",
-        "success", f"username={rule['username']} name={rule['name']}",
+        "success", f"username={rule['username']} name={rule['name']} server={server_id}",
     )
-    return _public_rule(rule, frp.proxy_names(rules).get(rule["id"], ""))
+    return _public_rule(
+        rule,
+        frp.proxy_names(rules).get(rule["id"], ""),
+        next((s for s in servers if s["id"] == server_id), None),
+    )
 
 
 @router.post("/rules/relink")
@@ -594,6 +1542,7 @@ async def update_rule(
 ) -> Dict[str, Any]:
     """修改规则（全字段必填，走与新建完全相同的校验）。"""
     rules = await _load_rules()
+    servers = await _load_servers()
     idx = next((i for i, r in enumerate(rules) if r.get("id") == rule_id), None)
     if idx is None:
         raise HTTPException(status_code=404, detail="规则不存在")
@@ -603,9 +1552,34 @@ async def update_rule(
     if not (is_owner or _is_admin(user)):
         raise HTTPException(status_code=403, detail="只能修改自己的规则")
 
+    # 服务端可以改（把一条隧道挪到另一台 frps）：没传就沿用原值。
+    server_id = _resolve_server_id(
+        payload.server_id,
+        servers,
+        fallback=frp.normalise_server_id(
+            target.get("server_id"), frp.DEFAULT_SERVER_ID
+        ),
+    )
+    siblings = frp.rules_for_server(rules, server_id)
+
     # 目标是否允许按**规则归属者**判定：管理员替别人改规则时也不该把一条
     # 指向某人无权访问的机器的规则塞给他（管理员自身仍走 bypass）。
     owner = str(target.get("username") or "")
+    target_server = next(
+        (s for s in servers if str(s.get("id")) == server_id), None
+    )
+    if target_server is not None and not frp.server_allows(
+        target_server, owner, await _tenant_of(owner, user)
+    ):
+        message = (
+            f"服务端「{frp.server_label(target_server)}」未对用户 {owner} 开放，"
+            "无法把规则设到这台节点"
+        )
+        await security.audit(
+            request, user, "frp.rule.update", f"frp/rule/{rule_id}", "denied",
+            f"owner={owner} server={server_id}：节点未开放",
+        )
+        raise HTTPException(status_code=403, detail=message)
     grants = await frp.load_grants()
     port_range = await frpguard.remote_port_range()
     try:
@@ -615,8 +1589,9 @@ async def update_rule(
             is_admin=_is_admin(user),
             granted=grants.get(owner, []),
         )
+        # 只看同一台服务端上的端口占用：换台 frps 后端口可以重复
         remote_port = frpguard.check_remote_port(
-            payload.remote_port, rules, exclude_id=rule_id, port_range=port_range
+            payload.remote_port, siblings, exclude_id=rule_id, port_range=port_range
         )
     except frpguard.PolicyError as exc:
         await security.audit(
@@ -632,6 +1607,7 @@ async def update_rule(
             "id": rule_id,
             "username": target.get("username", ""),
             "name": payload.name,
+            "server_id": server_id,
             "local_ip": local_ip,
             "local_port": payload.local_port,
             "remote_port": remote_port,
@@ -640,25 +1616,30 @@ async def update_rule(
         },
         username=target.get("username", ""),
     )
-    # 防重名：同人下不能与其它规则同名
+    # 防重名：同一服务端下同人不能与其它规则同名
     if any(
         i != idx
         and r.get("username") == new_rule["username"]
         and r.get("name") == new_rule["name"]
+        and frp.normalise_server_id(r.get("server_id")) == server_id
         for i, r in enumerate(rules)
     ):
         raise HTTPException(
             status_code=400,
-            detail=f"用户 {new_rule['username']} 下已存在同名规则 {new_rule['name']}",
+            detail=f"该服务端下用户 {new_rule['username']} 已存在同名规则 {new_rule['name']}",
         )
     rules[idx] = new_rule
     await frp.save_rules(rules)
     await _restart_if_running()
     await security.audit(
         request, user, "frp.rule.update", f"frp/rule/{rule_id}",
-        "success", f"name={new_rule['name']}",
+        "success", f"name={new_rule['name']} server={server_id}",
     )
-    return _public_rule(new_rule, frp.proxy_names(rules).get(rule_id, ""))
+    return _public_rule(
+        new_rule,
+        frp.proxy_names(rules).get(rule_id, ""),
+        next((s for s in servers if s["id"] == server_id), None),
+    )
 
 
 @router.delete("/rules/{rule_id}")
@@ -786,22 +1767,48 @@ async def get_effective(
 ) -> Dict[str, Any]:
     """当前生效的合并配置（服务端 + 规则），不包含 token 明文。
 
-    非 admin 只下发自己名下的规则 —— 合并视图原本会带上所有人的代理明细
-    （内网 IP / 端口 / 公网端口），等于绕过规则列表的归属过滤。
+    多服务端下按台分组返回（``servers``），顶层 ``config`` 保留第一台，兼容
+    旧前端。非 admin 只下发自己名下的规则 —— 合并视图原本会带上所有人的代理
+    明细（内网 IP / 端口 / 公网端口），等于绕过规则列表的归属过滤。
     """
-    server = await _load_server()
+    await frp.migrate_legacy()
+    servers = _servers_for_user(await _load_servers(), user)
     rules = await _load_rules()
     username = _visible_username(user)
     # 先标注再合并：失效规则的隧道不该出现在「我现在实际暴露了什么」里
     scoped = await frp.annotate_rules(_scope_rules(rules, username))
     # 渲染名按全部规则算（见 frp.proxy_names）：与 frpc 里真正生效的名字一致
-    cfg = frp.effective_config(server, scoped, names=frp.proxy_names(rules))
-    safe = dict(cfg)
-    safe["token"] = ""
+    names = frp.proxy_names(rules)
+    groups: List[Dict[str, Any]] = []
+    total = 0
+    for server in servers:
+        scoped_server = frp.rules_for_server(scoped, str(server.get("id")))
+        cfg = frp.effective_config(server, scoped_server, names=names)
+        safe = dict(cfg)
+        safe["token"] = ""
+        total += len(scoped_server)
+        groups.append(
+            {
+                "id": str(server.get("id")),
+                "name": frp.server_label(server),
+                "config": safe,
+                "token_set": bool(server.get("token")),
+                "rule_count": len(scoped_server),
+                "running": frp.is_running(str(server.get("id"))),
+            }
+        )
+    # 没有服务端配置时，顶层的旧口径 config 仍返回「所有可见规则」的合并视图：
+    # 这也是升级前一版的行为（配置为空但规则可以先建），旧前端与兼容端点都靠它。
+    legacy = (
+        frp.effective_config(frp.normalise_server(None), scoped, names=names)
+        if not groups
+        else groups[0]["config"]
+    )
     return {
-        "config": safe,
-        "token_set": bool(server.get("token")),
-        "rule_count": len(scoped),
+        "config": legacy,
+        "servers": groups,
+        "token_set": bool(servers[0].get("token")) if servers else False,
+        "rule_count": total,
         "scope": "all" if username is None else "own",
         # 全局条数只对 admin 有意义，不下发给普通用户
         **({"total_rule_count": len(rules)} if username is None else {}),
@@ -812,26 +1819,19 @@ async def get_effective(
 async def get_status(
     user: Dict[str, Any] = Depends(security.require_permission(_PERM_VIEW)),
 ) -> Dict[str, Any]:
-    """进程级状态：是否在跑 / frpc 是否可用 / 连接的服务端。
+    """进程级状态：是否在跑 / frpc 是否可用 / 每台服务端的连接目标。
 
     刻意不下发 ``binary``（安装路径是实现细节）。``server_addr`` / ``server_port``
-    对所有能看 frp 的用户下发：界面上的「frpc 客户端」卡会把它显示成只读的
-    「连接目标」，排障时要能核对 frpc 连的是哪台 frps。
+    对所有能看 frp 的用户下发：界面上的运行时列表会把它显示成只读的「连接
+    目标」，排障时要能核对 frpc 连的是哪台 frps。
     ``proxy_count`` 只统计当前用户可见的规则，不暴露全局规则数量。
     """
-    await frp.migrate_legacy()
-    server = await _load_server()
-    rules = await _load_rules()
-    scoped = await frp.annotate_rules(_scope_rules(rules, _visible_username(user)))
-    cfg = frp.effective_config(server, scoped, names=frp.proxy_names(rules))
-    return {
-        **frp.status(cfg),
-        "auto_restart": await frp.auto_restart_enabled(),
-    }
+    return await _status_payload(user)
 
 
 @router.get("/logs")
 async def get_logs(
+    server_id: Optional[str] = Query(default=None),
     # 进程日志**只给管理员**：frpc 的日志里有连接 frps 的地址、失败重试的真实
     # 原因、每条代理的起停顺序，等于把整套隧道的运行内情摊开。普通用户需要的是
     # 「我这条隧道通不通」，那由 /effective + /rules 回答；日志不在其中。
@@ -839,8 +1839,22 @@ async def get_logs(
     # 换个代理名或换一套日志格式就会漏，不如直接不给。
     user: Dict[str, Any] = Depends(security.require_admin()),
 ) -> Dict[str, Any]:
+    await frp.migrate_legacy()
+    servers = await _load_servers()
+    wanted = frp.normalise_server_id(server_id)
+    server = next((s for s in servers if str(s.get("id")) == wanted), None)
+    if server is None:
+        server = servers[0] if servers else None
+    if server is None:
+        return {"logs": [], "server_id": "", "servers": []}
     rules = await _load_rules()
-    return {"logs": _visible_logs(frp.read_logs(200), rules, None)}
+    return {
+        "logs": _visible_logs(frp.read_logs(200, str(server.get("id"))), rules, None),
+        "server_id": str(server.get("id")),
+        "servers": [
+            {"id": str(s.get("id")), "name": frp.server_label(s)} for s in servers
+        ],
+    }
 
 
 # ===========================================================================
@@ -853,7 +1867,8 @@ async def legacy_config(
 ) -> Dict[str, Any]:
     """兼容旧前端：返回合并视图（服务端 + 进程），按当前用户可见范围过滤。"""
     await frp.migrate_legacy()
-    server = await _load_server()
+    servers = await _load_servers()
+    server = servers[0] if servers else frp.normalise_server(None)
     rules = await _load_rules()
     username = _visible_username(user)
     scoped = await frp.annotate_rules(_scope_rules(rules, username))
@@ -866,8 +1881,12 @@ async def legacy_config(
         "token_set": bool(server.get("token")),
         # 旧前端会从这个合并视图里读日志；非管理员一律给空数组，语义与
         # /api/frp/logs（仅 admin）保持一致 —— 不能因为走兼容端点就绕过限制。
-        "logs": _visible_logs(frp.read_logs(150), rules, username) if is_admin else [],
-        **frp.status(cfg),
+        "logs": (
+            _visible_logs(frp.read_logs(150, str(server.get("id"))), rules, username)
+            if is_admin
+            else []
+        ),
+        **frp.status(cfg, str(server.get("id"))),
     }
 
 

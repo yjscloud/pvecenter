@@ -103,6 +103,11 @@ export interface Column<T> {
   locked?: boolean;
   /** 默认隐藏（用户仍可在列设置里打开）。宽度吃紧的次要列用它 */
   defaultHidden?: boolean;
+  /**
+   * 整行可点时，这一列不触发跳转（状态列 / 操作列）。
+   * 该单元格会拦住 click 与回车，避免点按钮或看状态时顺带跳走。
+   */
+  stopRowClick?: boolean;
 }
 
 export type SortDirection = 'asc' | 'desc';
@@ -182,7 +187,7 @@ function TableBodyRowInner<T>({
         className={`${selected ? 'is-selected' : ''} ${
           clickable ? 'is-clickable' : ''
         } ${expanded ? 'is-expanded' : ''}`}
-        onClick={onRowClick ? () => onRowClick(row) : undefined}
+        onClick={clickable ? () => onRowClick?.(row) : undefined}
         onMouseEnter={onRowHover ? () => onRowHover(row) : undefined}
         tabIndex={clickable ? 0 : undefined}
         onKeyDown={
@@ -207,6 +212,20 @@ function TableBodyRowInner<T>({
             className={`${col.align ? `ta-${col.align}` : ''} ${
               col.mono ? 'mono' : ''
             } ${col.className ?? ''}`}
+            onClick={
+              col.stopRowClick ? (event) => event.stopPropagation() : undefined
+            }
+            onKeyDown={
+              col.stopRowClick
+                ? (event) => {
+                    /* 行只响应回车；把回车/空格拦在单元格里，
+                       点「编辑」「删除」时不会顺带跳到详情 */
+                    if (event.key === 'Enter' || event.key === ' ') {
+                      event.stopPropagation();
+                    }
+                  }
+                : undefined
+            }
           >
             {col.render(row, index)}
           </td>
@@ -237,6 +256,11 @@ export interface TableProps<T> {
   emptyDescription?: ReactNode;
   emptyAction?: ReactNode;
   onRowClick?: (row: T) => void;
+  /**
+   * 逐行决定是否可点。停用 / 占位行可以让 onRowClick 保持声明式，
+   * 但不给指针、tabIndex 与回车跳转。
+   */
+  isRowClickable?: (row: T) => boolean;
   /** 行是否高亮选中 */
   isRowSelected?: (row: T) => boolean;
   /** 紧凑模式 */
@@ -311,6 +335,7 @@ export function Table<T>({
   emptyDescription,
   emptyAction,
   onRowClick,
+  isRowClickable,
   isRowSelected,
   dense = false,
   sort,
@@ -654,7 +679,7 @@ export function Table<T>({
               index={index}
               columns={columns}
               selected={isRowSelected?.(row) ?? false}
-              clickable={Boolean(onRowClick)}
+              clickable={Boolean(onRowClick) && (isRowClickable?.(row) ?? true)}
               expanded={Boolean(isRowExpanded?.(row)) && Boolean(renderExpanded)}
               onRowClick={onRowClick}
               onRowHover={onRowHover}

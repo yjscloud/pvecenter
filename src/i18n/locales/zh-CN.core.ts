@@ -128,6 +128,10 @@ export const zhCore = {
   'userSelect.none': '（不指派）',
   'userSelect.noMatch': '没有匹配的用户',
   'userSelect.listAria': '可选用户',
+  'searchMulti.remove': '移除 {name}',
+  'searchMulti.noMatch': '没有匹配项',
+  'searchMulti.noOptions': '暂无可选项',
+  'searchMulti.listAria': '可选条目',
 
   /* --------------------------------------------- 虚拟机重装系统 */
   'vmReinstall.menu': '重装系统',

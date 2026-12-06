@@ -16,7 +16,7 @@ import { useEffect, useMemo, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { hostAuditApi, vmsApi } from '../api/endpoints';
 import { errorMessage } from '../api/client';
-import { LocalHostNotice, useLocalHost } from '../components/LocalHostNotice';
+import { LocalHostNotice, ManagedSourcesHint, useLocalHost } from '../components/LocalHostNotice';
 import { AskAiButton } from '../components/AskAiButton';
 import { PageShell } from '../components/Layout';
 import { Card, CardHeader } from '../components/ui/Card';
@@ -299,6 +299,8 @@ export function HostAudit() {
     <PageShell
       title={t('hostAudit.title')}
       subtitle={isAdmin ? t('hostAudit.subtitleAdmin') : t('hostAudit.subtitleUser')}
+      /* 来源说明与其余安全页一致：副标题旁一枚小胶囊，说明在浮层里 */
+      subtitleExtra={<ManagedSourcesHint />}
       actions={
         <div className="form-row">
           {canManage ? (
@@ -329,7 +331,7 @@ export function HostAudit() {
         </Notice>
       ) : null}
 
-      {/* 面板本机默认不管控；未导入时提示一次（已导入 / 非管理员不渲染） */}
+      {/* 面板本机默认不管控；未导入时提示一次（来源说明已挪到页头副标题旁） */}
       <LocalHostNotice />
 
       <Card collapsible={false}>

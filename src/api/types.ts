@@ -904,6 +904,13 @@ export interface VmDefaults {
    * 用户在各自页面上仍可单独改 —— 这是一份默认值，不是开关锁。
    */
   full_clone: boolean;
+  /**
+   * 默认「接入安全管控」：true = 创建时预选，false = 不预选。
+   *
+   * 与 `full_clone` 一样只是初值：快速部署与自定义部署会按它预选开关，
+   * 用户在下单页仍可单独覆盖（关掉或打开）。
+   */
+  manage: boolean;
 }
 
 /**
@@ -2811,6 +2818,8 @@ export interface LxcCloneRequest {
   target_storage?: string;
   target_node?: string;
   description?: string;
+  /** 必须显式确认：克隆会真实创建一个新容器 */
+  confirm?: boolean;
 }
 
 export interface LxcResizeRequest {
@@ -3272,6 +3281,35 @@ export interface TemplateItem {
 }
 
 /**
+ * 系统模板页勾选的「快速部署默认镜像」。
+ *
+ * `key` 是镜像聚合键（见 utils/templatePick 的 templateImageKey）：同一张镜像在
+ * 多个节点 / 连接上的副本共用它；`connection_id + node + vmid` 是其中一份副本的
+ * 身份，用于模板改名后兜底匹配和「已失效」提示。
+ */
+export interface FeaturedTemplate {
+  connection_id?: string;
+  node: string;
+  /** qemu：模板 VMID；lxc（vztmpl 文件）没有 VMID */
+  vmid?: number;
+  /** lxc：卷标识，如 local:vztmpl/debian-12.tar.zst */
+  volid?: string;
+  name: string;
+  /** 保存时的容量快照：qemu 用系统盘 GB，lxc 用文件大小字节；排序必须用实时值 */
+  rootfs_gb?: number | null;
+  size?: number | null;
+  key: string;
+}
+
+/** 模板类型：qemu = 虚拟机模板，lxc = 容器系统模板（vztmpl 文件） */
+export type FeaturedTemplateKind = 'qemu' | 'lxc';
+
+/** `GET/PUT /api/templates/featured` 的返回体 */
+export interface FeaturedTemplates {
+  templates: FeaturedTemplate[];
+}
+
+/**
  * 存储里的一个容器**系统模板**（vztmpl，`*.tar.zst`）。
  *
  * 与 :interface:`TemplateItem` 不是一回事：那边是「被转成模板的机器」（有 VMID，
@@ -3634,6 +3672,8 @@ export interface VmCloneRequest {
   target_storage?: string;
   target_node?: string;
   description?: string;
+  /** 必须显式确认：克隆会真实创建一台新虚拟机 */
+  confirm?: boolean;
 }
 
 export interface VmResizeRequest {
@@ -4043,6 +4083,10 @@ export type BadgeVariant =
    frpc 实际渲染时是两者合并后的结果（见 ``FrpEffective``）。 */
 
 export interface FrpServer {
+  /** 服务端 id：规则靠它选择所属服务端，接口路径也用它 */
+  id: string;
+  /** 管理员给这台服务端起的名称；没填时后端回落到地址 */
+  name: string;
   /** 连接用的 frps 地址；**所有能看 frp 的用户都能读到**，界面上只读展示 */
   server_addr: string;
   server_port: number;
@@ -4053,6 +4097,357 @@ export interface FrpServer {
   public_addr: string;
   /** 服务端 token 是否已设置（前端永远拿不到明文） */
   token_set: boolean;
+  /**
+   * 是否对所有用户开放。``false`` 时只有 ``allowed_users`` 里的人能在这台
+   * 节点建规则、已有规则才会生效；管理员看得到全部节点，但同样受名单约束。
+   */
+  open_to_all?: boolean;
+  /** 允许使用该节点的用户名（仅管理员列表回填；普通用户拿不到） */
+  allowed_users?: string[];
+  /**
+   * 允许使用该节点的租户 id（仅管理员列表回填）。
+   *
+   * 与 ``allowed_users`` 是并集：节点关闭「全部用户」后，名单里的用户与
+   * 所列租户的成员都能建规则。界面一次只配一种。
+   */
+  allowed_tenants?: string[];
+  /** /frp/servers 列表附带：该服务端的 frpc 进程是否在跑 */
+  running?: boolean;
+  /** /frp/servers 列表附带：当前用户可见的规则条数 */
+  rule_count?: number;
+  /**
+   * /frp/servers 列表附带：这台服务端已被占用的公网端口。
+   *
+   * 按台统计 —— 不同 frps 的端口空间互相独立，两台各占 40000 是两个端口。
+   */
+  used_ports?: number[];
+  /** /frp/servers 列表附带：全局端口区间下界（每台共用同一个区间） */
+  port_min?: number;
+  /** /frp/servers 列表附带：全局端口区间上界 */
+  port_max?: number;
+  /** /frp/servers 列表附带：frpc 进程已运行的秒数；没在跑时为空 */
+  uptime_seconds?: number | null;
+  /** /frp/servers 列表附带（仅管理员）：今天被看护自动拉起过几次 */
+  restarts_today?: number;
+  /** /frp/servers 列表附带（仅管理员）：最近一次失败原因（已去掉日志前缀） */
+  last_error?: string;
+  /** /frp/servers 列表附带：frpc 二进制是否可用（全局，每台都带一份） */
+  available?: boolean;
+  /** 管理员：只读 API 网关地址；空串 = 未接入 */
+  gateway_url?: string;
+  /** 管理员：网关是否已登记（令牌只在服务端保存） */
+  gateway_set?: boolean;
+  /** 管理员：网关是否暴露了 /metrics（metricsServer 可用） */
+  gateway_metrics?: boolean;
+  /** 管理员：网关注册时间（Unix 秒） */
+  gateway_registered_at?: number;
+  /** 服务端加入面板的时间（Unix 秒）；0 = 旧数据没有记录 */
+  created_at?: number;
+}
+
+/** 「安装监控网关」返回的命令（含一次性登记码，15 分钟有效） */
+export interface FrpGatewayEnrollment {
+  server_id: string;
+  /** 一次性登记码；已包含在 command 里，单独返回便于排错 */
+  code: string;
+  /** 复制到 frps 主机执行的一整条命令 */
+  command: string;
+  /** 面板访问网关的地址（已写进自签证书 SAN） */
+  gateway_url: string;
+  /** 登记码过期时间（Unix 秒） */
+  expires_at: number;
+  script: {
+    name: string;
+    available: boolean;
+    bytes?: number;
+    sha256?: string;
+  };
+}
+
+/** 「在新服务器上自动创建」返回的建机券（地址/端口/token 全由脚本上报） */
+export interface FrpGatewayAutoEnrollment {
+  /** 一次性登记码；已包含在 command 里 */
+  code: string;
+  /** 复制到 frps 主机执行的一整条命令 */
+  command: string;
+  /** 命令是否带了 --install-frps（把 frps 安装 / 升级到最新版） */
+  install_frps?: boolean;
+  /** 登记码过期时间（Unix 秒） */
+  expires_at: number;
+  script: {
+    name: string;
+    available: boolean;
+    bytes?: number;
+    sha256?: string;
+  };
+}
+
+/** 一台 frps 的网关采集结果 */
+export interface FrpGatewayMonitor {
+  /** 是否已登记网关（未接入时 false） */
+  configured: boolean;
+  /** 网关是否连得上、令牌与证书是否通过 */
+  connected: boolean;
+  url: string;
+  /** frps 版本（来自 /api/v2/system/info） */
+  version: string;
+  clients: number;
+  proxies: number;
+  connections: number;
+  traffic_in: number;
+  traffic_out: number;
+  /** 代理类型 → 数量（tcp / udp / http / https / stcp …），用于环形图 */
+  proxy_types?: Record<string, number>;
+  /** 登记时存下的网关证书到期信息（后端解析 PEM，读不到时为空对象） */
+  cert?: {
+    /** Unix 秒 */
+    expires_at?: number;
+    /** 剩余天数，已过期为负 */
+    days?: number;
+    subject?: string;
+  };
+  fetched_at: number;
+  /** 失败原因；connected 为 true 时为空串 */
+  error: string;
+}
+
+/** 趋势曲线上的一个采样点（区间较长时后端已抽稀） */
+export interface FrpGatewayPoint {
+  /** Unix 秒 */
+  ts: number;
+  connected: boolean;
+  clients: number;
+  proxies: number;
+  connections: number;
+  /** 累计入 / 出流量（字节） */
+  traffic_in: number;
+  traffic_out: number;
+  /** 相邻采样点差分后的速率（字节/秒） */
+  rate_in: number;
+  rate_out: number;
+}
+
+/** 一台 frps 的在线状态（面板观测口径，不受查询区间影响） */
+export interface FrpGatewayOnline {
+  /** 连续在线起点；0 表示当前不在线或数据已过期 */
+  since: number;
+  last_seen: number;
+  connected: boolean;
+  stale: boolean;
+  version: string;
+  error: string;
+}
+
+export interface FrpGatewayHistory {
+  points: Record<string, FrpGatewayPoint[]>;
+  /** 每台服务端最近一个原始采样点：实时读数用它，不随区间抽稀变粗 */
+  latest: Record<string, FrpGatewayPoint | null>;
+  online: Record<string, FrpGatewayOnline>;
+  /** 每台服务端在查询区间内的可用性与流量汇总 */
+  summary: Record<string, FrpGatewaySummary>;
+  hours: number;
+  /** 采样间隔（秒） */
+  interval: number;
+  checked_at: number;
+}
+
+/**
+ * 一段时间内的可用性、区间流量与采样健康度。
+ *
+ * 可用率按**已采到的点**算，``missing`` 单独报：把缺失当离线会把「面板自己停了
+ * 一会儿」算成服务端故障，反过来把缺失当在线则是漏报。
+ */
+export interface FrpGatewaySummary {
+  /** 区间内实际采到的点数 */
+  samples: number;
+  /** 按采样间隔推断的应有样点数 */
+  expected: number;
+  /** 缺失点数（采样作业没跑 / 面板停机），不是掉线 */
+  missing: number;
+  /** 第一条采样点的时间；0 = 区间内没有数据 */
+  coverage_start: number;
+  online_samples: number;
+  /** 在线率（%）；没有数据时为 null */
+  availability: number | null;
+  /** 连续 2 个点以上的掉线次数 */
+  outages: number;
+  /** 单点抖动次数 */
+  blips: number;
+  offline_seconds: number;
+  last_offline_at: number;
+  /** 区间流量（相邻在线点差分累计，字节） */
+  traffic_in: number;
+  traffic_out: number;
+  /** 峰值速率（字节/秒） */
+  peak_in: number;
+  peak_out: number;
+  /** 均值速率（字节/秒） */
+  avg_in: number;
+  avg_out: number;
+  last_sample: number;
+  /** 距最近一个采样点的秒数 */
+  sample_age: number;
+  clients: number;
+  proxies: number;
+  connections: number;
+  /** 累计计数器（frps 进程启动以来的总量，不是区间流量） */
+  counter_in: number;
+  counter_out: number;
+}
+
+/** 网关连上后原样透传的服务端配置（只做展示） */
+export interface FrpGatewayConfig {
+  bindPort?: number;
+  vhostHTTPPort?: number;
+  vhostHTTPSPort?: number;
+  tcpmuxHTTPConnectPort?: number;
+  kcpBindPort?: number;
+  quicBindPort?: number;
+  subdomainHost?: string;
+  maxPoolCount?: number;
+  maxPortsPerClient?: number;
+  heartbeatTimeout?: number;
+  allowPortsStr?: string;
+  tlsForce?: boolean;
+}
+
+/** 一台连到 frps 的客户端（frpc） */
+export interface FrpGatewayClient {
+  key: string;
+  user: string;
+  version: string;
+  hostname: string;
+  client_ip: string;
+  online: boolean;
+  first_connected_at: number;
+  last_connected_at: number;
+  /** 该客户端当前生效的代理条数 */
+  proxy_count: number;
+}
+
+/** frps 上的一条代理（规则的实际生效状态） */
+export interface FrpGatewayProxy {
+  name: string;
+  /** tcp / udp / http / https / stcp / xtcp / tcpmux / sudp */
+  type: string;
+  user: string;
+  client_id: string;
+  online: boolean;
+  /** frps 给出的阶段：online / waiting / … */
+  phase: string;
+  /** 域名或远端端口 */
+  target: string;
+  cur_conns: number;
+  /** 今日流量（frps 每天零点清零，不是累计计数器） */
+  traffic_in: number;
+  traffic_out: number;
+  last_start_at: number;
+  last_close_at: number;
+}
+
+/** 面板登记的规则与 frps 实际代理的差异 */
+export interface FrpGatewayDrift {
+  /** 面板登记给这台服务端的规则数 */
+  expected: number;
+  /** 登记了但 frps 上没在线的规则 */
+  missing: Array<{
+    rule_id: string;
+    rule_name: string;
+    proxy: string;
+    username: string;
+    type: string;
+    phase: string;
+  }>;
+  /** frps 上有、但不在本面板登记里的代理（可能是别人直连） */
+  unknown: string[];
+}
+
+/** 代理流量突增（近 15 分钟 vs 昨日同一时段） */
+export interface FrpGatewaySpike {
+  server_id: string;
+  proxy: string;
+  direction: 'in' | 'out';
+  /** 当前平均速率（字节/秒） */
+  rate: number;
+  /** 昨日同一窗口的平均速率（字节/秒） */
+  baseline: number;
+  ratio: number;
+}
+
+/** frps 进程自身指标（来自 /metrics，需 metricsServer） */
+export interface FrpGatewayMetrics {
+  goroutines?: number;
+  threads?: number;
+  heap_objects?: number;
+  mem_bytes?: number;
+  virtual_bytes?: number;
+  open_fds?: number;
+  max_fds?: number;
+  cpu_seconds?: number;
+  start_time?: number;
+  client_counts?: number;
+  connection_counts?: number;
+  proxy_counts?: number;
+  traffic_in?: number;
+  traffic_out?: number;
+  /** 采样作业按相邻两次 cpu_seconds 差分算出的占用率 */
+  cpu_percent?: number;
+  sampled_at?: number;
+}
+
+/** 网关自身的健康度：响应耗时与证书 */
+export interface FrpGatewayHealth {
+  latency_ms?: number;
+  metrics_enabled?: boolean;
+  expires_at?: number;
+  /** 证书剩余天数 */
+  days?: number;
+  subject?: string;
+}
+
+/** 单台 frps 的明细（客户端 / 代理 / 进程指标 / 配置 / 漂移） */
+export interface FrpGatewayDetail {
+  configured: boolean;
+  connected: boolean;
+  url: string;
+  version: string;
+  clients: FrpGatewayClient[];
+  proxies: FrpGatewayProxy[];
+  metrics: FrpGatewayMetrics;
+  gateway: FrpGatewayHealth;
+  config: FrpGatewayConfig;
+  /** 按接口分的失败原因：老版本 frps 可能只有 clients 接口不存在 */
+  errors: Record<string, string>;
+  drift: FrpGatewayDrift;
+  spikes: FrpGatewaySpike[];
+  fetched_at: number;
+  checked_at: number;
+  error: string;
+}
+
+export interface FrpGatewayMonitors {
+  monitors: Record<string, FrpGatewayMonitor>;
+  checked_at: number;
+}
+
+/**
+ * 「复制安装网关命令」的返回（frps 只读 API 网关）。
+ *
+ * 命令里**不含任何口令**：脚本在 frps 主机上执行时会交互询问 Dashboard 用户名
+ * 与口令，口令既不进命令历史，也不出现在 `ps` 里。
+ */
+export interface FrpGatewayCommand {
+  /** 脚本下载地址：按设置里的「对外地址」拼出，frps 主机要能访问 */
+  url: string;
+  /** 给用户复制的一整条命令（含 sudo） */
+  command: string;
+  /** 面板这次实际分发的脚本版本（短 sha256 便于和仓库比对） */
+  script: {
+    name: string;
+    available: boolean;
+    bytes?: number;
+    sha256?: string;
+  };
 }
 
 /**
@@ -4124,6 +4519,12 @@ export interface FrpRule {
   local_ip: string;
   local_port: number;
   remote_port: number;
+  /** 这条规则连往哪台 frps（对应 FrpServer.id） */
+  server_id?: string;
+  /** 服务端显示名（后端按 name 回落 server_addr 给出） */
+  server_name?: string;
+  /** 这台服务端对应的公网访问地址；空串 = 尚未配置 */
+  public_host?: string;
   /**
    * 规则关联到的客户机（`<连接>:<节点>:<vmid>`）；空串 = 未关联。
    *
@@ -4139,8 +4540,18 @@ export interface FrpRule {
   stale?: boolean;
   /** 失效原因（后端按日志口径给的中文说明；界面文案请用 stale_owner 自行组织） */
   stale_reason?: string;
+  /**
+   * 失效来源：``guest`` = 目标机器改派 / 无主；``access`` = 所在 frps 未对
+   * 规则作者开放。界面据此选择原因文案，不解析中文。
+   */
+  stale_kind?: 'guest' | 'access' | '';
   /** 目标机器现在归谁；空串 = 已无归属（收回 / 删除） */
   stale_owner?: string;
+  /**
+   * 创建时间（Unix 秒）。0 = 加这个字段之前建的旧规则 —— 界面显示「—」而不是
+   * 拿别的时间凑数。只读：改规则不会更新它。
+   */
+  created_at?: number;
 }
 
 export interface FrpRuleInput {
@@ -4149,6 +4560,8 @@ export interface FrpRuleInput {
   local_ip: string;
   local_port: number;
   remote_port: number;
+  /** 创建时选中的 frps 服务端；不传时后端落到第一台 */
+  server_id?: string;
 }
 
 /**
@@ -4163,6 +4576,8 @@ export interface FrpRulePatch {
   local_ip: string;
   local_port: number;
   remote_port: number;
+  /** 可把一条规则迁到另一台服务端；不传时保持原值 */
+  server_id?: string;
 }
 
 /**
@@ -4202,13 +4617,34 @@ export interface FrpPolicy {
   granted: string[];
   /** 规则列表里展示的对外访问地址（public_addr 回落 server_addr，空串 = 未配置） */
   public_host?: string;
+  /** 端口占用按哪台服务端计算（新建弹窗按选中的服务端重新取） */
+  server_id?: string;
   /** 可指向的目标（仅普通用户有；管理员为空数组） */
   targets: FrpTarget[];
   /** ``targets`` 的 IP 投影，便于成员判断 */
   own_ips: string[];
   own_ips_error?: string;
+  /** 单台口径（``server_id`` 那台）已被占用的公网端口，建 / 改规则判冲突用 */
   used_remote_ports: number[];
+  /**
+   * 全局口径的端口占用：按「服务端 + 端口」逐台累加。
+   *
+   * 不同 frps 的公网端口空间互相独立，两台各占 40000 是两个端口而不是一个，
+   * 所以运行概况的 KPI 不能用 ``used_remote_ports.length``。``capacity`` 是
+   * ``每台区间宽度 × servers``。
+   */
+  port_usage?: FrpPortUsage;
   default_remote_port: number | null;
+}
+
+/** 端口占用的全局汇总（多台 frps 相加，见 FrpPolicy.port_usage） */
+export interface FrpPortUsage {
+  /** 参与统计的服务端台数 */
+  servers: number;
+  /** 各台已占用端口数之和 */
+  used: number;
+  /** 各台端口区间容量之和（区间宽度 × servers） */
+  capacity: number;
 }
 
 /** 一条「用户授权」：管理员给某个用户额外放行的目标 */
@@ -4228,6 +4664,8 @@ export interface FrpGrantList {
 /** 列出规则接口返回（含可见性信息，让普通用户能区分「自己的」与「别人的」） */
 export interface FrpRuleList {
   rules: FrpRule[];
+  /** 已配置的服务端（新建 / 编辑规则的下拉选项） */
+  servers: FrpServer[];
   /** 当前登录用户的用户名 */
   own_username: string;
   /** 当前用户是否能看/改所有人的规则 */
@@ -4245,12 +4683,27 @@ export interface FrpEffectiveConfig {
 }
 
 export interface FrpEffective {
+  /** 旧口径：第一台服务端的合并配置（未配置服务端时是所有规则的合并视图） */
   config: FrpEffectiveConfig;
+  /** 每台服务端各自的合并配置（前端据此判断规则是否已生效） */
+  servers?: Array<{
+    id: string;
+    name: string;
+    config: FrpEffectiveConfig;
+    token_set: boolean;
+    rule_count: number;
+    running: boolean;
+  }>;
   token_set: boolean;
   rule_count: number;
 }
 
 export interface FrpStatus {
+  /**
+   * **任意一台** frpc 在跑（不是「全部」）。页头状态不要直接用它：
+   * 多台时它会把「另一台已经停了」显示成一片正常，界面按 ``servers`` 逐台计数
+   * 得出全部 / 部分 / 全停三种状态。
+   */
   running: boolean;
   available: boolean;
   /**
@@ -4259,8 +4712,8 @@ export interface FrpStatus {
    */
   version?: string;
   /**
-   * 实际连接的服务端。**对所有能看 frp 的用户下发**：界面在「frpc 客户端」
-   * 卡里把它显示成只读的「连接目标」，排障时要能核对连的是哪台 frps。
+   * 旧口径：**第一台**服务端的地址 / 端口，只为兼容旧调用方保留。
+   * 现在的界面从 ``servers[]`` 逐台取（多台时页头会全部列出来），不再读它。
    * 写入仍然只有管理员（见 /api/frp/server）。
    */
   server_addr?: string;
@@ -4272,6 +4725,18 @@ export interface FrpStatus {
    * （否则点了停止却被看护立刻拉回来）。
    */
   auto_restart?: boolean;
+  /** 每台服务端一行的进程状态（服务端页面与客户端页面共用） */
+  servers?: Array<
+    FrpStatus & {
+      id: string;
+      name: string;
+      token_set: boolean;
+      rule_count: number;
+    }
+  >;
+  /** 开启 / 关闭自动拉起时，立即启动了哪些服务端 */
+  started?: string[];
+  start_error?: string;
 }
 
 /* 以下保留向后兼容 —— 旧前端 / 老 API 兼容字段。 */
@@ -5905,6 +6370,10 @@ export interface PortListener {
   disposition?: PortDisposition | null;
   /** 处置指纹：调「确认 / 忽略 / 加白」时用 */
   fingerprint?: string;
+  /** 巡检时刻该归属进程的资源占用；旧快照或权限不足时缺省 */
+  cpu?: number | null;
+  mem?: number | null;
+  rss_kb?: number | null;
 }
 
 /**
@@ -5944,6 +6413,10 @@ export interface SuspiciousProcess {
   etime: string;
   exe: string;
   severity: PortSeverity;
+  /** 巡检时刻的资源占用（%CPU / %MEM / RSS KB）；旧快照可能缺省 */
+  cpu?: number | null;
+  mem?: number | null;
+  rss_kb?: number | null;
   signals: SuspiciousSignal[];
   connections: Array<{ local: string; peer: string }>;
   /** 处置指纹：同一个程序命中同一条规则算同一件事（PID 每次都变，不能当标识） */

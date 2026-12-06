@@ -342,6 +342,30 @@ def parse_processes(text: str) -> List[Dict[str, Any]]:
     return entries
 
 
+def parse_process_resources(text: str) -> Dict[int, Dict[str, Any]]:
+    """解析 ``ps -eo pid=,pcpu=,pmem=,rss=`` → ``{pid: {cpu, mem, rss_kb}}``。
+
+    单独一条命令、不并进 :func:`parse_processes`：老版本快照与手写测试夹具
+    都是「没有资源列」的格式，混在一起解析会把命令行切错位。分开采、按 pid
+    合并，缺这一节时前端显示「—」，不影响判定。
+    """
+    entries: Dict[int, Dict[str, Any]] = {}
+    for raw in (text or "").splitlines():
+        parts = raw.split()
+        if len(parts) < 4 or not parts[0].isdigit():
+            continue
+        try:
+            entries[int(parts[0])] = {
+                # 部分系统 locale 用逗号做小数点，统一成浮点再判断
+                "cpu": float(parts[1].replace(",", ".")),
+                "mem": float(parts[2].replace(",", ".")),
+                "rss_kb": int(parts[3]),
+            }
+        except ValueError:
+            continue
+    return entries
+
+
 def parse_exe_links(text: str) -> Dict[int, Dict[str, Any]]:
     """解析 ``ls -l /proc/*/exe``：拿到真实可执行文件路径与「已删除」标记。"""
     result: Dict[int, Dict[str, Any]] = {}
@@ -633,6 +657,8 @@ def port_probe_command(sudo: str = "") -> str:
         _section("ss-conn"), f"{s}ss -tnpH 2>/dev/null",
         # 进程表：args 放最后，带空格的命令行不会被切碎
         _section("ps"), "ps -eo pid=,ppid=,user=,etime=,comm=,args= 2>/dev/null",
+        # 资源占用：单独一条命令，按 pid 与上面的进程表合并
+        _section("ps-res"), "ps -eo pid=,pcpu=,pmem=,rss= 2>/dev/null",
         # /proc/*/exe：真实可执行文件路径 + 「(deleted)」标记（需要 root）
         _section("exe"), "ls -l /proc/[0-9]*/exe 2>/dev/null",
         _section("fw-units"),
@@ -684,11 +710,15 @@ def local_snapshot() -> Dict[str, Any]:
     _ok_ps, processes = _run(
         ["ps", "-eo", "pid=,ppid=,user=,etime=,comm=,args="], timeout=10
     )
+    _ok_res, resources = _run(
+        ["ps", "-eo", "pid=,pcpu=,pmem=,rss="], timeout=10
+    )
     return {
         "elevated": elevated,
         "listeners": parse_listeners(_local_listeners()),
         "connections": parse_connections(connections),
         "processes": parse_processes(processes),
+        "resources": parse_process_resources(resources),
         "exe": _local_exe_links(),
         "firewall": baseline.parse_firewall_probe(
             {
@@ -730,6 +760,7 @@ def remote_snapshot(row: Dict[str, Any], output: str) -> Dict[str, Any]:
         "listeners": parse_listeners(sections.get("ss-listen") or ""),
         "connections": parse_connections(sections.get("ss-conn") or ""),
         "processes": parse_processes(sections.get("ps") or ""),
+        "resources": parse_process_resources(sections.get("ps-res") or ""),
         "exe": exe,
         "firewall": baseline.parse_firewall_probe(sections, elevated),
         "hostname": (sections.get("hostname") or "").strip(),
@@ -861,6 +892,8 @@ def assess(
     whitelist = rule.get("process_whitelist") or []
     elevated = bool(snapshot.get("elevated"))
     dispositions = dispositions or {}
+    # pid → 资源占用：监听端口与可疑进程都按 pid 从这里取，取不到就不带字段
+    resources = snapshot.get("resources") or {}
 
     listeners = list(snapshot.get("listeners") or [])
     for item in listeners:
@@ -869,6 +902,9 @@ def assess(
         item["expected"] = port_is_expected(item["port"], item["address"], expected)
         item["fingerprint"] = port_fingerprint(item)
         item["disposition"] = dispositions.get(item["fingerprint"])
+        resource = resources.get(item.get("pid")) if item.get("pid") else None
+        if resource:
+            item.update(resource)
 
     exposed = [item for item in listeners if item["exposed"]]
     unexpected = [
@@ -898,6 +934,7 @@ def assess(
             "medium" if any(s["severity"] == "medium" for s in signals) else "low"
         )
         fingerprint = process_fingerprint({**proc, "exe": exe_path}, signals)
+        resource = resources.get(proc["pid"]) or {}
         suspicious.append(
             {
                 "pid": proc["pid"],
@@ -908,6 +945,9 @@ def assess(
                 "etime": proc["etime"],
                 "exe": exe_path,
                 "severity": severity,
+                "cpu": resource.get("cpu"),
+                "mem": resource.get("mem"),
+                "rss_kb": resource.get("rss_kb"),
                 "signals": signals,
                 # 指纹与处置：前端靠 fingerprint 调「确认 / 忽略 / 加白」
                 "fingerprint": fingerprint,

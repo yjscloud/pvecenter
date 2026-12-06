@@ -458,7 +458,7 @@ export const enApp: Partial<Record<MessageKey, string>> = {
   'storages.contentBackup': 'Backups (backup)',
   'storages.contentSnippets': 'Snippets (snippets)',
   'frp.grantValueHint':
-    'A single IP grants exactly that host; a network covers a range. It shows up in that user’s target dropdown once they reload the page',
+    'Single IPs or networks (for example 10.0.0.50, 10.0.0.0/24); separate several with spaces, commas or newlines. It appears in that user’s target dropdown after they reload',
   'frp.grantActions': 'Actions',
   'frp.grantKind': 'Type',
   'cert.act.apply': 'Issue certificate',

@@ -355,3 +355,24 @@ class TestGlobalSearch:
         # 管理员能看到
         theirs = api.get("/api/search?q=pve", headers=admin).json()
         assert any(g["key"] == "vm" for g in theirs["groups"])
+
+
+def test_deploy_notification_body_never_contains_the_password() -> None:
+    """下发通知会落库，正文里绝不能出现明文口令。
+
+    用户设置的口令只在创建过程里使用；通知只提示「使用创建时设置的口令」，
+    否则一次性凭据就变成了数据库里的长期凭据。
+    """
+    from app import guestnotify
+
+    info = guestnotify.DeployInfo(
+        guest_type="qemu",
+        node="pve1",
+        vmid=101,
+        name="demo",
+        username="root",
+        password="Unit-Test-Secret-42",
+    )
+    body = guestnotify._body(info)
+    assert "Unit-Test-Secret-42" not in body
+    assert "口令" in body or "Password" in body

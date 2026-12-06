@@ -69,12 +69,20 @@ not need DHCP or SDN.
 
 ## Tunnels (frp)
 
-A built-in frpc that installs, starts and stops from the panel, with a background job that restarts it
-if it dies. Rules map a guest `IP:port` to a public port; the range defaults to 40000-50000 and is
-configurable for provider-side restrictions, while 22 / 80 / 443 / 7000 / 7001 / 8006 are always
-blocked. Users can only map their own guests, targets must pass a CIDR allowlist, and loopback,
-reserved and panel addresses are always refused. Rules left behind after a guest changes owner are
-marked stale.
+The page is split into two tabs: **frps servers** owns the infrastructure, **frpc client** shows
+processes and rules.
+
+The servers tab holds any number of frps entries (name, address, port, public address, token). The list
+shows each server's running state and rule count, and each can be started, stopped, edited or removed
+on its own — every server gets its own frpc process with separate config, log and PID. Tokens are never
+echoed back; leaving the field empty keeps the stored one.
+
+The client tab maps a guest `IP:port` to a public port on one of those servers, and every rule picks
+its server, so the same port may be used on two different servers. The range defaults to 40000-50000
+and is configurable for provider-side restrictions, while 22 / 80 / 443 / 7000 / 7001 / 8006 are always
+blocked. A background job restarts those frpc processes when they die. Users can only map their own
+guests, targets must pass a CIDR allowlist, and loopback, reserved and panel addresses are always
+refused. Rules left behind after a guest changes owner are marked stale.
 
 ## SSH login security and fail2ban
 
@@ -227,9 +235,11 @@ PEM (zip) or PFX.
 | Built-in role | What it can do |
 |---|---|
 | `admin` | everything, including users, connection settings, deleting VMs and cluster-level firewall |
-| `operator` | create, power, console, snapshot, backup, clone, reconfigure, firewall for owned guests; no user management, no VM deletion, no cluster firewall |
+| `operator` | create, power, console, snapshot, backup, clone, reconfigure, and delete owned VMs/containers; firewall is read-only; no user management, connection settings or cluster firewall. Host-level capabilities such as SSH, ports, baseline and AI are not granted by default and must be added through a custom role |
 | `viewer` | read only |
 | `region_admin` | everything, but only inside assigned regions |
+
+Node and storage inventories are shared read-only data for roles with `node.view` / `storage.view` (the create wizard needs them); the platform-wide capacity forecast at `/api/dashboard/capacity` is management-only.
 
 Custom roles are built from a permission catalog; `admin` cannot be edited or deleted. Registration is off
 by default and can be invite-based, code-based or self-service, with optional admin approval and preset

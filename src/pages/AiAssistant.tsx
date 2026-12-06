@@ -165,7 +165,7 @@ const TOOL_ROUTES: Record<string, { to: string; labelKey: MessageKey }> = {
   host_disk_usage: { to: '/storages', labelKey: 'ai.gotoStorages' },
   host_block_devices: { to: '/storages', labelKey: 'ai.gotoStorages' },
   get_baseline_report: { to: '/security-baseline', labelKey: 'ai.gotoBaseline' },
-  get_ssh_failures: { to: '/ssh-security', labelKey: 'ai.gotoSsh' },
+  get_ssh_failures: { to: '/ssh-security/monitor', labelKey: 'ai.gotoSsh' },
   get_alert_history: { to: '/alerts', labelKey: 'ai.gotoAlerts' },
   get_metrics_history: { to: '/dashboard', labelKey: 'ai.gotoMetrics' },
   get_recent_changes: { to: '/tasks', labelKey: 'ai.gotoTasks' },
@@ -182,7 +182,7 @@ function sourceRoute(ref: string): { to: string; labelKey: MessageKey } | null {
       return { to: '/alerts', labelKey: 'ai.gotoAlerts' };
     case 'ssh':
     case 'login':
-      return { to: '/ssh-security', labelKey: 'ai.gotoSsh' };
+      return { to: '/ssh-security/monitor', labelKey: 'ai.gotoSsh' };
     case 'backup':
     case 'backups':
       return { to: '/backups', labelKey: 'ai.gotoBackups' };

@@ -124,6 +124,8 @@ from . import connregister
 # 自助注册的一次性邮箱验证码（发码 / 校验 / 限频，见 app/emailcodes）
 from . import emailcodes
 from . import frp
+from . import frpmon
+from . import frpalerts
 from . import invites
 from . import scopedsettings
 from . import ippool
@@ -254,6 +256,8 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     await password_reset.init_table()
     # 监控历史表：「监控历史采样」作业到点后开始往里写点
     await metrics_history.init_table()
+    # frps 网关历史：曲线与在线时长都靠这张表，必须在调度器启动前建好
+    await frpmon.init_table()
     # 巡检快照表：端口 / 基线的结果落库，读接口不再现场 SSH（见 app.inspection）
     await inspection.init_table()
     # 客户机 IP 落库缓存：虚拟机列表读它，不再在请求内逐台问 Guest Agent
@@ -295,6 +299,8 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     # 老版本只用 frp_config 一个 key 存整份配置；新版拆成 server + rules，
     # 启动时一次性迁移，避免第一个 GET 接口看到空数据。
     await frp.migrate_legacy()
+    # 旧服务端没有添加时间：从审计日志里回填一次（查不到就保持未知）
+    await frp.backfill_server_created_at()
     # 把实际解释器版本写进启动日志：面板依赖按 3.11+ 固定，排查「装到了另一个
     # Python 上」「服务跑在旧环境里」时，第一眼就能看到。
     logger.info("运行环境：Python %s", platform.python_version())
@@ -1815,6 +1821,14 @@ UPDATE_CHECK_FIRST_DELAY = update.FIRST_DELAY
 FRP_WATCHDOG_INTERVAL = 60
 # 首次延迟 20 秒：启动时要先跑配置迁移与数据库初始化，别抢在前面
 FRP_WATCHDOG_FIRST_DELAY = 20
+# frps 网关监控采样：一分钟一点。首次延迟压到 15 秒 —— 用户刚装完网关回到面板
+# 时，「在线时长」和曲线应该已经有一条起点，而不是先显示 10 秒空白。
+FRP_GATEWAY_SAMPLE_INTERVAL = frpmon.SAMPLE_INTERVAL
+FRP_GATEWAY_SAMPLE_FIRST_DELAY = 15
+# 明细采样（客户端 / 代理 / 进程指标）与 frps 告警：5 分钟一轮。首次延迟放在概览
+# 采样之后，避免启动瞬间对每台 frps 连发四五个请求。
+FRP_GATEWAY_DETAIL_INTERVAL = frpmon.DETAIL_INTERVAL
+FRP_GATEWAY_DETAIL_FIRST_DELAY = 60
 # 告警根因聚合：跟着告警巡检的节奏（每分钟一轮判定）走，但这只是「检查」的频率 ——
 # 真正推送由告警指纹与冷却压制，同一批告警不会反复推
 ROOTCAUSE_INTERVAL = 5 * ALERT_INTERVAL
@@ -1995,14 +2009,56 @@ def _sample_summary(result: Any) -> str:
     return f"落库 {written} 个点" if written else "本轮无数据"
 
 
+def _frp_gateway_sample_summary(result: Any) -> str:
+    """frps 采样回的是「台数」，不是「点数」。"""
+    try:
+        sampled = int(result or 0)
+    except (TypeError, ValueError):
+        return ""
+    return f"采样 {sampled} 台" if sampled else "没有接入监控的服务端"
+
+
+async def _frp_gateway_detail_job() -> Dict[str, Any]:
+    """明细采样 + frps 告警一起跑：告警判定要用的正是刚采到的代理与客户端。"""
+    sampled = await frpmon.sample_details_once()
+    fired = await frpalerts.evaluate()
+    return {"sampled": sampled, "alerts": len(fired)}
+
+
+def _frp_gateway_detail_summary(result: Any) -> str:
+    if not isinstance(result, dict):
+        return ""
+    sampled = result.get("sampled") or {}
+    servers = int(sampled.get("servers") or 0) if isinstance(sampled, dict) else 0
+    proxies = int(sampled.get("proxies") or 0) if isinstance(sampled, dict) else 0
+    parts: List[str] = []
+    if servers:
+        parts.append(f"采样 {servers} 台 / {proxies} 条代理")
+    alerts = int(result.get("alerts") or 0)
+    if alerts:
+        parts.append(f"告警 {alerts} 条")
+    return "，".join(parts) if parts else "没有接入监控的服务端"
+
+
 def _frp_summary(result: Any) -> str:
     """内网穿透看护只回一个动作，翻成一句人话。"""
     if not isinstance(result, dict):
         return ""
     action = str(result.get("action") or "")
+    names = [str(item) for item in result.get("servers") or []]
     if action == "restarted":
-        return "检测到 frpc 已停止，已自动拉起"
+        base = "检测到 frpc 已停止，已自动拉起"
+        # 一台起来、另一台失败：摘要必须把失败的那台说出来，否则界面上看着
+        # 就是「已经拉起了」，而实际还有一台没起来
+        failed = [str(item) for item in result.get("failed") or []]
+        if failed:
+            return f"{base}（{'、'.join(failed)} 拉起失败）"
+        return base
+    if action == "failed":
+        return f"自动拉起失败：{'、'.join(names)}" if names else "自动拉起失败"
     if action == "backoff":
+        if names:
+            return f"退避中：{'、'.join(names)}"
         return f"退避中（已连续失败 {int(result.get('failures') or 0)} 次）"
     if action == "skipped":
         return "未开启自动拉起"
@@ -2392,6 +2448,30 @@ scheduler.register(
         FRP_WATCHDOG_INTERVAL,
         summarize=_frp_summary,
         first_delay=FRP_WATCHDOG_FIRST_DELAY,
+    )
+)
+scheduler.register(
+    _job(
+        "frp_gateway_sample",
+        "frps 监控采样",
+        "监控与证书",
+        "把已接入 API 网关的 frps 读数按分钟落库，供监控面板画趋势与在线时长",
+        frpmon.sample_once,
+        FRP_GATEWAY_SAMPLE_INTERVAL,
+        summarize=_frp_gateway_sample_summary,
+        first_delay=FRP_GATEWAY_SAMPLE_FIRST_DELAY,
+    )
+)
+scheduler.register(
+    _job(
+        "frp_gateway_detail",
+        "frps 明细采样与告警",
+        "监控与证书",
+        "每 5 分钟读取客户端 / 代理 / 进程指标，并检查网关离线、配置漂移、流量突增与证书临期",
+        _frp_gateway_detail_job,
+        FRP_GATEWAY_DETAIL_INTERVAL,
+        summarize=_frp_gateway_detail_summary,
+        first_delay=FRP_GATEWAY_DETAIL_FIRST_DELAY,
     )
 )
 scheduler.register(

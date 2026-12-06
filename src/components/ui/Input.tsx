@@ -35,6 +35,8 @@ export interface FieldProps {
   hint?: string;
   required?: boolean;
   htmlFor?: string;
+  /** 错误 / 帮助文案的 id：供输入框的 aria-describedby 指过来 */
+  messageId?: string;
   /** 标签行右侧的附属内容（如密码框旁的「忘记密码？」链接） */
   labelExtra?: ReactNode;
   children: ReactNode;
@@ -47,6 +49,7 @@ export function Field({
   hint,
   required,
   htmlFor,
+  messageId,
   labelExtra,
   children,
   className,
@@ -79,11 +82,13 @@ export function Field({
       ) : null}
       {children}
       {error ? (
-        <div className="field-message field-message-error" role="alert">
+        <div id={messageId} className="field-message field-message-error" role="alert">
           {error}
         </div>
       ) : hint ? (
-        <div className="field-message">{hint}</div>
+        <div id={messageId} className="field-message">
+          {hint}
+        </div>
       ) : null}
     </div>
   );
@@ -134,6 +139,7 @@ export const Input = forwardRef<HTMLInputElement, InputProps>(function Input(
 ) {
   const autoId = useId();
   const inputId = id ?? autoId;
+  const messageId = `${inputId}-msg`;
 
   return (
     <Field
@@ -142,6 +148,7 @@ export const Input = forwardRef<HTMLInputElement, InputProps>(function Input(
       hint={hint}
       required={rest.required}
       htmlFor={inputId}
+      messageId={messageId}
       labelExtra={labelExtra}
     >
       <div
@@ -156,6 +163,13 @@ export const Input = forwardRef<HTMLInputElement, InputProps>(function Input(
           className={`input ${mono ? 'mono' : ''} ${className ?? ''}`}
           aria-invalid={error ? true : undefined}
           {...rest}
+          /* 把错误 / 帮助文案连到输入框：读屏聚焦时能把「为什么错了」
+             一起念出来，而不是只听到一个 aria-invalid */
+          aria-describedby={
+            [rest['aria-describedby'], error || hint ? messageId : null]
+              .filter(Boolean)
+              .join(' ') || undefined
+          }
         />
         {suffix ? <span className="input-suffix">{suffix}</span> : null}
       </div>
@@ -183,6 +197,7 @@ export const Textarea = forwardRef<HTMLTextAreaElement, TextareaProps>(
   ) {
     const autoId = useId();
     const inputId = id ?? autoId;
+    const messageId = `${inputId}-msg`;
 
     return (
       <Field
@@ -191,6 +206,7 @@ export const Textarea = forwardRef<HTMLTextAreaElement, TextareaProps>(
         hint={hint}
         required={rest.required}
         htmlFor={inputId}
+        messageId={messageId}
       >
         <textarea
           ref={ref}
@@ -201,6 +217,11 @@ export const Textarea = forwardRef<HTMLTextAreaElement, TextareaProps>(
           } ${className ?? ''}`}
           aria-invalid={error ? true : undefined}
           {...rest}
+          aria-describedby={
+            [rest['aria-describedby'], error || hint ? messageId : null]
+              .filter(Boolean)
+              .join(' ') || undefined
+          }
         />
       </Field>
     );
@@ -627,6 +648,11 @@ export function SearchableSelect({
               openMenu();
               /* 聚焦即全选：接着敲就是新搜索，不用先删掉旧值 */
               window.setTimeout(() => inputRef.current?.select(), 0);
+            }}
+            /* Esc / Tab 收起后焦点仍可能在输入框上，此时再点一下不会触发
+               focus —— 补一个「点开」入口，否则菜单看起来点不出来。 */
+            onClick={() => {
+              if (!open) openMenu();
             }}
             onChange={(event) => {
               setKeyword(event.target.value);

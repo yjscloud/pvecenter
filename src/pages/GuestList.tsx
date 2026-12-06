@@ -3177,11 +3177,13 @@ function CloneDialog({
           ? lxcApi.clone(vm.node, vm.vmid, {
               hostname: name || undefined,
               target_storage: targetStorage || undefined,
+              confirm: true,
             })
           : vmsApi.clone(vm.node, vm.vmid, {
               name: name || undefined,
               full,
               target_storage: targetStorage || undefined,
+              confirm: true,
             }),
         {
           title: t('guestList.cloneTask', { name: vm.name || vm.vmid }),

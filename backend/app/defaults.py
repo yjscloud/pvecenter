@@ -1,6 +1,6 @@
 """面板级默认值：新建 / 克隆虚拟机时自动套用。
 
-两项：
+三项：
 
 * **默认 DNS**。它存在的实际原因是模板机大多走 DHCP，客户机的 NetworkManager
   常常只留下路由器 RA 下发的 DNS；一旦那些 DNS 不可达（局域网 "假 IPv6" 很常见），
@@ -10,9 +10,12 @@
   模板；完整克隆复制一份独立磁盘，慢一些、多占一份空间。集群里模板多、机器多
   的时候，管理员往往希望全站统一按其中一种来 —— 这里定「默认」，各创建入口仍
   可单独改（前端把它作为初值预选，不锁死）。
+* **默认接入安全管控**（开 / 关）。开启后各创建入口预选「接入安全管控」：把面板
+  公钥写进 cloud-init，机器起来后自动登记为受管主机。与克隆方式一样只是初值，
+  用户在下单页仍可单独关掉（或打开）。
 
 约定：显式填写优先 → 其次面板默认 → 都没有则不干预（DNS 保持继承 DHCP / RA，
-克隆方式按链接克隆）。
+克隆方式按链接克隆，接入安全管控不勾选）。
 """
 from __future__ import annotations
 
@@ -36,8 +39,9 @@ def normalize_dns(value: Any) -> str:
 
 
 def _empty_defaults() -> Dict[str, Any]:
-    """未配置时的取值：DNS 不干预、克隆方式为链接克隆（PVE 侧的默认行为）。"""
-    return {"dns": "", "full_clone": False}
+    """未配置时的取值：DNS 不干预、克隆方式为链接克隆（PVE 侧的默认行为），
+    接入安全管控不勾选（保持该功能上线以来的默认行为）。"""
+    return {"dns": "", "full_clone": False, "manage": False}
 
 
 async def get_vm_defaults() -> Dict[str, Any]:
@@ -55,13 +59,20 @@ async def get_vm_defaults() -> Dict[str, Any]:
     return {
         "dns": normalize_dns(data.get("dns")),
         "full_clone": bool(data.get("full_clone")),
+        "manage": bool(data.get("manage")),
     }
 
 
 async def set_vm_defaults(
-    dns: Optional[str], full_clone: Optional[bool] = None
+    dns: Optional[str],
+    full_clone: Optional[bool] = None,
+    manage: Optional[bool] = None,
 ) -> Dict[str, Any]:
-    payload = {"dns": normalize_dns(dns), "full_clone": bool(full_clone)}
+    payload = {
+        "dns": normalize_dns(dns),
+        "full_clone": bool(full_clone),
+        "manage": bool(manage),
+    }
     await store.set_setting(VM_DEFAULTS_KEY, json.dumps(payload, ensure_ascii=False))
     return payload
 

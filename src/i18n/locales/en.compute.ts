@@ -1299,6 +1299,21 @@ export const enCompute: Partial<Record<MessageKey, string>> = {
   'templates.colDisk': 'Disk',
   'templates.colTags': 'Tags',
   'templates.colActions': 'Actions',
+  /* ---- Featured images for Quick Deploy ---- */
+  'templates.featuredAdd': 'Show in Quick Deploy',
+  'templates.featuredRemove': 'Remove from Quick Deploy',
+  'templates.featuredCount': 'Quick Deploy defaults: {n} selected',
+  'templates.featuredEmpty': 'No Quick Deploy defaults yet',
+  'templates.featuredHint': 'Quick Deploy shows only the images selected here, sorted by system disk size (smallest first). The number of cards adapts to the available width; the rest are under “More templates”.',
+  'templates.featuredCountLxc': 'Container Quick Deploy defaults: {n} selected',
+  'templates.featuredEmptyLxc': 'No container Quick Deploy defaults yet',
+  'templates.featuredHintLxc': 'Container Quick Deploy shows only the system templates selected here, sorted by file size (smallest first). The number of cards adapts to the available width; the rest are under “More templates”.',
+  'templates.featuredClear': 'Clear',
+  'templates.featuredCleared': 'Quick Deploy defaults cleared',
+  'templates.featuredPrune': 'Remove stale ({n})',
+  'templates.featuredPruned': 'Stale Quick Deploy defaults removed',
+  'templates.featuredSaved': 'Quick Deploy defaults updated',
+  'templates.featuredSaveFailed': 'Failed to save Quick Deploy defaults',
   'templates.coresValue': '{count} cores',
   'templates.clone': 'Clone',
   'templates.viewDetail': 'View details',
@@ -2224,9 +2239,13 @@ export const enCompute: Partial<Record<MessageKey, string>> = {
   'quickDeploy.specTierMeta': '{tier} · {n} presets',
 'quickDeploy.currentConfig': 'Current',
   'quickDeploy.moreTemplates': 'More templates',
+  'quickDeploy.featuredUnavailable': 'The configured Quick Deploy images are unavailable on this node (shared storage may be required); showing all available templates instead.',
   'quickDeploy.ipDhcp': 'DHCP (automatic)',
   'quickDeploy.ipNoStatic': 'No static address available',
-  'quickDeploy.errStaticIpUnavailable': 'No static address is available; switch to DHCP or ask an admin to configure an IP pool',
+  'quickDeploy.errStaticIpUnavailable': 'Enter an IP address, or switch to DHCP',
+  'quickDeploy.errStaticIpInvalid': 'Invalid IP address format (e.g. 172.16.149.21)',
+  'quickDeploy.errStaticIpGateway': 'That address is the gateway of the selected subnet — pick another one',
+  'quickDeploy.errStaticIpOutside': 'That address is outside the selected subnet',
   'quickDeploy.ipPoolAssign': 'Assigned from pool',
   'quickDeploy.bridgeMissing': 'No bridge selected',
   'quickDeploy.labelName': 'Name',
@@ -2322,7 +2341,7 @@ export const enCompute: Partial<Record<MessageKey, string>> = {
   'quickDeploy.nicTitle': 'NIC {index}',
   'quickDeploy.labelIpMode': 'IP assignment',
   'quickDeploy.ipModeStatic': 'Static',
-  'quickDeploy.ipModeStaticDesc': 'Takes a free address from the subnet',
+  'quickDeploy.ipModeStaticDesc': 'Takes a free address from the subnet — editable',
   'quickDeploy.ipModeDhcpDesc': 'Assigned by the DHCP server in the subnet',
   'quickDeploy.batchDhcpOnly':
     'Extra NICs use DHCP in batch creation — if a matching pool has free addresses, the panel assigns one per guest automatically',
@@ -2350,11 +2369,15 @@ export const enCompute: Partial<Record<MessageKey, string>> = {
   'quickDeploy.batchIpOutsideRow': 'Outside the selected subnet',
   'quickDeploy.batchIpDupRow': 'Same address as another guest',
   'quickDeploy.batchIpErrorFor': '{who}: {problem}',
+  'quickDeploy.singleIpTitle': 'Address',
+  'quickDeploy.singleIpHint':
+    'Prefilled with a free address from the subnet — edit as needed',
+  'quickDeploy.singleIpGuest': 'This deployment',
   'quickDeploy.labelPool': 'Subnet',
   'quickDeploy.poolHint': 'Selected based on the bridge',
   'quickDeploy.noPoolSelected': 'No subnet selected',
   'quickDeploy.staticSegmentHint':
-    'Free addresses in this subnet are used in order; the bridge and VLAN follow the selected subnet.',
+    'A free address from this subnet is filled in automatically and can be edited; the bridge and VLAN follow the selected subnet.',
   'quickDeploy.netBridge': 'Bridge',
   'quickDeploy.netVlan': 'VLAN',
   'quickDeploy.netGateway': 'Gateway',
@@ -2711,10 +2734,36 @@ export const enCompute: Partial<Record<MessageKey, string>> = {
   'incident.isoSection': 'VM isolation',
   'incident.isoSectionHint':
     'Snapshot first, cut the network next, power off last — reverse the order and the scene is gone',
+  /* Page-top posture strip: how many things need attention right now */
+  'incident.overviewAria': 'Incident overview',
+  'incident.tabsAria': 'Incident response sections',
+  'incident.overviewKicker': 'Live posture',
+  'incident.overviewLoadingTitle': 'Reading incident status…',
+  'incident.overviewLoadingHint':
+    'Collecting isolation records and backup check results.',
+  'incident.overviewClearTitle': 'No incident in progress',
+  'incident.overviewClearHint': 'The isolation list is empty and backup checks are clean.',
+  'incident.overviewIsolatedTitle': '{n} VM(s) currently isolated',
+  'incident.overviewIsolatedHint':
+    'Network cut and protection on — collect evidence before releasing.',
+  'incident.overviewIssueTitle': '{n} backup(s) need attention',
+  'incident.overviewIssueHint':
+    'Protected backups were deleted or changed — check the storage first.',
+  'incident.metric.isolated': 'Isolation records',
+  'incident.metric.isolatedHint':
+    'Recorded by the panel; live state still comes from PVE',
+  'incident.metric.issue': 'Backup issues',
+  'incident.metric.issueHint': 'Missing / modified',
+  'incident.metric.issueNone': 'All checks clean',
+  'incident.isolatedShort': 'Isolated',
+  'incident.optionsStep': 'Response actions',
+  'incident.optionsStepHint': 'Applied to the VM selected above',
+  'incident.previewLive': 'Updates with your selection',
+  'incident.previewFoot':
+    'Actions are written to the audit log; the forensic snapshot is the only disk evidence and cannot be recreated once disabled.',
+  'incident.protectFormTitle': 'Register a protected backup',
+  'incident.protectFormHint': 'Pick a node and storage, then the archive to protect',
   /* Isolation list: actions recorded by the panel, still visible after a refresh */
-  'incident.isoListSection': 'Isolation list',
-  'incident.isoListSectionHint':
-    'Isolations recorded by the panel; they survive a page refresh (the live state still comes from PVE)',
   'incident.isoListTitle': 'Isolated VMs ({n})',
   'incident.isoListSubtitle':
     'Release an isolation right here; this list is only an index — per-VM state is read from PVE',
@@ -2728,9 +2777,6 @@ export const enCompute: Partial<Record<MessageKey, string>> = {
   'incident.isoColNics': 'NICs cut',
   'incident.isoColSnapshot': 'Forensic snapshot',
   'incident.isoStatePartial': 'Partial failure',
-  'incident.targetTitle': 'Target and actions',
-  'incident.targetSubtitle':
-    'Isolation is an irreversible scene-preservation action: check the status before acting',
   'incident.needPermTitle': 'The "Emergency isolation" permission is required',
   'incident.needPermPre': 'Your account lacks the ',
   'incident.needPermMid':
@@ -2850,6 +2896,8 @@ export const enCompute: Partial<Record<MessageKey, string>> = {
   'incident.powerOnConfirm': 'Power on',
   'incident.powerOnRequire': 'power on',
   'vmCreate.ciManage': 'Add to security monitoring',
+  'vmCreate.ciManageDefaultOn': 'on by default',
+  'vmCreate.ciManageDefaultOff': 'off by default',
   'vmCreate.ciManageHint':
     'Writes the panel public key into cloud-init and registers the VM as a managed host once it boots (the panel’s shared key pair is used, and the host key is trusted on first connect). The address is known, so it is registered right away. You can skip it — hosts can always be added by hand later.',
   'vmCreate.ciManageDhcpHint':

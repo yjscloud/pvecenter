@@ -331,6 +331,10 @@ async def collect_vms(
         # 而「按归属过滤」正是靠 connection_id 拼 ref 的 —— 留空会让普通用户在
         # 单连接请求里看不到自己的机器（跨主机的 ref 对不上）。
         cid = requested_connection()
+        # 区域管理员越区指定连接：必须在**取数之前**拒绝。只在结果上过滤的话，
+        # 面板会先向区域外的 PVE 发请求，再把上游错误（503）原样透给前端，
+        # 与 /nodes 的 403 口径不一致。
+        security.ensure_region_allowed(user, cid)
         profile = next(
             (c for c in store.get_connections() if str(c.get("id")) == cid),
             None,
@@ -3049,6 +3053,14 @@ async def clone_vm(
     request: Request,
     user: Dict[str, Any] = Depends(security.require_permission("vm.clone")),
 ) -> Dict[str, Any]:
+    if not payload.confirm:
+        raise HTTPException(
+            status_code=400,
+            detail=i18n.pick(
+                "克隆会创建一台新虚拟机，请显式确认后再提交（confirm=true）",
+                "Cloning creates a new VM; set confirm=true to proceed",
+            ),
+        )
     client = get_client()
 
     # VMID 由系统分配：克隆不需要用户填号。PVE 的 nextid 会跳过已被占用的号，

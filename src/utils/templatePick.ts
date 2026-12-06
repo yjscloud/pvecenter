@@ -59,7 +59,7 @@ export interface TemplatePickItem {
   /**
    * 排序用的容量（字节）：虚拟机模板取系统盘，容器模板取模板文件大小。
    *
-   * 快捷卡按它从大到小排；未知（`null`）排在最后。与卡片上显示的那一列
+   * 快捷卡按它从小到大排；未知（`null`）排在最后。与卡片上显示的那一列
    * （虚拟机 `metaText` 的磁盘、容器 `sizeText` 的大小）同源，不会出现
    * 「看着 20G 却排在 100G 前面」。
    */
@@ -357,6 +357,28 @@ export function normalizedTemplateName(name: string): string {
 }
 
 /**
+ * 镜像聚合键：**一张镜像**在多个节点 / 多个连接上的副本共用一个键。
+ *
+ * 快速部署默认镜像配置按它匹配，而不是按 `node:vmid` —— 否则管理员在 A 节点
+ * 勾了一张模板，换到 B 节点部署时就认不出来（B 节点上那份是另一个 VMID）。
+ * 名称读不出来时退回副本身份，至少不会把无关镜像并成一张。
+ */
+export function templateImageKey(item: {
+  name?: string | null;
+  ostype?: string | null;
+  connection_id?: string;
+  node?: string;
+  vmid?: number;
+  /** lxc 的 vztmpl 文件没有 VMID，用 volid 兜底 */
+  volid?: string;
+}): string {
+  const family = templateFamily({ name: item.name ?? '', ostype: item.ostype });
+  const name = normalizedTemplateName(item.name ?? '');
+  const fallback = `${item.connection_id ?? ''}|${item.node ?? ''}|${item.vmid ?? item.volid ?? ''}`;
+  return `${family.key}|${name || fallback}`;
+}
+
+/**
  * 把候选按「同一张镜像」聚合成行。
  *
  * `preferredNode` 传入目标节点时，代表项优先取该节点上的那份 —— 快速部署默认
@@ -368,10 +390,9 @@ export function clusterTemplateItems(
 ): TemplateCluster[] {
   const buckets = new Map<string, TemplatePickItem[]>();
   for (const item of items) {
-    const family = templateFamily(item);
-    const name = normalizedTemplateName(item.name);
-    /* 名称读不出来（只剩 `模板 9000` 这类兜底名）时不合并，按 value 各自成行 */
-    const key = `${family.key}|${name || item.value}`;
+    /* 名称读不出来（只剩 `模板 9000` 这类兜底名）时退回 value，各自成行。
+       与默认镜像配置共用同一个键函数，两边不会各算一套。 */
+    const key = templateImageKey(item);
     const list = buckets.get(key);
     if (list) list.push(item);
     else buckets.set(key, [item]);

@@ -2,15 +2,15 @@
 
 下发的机器有两条交付渠道，缺一不可：
 
-* **站内消息** —— 顶栏铃铛里当场能看到地址、账号、口令。口令尤其要紧：它只在
-  这一次下发时存在（面板不落库），审计里也刻意只记「有没有设」（见 routers/lxc.py），
-  所以这条消息往往就是用户拿到它的唯一机会；
+* **站内消息** —— 顶栏铃铛里当场能看到地址、账号，但**不写口令**。通知落库、
+  会长期保留，把明文 root 口令写进正文等于把一次性凭据变成长期凭据；创建时
+  用户自己设置的口令只留在创建过程里，面板不保存，忘记就在客户机内重置。
+  审计里也只记「有没有设」（见 routers/lxc.py）；
 * **邮件** —— 人不会一直盯着面板，而机器建完通常要过几分钟才需要连接信息。发不发、
   发给谁完全由该用户自己的「告警邮件」开关决定（复用 :func:`alerting.send_alert_email`
   那一套判断：没开就一条都不发），绝不越过用户去打扰他。
 
-刻意不做的事：口令不进审计日志，也不写进任何长期留存的地方。通知是**一次性交付**，
-没收到就重新下发一次 —— 这比「到处留一份口令」安全得多。
+刻意不做的事：口令不进审计日志，也不写进通知或任何长期留存的地方。
 """
 from __future__ import annotations
 
@@ -186,15 +186,17 @@ def _body(info: DeployInfo) -> str:
     row(i18n.pick("网络", "Network"), network)
 
     row(i18n.pick("账号", "Account"), info.username)
-    row(i18n.pick("口令", "Password"), info.password)
 
+    # 口令不进通知正文：通知会落库并长期保留，写进去就从一次性凭据变成
+    # 长期凭据。创建时用户自己设置的口令只用于本次下发，面板不保存。
     if info.password:
         rows.append("")
         rows.append(
             i18n.pick(
-                "口令只在这次下发时给出，面板不会保存它 —— 请尽快登录并改掉。",
-                "This password is handed out once and is not stored by the panel — "
-                "log in and change it soon.",
+                "口令：使用创建时设置的口令，面板不在通知中保存；如已遗忘，"
+                "请在客户机内重置。",
+                "Password: the one you set at creation; the panel does not keep it "
+                "in notifications. Reset it inside the guest if lost.",
             )
         )
     return "\n".join(rows)
@@ -228,7 +230,7 @@ async def notify_deployed(user: Dict[str, Any], info: DeployInfo) -> None:
             # 这封邮件走的是**告警邮件**那套通道（同一个开关、同一套模板）。不加
             # 记号的话，收件人在「告警邮件」里看到的是一封标题为「已下发容器：xxx」
             # 的信，反过来会以为这次下发途中报过警。站内信不加：那边 ``kind=deploy``
-            # 已经分了类，而口令就在正文第一屏，别在标题上挤掉信息。
+            # 已经分了类，别在标题上挤掉连接信息。
             subject = i18n.pick("[下发通知] ", "[Deploy notice] ") + title
             sent, detail = await alerting.send_alert_email(owner, subject, body)
         if not sent:

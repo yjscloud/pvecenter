@@ -1496,6 +1496,25 @@ async def update_audit_ip(row_id: int, ip: str, detail: str) -> None:
         await db.commit()
 
 
+async def first_audit_time(target: str, actions: Sequence[str]) -> float:
+    """某个资源最早一次指定动作的时间（Unix 秒）；没有记录返回 0。
+
+    只用于一次性回填（如服务端的添加日期）：不给通用列表接口加聚合查询，
+    也避免为了显示一个日期去扫整张审计表。
+    """
+    names = [str(action) for action in actions if str(action)]
+    if not target or not names:
+        return 0.0
+    marks = ", ".join("?" for _ in names)
+    async with database.connect() as db:
+        cursor = await db.execute(
+            f"SELECT MIN(timestamp) FROM audit_log WHERE target = ? AND action IN ({marks})",
+            [target, *names],
+        )
+        row = await cursor.fetchone()
+    return float(row[0] or 0.0) if row else 0.0
+
+
 async def list_audit(
     limit: int = 100,
     offset: int = 0,

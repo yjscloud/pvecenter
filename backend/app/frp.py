@@ -12,6 +12,7 @@ import signal
 import subprocess
 import tarfile
 import tempfile
+import threading
 import time
 import uuid
 from pathlib import Path, PurePosixPath
@@ -19,7 +20,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import httpx
 
-from . import ownership, store
+from . import ownership, store, tenants
 from .config import DATA_DIR
 
 logger = logging.getLogger(__name__)
@@ -32,8 +33,17 @@ AUTOSTART_KEY = "frp_auto_restart"
 # 每 60 秒拉一次又崩一次，日志会被刷爆、真正的报错反而被淹掉。
 _RETRY_DELAYS = [60.0, 120.0, 300.0, 600.0, 900.0]
 
-_failures = 0
-_next_attempt_at = 0.0
+#: 每次拉起进程前写进日志的分隔行前缀（``=== 启动 2026-... ===``）。
+#: 日志是追加写的，「这次启动之后发生了什么」全靠它划界 —— 见 log_summary()。
+_START_MARKER = '=== 启动 '
+
+# 逐台的失败计数与退避截止时间。
+#
+# 用「按服务端分开」的一对字典而不是全局一个计数：一台连不上 frps 进入 15 分钟
+# 退避后，如果共用同一个截止时间，另一台本来正常的服务端也会被一起拦住，
+# 明明该拉起的却一直不拉起 —— 界面上就是「一台在跑、另一台怎么点都不起来」。
+_failures_by_server: Dict[str, int] = {}
+_next_attempt_by_server: Dict[str, float] = {}
 
 DEFAULT_CONFIG: Dict[str, Any] = {
     "server_addr": "",
@@ -46,6 +56,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
 _PROXY_NAME_BAD = re.compile(r"[^A-Za-z0-9_-]+")
 
 BIN_DIR = DATA_DIR / "frp"
+# ``default`` 这台沿用旧目录：升级后原来在跑的 frpc 不用挪配置 / 日志就能继续跑。
 CONFIG_PATH = BIN_DIR / "frpc.toml"
 LOG_PATH = BIN_DIR / "frpc.log"
 PID_PATH = BIN_DIR / "frpc.pid"
@@ -56,7 +67,43 @@ DOWNLOAD_URL = (
     f"v{FRP_VERSION}/frp_{FRP_VERSION}_linux_amd64.tar.gz"
 )
 
-_process: Optional[subprocess.Popen] = None
+# 每台服务端各自一个 frpc 子进程（frpc 一次只能连一台 frps）。
+_processes: Dict[str, subprocess.Popen] = {}
+
+# 每台服务端一把锁，串行化「判断在不在跑 → 停 → 写配置 → Popen → 写 pid」。
+#
+# 没有它就会出现重复进程：``start`` 会被三个入口并发调用（HTTP 处理、看护作业、
+# 规则变更后的 ``restart_if_running``），而它内部要 sleep 1.5 秒探活 —— 这期间
+# 第二个调用已经通过 ``is_running`` 判定「没在跑」（pid 文件还没写），于是再
+# Popen 一份。多份 frpc 连同一个 frps 会互相抢同名代理，日志刷满
+# ``proxy already exists``，而真正生效的只有先连上的那一个。
+#
+# 用 RLock 而不是 Lock：``start`` 内部会调 ``stop``，同一线程要能重入。
+_locks: Dict[str, threading.RLock] = {}
+_locks_guard = threading.Lock()
+
+
+def _lock_for(server_id: str) -> threading.RLock:
+    sid = normalise_server_id(server_id, DEFAULT_SERVER_ID)
+    with _locks_guard:
+        lock = _locks.get(sid)
+        if lock is None:
+            lock = threading.RLock()
+            _locks[sid] = lock
+        return lock
+
+
+def _server_paths(server_id: str) -> Tuple[Path, Path, Path]:
+    """一台服务端的 ``(配置, 日志, PID)`` 路径。
+
+    默认服务端仍用 ``data/frp/frpc.*``（与升级前一致）；其余各占一个子目录，
+    互不覆盖 —— 否则第二台一连上就会把第一台的配置和日志一起顶掉。
+    """
+    sid = normalise_server_id(server_id, DEFAULT_SERVER_ID)
+    if sid == DEFAULT_SERVER_ID:
+        return CONFIG_PATH, LOG_PATH, PID_PATH
+    folder = BIN_DIR / "servers" / sid
+    return folder / "frpc.toml", folder / "frpc.log", folder / "frpc.pid"
 
 
 def _port(value: Any, default: int) -> int:
@@ -91,15 +138,19 @@ def normalise(raw: Any) -> Dict[str, Any]:
     return cfg
 
 
-def render_toml(cfg: Dict[str, Any]) -> str:
-    """把面板配置渲染成 frpc.toml。"""
+def render_toml(cfg: Dict[str, Any], log_path: Optional[str] = None) -> str:
+    """把面板配置渲染成 frpc.toml。
+
+    ``log_path`` 每台服务端各不相同（一个进程一份日志）；不传时沿用旧的
+    全局日志路径，兼容旧调用方与测试。
+    """
     lines: List[str] = [
         'serverAddr = ' + json.dumps(cfg['server_addr']),
         'serverPort = ' + str(cfg['server_port']),
         'auth.method = "token"',
         'auth.token = ' + json.dumps(cfg['token']),
         'log.level = "info"',
-        'log.to = ' + json.dumps(str(LOG_PATH)),
+        'log.to = ' + json.dumps(str(log_path or LOG_PATH)),
         'log.maxDays = 3',
     ]
     for item in cfg['proxies']:
@@ -122,15 +173,36 @@ def render_toml(cfg: Dict[str, Any]) -> str:
 # 只有管理员能改；穿透规则则是「每个人把自己的服务暴露出去」，按用户隔离。
 # 但 frpc 只有一个进程、一份配置文件，所以运行时用的是两者合并后的结果。
 # ---------------------------------------------------------------------------
-SERVER_KEY = "frp_server"
+SERVER_KEY = "frp_server"  # 旧版单服务端配置：仅用于迁移与兼容读取
+SERVERS_KEY = "frp_servers"  # 新版：可配置多个 frps 服务端
 RULES_KEY = "frp_rules"
 LEGACY_KEY = "frp_config"
 
+DEFAULT_SERVER_ID = "default"
+
 DEFAULT_SERVER: Dict[str, Any] = {
+    "id": DEFAULT_SERVER_ID,
+    "name": "",
     "server_addr": "",
     "server_port": 7000,
     "public_addr": "",
     "token": "",
+    # 节点开放范围：默认全部用户可用；关掉后只有 allowed_users 里的用户、
+    # 或 allowed_tenants 里的租户成员能建规则 / 让规则生效。管理员在
+    # 「frps 服务端」弹窗里设置（用户与租户二选一）。
+    "open_to_all": True,
+    "allowed_users": [],
+    "allowed_tenants": [],
+    # 只读 API 网关（见 scripts/setup-frps-api-gateway.sh）：安装完成后由脚本
+    # 回调面板登记。令牌与证书只在服务端保存，接口只下发「是否已接入」。
+    "gateway_url": "",
+    "gateway_token": "",
+    "gateway_cert": "",
+    "gateway_metrics": False,
+    "gateway_registered_at": 0,
+    # 服务端加入面板的时间（Unix 秒）。旧数据没有这个字段，读出来是 0；
+    # 启动时会尝试从审计日志里那次 create / auto-create 回填一次。
+    "created_at": 0,
 }
 
 
@@ -161,15 +233,149 @@ def normalise_public_addr(raw: Any) -> str:
     return text[:255]
 
 
-def normalise_server(raw: Any) -> Dict[str, Any]:
+def normalise_server_id(raw: Any, fallback: str = "") -> str:
+    """服务端 id：只保留能安全拼进目录名的字符；认不出来就退回 fallback。"""
+    text = re.sub(r"[^A-Za-z0-9_-]+", "-", str(raw or "")).strip("-")[:40]
+    return text or fallback
+
+
+def normalise_allowed_users(raw: Any) -> List[str]:
+    """节点开放名单：去空白、去重、限长；忽略非字符串条目。
+
+    名单按用户名存（账号删掉后残留的名字不影响任何人，重新建同名账号会
+    再次可用）。不在写入时校验用户是否存在：管理员可能先配节点、后建账号，
+    而且删账号时没必要回头洗一遍所有节点。
+    """
+    if not isinstance(raw, (list, tuple)):
+        return []
+    out: List[str] = []
+    seen: set = set()
+    for item in raw:
+        name = str(item or "").strip()[:64]
+        if name and name not in seen:
+            seen.add(name)
+            out.append(name)
+    return out[:200]
+
+
+def normalise_allowed_tenants(raw: Any) -> List[str]:
+    """节点开放租户名单：租户 id 是 slug，统一小写、去掉非法字符后去重。
+
+    与用户名名单同样的处理：不在写入时校验租户是否存在（管理员可能先配节点、
+    后建租户；删租户时也没必要回头洗一遍所有节点）。租户被删 / 停用后名单里
+    的 id 只是匹配不上，不会影响其他租户的成员。
+    """
+    if not isinstance(raw, (list, tuple)):
+        return []
+    out: List[str] = []
+    seen: set = set()
+    for item in raw:
+        tid = re.sub(r"[^a-z0-9_-]+", "-", str(item or "").strip().lower()).strip("-")[:64]
+        if tid and tid not in seen:
+            seen.add(tid)
+            out.append(tid)
+    return out[:100]
+
+
+def normalise_server(raw: Any, fallback_id: str = DEFAULT_SERVER_ID) -> Dict[str, Any]:
+    """一条 frps 服务端配置。
+
+    ``fallback_id`` 是「这条数据没带 id」时的归属：读旧版单服务端配置时要固定
+    落到 ``default``（沿用原来的目录与进程），而新建服务端时传空串，让调用方
+    生成一个新的 id —— 否则第二条配置会覆盖掉 ``default``。
+    """
     cfg: Dict[str, Any] = dict(DEFAULT_SERVER)
+    cfg["id"] = normalise_server_id(
+        raw.get("id") if isinstance(raw, dict) else None,
+        fallback_id,
+    ) or uuid.uuid4().hex[:12]
     if not isinstance(raw, dict):
         return cfg
+    cfg["name"] = str(raw.get("name") or "").strip()[:64]
     cfg["server_addr"] = str(raw.get("server_addr") or "").strip()
     cfg["server_port"] = _port(raw.get("server_port"), 7000)
     cfg["public_addr"] = normalise_public_addr(raw.get("public_addr"))
     cfg["token"] = str(raw.get("token") or "")
+    # 旧数据没有这两个字段：默认对所有用户开放，行为不变。
+    # 开放状态下名单仍然保留：临时放开再收回时，管理员不必重选一遍。
+    open_raw = raw.get("open_to_all", True)
+    if isinstance(open_raw, str):
+        cfg["open_to_all"] = open_raw.strip().lower() not in ("0", "false", "no", "off")
+    else:
+        cfg["open_to_all"] = open_raw is not False
+    cfg["allowed_users"] = normalise_allowed_users(raw.get("allowed_users"))
+    cfg["allowed_tenants"] = normalise_allowed_tenants(raw.get("allowed_tenants"))
+    # 网关注册信息：普通编辑（PUT /servers/{id}）会带整条旧记录合并进来，
+    # 所以这里必须原样保留，不能被一次改名 / 改端口顺手清掉。
+    cfg["gateway_url"] = str(raw.get("gateway_url") or "").strip()[:255]
+    cfg["gateway_token"] = str(raw.get("gateway_token") or "")
+    cfg["gateway_cert"] = str(raw.get("gateway_cert") or "")
+    gw_metrics = raw.get("gateway_metrics", False)
+    if isinstance(gw_metrics, str):
+        cfg["gateway_metrics"] = gw_metrics.strip().lower() in ("1", "true", "yes", "on")
+    else:
+        cfg["gateway_metrics"] = gw_metrics is True
+    try:
+        cfg["gateway_registered_at"] = int(raw.get("gateway_registered_at") or 0)
+    except (TypeError, ValueError):
+        cfg["gateway_registered_at"] = 0
+    # 添加时间只由创建路径写入；这里必须原样保留，否则每次改名 / 改端口
+    # 都会把「添加日期」刷成今天。
+    cfg["created_at"] = int(_epoch(raw.get("created_at")))
     return cfg
+
+
+def server_allows(
+    server: Dict[str, Any], username: str, tenant_id: str = ""
+) -> bool:
+    """这个用户能否使用这台 frps（建规则 / 已有规则生效）。
+
+    ``open_to_all`` 缺失按开放处理：升级前的节点不该因为新字段而突然停掉
+    所有隧道。名单为空且关闭开放 = 只保留已有配置，谁都建不了新规则。
+
+    按用户与按租户是**并集**：名单里直接列出的用户名、以及所列租户的成员都
+    可用。界面一次只用一种，但数据上同时存在时不该互相否定。
+    """
+    if server.get("open_to_all", True):
+        return True
+    if str(username or "") in set(server.get("allowed_users") or []):
+        return True
+    return bool(tenant_id and tenant_id in set(server.get("allowed_tenants") or []))
+
+
+async def user_tenant_map() -> Dict[str, str]:
+    """用户名 → 租户 id。只给「按租户限制」的节点用，按需查一次账号表。"""
+    rows = await store.list_users()
+    out: Dict[str, str] = {}
+    for row in rows:
+        name = str(row.get("username") or "")
+        if name:
+            out[name] = str(row.get("tenant_id") or "").strip() or tenants.DEFAULT_TENANT_ID
+    return out
+
+
+
+def normalise_servers(raw: Any) -> List[Dict[str, Any]]:
+    """服务端列表：去重 id、丢弃完全没填地址的空条目。"""
+    if not isinstance(raw, list):
+        return []
+    out: List[Dict[str, Any]] = []
+    seen: set = set()
+    for item in raw:
+        server = normalise_server(item, fallback_id="")
+        if not server["server_addr"]:
+            continue
+        if server["id"] in seen:
+            server["id"] = uuid.uuid4().hex[:12]
+        seen.add(server["id"])
+        out.append(server)
+    return out
+
+
+def server_label(server: Dict[str, Any]) -> str:
+    """服务端的展示名：优先用管理员填的名称，否则用地址。"""
+    return str(server.get("name") or server.get("server_addr") or "").strip()
+
 
 
 def normalise_guest_ref(raw: Any) -> str:
@@ -190,6 +396,17 @@ def normalise_guest_ref(raw: Any) -> str:
     return f"{connection or '-'}:{node}:{vmid}"
 
 
+def _epoch(value: Any) -> float:
+    """把存下来的时间戳读成 Unix 秒；读不出来（旧数据 / 手改过的 JSON）当 0。
+
+    0 在界面上就是「—」：给存量规则编一个时间只会让人误以为它真是那天建的。
+    """
+    try:
+        return float(value or 0)
+    except (TypeError, ValueError):
+        return 0.0
+
+
 def normalise_rule(raw: Any, username: str = "") -> Dict[str, Any]:
     """把一条规则规整成落库形状（**只用于存储层，不用于校验请求**）。
 
@@ -200,6 +417,9 @@ def normalise_rule(raw: Any, username: str = "") -> Dict[str, Any]:
 
     ``guest_ref`` 是后加的**关联线索**（不是鉴权字段本身）：老规则没有它，
     读出来是空串，表现为「未关联」，既不会被误停，也不会被误放行。
+
+    ``created_at`` 只在**新建**时由路由写入：这里必须原样保留，否则每次保存
+    （改个名字、重新关联）都会把创建时间抹掉。
     """
     item = raw if isinstance(raw, dict) else {}
     return {
@@ -211,6 +431,10 @@ def normalise_rule(raw: Any, username: str = "") -> Dict[str, Any]:
         "local_port": _port(item.get("local_port"), 80),
         "remote_port": _port(item.get("remote_port"), 10000),
         "guest_ref": normalise_guest_ref(item.get("guest_ref")),
+        # 规则属于哪台 frps。旧数据没有这个字段：归到 default（迁移时也正是
+        # 旧单服务端配置的 id），既不丢规则，也不会把历史隧道改到别台上。
+        "server_id": normalise_server_id(item.get("server_id"), DEFAULT_SERVER_ID),
+        "created_at": _epoch(item.get("created_at")),
     }
 
 
@@ -220,20 +444,68 @@ def normalise_rules(raw: Any) -> List[Dict[str, Any]]:
     return [normalise_rule(r) for r in raw]
 
 
-async def load_server() -> Dict[str, Any]:
-    raw = await store.get_setting(SERVER_KEY)
-    if not raw:
-        return normalise_server(None)
+async def load_servers() -> List[Dict[str, Any]]:
+    """全部 frps 服务端配置。新版没有数据时回落到旧版单条配置。"""
+    raw = await store.get_setting(SERVERS_KEY)
+    if raw:
+        try:
+            return normalise_servers(json.loads(raw))
+        except ValueError:
+            return []
+    legacy = await store.get_setting(SERVER_KEY)
+    if not legacy:
+        return []
     try:
-        return normalise_server(json.loads(raw))
+        server = normalise_server(json.loads(legacy), fallback_id=DEFAULT_SERVER_ID)
     except ValueError:
-        return normalise_server(None)
+        return []
+    if not server["server_addr"]:
+        return []
+    return [server]
+
+
+async def save_servers(servers: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    cleaned = normalise_servers(servers)
+    await store.set_setting(SERVERS_KEY, json.dumps(cleaned, ensure_ascii=False))
+    return cleaned
+
+
+async def find_server(server_id: str) -> Optional[Dict[str, Any]]:
+    wanted = normalise_server_id(server_id)
+    for server in await load_servers():
+        if server["id"] == wanted:
+            return server
+    return None
+
+
+async def load_server() -> Dict[str, Any]:
+    """旧接口口径：第一台服务端（没有配置时返回空配置）。"""
+    servers = await load_servers()
+    return dict(servers[0]) if servers else normalise_server(None)
 
 
 async def save_server(cfg: Dict[str, Any]) -> Dict[str, Any]:
-    cleaned = normalise_server(cfg)
-    await store.set_setting(SERVER_KEY, json.dumps(cleaned, ensure_ascii=False))
+    """旧接口口径：写入第一台服务端（没有就新建一台 default）。"""
+    cleaned = normalise_server(cfg, fallback_id=DEFAULT_SERVER_ID)
+    servers = await load_servers()
+    if servers:
+        servers[0] = cleaned
+    else:
+        servers = [cleaned]
+    await save_servers(servers)
     return cleaned
+
+
+def rules_for_server(
+    rules: List[Dict[str, Any]], server_id: str
+) -> List[Dict[str, Any]]:
+    """按服务端筛规则；旧规则没有 server_id 时视为 default。"""
+    wanted = normalise_server_id(server_id)
+    return [
+        rule
+        for rule in rules
+        if normalise_server_id(rule.get("server_id"), DEFAULT_SERVER_ID) == wanted
+    ]
 
 
 async def load_rules() -> List[Dict[str, Any]]:
@@ -322,11 +594,28 @@ async def save_grants(grants: Dict[str, List[str]]) -> Dict[str, List[str]]:
 
 
 async def migrate_legacy() -> None:
-    """把旧的单一 frp_config 拆成服务端配置 + 规则（仅执行一次）。
+    """把旧配置迁移到「多服务端 + 带 server_id 的规则」结构（仅执行一次）。
+
+    两段迁移互不干扰：
+
+      1. ``frp_server``（旧单服务端）→ ``frp_servers`` 里的一条 ``default``；
+      2. 更早的 ``frp_config``（服务端 + 代理混在一起）→ 服务端 + 规则。
 
     旧规则没有归属，交给管理员（username 留空即视为无主，只有管理员可见可改）。
     """
-    if await store.get_setting(SERVER_KEY) or await store.get_setting(RULES_KEY):
+    if not await store.get_setting(SERVERS_KEY):
+        raw_server = await store.get_setting(SERVER_KEY)
+        if raw_server:
+            try:
+                old_server = normalise_server(
+                    json.loads(raw_server), fallback_id=DEFAULT_SERVER_ID
+                )
+            except ValueError:
+                old_server = None
+            if old_server and old_server["server_addr"]:
+                await save_servers([old_server])
+
+    if await store.get_setting(RULES_KEY):
         return
     raw = await store.get_setting(LEGACY_KEY)
     if not raw:
@@ -335,14 +624,49 @@ async def migrate_legacy() -> None:
         old = normalise(json.loads(raw))
     except ValueError:
         return
-    await save_server(
-        {
-            "server_addr": old.get("server_addr", ""),
-            "server_port": old.get("server_port", 7000),
-            "token": old.get("token", ""),
-        }
+    if not await store.get_setting(SERVERS_KEY) and old.get("server_addr"):
+        await save_servers(
+            [
+                normalise_server(
+                    {
+                        "server_addr": old.get("server_addr", ""),
+                        "server_port": old.get("server_port", 7000),
+                        "token": old.get("token", ""),
+                    },
+                    fallback_id=DEFAULT_SERVER_ID,
+                )
+            ]
+        )
+    await save_rules(
+        [normalise_rule({**p, "server_id": DEFAULT_SERVER_ID}) for p in old.get("proxies", [])]
     )
-    await save_rules([normalise_rule(p) for p in old.get("proxies", [])])
+
+
+#: 审计日志里代表「服务端被创建」的两个动作：手动新增与网关自动建机。
+SERVER_CREATE_ACTIONS = ("frp.server.create", "frp.server.auto-create")
+
+
+async def backfill_server_created_at() -> None:
+    """给升级前创建的服务端补上添加日期（仅补缺失项，跑一次就够）。
+
+    旧配置没有 ``created_at``。审计日志里那条 create / auto-create 就是准确
+    的创建时间，查得到就写回；审计已过保留期、查不到则保持 0，界面显示“—”，
+    不拿网关登记时间之类的近似值冒充创建时间。
+    """
+    servers = await load_servers()
+    missing = [server for server in servers if not int(server.get("created_at") or 0)]
+    if not missing:
+        return
+    changed = False
+    for server in missing:
+        when = await store.first_audit_time(
+            f"frp/server/{server.get('id')}", SERVER_CREATE_ACTIONS
+        )
+        if when:
+            server["created_at"] = int(when)
+            changed = True
+    if changed:
+        await save_servers(servers)
 
 
 # ------------------------------------------------- 规则与「当前归属」的对齐
@@ -363,48 +687,79 @@ async def annotate_rules(rules: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
       * 规则没有 ``guest_ref``（存量规则，或管理员指向白名单之外的地址）→ 不判断；
       * 目标机器仍归规则作者 → 有效；
       * 已改派给别人 → 失效，原因里写明现在归谁；
-      * 机器已无归属（被删、被收回、对账清过）→ 失效。
+      * 机器已无归属（被删、被收回、对账清过）→ 失效；
+      * 所在 frps 关闭了「对所有用户开放」且作者既不在用户名单、所属租户也
+        不在租户名单里 → 失效（``stale_kind = "access"``，界面给出另一种说明）。
 
     失效的规则**不删、不改归属**：它仍是作者的一条配置，只是不再参与 frpc 渲染。
-    机器改派回来时它会自动恢复，也留下了「这条隧道为什么不通」的答案。
-    返回新列表（每项一份拷贝），调用方可以安全地再加工。
+    机器改派回来 / 节点重新开放时它会自动恢复，也留下了「这条隧道为什么不通」的
+    答案。返回新列表（每项一份拷贝），调用方可以安全地再加工。
 
     读不到归属表时按「全部失效」处理（fail-closed）：宁可让隧道断，也不能因为
     一次库抖动把一条指向别人机器的通道留在公网上。
     """
     items = list(rules or [])
-    if not any(normalise_guest_ref(r.get("guest_ref")) for r in items):
+    # 节点授权同样在这里判定：规则所属用户不在该 frps 的开放名单里（用户名单
+    # 或所属租户）→ 失效。与「目标机器改派」分开成 stale_kind，界面才能给出
+    # 不同的原因。租户归属只在存在「按租户限制」的节点时才查一次账号表。
+    by_id = {str(s.get("id") or ""): s for s in await load_servers()}
+    restricted = any(not s.get("open_to_all", True) for s in by_id.values())
+    needs_tenants = any(
+        not s.get("open_to_all", True) and s.get("allowed_tenants")
+        for s in by_id.values()
+    )
+    has_guest = any(normalise_guest_ref(r.get("guest_ref")) for r in items)
+    if not has_guest and not restricted:
         return [dict(r) for r in items]
-    try:
-        owners = await ownership.guest_owners_map()
-    except Exception:  # noqa: BLE001 - 见 docstring 的 fail-closed 说明
-        logger.warning("读取归属失败：本轮把所有已关联的穿透规则按失效处理", exc_info=True)
-        owners = {}
+    tenant_by_user = await user_tenant_map() if needs_tenants else {}
+    owners: Dict[str, Dict[str, str]] = {}
+    if has_guest:
+        try:
+            owners = await ownership.guest_owners_map()
+        except Exception:  # noqa: BLE001 - 见 docstring 的 fail-closed 说明
+            logger.warning("读取归属失败：本轮把所有已关联的穿透规则按失效处理", exc_info=True)
+            owners = {}
 
     out: List[Dict[str, Any]] = []
     for rule in items:
         item = dict(rule)
+        item["stale_kind"] = ""
+        item["stale_owner"] = ""
         parts = rule_guest_parts(item.get("guest_ref"))
         if parts is None:
             item["stale"] = False
             item["stale_reason"] = ""
-            out.append(item)
-            continue
-        connection, node, vmid = parts
-        current = ownership.vm_owner_from(owners, node, vmid, connection)
-        owner = str(item.get("username") or "")
-        # stale_owner 是给界面用的**机器可读**字段：原因文案要按用户语言渲染，
-        # 而后端不该替前端决定用哪国话（stale_reason 留作日志 / 兜底展示）。
-        item["stale_owner"] = current or ""
-        if current == owner:
-            item["stale"] = False
-            item["stale_reason"] = ""
-        elif not current:
-            item["stale"] = True
-            item["stale_reason"] = "目标机器已无归属"
         else:
+            connection, node, vmid = parts
+            current = ownership.vm_owner_from(owners, node, vmid, connection)
+            owner = str(item.get("username") or "")
+            # stale_owner 是给界面用的**机器可读**字段：原因文案要按用户语言渲染，
+            # 而后端不该替前端决定用哪国话（stale_reason 留作日志 / 兜底展示）。
+            item["stale_owner"] = current or ""
+            if current == owner:
+                item["stale"] = False
+                item["stale_reason"] = ""
+            elif not current:
+                item["stale"] = True
+                item["stale_reason"] = "目标机器已无归属"
+            else:
+                item["stale"] = True
+                item["stale_reason"] = f"目标机器已改派给 {current}"
+            if item["stale"]:
+                item["stale_kind"] = "guest"
+
+        sid = normalise_server_id(item.get("server_id"), DEFAULT_SERVER_ID)
+        server = by_id.get(sid)
+        owner = str(item.get("username") or "")
+        owner_tenant = tenant_by_user.get(owner, "")
+        # 渲染层（effective_config）是同步函数，拿不到账号表；把归属租户随标注
+        # 带下去，它才能对未标注的输入也做出同样的租户判定。
+        item["owner_tenant"] = owner_tenant
+        if server is not None and not server_allows(server, owner, owner_tenant):
             item["stale"] = True
-            item["stale_reason"] = f"目标机器已改派给 {current}"
+            item["stale_kind"] = "access"
+            item["stale_reason"] = "该服务端未对规则所属用户或租户开放"
+            item["stale_owner"] = ""
         out.append(item)
     return out
 
@@ -491,20 +846,32 @@ async def relink_guests() -> Dict[str, Any]:
 
 
 async def restart_if_running() -> str:
-    """规则集合变了就重启 frpc 让新配置生效；返回错误说明（空串 = 正常）。
+    """规则集合变了就重启**正在运行的服务端**，返回错误说明（空串 = 正常）。
+
+    每台 frps 各自一个 frpc 进程、一份配置（见 ``_server_dir``）；只重启在跑的
+    那些，没启动的服务端不该因为「别人改了条规则」凭空起来。
 
     放在本模块而不是路由层，是为了让「归属变更」也能触发它：改派会让某些规则
     失效，不重启的话那条隧道会一直跑到下一次手工重启为止 —— 也就是这次修复
     想关掉的那个缺口。``start`` 内部有 1.5 秒同步等待，必须丢到线程里跑。
     """
-    if not is_running():
+    servers = await load_servers()
+    if not servers:
         return ""
-    try:
-        cfg = await effective()
-        await asyncio.to_thread(start, cfg)
-    except FrpError as exc:
-        return str(exc)
-    return ""
+    rules = await annotate_rules(await load_rules())
+    names = proxy_names(rules)
+    errors: List[str] = []
+    for server in servers:
+        if not is_running(server["id"]):
+            continue
+        cfg = effective_config(
+            server, rules_for_server(rules, server["id"]), names=names
+        )
+        try:
+            await asyncio.to_thread(start, cfg, server["id"])
+        except FrpError as exc:
+            errors.append(f"{server_label(server)}：{exc}")
+    return "；".join(errors)
 
 
 def _owner_slug(username: Any) -> str:
@@ -567,6 +934,7 @@ def effective_config(
     rules: List[Dict[str, Any]],
     *,
     names: Optional[Dict[str, str]] = None,
+    tenants_by_user: Optional[Dict[str, str]] = None,
 ) -> Dict[str, Any]:
     """合并成 frpc 实际使用的配置（服务端 + 所有人的规则）。
 
@@ -576,6 +944,10 @@ def effective_config(
     ``names`` 是 :func:`proxy_names` 的结果（id → 渲染名）。调用方如果只拿得到
     一份**子集**（普通用户只看自己的规则），要传完整规则集算出来的那份，否则
     极端撞名时子集算出的名字会与真正渲染出去的不一致。
+
+    ``tenants_by_user`` 是「规则作者 → 租户」；不传时退回标注时写进规则里的
+    ``owner_tenant``（见 :func:`annotate_rules`）。生产路径都先标注再渲染，
+    所以两条路都能覆盖租户限制。
     """
     if names is None:
         names = proxy_names(rules)
@@ -589,6 +961,17 @@ def effective_config(
         }
         for r in rules
         if not r.get("stale")
+        # 节点授权在渲染这层再兜一次：即使调用方传了未标注的规则，也不能把
+        # 未开放用户的隧道配置到这台 frps 上（与 annotate_rules 的判定一致）。
+        and server_allows(
+            server,
+            str(r.get("username") or ""),
+            str(
+                (tenants_by_user or {}).get(str(r.get("username") or ""))
+                or r.get("owner_tenant")
+                or ""
+            ),
+        )
     ]
     return {
         "server_addr": server.get("server_addr", ""),
@@ -598,12 +981,27 @@ def effective_config(
     }
 
 
-async def effective() -> Dict[str, Any]:
+async def effective(server_id: Optional[str] = None) -> Dict[str, Any]:
+    """某台服务端实际生效的配置。
+
+    ``server_id`` 为空时取第一台（旧接口口径）。规则按 ``server_id`` 分组：
+    一台 frps 一个 frpc 进程，各自的配置里只出现属于自己的规则 —— 否则同一份
+    配置会把别人的代理也连到这台服务端上。
+    """
     await migrate_legacy()
+    servers = await load_servers()
+    if server_id:
+        server = next(
+            (s for s in servers if s["id"] == normalise_server_id(server_id)), None
+        ) or normalise_server(None)
+    else:
+        server = servers[0] if servers else normalise_server(None)
     # 刻意带上失效规则一起算名字：名字只跟「归属 + 规则名」有关，不随某条规则
     # 临时失效而漂移（否则一条规则被暂停，另一条的名字可能从 x-2 变回 x）
     rules = await annotate_rules(await load_rules())
-    return effective_config(await load_server(), rules)
+    return effective_config(
+        server, rules_for_server(rules, server["id"]), names=proxy_names(rules)
+    )
 
 
 class FrpError(RuntimeError):
@@ -664,21 +1062,24 @@ def frpc_version() -> str:
     return version
 
 
-def read_logs(limit: int = 200) -> List[str]:
-    if not LOG_PATH.is_file():
+def read_logs(limit: int = 200, server_id: str = DEFAULT_SERVER_ID) -> List[str]:
+    """某台服务端那份 frpc 日志的最后 ``limit`` 行。"""
+    _, log_path, _ = _server_paths(server_id)
+    if not log_path.is_file():
         return []
     try:
-        text = LOG_PATH.read_text(encoding='utf-8', errors='replace')
+        text = log_path.read_text(encoding='utf-8', errors='replace')
     except OSError:
         return []
     return text.splitlines()[-limit:]
 
 
-def _pid() -> Optional[int]:
-    if not PID_PATH.is_file():
+def _pid(server_id: str = DEFAULT_SERVER_ID) -> Optional[int]:
+    _, _, pid_path = _server_paths(server_id)
+    if not pid_path.is_file():
         return None
     try:
-        return int(PID_PATH.read_text(encoding='utf-8').strip())
+        return int(pid_path.read_text(encoding='utf-8').strip())
     except (OSError, ValueError):
         return None
 
@@ -707,38 +1108,40 @@ def _alive(pid: int) -> bool:
     return b"frpc" in cmdline
 
 
-def is_running() -> bool:
-    pid = _pid()
+def is_running(server_id: str = DEFAULT_SERVER_ID) -> bool:
+    pid = _pid(server_id)
     return bool(pid and _alive(pid))
 
 
-def _reap() -> None:
+def _reap(server_id: str = DEFAULT_SERVER_ID) -> None:
     """收掉我们自己拉起过的那个子进程（如果有）。
 
     frpc 退出后会变成僵尸等父进程来收；不收的话 ``os.kill`` 仍认为它活着，
     看护就永远不会去拉起 —— 所以每次判断是否要拉起之前先收一次。
     """
-    global _process
-    if _process is None:
+    sid = normalise_server_id(server_id, DEFAULT_SERVER_ID)
+    proc = _processes.get(sid)
+    if proc is None:
         return
     try:
-        _process.poll()  # 已退出则顺带回收，未退出则只是查状态
-        if _process.poll() is not None:
-            _process = None
+        proc.poll()  # 已退出则顺带回收，未退出则只是查状态
+        if proc.poll() is not None:
+            _processes.pop(sid, None)
     except Exception:  # noqa: BLE001 - 回收失败不影响后续判断
-        _process = None
+        _processes.pop(sid, None)
 
 
-def _log(line: str) -> None:
-    """往 frpc 日志里补一行。
+def _log(line: str, server_id: str = DEFAULT_SERVER_ID) -> None:
+    """往某台服务端的 frpc 日志里补一行。
 
     自动拉起的痕迹要能在「日志」页看到：否则用户只看到进程在跑，不知道它
     崩过、又被谁拉起来了 —— 而「为什么断了又好了」正是要排查的东西。
     """
+    _, log_path, _ = _server_paths(server_id)
     try:
-        BIN_DIR.mkdir(parents=True, exist_ok=True)
+        log_path.parent.mkdir(parents=True, exist_ok=True)
         stamp = time.strftime("%Y-%m-%d %H:%M:%S")
-        with open(LOG_PATH, "ab") as log:
+        with open(log_path, "ab") as log:
             log.write(f"{stamp} [看护] {line}\n".encode("utf-8"))
     except OSError:
         pass
@@ -756,50 +1159,114 @@ async def set_auto_restart(enabled: bool) -> bool:
 
 
 async def watchdog() -> Dict[str, Any]:
-    """看护一轮：开关开着、而 frpc 不在，就重新拉起。
+    """看护一轮：开关开着、而某台服务端的 frpc 不在且有规则，就重新拉起。
+
+    一台 frps 一个进程，所以要逐台检查：只有「有规则却没在跑」的那些需要拉起，
+    没有规则的服务端不应该空跑一个连接。
 
     返回值交给调度器做摘要（界面上看得到这一轮干了什么）。失败按
-    :data:`_RETRY_DELAYS` 逐步退避；异常照抛，调度器会把作业标成 error，
-    别把「一直在崩」伪装成正常运行。
+    :data:`_RETRY_DELAYS` 逐步退避，**按台各算**：一台连不上不该连累其它的。
+    单台失败不再整轮抛异常 —— 否则同一轮里排在它后面的服务端根本轮不到。
     """
-    global _failures, _next_attempt_at
-
     if not await auto_restart_enabled():
-        _failures = 0
-        _next_attempt_at = 0.0
+        _failures_by_server.clear()
+        _next_attempt_by_server.clear()
         return {"action": "skipped"}
 
-    _reap()  # 先把可能已经变成僵尸的旧进程收掉，否则永远判定成「还在跑」
-    if is_running():
-        _failures = 0
-        _next_attempt_at = 0.0
-        return {"action": "running"}
+    servers = await load_servers()
+    if not servers:
+        # 还没有配置服务端时保留旧版单进程路径：也许旧 frpc 还在跑，也许用户
+        # 正等着看护把「服务端地址没填」这个错误写进日志。不能因为升级就静默。
+        _reap()
+        if is_running():
+            _failures_by_server.clear()
+            _next_attempt_by_server.clear()
+            return {"action": "running"}
+        now = time.time()
+        legacy = DEFAULT_SERVER_ID
+        if now < _next_attempt_by_server.get(legacy, 0.0):
+            return {
+                "action": "backoff",
+                "failures": _failures_by_server.get(legacy, 0),
+            }
+        cfg = await effective()
+        try:
+            await asyncio.to_thread(start, cfg)
+        except FrpError as exc:
+            count = _failures_by_server.get(legacy, 0) + 1
+            _failures_by_server[legacy] = count
+            _next_attempt_by_server[legacy] = (
+                now + _RETRY_DELAYS[min(count - 1, len(_RETRY_DELAYS) - 1)]
+            )
+            _log(f"自动拉起失败（第 {count} 次）：{exc}")
+            # 与多服务端路径一致：不抛，交给返回值报出来
+            return {"action": "failed", "servers": [legacy]}
+        _log("检测到 frpc 已停止，已自动拉起")
+        _failures_by_server.pop(legacy, None)
+        _next_attempt_by_server.pop(legacy, None)
+        return {"action": "restarted"}
 
-    now = time.time()
-    if now < _next_attempt_at:
-        return {"action": "backoff", "failures": _failures}
+    rules = await annotate_rules(await load_rules())
+    names = proxy_names(rules)
+    running = 0
+    started: List[str] = []
+    failed: List[str] = []
+    skipped: List[str] = []
+    for server in servers:
+        sid = server["id"]
+        _reap(sid)  # 先把可能已经变成僵尸的旧进程收掉，否则永远判定成「还在跑」
+        if is_running(sid):
+            running += 1
+            continue
+        cfg = effective_config(server, rules_for_server(rules, sid), names=names)
+        if not cfg.get("proxies"):
+            continue  # 这台没有要转发的规则，不必拉起
 
-    cfg = await effective()
-    try:
-        # start() 里有写配置、Popen 和 1.5 秒的探活等待 —— 放进线程执行，
-        # 别把事件循环里其它作业一起堵住。
-        await asyncio.to_thread(start, cfg)
-    except FrpError as exc:
-        _failures += 1
-        _next_attempt_at = (
-            now + _RETRY_DELAYS[min(_failures - 1, len(_RETRY_DELAYS) - 1)]
-        )
-        _log(f"自动拉起失败（第 {_failures} 次）：{exc}")
-        raise
-    _log("检测到 frpc 已停止，已自动拉起")
-    _failures = 0
-    _next_attempt_at = 0.0
-    return {"action": "restarted"}
+        now = time.time()
+        # 退避按台各算：一台连不上不该把另一台也拦住（见 _next_attempt_by_server）
+        if now < _next_attempt_by_server.get(sid, 0.0):
+            skipped.append(server_label(server))
+            continue
+        try:
+            # start() 里有写配置、Popen 和 1.5 秒的探活等待 —— 放进线程执行，
+            # 别把事件循环里其它作业一起堵住。
+            await asyncio.to_thread(start, cfg, sid)
+        except FrpError as exc:
+            count = _failures_by_server.get(sid, 0) + 1
+            _failures_by_server[sid] = count
+            _next_attempt_by_server[sid] = (
+                now + _RETRY_DELAYS[min(count - 1, len(_RETRY_DELAYS) - 1)]
+            )
+            _log(f"自动拉起失败（第 {count} 次）：{exc}", sid)
+            # 不 raise：一台起不来不该让同一轮里其它本来正常的服务端也起不来
+            failed.append(server_label(server))
+            continue
+        _failures_by_server.pop(sid, None)
+        _next_attempt_by_server.pop(sid, None)
+        _log("检测到 frpc 已停止，已自动拉起", sid)
+        started.append(server_label(server))
+
+    if started:
+        result: Dict[str, Any] = {"action": "restarted", "servers": started}
+        if failed:
+            result["failed"] = failed
+        return result
+    if failed:
+        return {"action": "failed", "servers": failed}
+    if skipped:
+        return {"action": "backoff", "servers": skipped}
+    return {"action": "running" if running else "idle"}
 
 
-def start(cfg: Dict[str, Any]) -> None:
-    """写出 frpc.toml 并拉起 frpc 进程。"""
-    global _process
+def start(cfg: Dict[str, Any], server_id: str = DEFAULT_SERVER_ID) -> None:
+    """写出该服务端的 frpc.toml 并拉起它自己的 frpc 进程。
+
+    整个「验证 → 写配置 → 停旧进程 → Popen → 写 pid」在 :func:`_lock_for` 的锁里
+    串行执行。``sleep(1.5)`` 的探活留在锁外：否则一次启动会把同一台服务端上
+    其它排队的请求（状态轮询、规则保存）一起堵上 1.5 秒。
+    """
+    sid = normalise_server_id(server_id, DEFAULT_SERVER_ID)
+    config_path, log_path, pid_path = _server_paths(sid)
     binary = frpc_binary()
     if not binary:
         raise FrpError('未找到 frpc 可执行文件，请先点击「下载安装 frpc」。')
@@ -807,31 +1274,88 @@ def start(cfg: Dict[str, Any]) -> None:
         raise FrpError('请先填写 frps 服务端地址。')
     if not cfg.get('proxies'):
         raise FrpError('请至少添加一条穿透规则。')
-    BIN_DIR.mkdir(parents=True, exist_ok=True)
-    CONFIG_PATH.write_text(render_toml(cfg), encoding='utf-8')
-    _reap()  # 收掉上一轮的僵尸，否则 is_running() 会把它当成还活着
-    if is_running():
-        stop()
-    stamp = time.strftime('%Y-%m-%d %H:%M:%S')
-    header = chr(10) + '=== 启动 ' + stamp + ' ===' + chr(10)
-    with open(LOG_PATH, 'ab') as log:
-        log.write(header.encode('utf-8'))
-        proc = subprocess.Popen(
-            [binary, '-c', str(CONFIG_PATH)],
-            stdout=log,
-            stderr=log,
-            cwd=str(BIN_DIR),
-        )
-    PID_PATH.write_text(str(proc.pid), encoding='utf-8')
-    _process = proc  # 记下来：将来它退出时要靠 _reap() 回收（否则变僵尸）
+    config_path.parent.mkdir(parents=True, exist_ok=True)
+
+    with _lock_for(sid):
+        config_path.write_text(render_toml(cfg, str(log_path)), encoding='utf-8')
+        _reap(sid)  # 收掉上一轮的僵尸，否则 is_running() 会把它当成还活着
+        if is_running(sid):
+            stop(sid)
+        # pid 文件只有一份，进程却可能有孤儿（早先的并发漏洞 / 面板被强杀留下的
+        # 子进程）。同一份配置上多开一个 frpc 只会让 frps 报代理重名，所以按配置
+        # 文件路径把同类残留一起收掉。
+        _kill_strays(config_path, keep=0)
+        stamp = time.strftime('%Y-%m-%d %H:%M:%S')
+        header = chr(10) + _START_MARKER + stamp + ' ===' + chr(10)
+        with open(log_path, 'ab') as log:
+            log.write(header.encode('utf-8'))
+            proc = subprocess.Popen(
+                [binary, '-c', str(config_path)],
+                stdout=log,
+                stderr=log,
+                cwd=str(config_path.parent),
+            )
+        pid_path.write_text(str(proc.pid), encoding='utf-8')
+        _processes[sid] = proc  # 记下来：将来它退出时要靠 _reap() 回收（否则变僵尸）
+
     time.sleep(1.5)
     if proc.poll() is not None:
-        PID_PATH.unlink(missing_ok=True)
-        detail = _start_output() or '未知原因'
+        with _lock_for(sid):
+            pid_path.unlink(missing_ok=True)
+        detail = _start_output(sid) or '未知原因'
         raise FrpError('frpc 启动失败：' + detail)
 
 
-def _start_output() -> str:
+def _kill_strays(config_path: Path, keep: int) -> int:
+    """杀掉**同一个配置文件**上的其它 frpc 进程（保留 ``keep`` 个）。
+
+    一个 pid 文件只记得住一个进程号，而 frpc 可能被历史版本的并发漏洞多拉起过
+    几份（面板重启后它们还能继续连 frps）。多份连同一台 frps 会互相争抢同名
+    代理，日志刷满 ``proxy already exists``，看起来像「隧道一直连不上」。
+
+    只认命令行里带同一份配置路径的进程：不同服务端的 frpc 各有各的配置，不能
+    误伤（见 :func:`_server_paths`）。
+    """
+    target = str(config_path)
+    found: List[int] = []
+    try:
+        entries = list(Path("/proc").iterdir())
+    except OSError:
+        return 0
+    for entry in entries:
+        if not entry.name.isdigit():
+            continue
+        try:
+            raw = (entry / "cmdline").read_bytes()
+        except OSError:
+            continue
+        if not raw or b"frpc" not in raw:
+            continue
+        parts = [p.decode("utf-8", "replace") for p in raw.split(b"\0") if p]
+        if target in parts:
+            found.append(int(entry.name))
+    found.sort()
+    strays = found[keep:] if keep else found
+    for pid in strays:
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except OSError:
+            pass
+    deadline = time.time() + 2.0
+    while strays and time.time() < deadline:
+        if not any(_alive(pid) for pid in strays):
+            break
+        time.sleep(0.05)
+    for pid in strays:
+        if _alive(pid):
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except OSError:
+                pass
+    return len(strays)
+
+
+def _start_output(server_id: str = DEFAULT_SERVER_ID) -> str:
     """本次启动里 frpc 自己写的那几行（启动失败的原因）。
 
     不能直接取「日志最后 N 行」：看护把失败原因写回同一份日志，而那条记录里
@@ -839,11 +1363,12 @@ def _start_output() -> str:
     KB，真正的报错（``proxy name [tunnel-1] is duplicated``）反而被埋在中间。
     所以只取**最后一个**「=== 启动 ... ===」之后、且不是看护自己写的行。
     """
+    _, log_path, _ = _server_paths(server_id)
     try:
-        text = LOG_PATH.read_text(encoding='utf-8', errors='replace')
+        text = log_path.read_text(encoding='utf-8', errors='replace')
     except OSError:
         return ''
-    marker = text.rfind('=== 启动 ')
+    marker = text.rfind(_START_MARKER)
     if marker >= 0:
         text = text[marker:]
     lines: List[str] = []
@@ -855,28 +1380,140 @@ def _start_output() -> str:
     return '；'.join(lines[-3:])[:400]
 
 
-def stop() -> None:
-    """优雅停止 frpc，超时后强杀。"""
-    pid = _pid()
-    if pid and _alive(pid):
-        try:
-            os.kill(pid, signal.SIGTERM)
-        except OSError:
-            pass
-        for _ in range(20):
-            if not _alive(pid):
+def process_uptime(server_id: str = DEFAULT_SERVER_ID) -> Optional[int]:
+    """这台服务端的 frpc 进程已经跑了多少秒；没在跑时返回 ``None``。
+
+    取 ``/proc/<pid>/stat`` 的 ``starttime``（开机后的 tick 数）加 ``/proc/stat``
+    的 ``btime``，再和当前时间相减 —— 这是进程真正的启动时刻，比 PID 文件或
+    配置文件的 mtime 准：配置改过一次 mtime 就变，而进程可能根本没重启。
+
+    读不到（非 Linux、/proc 被隐藏、进程刚退出）一律返回 ``None``，界面显示
+    「—」，不拿 0 冒充「刚启动」。
+    """
+    pid = _pid(server_id)
+    if not pid or not _alive(pid):
+        return None
+    try:
+        stat = Path(f'/proc/{pid}/stat').read_text(encoding='utf-8', errors='replace')
+        # comm 字段可能含空格与括号，按最后一个 ')' 切开再数
+        fields = stat.rsplit(')', 1)[1].split()
+        start_ticks = int(fields[19])  # 第 22 个字段，切掉前两个后下标 19
+        btime = 0
+        for line in Path('/proc/stat').read_text(encoding='utf-8', errors='replace').splitlines():
+            if line.startswith('btime '):
+                btime = int(line.split()[1])
                 break
-            time.sleep(0.1)
-        else:
+        if not btime:
+            return None
+        started = btime + start_ticks / os.sysconf('SC_CLK_TCK')
+        return max(int(time.time() - started), 0)
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def log_summary(server_id: str = DEFAULT_SERVER_ID) -> Dict[str, Any]:
+    """从 frpc 日志里提炼卡片要看的两个数：今日重启次数、本次启动后的失败原因。
+
+    日志本来就要读（排障页在用），这里只多扫一遍文件，不做任何网络请求。
+
+    * ``restarts_today`` 数「[看护] ... 已自动拉起」——**这是唯一能看出
+      「进程活着但一直崩」的信号**：进程在跑、状态是绿的，但底下可能每两分钟
+      被拉起来一次。全天累计，按本地时区的当天日期过滤，跨零点自动归零。
+    * ``last_error`` **只看本次启动之后**：日志是追加写的，几个月前那次配置
+      写错报的 ``no route to host`` 会一直躺在文件里 —— 抓「最后一条 [W]/[E]」
+      就会把一条早就解决的历史故障顶到卡片上，看着像当前还有问题。
+      所以从最后一个「=== 启动 ... ===」开始找，之前的一律不看；没有启动标记
+      （极老的日志）时才退回全文。
+    """
+    out: Dict[str, Any] = {'restarts_today': 0, 'last_error': ''}
+    _, log_path, _ = _server_paths(server_id)
+    try:
+        text = log_path.read_text(encoding='utf-8', errors='replace')
+    except OSError:
+        return out
+    today = time.strftime('%Y-%m-%d')
+    # 今日重启次数要全天累计，所以在全文里数
+    restarts = 0
+    for raw in text.splitlines():
+        line = raw.rstrip()
+        if line.startswith(today) and '[看护]' in line and '已自动拉起' in line:
+            restarts += 1
+    out['restarts_today'] = restarts
+
+    # 最近错误只看本次启动之后的那一段
+    marker = text.rfind(_START_MARKER)
+    if marker >= 0:
+        text = text[marker:]
+    last_error = ''
+    for raw in text.splitlines():
+        line = raw.rstrip()
+        if line.startswith('===') or '[看护]' in line:
+            continue
+        if '[W]' not in line and '[E]' not in line:
+            continue
+        # 只认带时间戳的正经日志行，跳过看护把整段旧报错粘进来的套娃行
+        if line.startswith(today) or line[:4].isdigit():
+            last_error = line
+    if last_error:
+        out['last_error'] = _log_message(last_error)[:160]
+    return out
+
+
+#: 日志行开头的时间戳 + 紧随其后的若干 ``[...]`` 前缀（级别 / 源文件 / run id）
+_LOG_PREFIX = re.compile(r'^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d(?:\.\d+)?\s*|^\[[^\]]*\]\s*')
+
+
+def _log_message(line: str) -> str:
+    """砍掉日志行的机器前缀，只留人话。
+
+    ``2026-12-05 09:12:21.343 [W] [client/control.go:172] [9c96...] [admin_x]
+    start error: proxy [admin_x] already exists`` → ``start error: proxy
+    [admin_x] already exists``。时间戳、日志级别、Go 源文件行号、run id 对卡片
+    上那一行没有意义，留着只会把真正的一句挤到看不见的位置。
+    """
+    text = line
+    while True:
+        stripped = _LOG_PREFIX.sub('', text, count=1)
+        if stripped == text:
+            break
+        text = stripped
+    return text.strip()
+
+
+def stop(server_id: str = DEFAULT_SERVER_ID) -> None:
+    """优雅停止某台服务端的 frpc，超时后强杀。
+
+    不止停 pid 文件里那一个：同一份配置上的孤儿进程（历史并发漏洞留下的）也
+    一并收掉。否则界面显示「已停止」，而那条隧道其实还在别人的 frpc 上跑着 ——
+    点停止却停不掉，比停不下来更糟。
+    """
+    sid = normalise_server_id(server_id, DEFAULT_SERVER_ID)
+    config_path, _, pid_path = _server_paths(sid)
+    with _lock_for(sid):
+        pid = _pid(sid)
+        if pid and _alive(pid):
             try:
-                os.kill(pid, signal.SIGKILL)
+                os.kill(pid, signal.SIGTERM)
             except OSError:
                 pass
-    PID_PATH.unlink(missing_ok=True)
+            for _ in range(20):
+                if not _alive(pid):
+                    break
+                time.sleep(0.1)
+            else:
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                except OSError:
+                    pass
+        _kill_strays(config_path, keep=0)
+        pid_path.unlink(missing_ok=True)
+        _processes.pop(sid, None)
 
 
-def status(cfg: Dict[str, Any]) -> Dict[str, Any]:
-    """进程级状态。
+def status(
+    cfg: Dict[str, Any], server_id: str = DEFAULT_SERVER_ID
+) -> Dict[str, Any]:
+    """单台服务端的进程级状态。
 
     一个刻意的取舍：
 
@@ -884,15 +1521,17 @@ def status(cfg: Dict[str, Any]) -> Dict[str, Any]:
       这台机器上装了什么、目录怎么摆。前端只需要「装没装」→ ``available``。
 
     服务端地址 / 端口对所有能看 frp 的用户下发：界面上它出现在「frpc 客户端」
-    卡的「连接目标」一行（只读），排障时要能核对 frpc 连的是哪台 frps。
+    的运行时列表里（只读），排障时要能核对 frpc 连的是哪台 frps。
 
     ``version`` 是二进制自报的版本号（见 :func:`frpc_version`）：装没装之外，
     「装的是哪一版」同样是排障时要看的 —— 出问题的往往是某个旧版本，而
     界面上只说「已就绪」时没人知道它是不是那一版。拿不到时为空串。
     """
+    sid = normalise_server_id(server_id, DEFAULT_SERVER_ID)
     available = bool(frpc_binary())
     return {
-        'running': is_running(),
+        'server_id': sid,
+        'running': is_running(sid),
         'available': available,
         'version': frpc_version() if available else '',
         'proxy_count': len(cfg.get('proxies', [])),

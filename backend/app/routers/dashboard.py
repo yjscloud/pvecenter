@@ -347,9 +347,14 @@ def _predict(
 @router.get("/dashboard/capacity")
 async def dashboard_capacity(
     timeframe: str = Query(default="month", pattern="^(week|month|year)$"),
-    user: Dict[str, Any] = Depends(security.require_permission("node.view")),
+    # 容量预测是**全平台**根分区趋势：它按所有连接、所有节点求和，无法按
+    # 租户/归属拆分。普通用户、租户管理员与只读用户都没有任何租户资源，
+    # 却能看到整平台的容量与增速，与「只看自己名下资源」的角色说明不一致。
+    # 仪表盘前端也只对管理员加载这张卡（Dashboard.tsx 的 loadNodes），所以
+    # 后端收在管理档，避免直连 API 绕过。
+    user: Dict[str, Any] = Depends(security.require_permission("settings.manage")),
 ) -> Dict[str, Any]:
-    """容量趋势与满容预测。
+    """容量趋势与满容预测（仅管理面）。
 
     优先读面板自己落库的监控历史（``metrics_history``，见 :mod:`app.metrics`）：
     把每个时刻各节点根分区已用量求和，拼成集群已用量的时间线，再用最小二乘做

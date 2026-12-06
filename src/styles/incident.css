@@ -1,0 +1,736 @@
+/* ==========================================================================
+   pvecenter — 应急响应页
+
+   只在 IncidentResponse 的懒加载 chunk 里引入：这一页的版式规则不少，
+   放进首屏 CSS 会挤占包体预算，而它并不是每次打开面板都要用到的页面。
+   ========================================================================== */
+
+/* 折叠说明里的段落：默认 13px 行高 1.55 太长，收一档更好读 */
+.inc-note {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  color: var(--text-secondary);
+  font-size: var(--font-size-sm);
+  line-height: 1.7;
+}
+
+/* ---------------------------------------------------------------------------
+   应急响应：整页一体化
+   ---------------------------------------------------------------------------
+   这一页只在「出事时」打开，目标不是展示信息量，而是让人在压力下按顺序
+   走完「看态势 → 选机器 → 确认后果 → 动手」。所以不再用一串各自成卡的
+   区块，而是页首一条态势带 + 两块通栏面板；面板内部用发丝线分节，表单、
+   表格与状态条共享同一套左边界和留白，读下来是一条连续的动线。 */
+.inc-page {
+  --inc-pad-x: 20px;
+  --inc-pad-y: 18px;
+}
+
+.page.inc-page {
+  gap: 16px;
+}
+
+/* 页签上的计数沿用状态色：隔离中有值用橙；备份数量保持中性，异常另用红点提示，
+   避免把「受保护备份 3」误读成「3 个异常」 */
+.inc-page .tab-count.is-warning {
+  background: var(--warning-dim);
+  color: var(--warning);
+}
+
+.inc-page .tab-alert {
+  flex: none;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--danger);
+  box-shadow: 0 0 0 3px var(--danger-dim);
+}
+
+
+/* 页头动作在窄屏折行时仍贴右，不和标题挤在同一侧 */
+.inc-page .page-actions {
+  margin-left: auto;
+}
+
+/* --- 页首态势带：一条通栏，不是四张并排卡片 --- */
+.inc-overview {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px 24px;
+  flex-wrap: wrap;
+  padding: 14px 20px;
+  border: 1px solid var(--border);
+  border-left: 3px solid var(--accent);
+  border-radius: var(--radius-lg);
+  background: linear-gradient(
+    90deg,
+    color-mix(in srgb, var(--accent) 6%, var(--bg-surface)),
+    var(--bg-surface) 52%
+  );
+  box-shadow: var(--shadow-sm);
+}
+
+.inc-overview.is-danger {
+  border-left-color: var(--danger);
+  background: linear-gradient(
+    90deg,
+    color-mix(in srgb, var(--danger) 7%, var(--bg-surface)),
+    var(--bg-surface) 52%
+  );
+}
+
+.inc-overview.is-success {
+  border-left-color: var(--success);
+  background: linear-gradient(
+    90deg,
+    color-mix(in srgb, var(--success) 6%, var(--bg-surface)),
+    var(--bg-surface) 52%
+  );
+}
+
+.inc-ov-lead {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex: 1 1 360px;
+  min-width: 0;
+}
+
+.inc-ov-signal {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 34px;
+  height: 34px;
+  border-radius: 50%;
+  background: var(--accent-dim);
+  color: var(--accent);
+}
+
+.inc-overview.is-danger .inc-ov-signal {
+  background: var(--danger-dim);
+  color: var(--danger);
+}
+
+.inc-overview.is-success .inc-ov-signal {
+  background: var(--success-dim);
+  color: var(--success);
+}
+
+.inc-ov-text {
+  min-width: 0;
+}
+
+.inc-ov-kicker {
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--text-muted);
+}
+
+.inc-ov-title {
+  margin-top: 2px;
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--text-primary);
+  line-height: 1.4;
+}
+
+.inc-ov-sub {
+  margin-top: 2px;
+  font-size: var(--font-size-xs);
+  color: var(--text-secondary);
+  line-height: 1.5;
+}
+
+/* 四个读数共用一条基线、格间只用发丝线：不再出现四块同等重量的盒子 */
+.inc-ov-metrics {
+  display: flex;
+  align-items: stretch;
+  flex-wrap: wrap;
+}
+
+.inc-ov-metric {
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  gap: 2px;
+  min-width: 92px;
+  padding: 0 18px;
+  border-left: 1px solid var(--border-muted);
+}
+
+.inc-ov-metric:first-child {
+  border-left: none;
+  padding-left: 0;
+}
+
+.inc-ov-metric:last-child {
+  padding-right: 0;
+}
+
+.inc-ov-value {
+  font-size: 20px;
+  font-weight: 600;
+  line-height: 1.15;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-primary);
+}
+
+.inc-ov-label {
+  font-size: var(--font-size-xs);
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+
+.inc-ov-metric.is-active .inc-ov-value {
+  color: var(--warning);
+}
+
+.inc-ov-metric.is-danger .inc-ov-value {
+  color: var(--danger);
+}
+
+/* --- 通栏面板：标题栏、分节、表格共用同一张外框 --- */
+.inc-panel {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  background: var(--bg-surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  box-shadow: var(--shadow-sm);
+  overflow: hidden;
+}
+
+.inc-panel-head {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 14px var(--inc-pad-x);
+  border-bottom: 1px solid var(--border-muted);
+  background: linear-gradient(
+    180deg,
+    color-mix(in srgb, var(--accent) 3%, var(--bg-surface)),
+    var(--bg-surface)
+  );
+}
+
+.inc-panel-icon {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 32px;
+  height: 32px;
+  border-radius: var(--radius);
+  background: var(--accent-dim);
+  color: var(--accent);
+}
+
+.inc-panel-text {
+  flex: 1;
+  min-width: 0;
+}
+
+.inc-panel-title {
+  margin: 0;
+  font-size: var(--font-size-md);
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.inc-panel-desc {
+  margin: 2px 0 0;
+  font-size: var(--font-size-xs);
+  color: var(--text-muted);
+  line-height: 1.5;
+}
+
+.inc-panel-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: none;
+  margin-left: auto;
+}
+
+/* --- 面板内分节：只留上分隔线与统一留白 --- */
+.inc-band {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  min-width: 0;
+  padding: var(--inc-pad-y) var(--inc-pad-x);
+}
+
+.inc-panel > .inc-band + .inc-band,
+.inc-panel > .stat-strip + .inc-band {
+  border-top: 1px solid var(--border-muted);
+}
+
+/* 面板标题栏本身已有下边框，连体统计条不再叠一条，避免出现 2px 粗线 */
+.inc-panel > .stat-strip--flush {
+  border-top: 0;
+}
+
+/* 统计格与下面的分节共用同一条左边界 */
+.inc-panel > .stat-strip--flush > .stat-cell:first-child {
+  padding-left: var(--inc-pad-x);
+}
+
+.inc-panel > .stat-strip--flush > .stat-cell:last-child {
+  padding-right: var(--inc-pad-x);
+}
+
+.inc-band-head {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.inc-band-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: var(--font-size-base);
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.inc-band-title svg {
+  color: var(--accent);
+  flex: none;
+}
+
+.inc-band-note {
+  font-size: var(--font-size-xs);
+  color: var(--text-muted);
+  line-height: 1.5;
+  min-width: 0;
+}
+
+/* --- 处置台 --- */
+.inc-console {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  min-width: 0;
+}
+
+.inc-console > .notice {
+  margin: 0;
+}
+
+.inc-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1.1fr) minmax(0, 0.9fr);
+  gap: 20px;
+  align-items: start;
+}
+
+.inc-controls {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  min-width: 0;
+}
+
+.inc-field-group {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+
+.inc-field-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: var(--font-size-sm);
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+
+.inc-step-no {
+  display: inline-grid;
+  place-items: center;
+  flex: none;
+  width: 18px;
+  height: 18px;
+  border-radius: 4px;
+  background: var(--accent-dim);
+  color: var(--accent);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.inc-field-meta {
+  margin-left: auto;
+  font-size: 11px;
+  font-weight: 400;
+  color: var(--text-muted);
+  line-height: 1.5;
+  text-align: right;
+}
+
+/* 三个开关 + 电源动作共用一组框：格间只用 1px 缝，读起来是一件事 */
+.inc-option-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 1px;
+  background: var(--border-muted);
+  border: 1px solid var(--border-muted);
+  border-radius: var(--radius);
+  overflow: hidden;
+}
+
+.inc-option-grid > * {
+  min-height: 64px;
+  padding: 11px 13px;
+  background: var(--bg-surface);
+}
+
+.inc-option-grid > .switch-field {
+  align-items: flex-start;
+}
+
+.inc-option-tile {
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  gap: 6px;
+}
+
+.inc-option-label {
+  font-size: var(--font-size-xs);
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+
+/* 右侧预览：一条竖向时间线，不用一摞小卡片 */
+.inc-preview {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+  padding-left: 20px;
+  border-left: 1px solid var(--border-muted);
+}
+
+.inc-preview-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.inc-preview-title {
+  font-size: var(--font-size-sm);
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+
+.inc-preview-tag {
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.inc-plan {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.inc-plan::before {
+  content: '';
+  position: absolute;
+  left: 9px;
+  top: 20px;
+  bottom: 20px;
+  width: 1px;
+  background: var(--border);
+}
+
+.inc-plan-item {
+  position: relative;
+  display: grid;
+  grid-template-columns: 20px minmax(0, 1fr);
+  gap: 10px;
+  align-items: start;
+}
+
+.inc-plan-dot {
+  position: relative;
+  z-index: 1;
+  display: grid;
+  place-items: center;
+  width: 20px;
+  height: 20px;
+  border: 1px solid var(--accent-border);
+  border-radius: 50%;
+  background: var(--bg-surface);
+  color: var(--accent);
+  font-family: var(--font-mono);
+  font-size: 10px;
+  line-height: 1;
+}
+
+.inc-plan-text {
+  padding-top: 1px;
+  font-size: var(--font-size-sm);
+  line-height: 1.55;
+  color: var(--text-primary);
+}
+
+.inc-plan-item.is-off .inc-plan-dot {
+  border-color: var(--border);
+  color: var(--text-muted);
+}
+
+.inc-plan-item.is-off .inc-plan-text {
+  color: var(--text-muted);
+}
+
+.inc-preview-empty {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 12px;
+  border: 1px dashed var(--border);
+  border-radius: var(--radius-sm);
+  color: var(--text-muted);
+  font-size: var(--font-size-xs);
+  line-height: 1.5;
+}
+
+.inc-preview-empty svg {
+  flex: none;
+  color: var(--accent);
+}
+
+/* 预览末尾的能力边界提示：压到最轻的一层，但仍是「动手前该知道的事」 */
+.inc-preview-foot {
+  display: flex;
+  align-items: flex-start;
+  gap: 7px;
+  padding-top: 10px;
+  border-top: 1px dashed var(--border-muted);
+  color: var(--text-muted);
+  font-size: 11px;
+  line-height: 1.55;
+}
+
+.inc-preview-foot svg {
+  flex: none;
+  margin-top: 1px;
+}
+
+/* 动作条：左侧说明、右侧按钮，是整条动线的终点 */
+.inc-actionbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px 16px;
+  flex-wrap: wrap;
+  padding: 12px 14px;
+  border: 1px solid var(--border-muted);
+  border-radius: var(--radius);
+  background: var(--bg-elevated);
+}
+
+.inc-actionbar-hint {
+  flex: 1 1 260px;
+  min-width: 0;
+  font-size: var(--font-size-xs);
+  color: var(--text-muted);
+  line-height: 1.55;
+}
+
+.inc-actionbar-target {
+  margin-right: 6px;
+  color: var(--text-secondary);
+  font-weight: 600;
+}
+
+.inc-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.inc-primary-action {
+  min-width: 128px;
+}
+
+/* --- 面板内表格：去掉自己的外框，直接铺满分节，避免「卡中卡」 --- */
+.inc-table {
+  margin: 0 calc(var(--inc-pad-x) * -1);
+}
+
+/* 列宽多为固定值，窄屏下若让表格按 100% 布局，没有宽度的「虚拟机 / 取证快照」
+   会被压成 0 宽彻底看不见。给整张表一个下限，宁可横向滚动也保证主列可读。 */
+.inc-table .table {
+  min-width: 860px;
+}
+
+.inc-table .table-container {
+  width: 100%;
+  border: none;
+  border-top: 1px solid var(--border-muted);
+  border-radius: 0;
+  background: transparent;
+}
+
+.inc-table .table thead th:first-child,
+.inc-table .table tbody td:first-child {
+  padding-left: var(--inc-pad-x);
+}
+
+.inc-table .table thead th:last-child,
+.inc-table .table tbody td:last-child {
+  padding-right: var(--inc-pad-x);
+}
+
+.inc-band--list {
+  gap: 12px;
+}
+
+.inc-band--list:has(.inc-table) {
+  padding-bottom: 0;
+}
+
+/* 表格铺到面板底边时，表格后面的脚注仍要留出与面板一致的下留白 */
+.inc-band--list:has(.inc-table) > .inc-footnote {
+  margin-bottom: var(--inc-pad-y);
+}
+
+/* 表单区不再单独描边：一条上分隔线 + 与面板一致的留白 */
+.inc-form-band .field-row {
+  align-items: flex-start;
+}
+
+/* 面板脚的说明折叠：去掉它自己的边框，收成这一页的一个脚注入口 */
+.inc-panel-foot {
+  padding: 12px var(--inc-pad-x) var(--inc-pad-y);
+  border-top: 1px solid var(--border-muted);
+}
+
+.inc-disclosure .collapsible {
+  border: none;
+  border-radius: 0;
+  background: transparent;
+}
+
+.inc-disclosure .collapsible-summary {
+  padding: 4px 0;
+  color: var(--text-secondary);
+  font-size: var(--font-size-sm);
+  font-weight: 500;
+}
+
+.inc-disclosure .collapsible-summary:hover {
+  background: transparent;
+  color: var(--text-primary);
+}
+
+.inc-disclosure .collapsible-body {
+  padding: 8px 0 0;
+  border-top: none;
+}
+
+.inc-footnote {
+  margin-top: 10px;
+  font-size: var(--font-size-xs);
+  color: var(--text-muted);
+}
+
+@media (max-width: 1100px) {
+  .inc-grid {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 16px;
+  }
+
+  .inc-preview {
+    padding-top: 16px;
+    padding-left: 0;
+    border-top: 1px solid var(--border-muted);
+    border-left: none;
+  }
+}
+
+@media (max-width: 720px) {
+  .inc-page {
+    --inc-pad-x: 14px;
+    --inc-pad-y: 14px;
+  }
+
+  /* 两个页签在手机上也应一屏放下：收紧内边距与间距，避免第二个页签被裁掉 */
+  .inc-page .tab {
+    gap: 5px;
+    padding: 10px 8px;
+  }
+
+  .inc-overview {
+    flex-direction: column;
+    align-items: flex-start;
+    justify-content: flex-start;
+    padding: 14px;
+  }
+
+  /* 基样式里的 flex-basis 是给横向排布用的；竖排时会变成 360px 的高度，
+     在态势带顶部撑出一大块空白 */
+  .inc-ov-lead {
+    flex: 0 0 auto;
+    width: 100%;
+  }
+
+  .inc-ov-metrics {
+    width: 100%;
+    padding-top: 12px;
+    border-top: 1px solid var(--border-muted);
+  }
+
+  .inc-ov-metric {
+    flex: 1 1 50%;
+    min-width: 0;
+    padding: 6px 12px;
+  }
+
+  .inc-ov-metric:first-child {
+    padding-left: 0;
+  }
+
+  .inc-ov-metric:nth-child(3) {
+    border-left: none;
+    padding-left: 0;
+  }
+
+  .inc-option-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .inc-panel-actions {
+    margin-left: 0;
+    width: 100%;
+    justify-content: flex-end;
+  }
+
+  .inc-actions {
+    width: 100%;
+  }
+
+  .inc-primary-action {
+    flex: 1;
+  }
+}

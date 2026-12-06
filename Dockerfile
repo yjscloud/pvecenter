@@ -84,6 +84,9 @@ COPY --from=deps /opt/venv /opt/venv
 #   main.DIST_DIR    = /app/dist
 WORKDIR /app
 COPY backend ./backend
+# frps API 网关安装脚本：面板 /api/frp/gateway/install.sh 原样分发它
+# （见 backend/app/frpgateway.py），所以运行镜像里也要有一份。
+COPY scripts/setup-frps-api-gateway.sh ./scripts/
 COPY --from=frontend /build/web/dist ./dist
 
 # 入口脚本：未提供 SECRET_KEY 时随机生成并落盘到数据卷（详见脚本内注释）

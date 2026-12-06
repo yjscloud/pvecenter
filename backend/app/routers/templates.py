@@ -32,6 +32,7 @@ from .. import (
     guestguard,
     ownership,
     pvecache,
+    quick_templates,
     quota,
     security,
     store,
@@ -53,6 +54,7 @@ from ..pve import (
 )
 from ..vm_scope import resolve_vm_connection
 from ..schemas import (
+    FeaturedTemplatesIn,
     TemplateClone,
     TemplateFromImage,
     TemplateFromVm,
@@ -336,6 +338,65 @@ async def list_templates(
 
     output.sort(key=lambda t: (str(t.get("connection_name") or ""), t.get("vmid") or 0))
     return output
+
+
+# --------------------------------------------------- 快速部署默认镜像（面板侧）
+@router.get("/templates/featured")
+async def list_featured_templates(
+    kind: str = Query(
+        default=quick_templates.KIND_QEMU,
+        pattern="^(qemu|lxc)$",
+        description="qemu = 虚拟机模板；lxc = 容器系统模板（vztmpl 文件）",
+    ),
+    user: Dict[str, Any] = Depends(security.require_permission("template.view")),
+) -> Dict[str, Any]:
+    """快速部署首屏要显示的镜像集合。
+
+    与 ``/templates`` 的差别：那边是 PVE 里的全部模板，这边只是管理员在
+    系统模板页勾选的子集。配置为空 = 没配过，前端按现有规则自动显示；
+    不要把它理解成「一个都不显示」。
+
+    返回条目里的 ``key`` 是镜像聚合键；身份是 ``connection_id + node + vmid``
+    （qemu）或 ``connection_id + node + volid``（lxc）。读取只需要
+    ``template.view``：普通用户本来就能看到模板。
+    """
+    return {"templates": await quick_templates.get_featured(kind)}
+
+
+@router.put("/templates/featured")
+async def put_featured_templates(
+    payload: FeaturedTemplatesIn,
+    request: Request,
+    kind: str = Query(
+        default=quick_templates.KIND_QEMU,
+        pattern="^(qemu|lxc)$",
+        description="qemu = 虚拟机模板；lxc = 容器系统模板（vztmpl 文件）",
+    ),
+    user: Dict[str, Any] = Depends(security.require_permission("template.manage")),
+) -> Dict[str, Any]:
+    """整份替换快速部署默认镜像。
+
+    用整份替换而不是逐条开关：模板页一次勾选会同时影响同一镜像的多个节点副本，
+    逐条请求很容易出现「只加上了本节点那一份」的半套状态。坏条目逐条丢弃，
+    模板暂时不可用不会让整次保存失败 —— 否则一次 PVE 抖动就保存不了。
+
+    只影响「快速部署显示哪些卡」，不改变模板本身的任何属性，也不写回 PVE。
+    qemu 与 lxc 各存一份，互不覆盖；默认 kind=qemu 兼容旧调用方。
+    """
+    saved = await quick_templates.save_featured(payload.templates, kind)
+    await security.audit(
+        request,
+        user,
+        "template.featured",
+        f"quick-deploy:{kind}",
+        "success",
+        {
+            "kind": kind,
+            "count": len(saved),
+            "names": [item.get("name") for item in saved[:8]],
+        },
+    )
+    return {"templates": saved}
 
 
 #: 容器系统模板的缓存时长（秒）。模板文件是人工上传的低频对象，60 秒足够；

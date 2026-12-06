@@ -1,25 +1,34 @@
 /* ==========================================================================
-   pvecenter — 内网穿透（frp 客户端）
+   pvecenter — 内网穿透 / frpc 客户端子页面
    --------------------------------------------------------------------------
-   按职责拆成两块：
-   - 服务端：frps 地址 / token / 启停 / 安装 —— 仅 admin 可写（settings.manage）
-   - 规则：每条带 username 归属 —— frp.manage 用户能增删改自己的规则，
-     普通用户看不到别人的规则
-   运行时 server + 全部规则合并渲染成 frpc.toml（见后端 effective_config）
+   服务端配置单独一页（见 FrpServers.tsx，可配多台 frps）；本页负责：
+   · 每台服务端的 frpc 进程状态与启停；
+   · 穿透规则（每条选择自己连哪台服务端，按 username 归属）；
+   · 用户授权与运行日志。
+   每台 frps 各自一份 frpc.toml / 日志 / PID（见后端 frp._server_paths）。
    ========================================================================== */
 
-import { useEffect, useMemo, useRef, useState } from "react";
+import {
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type KeyboardEvent as ReactKeyboardEvent,
+  type ReactNode,
+} from "react";
+import { Link } from "react-router";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { frpApi } from "../api/endpoints";
 import { errorMessage } from "../api/client";
 import { PageShell } from "../components/Layout";
-import { Card, CardHeader } from "../components/ui/Card";
-import { Badge } from "../components/ui/Badge";
+import { FrpModuleNav } from "../components/FrpModuleNav";
 import { Button, IconButton } from "../components/ui/Button";
 import { Notice } from "../components/ui/EmptyState";
-import { Field, Input, Select, Switch } from "../components/ui/Input";
+import { Input, Select, Switch } from "../components/ui/Input";
 import { TargetSelect, type TargetChoice } from "../components/ui/TargetSelect";
 import { Modal } from "../components/ui/Modal";
+import { useConfirm } from "../components/ui/ConfirmDialog";
 import {
   IconNetwork,
   /* 页面标题用与侧边栏同一枚隧道字形：同一个功能在导航与页头是同一个标志 */
@@ -30,13 +39,16 @@ import {
   IconTrash,
   IconRefresh,
   IconDownload,
-  IconServer,
-  IconUsers,
   IconCopy,
   IconCheck,
-  IconSettings,
-  IconSave,
   IconChevronDown,
+  IconUsers,
+  IconLayers,
+  IconTerminal,
+  IconShield,
+  IconSettings,
+  IconInfo,
+  IconFlow,
 } from "../components/Icons";
 import type {
   FrpGrant,
@@ -44,6 +56,7 @@ import type {
   FrpRule,
   FrpRuleInput,
   FrpRulePatch,
+  FrpServer,
 } from "../api/types";
 import { useAuth } from "../hooks/useAuth";
 import { PagerBar, usePaged } from "../hooks/usePaged";
@@ -51,10 +64,23 @@ import { useRefreshInterval } from "../hooks/useRefreshInterval";
 import { useToast } from "../hooks/useToast";
 import { UnsavedChangesDialog, useUnsavedChanges } from "../hooks/useUnsavedChanges";
 import { useT } from "../i18n";
+import { copyText } from "../utils/clipboard";
+import { formatDateTime } from "../utils/format";
+import "../styles/frp.css";
 
-export function Frp() {
+export function FrpClient() {
   const t = useT();
-  const { isAdmin } = useAuth();
+  const { isAdmin, hasPermission } = useAuth();
+  const canManage = hasPermission("settings.manage");
+  const refresh = useRefreshInterval();
+  /* 子页签上的计数：服务端配了几台，进这一页就能看见（与 SSH 模块页一致） */
+  const serversQuery = useQuery({
+    queryKey: ["frp", "servers"],
+    queryFn: frpApi.servers.list,
+    refetchInterval: refresh,
+  });
+  const serverCount = serversQuery.data?.servers.length ?? 0;
+
   return (
     <PageShell
       title={
@@ -67,24 +93,34 @@ export function Frp() {
       actions={<HeaderActions />}
       className="frp-page"
     >
-      <div className="frp-top">
-        <ServerCard />
-        <StatusRow />
+      <FrpModuleNav
+        active="client"
+        side={
+          <span className="frp-nav-note">
+            {t('frp.navServerCount', { n: serverCount })}
+          </span>
+        }
+      />
+      <div className="frp-stack">
+        {/* 运行概况与用户授权同处一屏：概况回答「隧道现在怎么样」，授权回答
+            「谁能连哪台节点」，是管理员每天都要对看的两个视角。 */}
+        <div className={`frp-duo${canManage ? '' : ' is-solo'}`}>
+          <StatusSection />
+          {canManage ? <GrantsSection /> : null}
+        </div>
+        <RulesSection />
+        {/* frpc 进程日志**仅超级管理员**可见：日志里带着 frps 地址、连接失败的真实
+            原因和每条代理的起停顺序，普通用户需要的信息（我这条隧道通不通）在规则
+            列表与生效配置里已经足够。后端 /api/frp/logs 同样是 require_admin，
+            这里不渲染分区，顺带省掉一个必然 403 的轮询。 */}
+        {isAdmin ? <LogSection /> : null}
       </div>
-
-      <RulesCard />
-      <GrantsCard />
-      {/* frpc 进程日志**仅超级管理员**可见：日志里带着 frps 地址、连接失败的真实
-          原因和每条代理的起停顺序，普通用户需要的信息（我这条隧道通不通）在规则
-          列表与生效配置里已经足够。后端 /api/frp/logs 同样是 require_admin，
-          这里不渲染卡片，顺带省掉一个必然 403 的轮询。 */}
-      {isAdmin ? <LogCard /> : null}
     </PageShell>
   );
 }
 
 /* ---------------------------------------------------------------------------
-   顶部右侧动作：手动启停 frpc
+   页头右侧动作：手动启停 frpc
    --------------------------------------------------------------------------- */
 function HeaderActions() {
   const t = useT();
@@ -101,57 +137,131 @@ function HeaderActions() {
     refetchInterval: refresh,
   });
   const running = statusQuery.data?.running ?? false;
+  const hasServers = (statusQuery.data?.servers?.length ?? 0) > 0;
   const canManage = hasPermission("settings.manage");
+  const blockedHint = !canManage
+    ? t('frp.noPermissionDetail')
+    : !running && !hasServers
+      ? t('frp.noServerToPick')
+      : undefined;
 
   return (
-    <Button
-      variant={running ? "danger" : "primary"}
-      icon={running ? <IconStop size={15} /> : <IconPlay size={15} />}
-      loading={busy}
-      disabled={!canManage || statusQuery.isLoading}
-      onClick={async () => {
-        if (!canManage) {
-          toast.error(t('frp.noPermission'), t('frp.noPermissionDetail'));
-          return;
-        }
-        setBusy(true);
-        try {
-          if (running) {
-            await frpApi.server.stop();
-            toast.success(t('frp.stopped'), t('frp.stoppedDetail'));
-          } else {
-            await frpApi.server.start();
-            toast.success(t('frp.started'));
-          }
-          void qc.invalidateQueries({ queryKey: ["frp"] });
-        } catch (err) {
-          toast.error(t('common.opFailed'), errorMessage(err));
-        } finally {
-          setBusy(false);
-        }
-      }}
-    >
-      {running ? t('frp.stopTunnel') : t('frp.startTunnel')}
-    </Button>
+    <>
+      {/* 禁用的 <button> 不触发鼠标事件，直接挂在按钮上的 title 不会显示；
+          套一层 span 承接悬停，普通用户才能看到「为什么点不动」 */}
+      <span className="frp-header-action" title={blockedHint}>
+        <Button
+          variant={running ? "danger" : "primary"}
+          icon={running ? <IconStop size={15} /> : <IconPlay size={15} />}
+          loading={busy}
+          disabled={!canManage || statusQuery.isLoading || (!running && !hasServers)}
+          aria-describedby={canManage ? undefined : "frp-start-permission"}
+          onClick={async () => {
+            if (!canManage) {
+              toast.error(t('frp.noPermission'), t('frp.noPermissionDetail'));
+              return;
+            }
+            setBusy(true);
+            try {
+              if (running) {
+                await frpApi.server.stop();
+                toast.success(t('frp.stopped'), t('frp.stoppedDetail'));
+              } else {
+                await frpApi.server.start();
+                toast.success(t('frp.started'));
+              }
+              void qc.invalidateQueries({ queryKey: ["frp"] });
+            } catch (err) {
+              toast.error(t('common.opFailed'), errorMessage(err));
+            } finally {
+              setBusy(false);
+            }
+          }}
+        >
+          {/* 点击后按钮只是转圈，文字仍写着「启动穿透」；补上进行时文案，
+              用户才知道请求已经发出、正在等 frpc 起来 */}
+          {busy
+            ? running
+              ? t('frp.stopping')
+              : t('frp.starting')
+            : running
+              ? t('frp.stopTunnel')
+              : t('frp.startTunnel')}
+        </Button>
+      </span>
+      {canManage ? null : (
+        <span id="frp-start-permission" className="sr-only">
+          {t('frp.noPermissionDetail')}
+        </span>
+      )}
+    </>
   );
 }
 
 /* ---------------------------------------------------------------------------
-   frpc 客户端：进程 / 版本 / 连接目标 / 公网入口 / 已加载规则，外加自动拉起
-   开关与未安装时的安装入口。
+   分区标题：整页共用一套，标题、补充值、说明、右侧操作四件事的位置固定
+   ---------------------------------------------------------------------------
+   可折叠的分区（目前只有「frps 服务端」）把标题本身做成开关：点标题就能收放，
+   不需要再为它单独放一个「展开 / 收起」按钮。 */
+function SectionHead({
+  icon,
+  title,
+  meta,
+  desc,
+  actions,
+  expanded,
+  onToggle,
+}: {
+  /** 分区标志：与正文标题同高，让「这是哪一段」一眼可辨 */
+  icon?: ReactNode;
+  title: ReactNode;
+  /** 标题右侧的补充值：计数、当前地址之类的「读一眼」信息 */
+  meta?: ReactNode;
+  desc?: ReactNode;
+  actions?: ReactNode;
+  expanded?: boolean;
+  onToggle?: () => void;
+}) {
+  return (
+    <div className="frp-board-head">
+      <div className="frp-board-heading">
+        <h2 className="frp-board-title">
+          {icon ? (
+            <span className="frp-board-icon" aria-hidden="true">
+              {icon}
+            </span>
+          ) : null}
+          {onToggle ? (
+            <button
+              type="button"
+              className="frp-board-toggle"
+              aria-expanded={expanded}
+              onClick={onToggle}
+            >
+              <span className="frp-chevron" aria-hidden="true">
+                <IconChevronDown size={15} />
+              </span>
+              {title}
+            </button>
+          ) : (
+            title
+          )}
+          {meta ? <span className="frp-meta">{meta}</span> : null}
+        </h2>
+        {desc ? <p className="frp-board-desc">{desc}</p> : null}
+      </div>
+      {actions ? <div className="frp-board-actions">{actions}</div> : null}
+    </div>
+  );
+}
 
-   和左栏的「frps 服务端」配成一对：左边是**配置**（连哪台 frps、用什么 token），
-   右边是**运行**（这台机器上的 frpc 现在在做什么）。所以标题不叫「运行状态」
-   —— 那会盖不住「已加载规则」「公网入口」这些内容，也不便和左卡对照。
-   五行指标按客户端的视角命名：连接目标 = 它连到哪，已加载规则 = 它实际渲染了
-   几条（失效规则不算，与规则表的条数可能不同）。
-
-   这些内容原先单独一张卡、和 frps 表单并排，但只有三行，被网格行高
-   （`align-items: stretch`）拉满后底部空出一大块。现在它和 frps 表单各占
-   一半、等高并排（表单在左、状态在右），指标竖排成「标签 — 值」的清单，
-   行与行之间用细线分开，多出的高度摊进行距，不会空在卡片末尾。
+/* ---------------------------------------------------------------------------
+   一、运行状态：这台机器上的 frpc 现在在做什么
+   ---------------------------------------------------------------------------
+   进程 / 版本 / 连接目标 / 公网入口 / 端口占用 / 规则数 —— 六项都是「一眼读数」，
+   所以做成一条读数带：标签在上、值在下，格与格之间一条细线，不再各挂一枚徽章。
    --------------------------------------------------------------------------- */
-function StatusRow() {
+function StatusSection() {
   const t = useT();
   const { hasPermission } = useAuth();
   const toast = useToast();
@@ -162,639 +272,336 @@ function StatusRow() {
     queryFn: frpApi.status,
     refetchInterval: refresh,
   });
-  const rulesQuery = useQuery({
-    queryKey: ["frp", "rules"],
-    queryFn: frpApi.rules.list,
-    refetchInterval: refresh,
-  });
-  const serverQuery = useQuery({
-    queryKey: ["frp", "server"],
-    queryFn: frpApi.server.get,
-    refetchInterval: refresh,
-  });
-
-  const running = statusQuery.data?.running ?? false;
-  const available = statusQuery.data?.available ?? false;
-  /* 装的是哪一版，取自二进制本身（后端跑一次 frpc -v 并缓存） */
-  const version = (statusQuery.data?.version ?? "").trim();
-  /* 已加载 = frpc 当前配置里真正渲染出来的代理数（失效规则不算），
-     和规则列表的条数可能不同，所以单独取 status.proxy_count */
-  const loadedCount = statusQuery.data?.proxy_count ?? 0;
-  /* 服务端地址只有管理员能拿到（见 /api/frp/server）：普通用户看到的是
-     「由管理员配置」，而不是一个看起来像「还没配」的空地址。 */
-  const canManage = hasPermission("settings.manage");
-  const autoRestart = statusQuery.data?.auto_restart ?? false;
-  const serverAddr = serverQuery.data?.server_addr ?? "";
-  const serverPort = serverQuery.data?.server_port ?? 7000;
-  const tokenSet = serverQuery.data?.token_set ?? false;
-  /* 对外访问地址由后端按 public_addr 回落到 server_addr 给出；空串 = 还没配 */
-  const publicHost = rulesQuery.data?.public_host ?? "";
-  /* 端口区间来自策略接口；规则卡用的是同一个 queryKey，这里不会多发请求 */
   const policyQuery = useQuery({
     queryKey: ["frp", "policy"],
     queryFn: () => frpApi.policy(),
     refetchInterval: refresh,
   });
+
+  const available = statusQuery.data?.available ?? false;
+  /* 装的是哪一版，取自二进制本身（后端跑一次 frpc -v 并缓存） */
+  const version = (statusQuery.data?.version ?? "").trim();
+  /* 已加载 = 各台 frpc 当前配置里真正渲染出来的代理数（失效规则不算），
+     和规则列表的条数可能不同，所以单独取 status.proxy_count */
+  const loadedCount = statusQuery.data?.proxy_count ?? 0;
+  const serverRows = statusQuery.data?.servers ?? [];
+  const canManage = hasPermission("settings.manage");
+  const autoRestart = statusQuery.data?.auto_restart ?? false;
+  const [busyId, setBusyId] = useState("");
+
   const portMin = policyQuery.data?.remote_port_min ?? 0;
   const portMax = policyQuery.data?.remote_port_max ?? 0;
-  /* 端口占用：used_remote_ports 是全部规则占掉的端口（含失效规则预留的），
-     分母是区间容量 —— 管理员据此判断「还能开几条」 */
-  const usedPorts = policyQuery.data?.used_remote_ports.length ?? 0;
-  const portCapacity = portMin && portMax ? portMax - portMin + 1 : 0;
-  const blockPanelSubnet = policyQuery.data?.block_panel_subnet ?? false;
-  /* IPv6 入口要加方括号，否则 host:port 会被读成别的东西 */
-  const publicEntry =
-    publicHost && portMin && portMax
-      ? `${publicHost.includes(":") ? `[${publicHost}]` : publicHost}:${portMin}–${portMax}`
-      : publicHost;
-
-  const [busy, setBusy] = useState(false);
+  /* 端口占用取全局口径（后端按「服务端 + 端口」逐台累加）：只看单台的话，
+     两台各占 40000 会被并成 1 个端口，多服务端下这个读数就永远偏小 */
+  const portUsage = policyQuery.data?.port_usage;
+  const usedPorts =
+    portUsage?.used ?? policyQuery.data?.used_remote_ports.length ?? 0;
+  const usedCapacity = portUsage?.capacity ?? 0;
+  const capacityServers = portUsage?.servers ?? 0;
+  /* 区间容量按台数倍增（每台区间一致），所以多台时要把台数写出来，
+     否则「2 / 20004」看着像区间算错了 */
+  const portCapacity =
+    usedCapacity > 0
+      ? usedCapacity
+      : portMin && portMax
+        ? portMax - portMin + 1
+        : 0;
+  const runningPeers = serverRows.filter((row) => row.running).length;
+  const serversTotal = serverRows.length;
+  /* 页头状态按逐台结果算，而不是用接口顶层的 running —— 那是「任意一台在跑」
+     （见 backend 的 _status_payload），拿它当页头状态会把「另一台已经停了」
+     盖成一片绿色。全部 / 部分 / 全停才算说清了现在怎么样。 */
+  const allRunning = serversTotal > 0 && runningPeers === serversTotal;
+  const anyRunning = runningPeers > 0;
+  const stoppedNames = serverRows
+    .filter((row) => !row.running)
+    .map((row) => row.name);
+  const publicHost = policyQuery.data?.public_host ?? "";
 
   return (
-    <Card collapsible={false} className="frp-status-card">
-      <CardHeader
-        title={t('frp.clientTitle')}
-        subtitle={t('frp.clientSubtitle')}
+    <section className="frp-block frp-overview">
+      <SectionHead
         icon={<IconNetwork size={16} />}
+        title={t('frp.overviewTitle')}
+        desc={t('frp.overviewDesc')}
+        actions={
+          canManage ? (
+            <Link className="frp-text-link" to="/frp/servers">
+              {t('frp.goServers')}
+            </Link>
+          ) : undefined
+        }
       />
-      <div className="frp-status-list">
-        <Stat label={t('frp.statProcess')}>
-          <Badge variant={running ? "success" : "neutral"} dot pulse={running} size="sm">
-            {running ? t('frp.running') : t('frp.stoppedState')}
-          </Badge>
-        </Stat>
-        <Stat label={t('frp.statVersion')}>
-          <Badge variant={available ? "success" : "warning"} size="sm">
-            {available
-              ? version
-                ? `v${version}`
-                : t('frp.installed')
-              : t('frp.notInstalled')}
-          </Badge>
-        </Stat>
-        <Stat label={t('frp.statTarget')}>
-          {serverAddr ? (
-            <span className="mono fs-sm">
-              {serverAddr}:{serverPort}
-              {tokenSet ? <span className="text-success"> · token</span> : null}
-            </span>
-          ) : (
-            <span className="text-warning fs-sm">{t('frp.notConfigured')}</span>
-          )}
-        </Stat>
-        <Stat label={t('frp.statPublicAddr')}>
-          {publicEntry ? (
-            <span className="mono fs-sm">{publicEntry}</span>
-          ) : (
-            <span className="text-warning fs-sm">{t('frp.notConfigured')}</span>
-          )}
-        </Stat>
-        <Stat label={t('frp.statPortUsage')}>
-          {portCapacity ? (
-            <span className="mono fs-sm">
-              {usedPorts} / {portCapacity}
-              <span className="text-muted">
-                {" "}
-                · {portMin}–{portMax}
-              </span>
-            </span>
-          ) : (
-            <span className="mono fs-sm text-muted">—</span>
-          )}
-        </Stat>
-        <Stat label={t('frp.statRules')}>
-          <span className="mono">{t('frp.ruleCount', { n: loadedCount })}</span>
-        </Stat>
-        {canManage && policyQuery.data ? (
-          <Stat label={t('frp.statPolicy')}>
-            <Badge variant={blockPanelSubnet ? "success" : "neutral"} size="sm">
-              {blockPanelSubnet
-                ? t('frp.policyBlockPanelOn')
-                : t('frp.policyBlockPanelOff')}
-            </Badge>
-          </Stat>
-        ) : null}
-      </div>
 
-      {!available ? (
-        <Notice tone="warning" title={t('frp.notInstalledTitle')}>
-          <div>{t('frp.notInstalledBody')}</div>
-          {canManage ? (
-            <>
-              <div className="frp-notice-next">{t('frp.installNextStep')}</div>
-              {/* 状态卡只有半栏宽，按钮放进行内提示里自己占一行，
-                  比塞在右侧 action 槽更不容易把正文挤成一列字 */}
-              <Button
-                className="frp-notice-btn"
-                variant="primary"
-                size="sm"
-                icon={<IconDownload size={14} />}
-                loading={busy}
-                onClick={async () => {
-                  setBusy(true);
+      <div className="frp-overview-body">
+        <div
+          className={`frp-hero${
+            allRunning ? ' is-on' : anyRunning ? ' is-partial' : ''
+          }`}
+        >
+          <span className="frp-hero-mark" aria-hidden="true">
+            <IconNetwork size={21} />
+          </span>
+          <div className="frp-hero-body">
+            <div className="frp-hero-top">
+              <span
+                className={`frp-state ${
+                  allRunning ? 'is-on' : anyRunning ? 'is-partial' : 'is-off'
+                }`}
+                role="status"
+                aria-live="polite"
+              >
+                <span className="frp-dot" aria-hidden="true" />
+                {allRunning
+                  ? t('frp.running')
+                  : anyRunning
+                    ? t('frp.statePartial')
+                    : t('frp.stoppedState')}
+              </span>
+            </div>
+            {/* 连接目标：一台时就是「连的是它」；多台时逐台列出，每台带自己的
+                状态 —— 停掉的那台不能被另一台在跑盖掉 */}
+            <div className="frp-hero-target">
+              {serversTotal === 0 ? (
+                <span className="frp-hero-idle">{t('frp.notConfigured')}</span>
+              ) : serversTotal === 1 ? (
+                serverRows[0].running ? (
+                  <>
+                    <span>{t('frp.statTarget')}</span>
+                    <strong>{serverRows[0].name}</strong>
+                    {serverRows[0].server_addr ? (
+                      <code>
+                        {`${serverRows[0].server_addr}:${serverRows[0].server_port}`}
+                      </code>
+                    ) : null}
+                  </>
+                ) : (
+                  <span className="frp-hero-idle">{t('frp.stoppedState')}</span>
+                )
+              ) : (
+                <>
+                  <span>{t('frp.statTargetCount', { n: serversTotal })}</span>
+                  <ul className="frp-targets">
+                    {serverRows.map((row) => (
+                      <li
+                        key={row.id}
+                        className={`frp-target${row.running ? ' is-on' : ''}`}
+                        title={
+                          row.server_addr
+                            ? `${row.name} · ${row.server_addr}:${row.server_port}`
+                            : row.name
+                        }
+                      >
+                        <span className="frp-dot" aria-hidden="true" />
+                        <strong>{row.name}</strong>
+                        {row.server_addr ? (
+                          <code>{`${row.server_addr}:${row.server_port}`}</code>
+                        ) : null}
+                        {/* 在跑的那台用圆点表示就够了；停掉的一定要写出字来，
+                            否则只能靠颜色分辨 */}
+                        <span
+                          className={row.running ? 'sr-only' : 'frp-target-state'}
+                        >
+                          {row.running
+                            ? t('frp.running')
+                            : t('frp.stoppedState')}
+                        </span>
+                      </li>
+                    ))}
+                  </ul>
+                </>
+              )}
+            </div>
+            {!available ? null : serversTotal === 0 ? (
+              <p className="frp-hero-hint">
+                {t('frp.noServerGuide')}{' '}
+                {canManage ? <Link to="/frp/servers">{t('frp.goServers')}</Link> : null}
+              </p>
+            ) : allRunning ? null : anyRunning ? (
+              <p className="frp-hero-hint">
+                {t('frp.partialHint', {
+                  names: stoppedNames.join(t('common.listSeparator')),
+                })}
+              </p>
+            ) : (
+              <p className="frp-hero-hint">{t('frp.stoppedGuide')}</p>
+            )}
+          </div>
+        </div>
+
+        <div className="frp-kpis">
+          <Kpi
+            label={t('frp.statServers')}
+            value={t('frp.serverCount', { n: serversTotal })}
+            sub={`${runningPeers} ${t('frp.running')}`}
+          />
+          <Kpi
+            label={t('frp.statRules')}
+            value={t('frp.ruleCount', { n: loadedCount })}
+          />
+          <Kpi
+            label={t('frp.statPublicAddr')}
+            value={publicHost || '—'}
+            mono
+            muted={!publicHost}
+          />
+          <Kpi
+            label={t('frp.statPortUsage')}
+            value={portCapacity ? `${usedPorts} / ${portCapacity}` : '—'}
+            mono
+            sub={
+              portCapacity
+                ? capacityServers > 1
+                  ? t('frp.portUsageRangeMulti', {
+                      min: portMin,
+                      max: portMax,
+                      n: capacityServers,
+                    })
+                  : `${portMin}–${portMax}`
+                : undefined
+            }
+          />
+          <Kpi
+            label={t('frp.statVersion')}
+            value={
+              available
+                ? version
+                  ? `v${version}`
+                  : t('frp.installed')
+                : t('frp.notInstalled')
+            }
+            mono={Boolean(version)}
+            text={!version}
+            tone={available ? undefined : 'warning'}
+          />
+          {policyQuery.data ? (
+            <Kpi
+              label={t('frp.statPolicy')}
+              value={
+                policyQuery.data.block_panel_subnet
+                  ? t('frp.policyBlockPanelOn')
+                  : t('frp.policyBlockPanelOff')
+              }
+              text
+              tone={policyQuery.data.block_panel_subnet ? undefined : 'warning'}
+            />
+          ) : null}
+        </div>
+
+        {!available ? (
+          <div className="frp-overview-notice">
+            <Notice tone="warning" title={t('frp.notInstalledTitle')}>
+              <div>{t('frp.notInstalledBody')}</div>
+              {canManage ? (
+                <>
+                  <div className="frp-notice-next">{t('frp.installNextStep')}</div>
+                  <Button
+                    variant="primary"
+                    size="sm"
+                    icon={<IconDownload size={14} />}
+                    loading={busyId === "install"}
+                    onClick={async () => {
+                      setBusyId("install");
+                      try {
+                        const res = await frpApi.server.install();
+                        toast.success(t('frp.installDone'), res.binary);
+                        void qc.invalidateQueries({ queryKey: ["frp"] });
+                      } catch (err) {
+                        toast.error(t('frp.installFailed'), errorMessage(err));
+                      } finally {
+                        setBusyId("");
+                      }
+                    }}
+                  >
+                    {t('frp.installBtn')}
+                  </Button>
+                </>
+              ) : null}
+            </Notice>
+          </div>
+        ) : null}
+
+        {canManage ? (
+          <div className="frp-switch-row">
+            <div className="frp-switch-main">
+              <Switch
+                checked={autoRestart}
+                disabled={busyId !== "" || statusQuery.isLoading || !available}
+                ariaLabel={t('frp.autoRestartAria')}
+                onChange={async (next) => {
+                  setBusyId("auto");
                   try {
-                    const res = await frpApi.server.install();
-                    toast.success(t('frp.installDone'), res.binary);
+                    const res = await frpApi.server.autoRestart(next);
+                    if (res.start_error) {
+                      toast.warning(
+                        t('frp.autoRestartOn'),
+                        t('frp.autoRestartStartFailed', { error: res.start_error }),
+                      );
+                    } else if (res.started && res.started.length) {
+                      toast.success(t('frp.autoRestartOn'), t('frp.autoRestartStarted'));
+                    } else {
+                      toast.success(
+                        next ? t('frp.autoRestartOn') : t('frp.autoRestartOff'),
+                        next ? t('frp.autoRestartOnDetail') : undefined,
+                      );
+                    }
                     void qc.invalidateQueries({ queryKey: ["frp"] });
                   } catch (err) {
-                    toast.error(t('frp.installFailed'), errorMessage(err));
+                    toast.error(t('common.opFailed'), errorMessage(err));
                   } finally {
-                    setBusy(false);
+                    setBusyId("");
                   }
                 }}
-              >
-                {t('frp.installBtn')}
-              </Button>
-            </>
-          ) : null}
-        </Notice>
-      ) : null}
-
-      {canManage ? (
-        <div className="frp-auto-restart">
-          <div className="frp-auto-restart-head">
-            <span className="fs-sm">{t('frp.autoRestartLabel')}</span>
-            <Switch
-              checked={autoRestart}
-              disabled={busy || statusQuery.isLoading || !available}
-              ariaLabel={t('frp.autoRestartAria')}
-              onChange={async (next) => {
-                setBusy(true);
-                try {
-                  const res = await frpApi.server.autoRestart(next);
-                  if (res.start_error) {
-                    toast.warning(
-                      t('frp.autoRestartOn'),
-                      t('frp.autoRestartStartFailed', { error: res.start_error }),
-                    );
-                  } else if (res.started) {
-                    toast.success(t('frp.autoRestartOn'), t('frp.autoRestartStarted'));
-                  } else {
-                    toast.success(
-                      next ? t('frp.autoRestartOn') : t('frp.autoRestartOff'),
-                      next ? t('frp.autoRestartOnDetail') : undefined,
-                    );
-                  }
-                  void qc.invalidateQueries({ queryKey: ["frp"] });
-                } catch (err) {
-                  toast.error(t('common.opFailed'), errorMessage(err));
-                } finally {
-                  setBusy(false);
-                }
-              }}
-            />
+              />
+              <div className="frp-switch-text">
+                <span className="frp-switch-label">{t('frp.autoRestartLabel')}</span>
+                <p className="frp-switch-hint">{t('frp.autoRestartHint')}</p>
+              </div>
+            </div>
           </div>
-          {/* 说明文字另起一行：卡片只有三百多像素宽，跟标题挤在同一行会把
-              「停止后自动拉起」压成两行，开关还会被挤到下一行去 */}
-          <span className="fs-xs text-muted">{t('frp.autoRestartHint')}</span>
-        </div>
-      ) : null}
-    </Card>
+        ) : null}
+      </div>
+    </section>
   );
 }
 
-/* 竖排列（标签左、值右）：状态卡和 frps 表单并排后只有三百多像素宽，
-   四项指标横排会把「42.194.184.49:7001 · token」这种值挤成两行。 */
-function Stat({ label, children }: { label: string; children: React.ReactNode }) {
+/** 读数格：标签在上，数值在中，补充说明在下。 */
+function Kpi({
+  label,
+  value,
+  sub,
+  mono = false,
+  text = false,
+  muted = false,
+  tone,
+}: {
+  label: ReactNode;
+  value: ReactNode;
+  sub?: ReactNode;
+  mono?: boolean;
+  /** 文字型读数（策略名之类）：字号降一档，避免比数字更抢眼 */
+  text?: boolean;
+  muted?: boolean;
+  tone?: 'warning';
+}) {
+  const classes = [
+    'frp-kpi',
+    mono ? 'is-mono' : '',
+    text ? 'is-text' : '',
+    muted ? 'is-muted' : '',
+    tone === 'warning' ? 'is-warning' : '',
+  ]
+    .filter(Boolean)
+    .join(' ');
   return (
-    <div className="frp-status-row">
-      <span className="frp-status-label fs-xs text-muted">{label}</span>
-      <span className="frp-status-value">{children}</span>
+    <div className={classes}>
+      <span className="frp-kpi-label">{label}</span>
+      <span className="frp-kpi-value">{value}</span>
+      {sub ? <span className="frp-kpi-sub">{sub}</span> : null}
     </div>
   );
 }
 
-/* ---------------------------------------------------------------------------
-   服务端配置（admin 可写，其他人只读）
-   --------------------------------------------------------------------------- */
-const EMPTY_SERVER = {
-  server_addr: "",
-  server_port: 7000,
-  public_addr: "",
-  token: "",
-};
-
-type ServerDraft = typeof EMPTY_SERVER;
-type ServerField = keyof ServerDraft;
-
-/**
- * 地址类字段只接受「主机」形态：域名、IPv4 或 IPv6 字面量。
- *
- * 服务端在这里填的是 frps 的主机名 / IP，不是 URL —— 带着 ``http://``、端口或
- * 路径粘进来是最常见的错（从浏览器地址栏直接复制），后端会把它当成主机名去解析，
- * 失败时只报「连不上」。所以这里先拦一道，并在提示里说清该填什么。
- * 允许 ``:`` 与 ``[]`` 是为了 IPv6（``fe80::1`` / ``[::1]``）。
- */
-const HOST_LIKE = /^[A-Za-z0-9._:[\]-]+$/;
-
-function isHostLike(value: string): boolean {
-  const v = value.trim();
-  return v.length > 0 && HOST_LIKE.test(v) && !v.includes("//");
-}
-
-function ServerCard() {
-  const t = useT();
-  const { hasPermission } = useAuth();
-  const toast = useToast();
-  const qc = useQueryClient();
-  const canManage = hasPermission("settings.manage");
-  const refresh = useRefreshInterval();
-
-  const serverQuery = useQuery({
-    queryKey: ["frp", "server"],
-    queryFn: frpApi.server.get,
-    refetchInterval: refresh,
-  });
-
-  const [draft, setDraft] = useState<ServerDraft | null>(null);
-  const [busy, setBusy] = useState(false);
-  const [tokenDraft, setTokenDraft] = useState("");
-  /* 高级选项默认收起；已经配过对外地址的展开着 —— 折叠不该藏住已生效的配置。 */
-  const [advancedOpen, setAdvancedOpen] = useState(false);
-  /* 校验只在「碰过这个字段」或「点过一次保存」之后才显示：
-     一进页面就满屏红字，骂的是用户还没做的事。 */
-  const [touched, setTouched] = useState<Partial<Record<ServerField, boolean>>>({});
-  const [attempted, setAttempted] = useState(false);
-
-  useEffect(() => {
-    if (serverQuery.data && draft === null) {
-      const initial: ServerDraft = {
-        server_addr: serverQuery.data.server_addr,
-        server_port: serverQuery.data.server_port,
-        public_addr: serverQuery.data.public_addr ?? "",
-        token: "",
-      };
-      setDraft(initial);
-      setAdvancedOpen(Boolean(initial.public_addr.trim()));
-    }
-  }, [serverQuery.data, draft]);
-
-  const dirty =
-    draft !== null &&
-    serverQuery.data !== undefined &&
-    (draft.server_addr !== serverQuery.data.server_addr ||
-      draft.server_port !== serverQuery.data.server_port ||
-      draft.public_addr.trim() !== (serverQuery.data.public_addr ?? "") ||
-      Boolean(tokenDraft));
-
-  const errors = useMemo(() => {
-    const out: Partial<Record<ServerField, string>> = {};
-    if (!draft) return out;
-    const addr = draft.server_addr.trim();
-    if (!addr) {
-      out.server_addr = t('frp.errAddrRequired');
-    } else if (!isHostLike(addr)) {
-      out.server_addr = t('frp.errAddrShape');
-    }
-    /* 0 = 输入框被清空（Number("") 的结果），与「超出范围」分开提示：
-       用户删光一个数字和填了 70000 想改的东西并不一样 */
-    if (!draft.server_port) {
-      out.server_port = t('frp.errPortRequired');
-    } else if (
-      !Number.isInteger(draft.server_port) ||
-      draft.server_port < 1 ||
-      draft.server_port > 65535
-    ) {
-      out.server_port = t('frp.errPortRange');
-    }
-    const pub = draft.public_addr.trim();
-    if (pub && !isHostLike(pub)) {
-      out.public_addr = t('frp.errAddrShape');
-    }
-    return out;
-    /* t 参与依赖：切语言时错误文案要跟着换 */
-  }, [draft, t]);
-
-  const errorFor = (field: ServerField): string | undefined =>
-    attempted || touched[field] ? errors[field] : undefined;
-
-  const touch = (field: ServerField) =>
-    setTouched((prev) => (prev[field] ? prev : { ...prev, [field]: true }));
-
-  /** 放弃改动：回到服务端当前值（含 token 草稿与校验状态）。 */
-  function discard() {
-    if (!serverQuery.data) return;
-    setDraft({
-      server_addr: serverQuery.data.server_addr,
-      server_port: serverQuery.data.server_port,
-      public_addr: serverQuery.data.public_addr ?? "",
-      token: "",
-    });
-    setTokenDraft("");
-    setTouched({});
-    setAttempted(false);
-  }
-
-  async function save() {
-    if (!draft) return;
-    /* 地址 / 端口错了就不该发出去：后端拒的是「连不上」，用户拿到的是
-       一句笼统的失败，还得回来猜是哪个字段的问题。 */
-    const firstError = Object.keys(errors)[0] as ServerField | undefined;
-    if (firstError) {
-      setAttempted(true);
-      /* 错误在折叠区里时先把那一段展开，否则提示红字在页面上根本找不到 */
-      if (errors.public_addr) setAdvancedOpen(true);
-      toast.error(t('frp.fixErrorsFirst'), errors[firstError]);
-      return;
-    }
-    setBusy(true);
-    try {
-      const payload: {
-        server_addr: string;
-        server_port: number;
-        public_addr: string;
-        token?: string;
-        token_clear?: boolean;
-      } = {
-        server_addr: draft.server_addr.trim(),
-        server_port: draft.server_port,
-        public_addr: draft.public_addr.trim(),
-      };
-      if (tokenDraft) {
-        payload.token = tokenDraft;
-      } else if (serverQuery.data?.token_set === false) {
-        // 从未设置过但还是空字符串 —— 不主动发 token_clear
-      }
-      const result = await frpApi.server.save(payload);
-      if (result.restart_error) {
-        toast.warning(
-          t('frp.savedTitle'),
-          t('frp.savedRestartFailedDetail', { error: result.restart_error }),
-        );
-      } else if (result.restarted) {
-        toast.success(t('frp.savedRestarted'));
-      } else {
-        toast.success(t('frp.saved'));
-      }
-      /* 用「真正发出去的值」回填草稿：后端会 trim，若草稿里还留着那个空格，
-         重新拉回来的数据就与草稿不相等，「未保存」徽章会永远亮着。 */
-      setDraft({
-        server_addr: payload.server_addr,
-        server_port: payload.server_port,
-        public_addr: payload.public_addr,
-        token: "",
-      });
-      setTokenDraft("");
-      setAttempted(false);
-      setTouched({});
-      void qc.invalidateQueries({ queryKey: ["frp"] });
-    } catch (err) {
-      toast.error(t('frp.saveFailed'), errorMessage(err));
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  async function clearToken() {
-    if (!draft) return;
-    setBusy(true);
-    try {
-      await frpApi.server.save({
-        server_addr: draft.server_addr,
-        server_port: draft.server_port,
-        /* 后端按「未传即重置」规整服务端配置，漏传会把对外地址一起清掉 */
-        public_addr: draft.public_addr.trim(),
-        token_clear: true,
-      });
-      toast.success(t('frp.tokenCleared'));
-      void qc.invalidateQueries({ queryKey: ["frp"] });
-    } catch (err) {
-      toast.error(t('frp.clearFailed'), errorMessage(err));
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  return (
-    <Card collapsible={false} className="frp-server-card">
-      <CardHeader
-        title={t('frp.serverTitle')}
-        icon={<IconServer size={16} />}
-        subtitle={
-          canManage ? t('frp.serverSubtitleAdmin') : t('frp.serverSubtitleUser')
-        }
-        actions={
-          canManage ? (
-            <>
-              {/* 改动是否落盘必须一眼可见：地址栏改了两个字符和「根本没动过」
-                  长得一样，而这张卡的保存是手动的，没有这个标记就只能靠记忆。 */}
-              {dirty ? (
-                <Badge variant="warning" size="sm" dot>
-                  {t('frp.unsaved')}
-                </Badge>
-              ) : null}
-              {dirty ? (
-                <Button
-                  variant="ghost"
-                  size="sm"
-                  disabled={busy}
-                  onClick={discard}
-                >
-                  {t('frp.discard')}
-                </Button>
-              ) : null}
-              <Button
-                variant="primary"
-                size="sm"
-                icon={<IconSave size={14} />}
-                loading={busy}
-                disabled={!dirty}
-                /* 置灰时说明为什么点不动：没有改动 vs 有错要改，
-                   两种原因给的提示不一样，否则用户只会以为按钮坏了 */
-                title={dirty ? undefined : t('frp.saveDisabledHint')}
-                onClick={() => void save()}
-              >
-                {t('frp.saveChanges')}
-              </Button>
-            </>
-          ) : null
-        }
-      />
-      {draft ? (
-        <div className="frp-form">
-          {/* 基础参数：决定「连不连得上」，两项都必填 */}
-          <section className="frp-form-section">
-            <div className="frp-form-legend">
-              <h4 className="frp-form-legend-title">{t('frp.sectionBasic')}</h4>
-              <span className="frp-form-legend-hint">
-                {t('frp.sectionBasicHint')}
-              </span>
-            </div>
-            {/* .form-grid 是 auto-fit：卡片铺满内容区时地址与端口并排，
-                窄视口（侧边栏占位后只剩三百来像素）时自己叠成一列，
-                不用写死列数。 */}
-            <div className="form-grid">
-              <Field
-                label={t('frp.fieldServerAddr')}
-                required={canManage}
-                htmlFor="frp-server-addr"
-                error={errorFor('server_addr')}
-                hint={t('frp.serverAddrHint')}
-              >
-                <Input
-                  id="frp-server-addr"
-                  mono
-                  value={draft.server_addr}
-                  placeholder={t('frp.serverAddrPlaceholder')}
-                  autoComplete="off"
-                  spellCheck={false}
-                  aria-invalid={errorFor('server_addr') ? true : undefined}
-                  disabled={!canManage}
-                  onChange={(e) =>
-                    setDraft({ ...draft, server_addr: e.target.value })
-                  }
-                  onBlur={() => touch('server_addr')}
-                />
-              </Field>
-              <Field
-                label={t('frp.fieldServerPort')}
-                required={canManage}
-                htmlFor="frp-server-port"
-                error={errorFor('server_port')}
-                hint={t('frp.serverPortHint')}
-              >
-                <Input
-                  id="frp-server-port"
-                  mono
-                  type="number"
-                  inputMode="numeric"
-                  min={1}
-                  max={65535}
-                  value={draft.server_port || ""}
-                  placeholder="7000"
-                  aria-invalid={errorFor('server_port') ? true : undefined}
-                  disabled={!canManage}
-                  onChange={(e) =>
-                    setDraft({
-                      ...draft,
-                      server_port: Number(e.target.value) || 0,
-                    })
-                  }
-                  onBlur={() => touch('server_port')}
-                />
-              </Field>
-            </div>
-          </section>
-
-          {/* 连接参数：决定「不被服务端拒绝」，token 只认服务端那一份 */}
-          <section className="frp-form-section">
-            <div className="frp-form-legend">
-              <h4 className="frp-form-legend-title">{t('frp.sectionAuth')}</h4>
-              <span className="frp-form-legend-hint">
-                {t('frp.sectionAuthHint')}
-              </span>
-            </div>
-            <Field
-              /* 状态徽章跟着标签走，不甩到行尾：这是一条「读一眼就知道」的状态，
-                 隔着半张卡的距离去找它，反而不如紧挨着标签 */
-              label={
-                <span className="frp-field-label-state">
-                  {t('frp.fieldToken')}
-                  <Badge
-                    variant={serverQuery.data?.token_set ? 'success' : 'neutral'}
-                    size="sm"
-                  >
-                    {serverQuery.data?.token_set
-                      ? t('frp.tokenSet')
-                      : t('frp.tokenUnset')}
-                  </Badge>
-                </span>
-              }
-              htmlFor="frp-token"
-              hint={
-                canManage
-                  ? serverQuery.data?.token_set
-                    ? t('frp.tokenHintSet')
-                    : t('frp.tokenHintUnset')
-                  : t('frp.tokenHintReadonly')
-              }
-            >
-              <div className="frp-token-row">
-                <Input
-                  id="frp-token"
-                  type="password"
-                  value={tokenDraft}
-                  placeholder={
-                    serverQuery.data?.token_set
-                      ? t('frp.tokenPlaceholder')
-                      : t('frp.tokenPlaceholderNew')
-                  }
-                  autoComplete="new-password"
-                  disabled={!canManage}
-                  onChange={(e) => setTokenDraft(e.target.value)}
-                />
-                {canManage && serverQuery.data?.token_set ? (
-                  <Button
-                    variant="ghost"
-                    size="sm"
-                    loading={busy}
-                    onClick={() => void clearToken()}
-                  >
-                    {t('frp.clear')}
-                  </Button>
-                ) : null}
-              </div>
-            </Field>
-          </section>
-
-          {/* 高级选项：多数部署用不到，默认收起；已经配过的展开着，
-              免得「配了但看不见」 */}
-          <details
-            className="frp-advanced"
-            open={advancedOpen}
-            onToggle={(e) => setAdvancedOpen(e.currentTarget.open)}
-          >
-            <summary>
-              <span className="frp-advanced-chevron" aria-hidden="true">
-                <IconChevronDown size={14} />
-              </span>
-              {t('frp.sectionAdvanced')}
-              <span className="frp-advanced-state">
-                {draft.public_addr.trim() || t('frp.advancedUnset')}
-              </span>
-            </summary>
-            <div className="frp-advanced-body">
-              <p className="fs-xs text-muted">{t('frp.sectionAdvancedHint')}</p>
-              <Field
-                label={t('frp.fieldPublicAddr')}
-                htmlFor="frp-public-addr"
-                error={errorFor('public_addr')}
-                hint={t('frp.publicAddrHint')}
-              >
-                <Input
-                  id="frp-public-addr"
-                  mono
-                  value={draft.public_addr}
-                  placeholder={t('frp.publicAddrPlaceholder')}
-                  autoComplete="off"
-                  spellCheck={false}
-                  aria-invalid={errorFor('public_addr') ? true : undefined}
-                  disabled={!canManage}
-                  onChange={(e) =>
-                    setDraft({ ...draft, public_addr: e.target.value })
-                  }
-                  onBlur={() => touch('public_addr')}
-                />
-              </Field>
-            </div>
-          </details>
-
-          {canManage ? (
-            <p className="frp-form-footnote">{t('frp.restartNote')}</p>
-          ) : null}
-        </div>
-      ) : (
-        <div className="skeleton skeleton-text" />
-      )}
-    </Card>
-  );
-}
-
-/* ---------------------------------------------------------------------------
-   规则列表（按用户归属过滤）
-   --------------------------------------------------------------------------- */
-/* 目标地址刻意留空：旧的默认值 127.0.0.1 正是被修复的那个问题 ——
-   普通用户不该被引导去指向面板本机。公网端口由策略接口给出一个空闲最小值。 */
 const EMPTY_RULE: FrpRuleInput = {
   name: "tunnel",
   type: "tcp",
@@ -811,7 +618,7 @@ function endpoint(host: string, port: number): string {
   return `${hostPart}:${port}`;
 }
 
-function RulesCard() {
+function RulesSection() {
   const t = useT();
   const { hasPermission } = useAuth();
   const toast = useToast();
@@ -825,6 +632,7 @@ function RulesCard() {
   const [blockBusy, setBlockBusy] = useState(false);
   /** 存量规则补关联（管理员动作，逐人解析 PVE 地址，可能慢一点） */
   const [relinking, setRelinking] = useState(false);
+  const [confirmEl, confirm] = useConfirm();
 
   const listQuery = useQuery({
     queryKey: ["frp", "rules"],
@@ -846,13 +654,19 @@ function RulesCard() {
     staleTime: 60_000,
   });
   const policy = policyQuery.data;
-  /* 用户访问穿透服务的地址（public_host:remote_port）。规则列表自带一份，
-     策略接口也给一份 —— 任一个到了就能显示，不必等两个请求都完成。 */
-  const publicHost = listQuery.data?.public_host || policy?.public_host || "";
+  /* 规则列表自带已配置的服务端清单：新建弹窗只能从这里选，不能手输 id。 */
+  const servers = listQuery.data?.servers ?? [];
+  /* 用户访问穿透服务的地址（public_host:remote_port）：多服务端下每台不同，
+     逐条规则自带 public_host；这一份只在「列表接口还没到」时兜底。 */
+  const fallbackHost = listQuery.data?.public_host || policy?.public_host || "";
 
   const rules = listQuery.data?.rules ?? [];
   const isAdmin = listQuery.data?.is_admin ?? false;
   const ownUsername = listQuery.data?.own_username ?? "";
+  /* 公网入口按规则各自的服务端算；列表还没到时拿策略接口的地址兜底 */
+  const hasPublicHost = rules.length
+    ? rules.some((r) => Boolean(r.public_host))
+    : Boolean(fallbackHost);
 
   /* 当前生效（合并后）的代理名集合 —— 用于标记「已生效 / 未应用」。
      比的是**渲染名**（proxy_name，带归属前缀），不是规则名：合并后的 frpc
@@ -860,8 +674,17 @@ function RulesCard() {
   const effectiveNames = useMemo(() => {
     const set = new Set<string>();
     for (const r of effectiveQuery.data?.config.proxies ?? []) set.add(r.name);
+    /* 每台服务端各有自己的一份配置：代理名在各自进程里生效，按台取并集 */
+    for (const group of effectiveQuery.data?.servers ?? []) {
+      for (const r of group.config.proxies ?? []) set.add(r.name);
+    }
     return set;
   }, [effectiveQuery.data]);
+
+  const effectiveCount = useMemo(
+    () => rules.filter((r) => effectiveNames.has(r.proxy_name ?? r.name)).length,
+    [rules, effectiveNames],
+  );
 
   /* 同一个人名下的重名规则。跨用户同名不算问题：渲染时名字带归属前缀
      （alice_tunnel-1 / bob_tunnel-1），所以这里按「用户名 + 规则名」成对去重；
@@ -870,7 +693,8 @@ function RulesCard() {
     const seen = new Set<string>();
     const dups = new Set<string>();
     for (const r of rules) {
-      const key = r.username + ":" + r.name;
+      /* 不同服务端允许同名：各自的 frpc 配置互相独立 */
+      const key = (r.server_id ?? "") + ":" + r.username + ":" + r.name;
       if (seen.has(key)) dups.add(r.name);
       else seen.add(key);
     }
@@ -887,6 +711,41 @@ function RulesCard() {
      resetKey 取「看的范围」（管理员看全部 / 用户看自己的）—— 这一页没有筛选框，
      换个范围才是真的换了一份列表，那时该回到第 1 页。 */
   const rulePage = usePaged(rules, isAdmin ? 'all' : ownUsername || 'self');
+
+  /* 公网地址列按「最长的那条地址」定宽：整列只有一个宽度，短地址不会缩成
+     一小截，每行的地址框都对齐右缘。取**全部规则**而不是当前页 —— 只按当页算
+     的话，翻页时列宽会跟着跳一下。先按字符数挑出候选，再由下面的探针量出它的
+     实际像素宽度（域名与 IP 混排时字宽不同，不能直接按字符数估）。 */
+  const longestEndpoint = useMemo(() => {
+    let best = "";
+    for (const r of rules) {
+      const host = r.public_host || fallbackHost;
+      if (!host) continue;
+      const text = endpoint(host, r.remote_port);
+      if (text.length > best.length) best = text;
+    }
+    return best;
+  }, [rules, fallbackHost]);
+
+  const boardRef = useRef<HTMLDivElement | null>(null);
+  const probeRef = useRef<HTMLDivElement | null>(null);
+  /* 把量出的宽度写到面板上，表头与每条规则共用同一份 --frp-cols 自然就跟着变。
+     用 useLayoutEffect 是为了在首帧绘制前就把宽度定好，避免地址框先缩后跳。 */
+  useLayoutEffect(() => {
+    const board = boardRef.current;
+    const probe = probeRef.current;
+    if (!board || !probe || !longestEndpoint) return;
+    const apply = () => {
+      const width = probe.getBoundingClientRect().width;
+      if (width > 0) board.style.setProperty("--frp-public-w", `${Math.ceil(width)}px`);
+    };
+    apply();
+    /* 字体加载完成、或字号随断点变化时，探针宽度会变，跟着重量一次 */
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(apply);
+    observer.observe(probe);
+    return () => observer.disconnect();
+  }, [longestEndpoint]);
 
   async function create(payload: FrpRuleInput) {
     await frpApi.rules.create(payload);
@@ -958,22 +817,27 @@ function RulesCard() {
   }
 
   return (
-    <Card className="frp-rules-card">
-      <CardHeader
+    <section className="frp-block is-rules">
+      <SectionHead
+        icon={<IconLayers size={16} />}
         title={t('frp.rulesTitle')}
-        icon={<IconNetwork size={16} />}
-        subtitle={
+        meta={
+          rules.length > 0
+            ? t('frp.rulesMeta', { n: rules.length, active: effectiveCount })
+            : undefined
+        }
+        desc={
           isAdmin
             ? t('frp.rulesSubtitleAdmin')
             : t('frp.rulesSubtitleUser', { user: ownUsername || t('frp.currentUser') })
         }
         actions={
           canManage || canAdmin ? (
-            <div className="flex items-center gap-4">
+            <>
               {/* 存量规则补关联：只有补上 guest_ref，改派复核才管得到它们 */}
               {canAdmin ? (
                 <Button
-                  variant="secondary"
+                  variant="ghost"
                   size="sm"
                   icon={<IconRefresh size={14} />}
                   loading={relinking}
@@ -988,140 +852,190 @@ function RulesCard() {
                   variant="primary"
                   size="sm"
                   icon={<IconPlus size={14} />}
+                  /* 没有服务端可选时新建只会得到一条永远不生效的规则 */
+                  disabled={servers.length === 0}
+                  title={servers.length === 0 ? t('frp.noServerToPick') : undefined}
                   onClick={() => setCreating(true)}
                 >
                   {t('frp.newRule')}
                 </Button>
               ) : null}
-            </div>
+            </>
           ) : null
         }
       />
 
       {policy ? (
         canAdmin ? (
-          /* 管理员：策略集中成一块带边框的面板（标题栏 + 若干设置行），
-             与下面的规则表分开。原先三行说明文字直接摊在卡片里、控件甩到
-             最右侧，既看不出它们属于同一组，也读不出谁控制谁。 */
-          <div className="frp-policy">
+          /* 管理员：端口区间与网段拦截是「能建什么样的规则」的前提，
+             收进「策略设置」一块独立面板，不与规则行混在一起 */
+          <div className="frp-policy-panel">
             <div className="frp-policy-head">
-              <IconSettings size={13} />
-              <span className="frp-policy-title">{t('frp.policyPanelTitle')}</span>
-              <Badge variant="neutral" size="sm">
-                {t('frp.policyAdminTarget')}
-              </Badge>
+              <span className="frp-policy-head-icon" aria-hidden="true">
+                <IconSettings size={13} />
+              </span>
+              <span className="frp-policy-head-title">{t('frp.policyPanelTitle')}</span>
+              <span className="frp-policy-head-chip">{t('frp.policyAdminTarget')}</span>
             </div>
-            {/* 两项策略并排：原先上下两行、每行右边一大片空白，既浪费高度，
-                也把「保存区间」推到离标题很远的地方 */}
-            <div className="frp-policy-body">
+            <div className="frp-policybar">
               <PortRangeEditor policy={policy} />
               <div className="frp-policy-item">
-                <div className="frp-policy-item-head">
+                <div className="frp-policy-line">
                   <span className="frp-policy-label">{t('frp.blockPanelLabel')}</span>
-                  <div className="frp-policy-control">
-                    <Switch
-                      checked={policy.block_panel_subnet ?? true}
-                      disabled={blockBusy}
-                      ariaLabel={t('frp.blockPanelLabel')}
-                      onChange={(next) => void toggleBlockPanelSubnet(next)}
-                    />
-                  </div>
+                  <Switch
+                    checked={policy.block_panel_subnet ?? true}
+                    disabled={blockBusy}
+                    ariaLabel={t('frp.blockPanelLabel')}
+                    onChange={(next) => void toggleBlockPanelSubnet(next)}
+                  />
                 </div>
-                <span className="frp-policy-hint">{t('frp.blockPanelHint')}</span>
+                <p className="frp-policy-hint">{t('frp.blockPanelHint')}</p>
               </div>
             </div>
           </div>
         ) : (
-          <RuleTargetHint policy={policy} />
+          <ScopeLine policy={policy} />
         )
       ) : null}
 
-      {/* 没有对外访问地址时，规则建了也不知道从哪儿连 —— 直接把话说清楚 */}
-      {!publicHost ? (
-        <Notice tone="info" title={t('frp.publicNotConfiguredTitle')}>
-          {isAdmin
-            ? t('frp.publicNotConfiguredAdmin')
-            : t('frp.publicNotConfiguredUser')}
-        </Notice>
-      ) : null}
-
-      {dupNames.length > 0 ? (
-        <Notice tone="danger" title={t('frp.dupTitle')}>
-          {t('frp.dupBody', { names: dupNames.join(t('incident.evidenceSeparator')) })}
-        </Notice>
-      ) : null}
-
-      {/* 目标机器改派 / 收回后规则会自动失效：这条提示就是「你的隧道怎么不通了」
-          的答案。机器回到原主人名下会自动恢复，所以措辞是「失效」而不是「出错」。 */}
-      {staleCount > 0 ? (
-        <Notice tone="warning" title={t('frp.staleBadge')}>
-          {isAdmin
-            ? t('frp.staleNoticeAdmin', { n: staleCount })
-            : t('frp.staleNotice', { n: staleCount })}
-        </Notice>
+      {/* 异常状态合并成一条通栏提醒区：各自单独成块会把规则列表推得太远 */}
+      {!hasPublicHost || servers.length === 0 || dupNames.length > 0 || staleCount > 0 ? (
+        <div className="frp-notices">
+          {servers.length === 0 ? (
+            <Notice tone="warning" title={t('frp.noServersTitle')}>
+              {isAdmin ? t('frp.noServersAdmin') : t('frp.noServersUser')}
+            </Notice>
+          ) : null}
+          {!hasPublicHost ? (
+            <Notice tone="info" title={t('frp.publicNotConfiguredTitle')}>
+              {isAdmin
+                ? t('frp.publicNotConfiguredAdmin')
+                : t('frp.publicNotConfiguredUser')}
+            </Notice>
+          ) : null}
+          {dupNames.length > 0 ? (
+            <Notice tone="danger" title={t('frp.dupTitle')}>
+              {t('frp.dupBody', {
+                names: dupNames.join(t('incident.evidenceSeparator')),
+              })}
+            </Notice>
+          ) : null}
+          {/* 目标机器改派 / 收回后规则会自动失效：这条提示就是「你的隧道怎么不通了」
+              的答案。机器回到原主人名下会自动恢复，所以措辞是「失效」而不是「出错」。 */}
+          {staleCount > 0 ? (
+            <Notice tone="warning" title={t('frp.staleBadge')}>
+              {isAdmin
+                ? t('frp.staleNoticeAdmin', { n: staleCount })
+                : t('frp.staleNotice', { n: staleCount })}
+            </Notice>
+          ) : null}
+        </div>
       ) : null}
 
       {rules.length === 0 ? (
-        <div className="frp-rules-empty">
-          <IconNetwork size={20} />
-          <p className="fs-sm text-secondary">{t('frp.noRules')}</p>
+        <div className="frp-rulebox">
+          <div className="frp-board-body">
+            <div className="frp-empty">
+              <span className="frp-empty-icon" aria-hidden="true">
+                <IconFlow size={18} />
+              </span>
+              <div className="frp-empty-text">
+                <p className="frp-empty-title">{t('frp.noRulesTitle')}</p>
+                <p className="frp-hint">{t('frp.noRules')}</p>
+              </div>
+              {canManage ? (
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  icon={<IconPlus size={14} />}
+                  disabled={servers.length === 0}
+                  title={servers.length === 0 ? t('frp.noServerToPick') : undefined}
+                  onClick={() => setCreating(true)}
+                >
+                  {t('frp.newRule')}
+                </Button>
+              ) : null}
+            </div>
+          </div>
         </div>
       ) : (
         <>
-          <div className="table-container frp-rules-table-wrap">
-            <table className="table table-dense frp-rules-table">
-              <thead>
-                <tr>
-                  <th>{t('frp.colOwner')}</th>
-                  <th>{t('frp.colName')}</th>
-                  <th>{t('frp.colLocalIp')}</th>
-                  <th>{t('frp.colLocalPort')}</th>
-                  <th>{t('frp.colRemotePort')}</th>
-                  <th>{t('frp.colPublic')}</th>
-                  <th>{t('common.status')}</th>
-                  <th />
-                </tr>
-              </thead>
-              <tbody>
-                {rulePage.rows.map((r) => (
-                  <RuleRow
-                    key={r.id}
-                    rule={r}
-                    publicHost={publicHost}
-                    portMin={policy?.remote_port_min}
-                    portMax={policy?.remote_port_max}
-                    canManageRow={canManage && (isAdmin || r.username === ownUsername)}
-                    isEffective={effectiveNames.has(r.proxy_name ?? r.name)}
-                    onUpdate={async (patch) => {
-                      try {
-                        await update(r.id, patch);
-                        void qc.invalidateQueries({ queryKey: ["frp"] });
-                      } catch (err) {
-                        toast.error(t('frp.saveFailed'), errorMessage(err));
-                      }
-                    }}
-                    onDelete={async () => {
-                      try {
-                        await remove(r.id);
-                        void qc.invalidateQueries({ queryKey: ["frp"] });
-                        toast.success(t('frp.deleted'));
-                      } catch (err) {
-                        toast.error(t('frp.deleteFailed'), errorMessage(err));
-                      }
-                    }}
-                  />
-                ))}
-              </tbody>
-            </table>
+          <div className={`frp-ruleboard${isAdmin ? ' is-owner' : ''}`} ref={boardRef}>
+            {/* 宽度探针：以本页最长的那条地址为内容，量出地址框该有多宽。
+                不可见、不占位，只为让整列共用一个宽度 */}
+            <div className="frp-copy is-probe" ref={probeRef} aria-hidden="true">
+              <span className="frp-copy-text">{longestEndpoint || "0.0.0.0:00000"}</span>
+              <span className="frp-copy-sizer" />
+            </div>
+            {/* 表头：宽屏下每条规则只留值，字段名统一放在这一行 */}
+            <div className="frp-rulehead" aria-hidden="true">
+              {isAdmin ? (
+                <span className="frp-rulehead-owner">{t('frp.colOwner')}</span>
+              ) : null}
+              <span className="frp-rulehead-name">{t('frp.colName')}</span>
+              <span className="frp-rulehead-server">{t('frp.colServer')}</span>
+              <span className="frp-rulehead-ip">{t('frp.colLocalIp')}</span>
+              <span className="frp-rulehead-lport">{t('frp.colLocalPort')}</span>
+              <span className="frp-rulehead-rport">{t('frp.colRemotePort')}</span>
+              <span className="frp-rulehead-public">{t('frp.colPublic')}</span>
+              <span className="frp-rulehead-created">{t('frp.colCreated')}</span>
+              <span className="frp-rulehead-status">{t('common.status')}</span>
+              <span className="frp-rulehead-actions" />
+            </div>
+            <div
+              className="frp-rulelist"
+              role="list"
+              aria-label={t('frp.rulesTableAria')}
+            >
+              {rulePage.rows.map((r) => (
+                <RuleRow
+                  key={r.id}
+                  rule={r}
+                  showOwner={isAdmin}
+                  serverName={r.server_name || t('frp.unknownServer')}
+                  serverOptions={servers}
+                  publicHost={r.public_host || fallbackHost}
+                  portMin={policy?.remote_port_min}
+                  portMax={policy?.remote_port_max}
+                  canManageRow={canManage && (isAdmin || r.username === ownUsername)}
+                  isEffective={effectiveNames.has(r.proxy_name ?? r.name)}
+                  onUpdate={async (patch) => {
+                    try {
+                      await update(r.id, { ...patch, server_id: patch.server_id || r.server_id });
+                      void qc.invalidateQueries({ queryKey: ["frp"] });
+                    } catch (err) {
+                      toast.error(t('frp.saveFailed'), errorMessage(err));
+                    }
+                  }}
+                  onDelete={async () => {
+                    /* 删除即断开公网连接、且没有撤销入口：之前的行内红色图标
+                       点一下就没，误触成本太高，先确认一次 */
+                    const ok = await confirm({
+                      title: t('frp.confirmDeleteTitle'),
+                      message: t('frp.confirmDeleteBody', { name: r.name }),
+                      danger: true,
+                    });
+                    if (!ok) return;
+                    try {
+                      await remove(r.id);
+                      void qc.invalidateQueries({ queryKey: ["frp"] });
+                      toast.success(t('frp.deleted'));
+                    } catch (err) {
+                      toast.error(t('frp.deleteFailed'), errorMessage(err));
+                    }
+                  }}
+                />
+              ))}
+            </div>
+            <PagerBar pager={rulePage} />
           </div>
-          {/* 分页条接在表格下沿，成为同一张卡的页脚（见 .pagination 的样式） */}
-          <PagerBar pager={rulePage} />
         </>
       )}
 
       <RuleDialog
         open={creating}
         initialName={nextName()}
+        servers={servers}
         policy={policy}
         onClose={() => setCreating(false)}
         onSave={async (payload) => {
@@ -1129,15 +1043,17 @@ function RulesCard() {
           void qc.invalidateQueries({ queryKey: ["frp"] });
         }}
       />
-    </Card>
+      {confirmEl}
+    </section>
   );
 }
 
 /* ---------------------------------------------------------------------------
-   策略提示：普通用户能指向哪些地址、公网端口只能用哪一段
+   普通用户的可见范围：能指向谁、端口只能用哪一段
    —— 这些限制以前只体现在后端校验的报错里，用户要先撞一次墙才知道。
+   压成一条通栏说明：左边是地址 chip，右边是端口区间，读完一行就够。
    --------------------------------------------------------------------------- */
-function RuleTargetHint({ policy }: { policy: FrpPolicy }) {
+function ScopeLine({ policy }: { policy: FrpPolicy }) {
   const t = useT();
   const portRange = t('frp.policyPortRange', {
     min: policy.remote_port_min,
@@ -1146,64 +1062,81 @@ function RuleTargetHint({ policy }: { policy: FrpPolicy }) {
 
   if (!policy.restricted) {
     return (
-      <div className="fs-xs text-muted">
-        {t('frp.policyAdminTarget')} · {portRange}
+      <div className="frp-scope">
+        <span className="frp-scope-icon" aria-hidden="true">
+          <IconShield size={14} />
+        </span>
+        <span className="frp-scope-label">{t('frp.policyAdminTarget')}</span>
+        <span className="frp-scope-sep" aria-hidden="true" />
+        <span className="frp-scope-range">{portRange}</span>
       </div>
     );
   }
 
-  if (policy.own_ips.length === 0 && policy.granted.length === 0) {
-    return (
-      <div className="flex flex-col gap-4">
-        <Notice tone="warning" title={t('frp.policyNoTargetTitle')}>
-          {policy.allow_cidrs.length > 0
-            ? t('frp.policyNoTargetWithCidrs', {
-                cidrs: policy.allow_cidrs.join('、'),
-              })
-            : t('frp.policyNoTargetBody')}
-        </Notice>
-        {policy.own_ips_error ? (
-          <div className="fs-xs text-warning">
-            {t('frp.policyTargetLookupFailed', { error: policy.own_ips_error })}
-          </div>
-        ) : null}
-      </div>
-    );
-  }
+  const noTarget = policy.own_ips.length === 0 && policy.granted.length === 0;
 
   return (
-    <div className="flex flex-col gap-6">
-      {policy.own_ips.length > 0 ? (
-        <div className="flex flex-wrap items-center gap-6 fs-xs text-muted">
-          <span>{t('frp.policyOwnIps')}</span>
-          {policy.own_ips.slice(0, 8).map((ip) => (
-            <Badge key={ip} variant="neutral" size="sm">
-              <span className="mono">{ip}</span>
-            </Badge>
-          ))}
-          {policy.own_ips.length > 8 ? (
-            <span>{t('frp.policyMoreIps', { n: policy.own_ips.length - 8 })}</span>
+    <div className="frp-scope">
+      <span className="frp-scope-icon" aria-hidden="true">
+        <IconShield size={14} />
+      </span>
+      {noTarget ? (
+        <>
+          <span className="frp-scope-label">{t('frp.policyNoTargetTitle')}</span>
+          <span className="frp-scope-sep" aria-hidden="true" />
+          <span className="frp-scope-range">{portRange}</span>
+          <span className="frp-scope-hint">
+            {policy.allow_cidrs.length > 0
+              ? t('frp.policyNoTargetWithCidrs', {
+                  cidrs: policy.allow_cidrs.join('、'),
+                })
+              : t('frp.policyNoTargetBody')}
+          </span>
+          {policy.own_ips_error ? (
+            <span className="frp-scope-hint is-error">
+              {t('frp.policyTargetLookupFailed', { error: policy.own_ips_error })}
+            </span>
           ) : null}
-        </div>
-      ) : null}
-      {policy.granted.length > 0 ? (
-        <div className="flex flex-wrap items-center gap-6 fs-xs text-muted">
-          <span>{t('frp.policyGranted')}</span>
-          {policy.granted.map((value) => (
-            <Badge key={value} variant="info" size="sm">
-              <span className="mono">{value}</span>
-            </Badge>
-          ))}
-        </div>
-      ) : null}
-      {policy.allow_cidrs.length > 0 ? (
-        <div className="fs-xs text-muted">
-          {t('frp.policyAllowCidrs', { cidrs: policy.allow_cidrs.join('、') })}
-        </div>
-      ) : null}
-      <div className="fs-xs text-muted">{portRange}</div>
-      {/* 常显：机器不在下拉里时，用户最需要的是「为什么没有、该找谁」 */}
-      <div className="fs-xs text-muted">{t('frp.targetIpHint')}</div>
+        </>
+      ) : (
+        <>
+          {policy.own_ips.length > 0 ? (
+            <>
+              <span className="frp-scope-label">{t('frp.scopeOwn')}</span>
+              {policy.own_ips.slice(0, 6).map((ip) => (
+                <span className="frp-scope-chip" key={ip}>
+                  {ip}
+                </span>
+              ))}
+              {policy.own_ips.length > 6 ? (
+                <span className="frp-scope-label">
+                  {t('frp.policyMoreIps', { n: policy.own_ips.length - 6 })}
+                </span>
+              ) : null}
+            </>
+          ) : null}
+          {policy.granted.length > 0 ? (
+            <>
+              {policy.own_ips.length > 0 ? (
+                <span className="frp-scope-sep" aria-hidden="true" />
+              ) : null}
+              <span className="frp-scope-label">{t('frp.policyGranted')}</span>
+              {policy.granted.map((value) => (
+                <span className="frp-scope-chip is-granted" key={value}>
+                  {value}
+                </span>
+              ))}
+            </>
+          ) : null}
+          <span className="frp-scope-sep" aria-hidden="true" />
+          <span className="frp-scope-range">{portRange}</span>
+          {/* 机器不在下拉里时，用户最需要的是「为什么没有、该找谁」；
+              有名下机器时这句话只是噪音，所以只在没机器时出现 */}
+          {policy.own_ips.length === 0 ? (
+            <span className="frp-scope-hint">{t('frp.targetIpHint')}</span>
+          ) : null}
+        </>
+      )}
     </div>
   );
 }
@@ -1272,11 +1205,11 @@ function PortRangeEditor({ policy }: { policy: FrpPolicy }) {
 
   return (
     <div className="frp-policy-item">
-      <div className="frp-policy-item-head">
+      <div className="frp-policy-line">
         <span className="frp-policy-label">{t('frp.portRangeLabel')}</span>
-        <div className="frp-policy-control">
+        <div className="frp-range-control">
           {/* 起止端口收在同一个框里：一眼就是「一个区间」，不是两个无关的字段 */}
-          <div className={`frp-port-range${error ? ' is-invalid' : ''}`}>
+          <div className={`frp-range${error ? ' is-invalid' : ''}`}>
             <input
               type="number"
               inputMode="numeric"
@@ -1290,7 +1223,7 @@ function PortRangeEditor({ policy }: { policy: FrpPolicy }) {
                 setError("");
               }}
             />
-            <span className="frp-port-range-sep" aria-hidden="true">
+            <span className="frp-range-sep" aria-hidden="true">
               –
             </span>
             <input
@@ -1320,9 +1253,9 @@ function PortRangeEditor({ policy }: { policy: FrpPolicy }) {
           </Button>
         </div>
       </div>
-      <span className="frp-policy-hint">{t('frp.portRangeHint')}</span>
+      <p className="frp-policy-hint">{t('frp.portRangeHint')}</p>
       {error ? (
-        <span className="frp-policy-error" role="alert">
+        <span className="frp-range-error" role="alert">
           {error}
         </span>
       ) : null}
@@ -1379,21 +1312,39 @@ function cidrContains(cidr: string, ip: string): boolean {
 function RuleDialog({
   open,
   initialName,
+  servers,
   policy,
   onClose,
   onSave,
 }: {
   open: boolean;
   initialName: string;
+  /** 已配置的服务端；规则必须从中选一个 */
+  servers: FrpServer[];
   policy?: FrpPolicy;
   onClose: () => void;
   onSave: (payload: FrpRuleInput) => Promise<void>;
 }) {
   const t = useT();
   const toast = useToast();
-  const [form, setForm] = useState<FrpRuleInput>({ ...EMPTY_RULE, name: initialName });
+  const [form, setForm] = useState<FrpRuleInput>({
+    ...EMPTY_RULE,
+    name: initialName,
+    server_id: "",
+  });
   const [errors, setErrors] = useState<Record<string, string>>({});
   const [busy, setBusy] = useState(false);
+  const formRef = useRef<HTMLFormElement>(null);
+
+  /* 端口占用按「选中的服务端」算：不同 frps 的公网端口互不冲突。 */
+  const serverId = form.server_id ?? "";
+  const scopedPolicyQuery = useQuery({
+    queryKey: ["frp", "policy", "server", serverId],
+    queryFn: () => frpApi.policy({ serverId }),
+    enabled: open && Boolean(serverId),
+    staleTime: 60_000,
+  });
+  const portPolicy = scopedPolicyQuery.data ?? policy;
 
   /* 普通用户的目标只能从「自己名下的虚机 / 容器 + 管理员授权给他的地址」里
      选：下拉的选项就是 /api/frp/policy 的 targets / granted，后端用同一份清单
@@ -1404,8 +1355,8 @@ function RuleDialog({
      一起拉：只在弹窗打开时单独请求一次。普通用户那份随 policy 一起到 —— 他们
      名下没有归属机器时后端根本不会碰 PVE，很便宜。 */
   const targetsQuery = useQuery({
-    queryKey: ["frp", "policy", "targets"],
-    queryFn: () => frpApi.policy({ withTargets: true }),
+    queryKey: ["frp", "policy", "targets", serverId],
+    queryFn: () => frpApi.policy({ withTargets: true, serverId }),
     enabled: open && !restricted,
     staleTime: 60_000,
   });
@@ -1442,6 +1393,8 @@ function RuleDialog({
      把用户正在填的内容冲掉。只在「打开」这一刻取一次初值。 */
   const policyRef = useRef(policy);
   policyRef.current = policy;
+  const serversRef = useRef(servers);
+  serversRef.current = servers;
   const initialNameRef = useRef(initialName);
   initialNameRef.current = initialName;
 
@@ -1455,6 +1408,8 @@ function RuleDialog({
     setForm({
       ...EMPTY_RULE,
       name: initialNameRef.current,
+      /* 默认选第一台：用户不必为了「随便连哪台」先做一次选择 */
+      server_id: serversRef.current[0]?.id ?? "",
       /* 普通用户只有「自己名下」这一小组地址，直接选中第一个省一次点击；
          管理员面对的是全平台清单（见 /api/frp/policy 的 targets），预选第一个
          等于替他把公网端口指向一台随机的机器 —— 留空让他自己选。 */
@@ -1469,10 +1424,19 @@ function RuleDialog({
 
   function patch<K extends keyof FrpRuleInput>(key: K, value: FrpRuleInput[K]) {
     setForm((prev) => ({ ...prev, [key]: value }));
+    /* 字段一改就把它的旧报错撤掉：报错挂着不走，用户会以为「改了也没用」 */
+    const field = key as string;
+    setErrors((prev) => {
+      if (!prev[field]) return prev;
+      const next = { ...prev };
+      delete next[field];
+      return next;
+    });
   }
 
   function validate(): boolean {
     const next: Record<string, string> = {};
+    if (!serverId) next.server_id = t('frp.serverRequired');
     const name = form.name.trim();
     if (!name) next.name = t('frp.ruleNameRequired');
     else if (!/^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/.test(name))
@@ -1496,21 +1460,32 @@ function RuleDialog({
     if (!(form.local_port > 0 && form.local_port <= 65535))
       next.local_port = t('frp.portRange');
 
-    const min = policy?.remote_port_min ?? 40000;
-    const max = policy?.remote_port_max ?? 50000;
+    const min = portPolicy?.remote_port_min ?? 40000;
+    const max = portPolicy?.remote_port_max ?? 50000;
     if (!(form.remote_port >= min && form.remote_port <= max)) {
       next.remote_port = t('frp.policyPortRange', { min, max });
-    } else if (policy?.forbidden_ports.includes(form.remote_port)) {
+    } else if (portPolicy?.forbidden_ports.includes(form.remote_port)) {
       next.remote_port = t('frp.policyForbiddenPort', { port: form.remote_port });
-    } else if (policy?.used_remote_ports.includes(form.remote_port)) {
+    } else if (portPolicy?.used_remote_ports.includes(form.remote_port)) {
       next.remote_port = t('frp.policyPortInUse', { port: form.remote_port });
     }
 
     setErrors(next);
+    /* 报错在弹窗里可能落在折叠区之外、也可能在下方：把焦点送到第一个
+       标红的字段，键盘和读屏用户不用自己一路 Tab 去找 */
+    if (Object.keys(next).length > 0) {
+      window.setTimeout(() => {
+        formRef.current
+          ?.querySelector<HTMLElement>('[aria-invalid="true"]')
+          ?.focus();
+      }, 0);
+    }
     return Object.keys(next).length === 0;
   }
 
   async function submit() {
+    /* 回车可能连按：请求在飞的时候再提交一次，会多建一条同名规则 */
+    if (busy) return;
     if (!validate()) return;
     setBusy(true);
     try {
@@ -1541,7 +1516,7 @@ function RuleDialog({
             loading={busy}
             /* 没有任何可指向的目标时，保存按钮直接不可用 —— 让用户先看到
                「去准备虚机 / 找管理员」这句，而不是点一下吃一个 403。 */
-            disabled={noTarget}
+            disabled={noTarget || servers.length === 0}
             onClick={() => void submit()}
           >
             {t('common.save')}
@@ -1552,7 +1527,29 @@ function RuleDialog({
       {/* .modal-body 本身不带子元素间距（见 components.css 的说明），
           这个弹窗叠了多个字段 + 提示条，统一在这里隔开 —— 否则上一个字段的
           说明文字会和下一个字段的标签粘在一起，整张表看着又挤又密。 */}
-      <div className="flex flex-col gap-16">
+      <form
+        ref={formRef}
+        className="flex flex-col gap-16"
+        /* 手动校验：沿用组件自己的错误文案，不让浏览器弹原生气泡 */
+        noValidate
+        onSubmit={(event) => {
+          event.preventDefault();
+          void submit();
+        }}
+      >
+      <Select
+        label={t('frp.fieldServer')}
+        required
+        value={serverId}
+        options={servers.map((server) => ({
+          value: server.id,
+          label: `${server.name}（${server.server_addr}:${server.server_port}）`,
+        }))}
+        placeholder={t('frp.serverSelectPlaceholder')}
+        error={errors.server_id}
+        hint={t('frp.serverSelectHint')}
+        onChange={(event) => patch("server_id", event.target.value)}
+      />
       <Input
         label={t('frp.fieldRuleName')}
         required
@@ -1678,33 +1675,41 @@ function RuleDialog({
         <Input
           label={t('frp.fieldLocalPort')}
           type="number"
+          inputMode="numeric"
           min={1}
           max={65535}
-          value={String(form.local_port)}
+          value={String(form.local_port || "")}
           error={errors.local_port}
           onChange={(e) => patch("local_port", Number(e.target.value))}
         />
         <Input
           label={t('frp.fieldRemotePort')}
           type="number"
-          min={policy?.remote_port_min ?? 40000}
-          max={policy?.remote_port_max ?? 50000}
-          value={String(form.remote_port)}
+          inputMode="numeric"
+          min={portPolicy?.remote_port_min ?? 40000}
+          max={portPolicy?.remote_port_max ?? 50000}
+          value={String(form.remote_port || "")}
           error={errors.remote_port}
           hint={t('frp.remotePortHint', {
-            min: policy?.remote_port_min ?? 40000,
-            max: policy?.remote_port_max ?? 50000,
+            min: portPolicy?.remote_port_min ?? 40000,
+            max: portPolicy?.remote_port_max ?? 50000,
           })}
           onChange={(e) => patch("remote_port", Number(e.target.value))}
         />
       </div>
-      </div>
+      {/* 隐含提交按钮：没有它，输入框里按回车不一定会触发表单提交。
+          sr-only 不占视觉位置，tabIndex=-1 避免多一个看不见的 Tab 停留点 */}
+      <button type="submit" className="sr-only" tabIndex={-1} aria-hidden="true" />
+      </form>
     </Modal>
   );
 }
 
 function RuleRow({
   rule,
+  showOwner,
+  serverName,
+  serverOptions,
   publicHost,
   portMin,
   portMax,
@@ -1714,6 +1719,12 @@ function RuleRow({
   onDelete,
 }: {
   rule: FrpRule;
+  /** 是否展示「归属」列：普通用户看到的全是自己的规则，那一列只会重复自己的名字 */
+  showOwner: boolean;
+  /** 规则所属服务端的显示名 */
+  serverName: string;
+  /** 可切换到的服务端（行内编辑用） */
+  serverOptions: FrpServer[];
   /** 公网访问地址（空串 = 管理员还没配，显示占位） */
   publicHost: string;
   /** 当前生效的公网端口区间（管理员可调），用于输入框提示与校验范围 */
@@ -1733,17 +1744,47 @@ function RuleRow({
   const isDirty = JSON.stringify(draft) !== JSON.stringify(rule);
   const unsaved = useUnsavedChanges(isDirty);
 
+  /* 这条规则连往的那台 frps 的 frpc 是否在跑：行里「已生效 / 未应用」讲的是
+     规则自己，服务端停着时隧道根本不通，多台时很容易看漏，所以单独标出来。
+     只在接口明确回了 false 时才算（没带这个字段就按未知处理）。 */
+  const ruleServer = serverOptions.find(
+    (server) => server.id === (draft.server_id || rule.server_id),
+  );
+  const ruleServerDown = ruleServer?.running === false;
+
   /* 只在服务端值真的变化时才同步草稿：列表每 8 秒轮询一次，
      不能因为拿到新对象就把用户正在输入的内容覆盖掉 */
   useEffect(() => {
     setDraft(rule);
-  }, [rule.id, rule.name, rule.local_ip, rule.local_port, rule.remote_port]);
+  }, [rule.id, rule.name, rule.local_ip, rule.local_port, rule.remote_port, rule.server_id]);
+
+  /* 行内保存前先按同一份规则自查一遍：端口清空 / 超范围这类问题后端也会拒，
+     但报错要等一次往返，且 toast 里只有一句笼统的「保存失败」。先拦住，
+     错误文案直接说清是哪个字段的问题。 */
+  function validateDraft(): string | null {
+    if (!draft.name.trim()) return t('frp.ruleNameRequired');
+    if (!isIpLiteral(draft.local_ip.trim())) return t('frp.localIpInvalid');
+    if (!(draft.local_port >= 1 && draft.local_port <= 65535)) {
+      return t('frp.portRange');
+    }
+    const min = portMin ?? 40000;
+    const max = portMax ?? 50000;
+    if (!(draft.remote_port >= min && draft.remote_port <= max)) {
+      return t('frp.policyPortRange', { min, max });
+    }
+    return null;
+  }
 
   /* 显式保存：一次改动只提交一次请求，也就只重启一次 frpc。
      失败（例如把目标改成了不属于自己的 IP、端口撞车）要当场说出来，
      否则行内编辑看起来「点了没反应」。 */
   async function save() {
     if (!isDirty) return;
+    const problem = validateDraft();
+    if (problem) {
+      toast.error(t('frp.saveFailed'), problem);
+      return;
+    }
     setBusy(true);
     try {
       await onUpdate({
@@ -1751,6 +1792,7 @@ function RuleRow({
         local_ip: draft.local_ip,
         local_port: draft.local_port,
         remote_port: draft.remote_port,
+        server_id: draft.server_id || rule.server_id,
       });
     } catch (err) {
       toast.error(t('frp.saveFailed'), errorMessage(err));
@@ -1767,125 +1809,95 @@ function RuleRow({
     }
   }
 
-  /** 公网地址是给人拿去连的，能一键复制比手抄靠谱（IPv6 尤其）。 */
-  async function copyEndpoint() {
-    try {
-      await navigator.clipboard.writeText(endpoint(publicHost, draft.remote_port));
-      setCopied(true);
-      window.setTimeout(() => setCopied(false), 1500);
-      toast.success(t('common.copied'));
-    } catch {
-      toast.error(t('common.copyFailed'), t('common.clipboardDenied'));
+  /** 一行的四个输入框共用：回车保存、Esc 撤销。
+      表格里逐格改完再去右上角找保存图标，是这一页最别扭的一段路。 */
+  function onCellKeyDown(event: ReactKeyboardEvent<HTMLInputElement>) {
+    /* 中文输入法选词时的回车不是「提交」 */
+    if (event.nativeEvent.isComposing) return;
+    if (event.key === 'Enter') {
+      event.preventDefault();
+      if (isDirty) void save();
+      return;
+    }
+    if (event.key === 'Escape' && isDirty) {
+      event.preventDefault();
+      setDraft(rule);
     }
   }
 
-  const locked = !canManageRow || busy;
+  /** 公网地址是给人拿去连的，能一键复制比手抄靠谱（IPv6 尤其）。 */
+  async function copyEndpoint() {
+    /* 走 copyText 而不是 navigator.clipboard：面板常以 http://<内网 IP> 部署，
+       那种上下文里 clipboard API 不存在，直接用会永远「复制失败」 */
+    const ok = await copyText(endpoint(publicHost, draft.remote_port));
+    if (!ok) {
+      toast.error(t('common.copyFailed'), t('common.clipboardDenied'));
+      return;
+    }
+    setCopied(true);
+    window.setTimeout(() => setCopied(false), 1500);
+    toast.success(t('common.copied'));
+  }
+
+  /* 节点被管理员收回后规则暂停：除了删除，其余字段都不再可改 —— 改完也仍然
+     不会生效，让人白填一遍表单。 */
+  const accessBlocked = rule.stale_kind === 'access';
+  const locked = !canManageRow || busy || accessBlocked;
+  const publicEndpoint = publicHost ? endpoint(publicHost, draft.remote_port) : '';
+  const indicator = rule.stale ? 'is-stale' : isEffective ? 'is-on' : 'is-off';
 
   return (
-    <tr>
-      <td>
-        <UnsavedChangesDialog blocker={unsaved} />
-        <Badge variant={rule.username === "" ? "warning" : "neutral"} size="sm">
-          {rule.username || t('frp.ownerless')}
-        </Badge>
-      </td>
-      <td>
-        <div className="input-wrap">
+    <div
+      className={`frp-rule${rule.stale ? ' is-stale' : ''}${isDirty ? ' is-dirty' : ''}`}
+      role="listitem"
+    >
+      <UnsavedChangesDialog blocker={unsaved} />
+      <div className="frp-rule-head">
+        <span className={`frp-rule-indicator ${indicator}`} aria-hidden="true" />
+        <div className="frp-rule-id">
           <input
-            className="input"
+            className="frp-rule-name"
             value={draft.name}
             disabled={locked}
+            aria-label={t('frp.colName')}
+            autoComplete="off"
+            spellCheck={false}
+            onKeyDown={onCellKeyDown}
             onChange={(e) => setDraft({ ...draft, name: e.target.value })}
           />
-        </div>
-      </td>
-      <td>
-        <div className="input-wrap">
-          <input
-            className="input mono"
-            value={draft.local_ip}
-            disabled={locked}
-            onChange={(e) => setDraft({ ...draft, local_ip: e.target.value })}
-          />
-        </div>
-      </td>
-      <td>
-        <div className="input-wrap">
-          <input
-            className="input"
-            type="number"
-            value={draft.local_port}
-            disabled={locked}
-            onChange={(e) => setDraft({ ...draft, local_port: Number(e.target.value) })}
-          />
-        </div>
-      </td>
-      <td>
-        <div className="input-wrap">
-          <input
-            className="input"
-            type="number"
-            min={portMin ?? 40000}
-            max={portMax ?? 50000}
-            value={draft.remote_port}
-            disabled={locked}
-            title={t('frp.remotePortHint', {
-              min: portMin ?? 40000,
-              max: portMax ?? 50000,
-            })}
-            onChange={(e) => setDraft({ ...draft, remote_port: Number(e.target.value) })}
-          />
-        </div>
-      </td>
-      <td>
-        {publicHost ? (
-          /* 与同行的其它输入框同一套外框（.input-wrap）：既填满单元格的空白，
-             风格也一致。文字可整体选中，复制按钮在框内右侧。 */
-          <div className="input-wrap input-block copy-cell">
-            <span className="copy-cell-text">
-              {endpoint(publicHost, draft.remote_port)}
-            </span>
-            <IconButton
-              label={t('frp.copyPublic', {
-                addr: endpoint(publicHost, draft.remote_port),
-              })}
-              onClick={() => void copyEndpoint()}
-            >
-              {copied ? <IconCheck size={14} /> : <IconCopy size={14} />}
-            </IconButton>
+          <div className="frp-rule-sub">
+            {showOwner ? (
+              <>
+                <span className={`frp-owner${rule.username ? '' : ' is-none'}`}>
+                  {rule.username || t('frp.ownerless')}
+                </span>
+                <span className="frp-rule-sep" aria-hidden="true">
+                  ·
+                </span>
+              </>
+            ) : null}
+            <div className="frp-rule-status">
+              {/* 失效优先于「已生效 / 未应用」：它不是「还没应用」，而是被主动排除 */}
+              {rule.stale ? (
+                <span className="frp-tag is-warning">
+                  <span className="frp-dot" aria-hidden="true" />
+                  {accessBlocked ? t('frp.accessBlockedTag') : t('frp.staleBadge')}
+                </span>
+              ) : (
+                <span className={`frp-tag${isEffective ? ' is-success' : ' is-muted'}`}>
+                  <span className="frp-dot" aria-hidden="true" />
+                  {isEffective ? t('frp.effective') : t('frp.notApplied')}
+                </span>
+              )}
+              {isDirty ? (
+                <span className="frp-tag is-plain">
+                  {busy ? t('frp.saving') : t('frp.unsaved')}
+                </span>
+              ) : null}
+            </div>
           </div>
-        ) : (
-          <span className="fs-xs text-muted">{t('frp.publicUnknown')}</span>
-        )}
-      </td>
-      <td>
-        <div className="flex flex-wrap items-center gap-4">
-          {rule.stale ? (
-            /* 失效优先于「已生效 / 未应用」：它不是「还没应用」，而是被主动排除 */
-            <Badge variant="warning" size="sm" dot>
-              {t('frp.staleBadge')}
-            </Badge>
-          ) : (
-            <Badge variant={isEffective ? "success" : "neutral"} size="sm" dot pulse={isEffective}>
-              {isEffective ? t('frp.effective') : t('frp.notApplied')}
-            </Badge>
-          )}
-          {isDirty ? (
-            <Badge variant={busy ? "info" : "warning"} size="sm" dot={busy} pulse={busy}>
-              {busy ? t('frp.saving') : t('frp.unsaved')}
-            </Badge>
-          ) : null}
         </div>
-        {rule.stale ? (
-          <div className="fs-xs text-muted">
-            {rule.stale_owner
-              ? t('frp.staleAssignedTo', { name: rule.stale_owner })
-              : t('frp.staleUnowned')}
-          </div>
-        ) : null}
-      </td>
-      <td>
-        <div className="flex items-center gap-4">
+        <div className="frp-rule-actions">
           {isDirty ? (
             <>
               <IconButton
@@ -1911,21 +1923,148 @@ function RuleRow({
             </IconButton>
           )}
         </div>
-      </td>
-    </tr>
+      </div>
+
+      <div className="frp-rule-flow">
+        <div className="frp-flow-group is-server">
+          <span className="frp-flow-label">{t('frp.colServer')}</span>
+          {canManageRow && !accessBlocked && serverOptions.length > 0 ? (
+            <Select
+              aria-label={t('frp.colServer')}
+              className="frp-flow-select"
+              value={draft.server_id ?? ""}
+              disabled={busy}
+              options={serverOptions.map((server) => ({
+                value: server.id,
+                /* 停着的那台在选项里就标出来，选之前就知道它现在连不上 */
+                label:
+                  server.running === false
+                    ? t('frp.serverOptionStopped', { name: server.name })
+                    : server.name,
+              }))}
+              onChange={(e) => setDraft({ ...draft, server_id: e.target.value })}
+            />
+          ) : (
+            <span
+              className={`frp-server-chip${draft.server_id ? '' : ' is-none'}${
+                ruleServerDown ? ' is-down' : ''
+              }`}
+              title={ruleServerDown ? t('frp.ruleServerDown') : serverName}
+            >
+              {serverName}
+            </span>
+          )}
+        </div>
+
+        <div className="frp-flow-group is-target">
+          <span className="frp-flow-label">{t('frp.localTarget')}</span>
+          <div className="frp-flow-pair">
+            <input
+              className="frp-inline mono"
+              value={draft.local_ip}
+              disabled={locked}
+              aria-label={t('frp.colLocalIp')}
+              autoComplete="off"
+              spellCheck={false}
+              onKeyDown={onCellKeyDown}
+              onChange={(e) => setDraft({ ...draft, local_ip: e.target.value })}
+            />
+            <span className="frp-flow-colon" aria-hidden="true">
+              :
+            </span>
+            <input
+              className="frp-inline is-port"
+              type="number"
+              inputMode="numeric"
+              /* 0 显示成空串：用户清空输入框时不该留下一个「0」，
+                 否则得先选中它才能接着输 */
+              value={draft.local_port || ""}
+              disabled={locked}
+              aria-label={t('frp.colLocalPort')}
+              onKeyDown={onCellKeyDown}
+              onChange={(e) => setDraft({ ...draft, local_port: Number(e.target.value) })}
+            />
+          </div>
+        </div>
+
+        <div className="frp-flow-group is-port is-remote">
+          <span className="frp-flow-label">{t('frp.colRemotePort')}</span>
+          <input
+            className="frp-inline is-port"
+            type="number"
+            inputMode="numeric"
+            min={portMin ?? 40000}
+            max={portMax ?? 50000}
+            value={draft.remote_port || ""}
+            disabled={locked}
+            aria-label={t('frp.colRemotePort')}
+            title={t('frp.remotePortHint', {
+              min: portMin ?? 40000,
+              max: portMax ?? 50000,
+            })}
+            onKeyDown={onCellKeyDown}
+            onChange={(e) => setDraft({ ...draft, remote_port: Number(e.target.value) })}
+          />
+        </div>
+
+        <div className="frp-flow-group is-public">
+          <span className="frp-flow-label">{t('frp.colPublic')}</span>
+          {publicHost ? (
+            <div className="frp-copy">
+              {/* 地址在窄屏会被省略号截断：完整地址挂 title，且双击即可复制 */}
+              <span
+                className="frp-copy-text"
+                title={publicEndpoint}
+                onDoubleClick={() => void copyEndpoint()}
+              >
+                {publicEndpoint}
+              </span>
+              <IconButton
+                label={t('frp.copyPublic', { addr: publicEndpoint })}
+                onClick={() => void copyEndpoint()}
+              >
+                {copied ? <IconCheck size={14} /> : <IconCopy size={14} />}
+              </IconButton>
+            </div>
+          ) : (
+            <span className="frp-cell-muted">{t('frp.publicUnknown')}</span>
+          )}
+        </div>
+
+        {/* 创建时间放在公网地址之后：宽屏独占一列，与其它字段一起由表头说明 */}
+        <div className="frp-flow-group is-created">
+          <span className="frp-flow-label">{t('frp.colCreated')}</span>
+          {/* 0 会被 formatDateTime 当成 1970 年：旧规则没有记录，明确显示「—」 */}
+          <span
+            className="frp-created"
+            title={rule.created_at ? formatDateTime(rule.created_at) : undefined}
+          >
+            {rule.created_at ? formatDateTime(rule.created_at) : '—'}
+          </span>
+        </div>
+      </div>
+
+      {rule.stale ? (
+        <p className="frp-rule-note">
+          {accessBlocked
+            ? t('frp.staleAccessNote', { name: serverName })
+            : rule.stale_owner
+              ? t('frp.staleAssignedTo', { name: rule.stale_owner })
+              : t('frp.staleUnowned')}
+        </p>
+      ) : null}
+    </div>
   );
 }
 
 /* ---------------------------------------------------------------------------
-   用户授权（仅管理员）：给某个用户额外放行可穿透的目标 IP / 网段
+   四、用户授权（仅管理员）：给某个用户额外放行可穿透的目标 IP / 网段
    —— 「自己名下虚机」拿不到 IP 时（没装 Guest Agent / 没开机 / 没静态地址），
    用户并不是无路可走：管理员在这里按人放行一两个具体地址即可。比在全球
    配置里开一整个网段精确得多，改完立刻反映到对方的「目标地址」下拉里。
 
    交互：添加区是「选人 → 填目标 → 添加」一行，回车就能提交，还能一次粘贴
-   多个目标；列表按用户分组，每个人的授权是一组可单条撤销的 chip —— 原先
-   是「一人一条」的表格，同一个人的多条授权散在各行，扫一眼看不出「这个人
-   到底被放行了什么」。
+   多个目标；列表按用户分组，每个人的授权是一组可单条撤销的 chip。
    --------------------------------------------------------------------------- */
 
 /** 一次可以粘贴多个目标：逗号 / 分号 / 空白（含换行）都当分隔符。 */
@@ -1953,7 +2092,7 @@ function grantKind(value: string): 'ip' | 'cidr' | null {
   return 'cidr';
 }
 
-function GrantsCard() {
+function GrantsSection() {
   const t = useT();
   const toast = useToast();
   const qc = useQueryClient();
@@ -1969,7 +2108,14 @@ function GrantsCard() {
   const [value, setValue] = useState("");
   const [busy, setBusy] = useState(false);
   const [removing, setRemoving] = useState("");
-  const [error, setError] = useState("");
+  /* 两个字段各自的错误：把「没选用户」显示在用户框下，
+     「目标格式不对」显示在目标框下，比在同一个位置轮流报错更好找 */
+  const [userError, setUserError] = useState("");
+  const [valueError, setValueError] = useState("");
+  /** 最近一次成功添加：留在表单里做一次可见的回执，改动任何字段即消失 */
+  const [lastAdded, setLastAdded] = useState<{ user: string; n: number } | null>(
+    null,
+  );
 
   const users = query.data?.users ?? [];
   const items = query.data?.items ?? [];
@@ -1986,9 +2132,11 @@ function GrantsCard() {
   }, [items]);
 
   const tokens = useMemo(() => splitGrantInput(value), [value]);
+  /* 预览按去重后的结果展示：粘贴里重复的地址不该算成两条 */
+  const previewTokens = useMemo(() => [...new Set(tokens)], [tokens]);
   const invalidTokens = useMemo(
-    () => tokens.filter((token) => grantKind(token) === null),
-    [tokens],
+    () => previewTokens.filter((token) => grantKind(token) === null),
+    [previewTokens],
   );
 
   if (!canManage) return null;
@@ -1996,20 +2144,21 @@ function GrantsCard() {
   async function add() {
     const targetUser = username.trim();
     if (!targetUser) {
-      setError(t('frp.grantUserRequired'));
+      setUserError(t('frp.grantUserRequired'));
       return;
     }
     const wanted = [...new Set(tokens)];
     if (wanted.length === 0) {
-      setError(t('frp.grantValueRequired'));
+      setValueError(t('frp.grantValueRequired'));
       return;
     }
     if (invalidTokens.length > 0) {
-      setError(t('frp.grantInvalid', { values: invalidTokens.join('、') }));
+      setValueError(t('frp.grantInvalid', { values: invalidTokens.join('、') }));
       return;
     }
 
-    setError("");
+    setUserError("");
+    setValueError("");
     setBusy(true);
     let ok = 0;
     let firstError = "";
@@ -2024,7 +2173,10 @@ function GrantsCard() {
         }
       }
       await qc.invalidateQueries({ queryKey: ["frp"] });
-      if (ok > 0) setValue("");
+      if (ok > 0) {
+        setValue("");
+        setLastAdded({ user: targetUser, n: ok });
+      }
       if (ok > 0 && !firstError) {
         toast.success(
           t('frp.grantAdded'),
@@ -2065,169 +2217,324 @@ function GrantsCard() {
   /* 授权表是「读 → 改 → 写」的整份 JSON：增删并发会互相覆盖，所以任何一次
      写操作进行中，另一侧的按钮都先禁用 */
   const locked = busy || Boolean(removing);
+  const canSubmit =
+    !locked && Boolean(username) && previewTokens.length > 0 && invalidTokens.length === 0;
 
   return (
-    <Card>
-      <CardHeader
-        title={t('frp.grantsTitle')}
+    <section className="frp-block">
+      <SectionHead
         icon={<IconUsers size={16} />}
-        subtitle={t('frp.grantsSubtitle')}
+        title={t('frp.grantsTitle')}
+        meta={
+          items.length > 0
+            ? t('frp.grantsMeta', { users: groups.length, targets: items.length })
+            : undefined
+        }
+        desc={t('frp.grantsSubtitle')}
       />
-      <div className="flex flex-col gap-16">
-        {/* 添加区：选人 / 填目标 / 添加在同一行，回车即可提交 */}
-        <div>
-          <div className="grant-compose">
-            <div className="grant-compose-user">
-              <Select
-                aria-label={t('frp.grantUser')}
-                value={username}
-                placeholder={
-                  users.length === 0
-                    ? t('frp.grantNoUsers')
-                    : t('frp.grantUserPlaceholder')
-                }
-                options={users.map((name) => ({ value: name, label: name }))}
-                disabled={locked || users.length === 0}
-                onChange={(e) => {
-                  setUsername(e.target.value);
-                  if (error) setError("");
-                }}
-              />
-            </div>
-            <div className="grant-compose-value">
-              <Input
-                aria-label={t('frp.grantValue')}
-                className="mono"
-                placeholder={t('frp.grantValuePlaceholder')}
-                value={value}
-                error={error || undefined}
-                disabled={busy}
-                onChange={(e) => {
-                  setValue(e.target.value);
-                  if (error) setError("");
-                }}
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter') {
-                    e.preventDefault();
-                    if (!locked) void add();
-                  }
-                }}
-              />
-            </div>
-            <div className="grant-compose-actions">
-              <Button
-                variant="primary"
-                icon={<IconPlus size={14} />}
-                loading={busy}
-                disabled={locked || !username || tokens.length === 0}
-                onClick={() => void add()}
-              >
-                {t('frp.grantAdd')}
-              </Button>
+      <div className="frp-board-body">
+        <div className="frp-grants-grid">
+          {/* 新增授权：一个独立底色的操作块，选人 → 填目标 → 添加，
+              填的过程中就把「将添加哪些目标」摊开给人看 */}
+          <div className="frp-composer">
+          <div className="frp-composer-head">
+            <span className="frp-composer-icon" aria-hidden="true">
+              <IconShield size={15} />
+            </span>
+            <div className="frp-composer-heading">
+              <h3 className="frp-composer-title">{t('frp.grantComposerTitle')}</h3>
+              <p className="frp-composer-desc">{t('frp.grantComposerDesc')}</p>
             </div>
           </div>
-          {error ? null : (
-            <p className="fs-xs text-muted grant-compose-hint">
-              {t('frp.grantBatchHint')}
-            </p>
-          )}
+
+          <div className="frp-composer-form">
+            <Select
+              label={t('frp.grantUser')}
+              value={username}
+              searchable
+              searchPlaceholder={
+                users.length === 0
+                  ? t('frp.grantNoUsers')
+                  : t('frp.grantUserSearch')
+              }
+              placeholder={
+                users.length === 0
+                  ? t('frp.grantNoUsers')
+                  : t('frp.grantUserPlaceholder')
+              }
+              options={users.map((name) => ({ value: name, label: name }))}
+              disabled={locked || users.length === 0}
+              error={userError || undefined}
+              onChange={(e) => {
+                setUsername(e.target.value);
+                setUserError("");
+                setLastAdded(null);
+              }}
+            />
+            <Input
+              label={t('frp.grantValue')}
+              className="mono"
+              placeholder={t('frp.grantValuePlaceholder')}
+              value={value}
+              error={valueError || undefined}
+              hint={t('frp.grantValueHint')}
+              disabled={busy}
+              onChange={(e) => {
+                setValue(e.target.value);
+                setValueError("");
+                setLastAdded(null);
+              }}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') {
+                  e.preventDefault();
+                  if (!locked) void add();
+                }
+              }}
+            />
+          </div>
+
+          {/* 输入即预览：先看清会加哪些、哪些格式不对，再点按钮 */}
+          {previewTokens.length > 0 ? (
+            <div className="frp-parse" aria-live="polite">
+              <div className="frp-parse-head">
+                <span className="frp-parse-label">
+                  {t('frp.grantParseLabel', { n: previewTokens.length })}
+                </span>
+                {invalidTokens.length > 0 ? (
+                  <span className="frp-parse-warn">
+                    {t('frp.grantParseInvalid', { n: invalidTokens.length })}
+                  </span>
+                ) : null}
+              </div>
+              <div className="frp-parse-chips">
+                {previewTokens.map((token) => {
+                  const kind = grantKind(token);
+                  return (
+                    <span
+                      key={token}
+                      className={`frp-parse-chip${kind ? '' : ' is-invalid'}`}
+                    >
+                      {token}
+                      <em>
+                        {kind === 'cidr'
+                          ? t('frp.grantKindCidr')
+                          : kind === 'ip'
+                            ? t('frp.grantKindIp')
+                            : t('frp.grantKindBad')}
+                      </em>
+                    </span>
+                  );
+                })}
+              </div>
+            </div>
+          ) : null}
+
+          <div className="frp-composer-actions">
+            <span className="frp-composer-status">
+              {users.length === 0
+                ? t('frp.grantNoUsers')
+                : !username
+                  ? t('frp.grantHintSelectUser')
+                  : previewTokens.length === 0
+                    ? t('frp.grantHintInputValue')
+                    : invalidTokens.length > 0
+                      ? t('frp.grantHintFixInvalid')
+                      : t('frp.grantHintReady', { user: username })}
+            </span>
+            <Button
+              variant="primary"
+              icon={<IconPlus size={14} />}
+              loading={busy}
+              disabled={!canSubmit}
+              onClick={() => void add()}
+            >
+              {t('frp.grantAdd')}
+            </Button>
+          </div>
+
+          {lastAdded ? (
+            <div className="frp-inline-ok" role="status">
+              <IconCheck size={14} aria-hidden="true" />
+              <span>
+                {t('frp.grantAddedInline', {
+                  user: lastAdded.user,
+                  n: lastAdded.n,
+                })}
+              </span>
+            </div>
+          ) : null}
         </div>
 
-        {/* 已授权：按用户分组，一眼看清「谁被放行了什么」 */}
-        {groups.length === 0 ? (
-          <div className="grant-empty">
-            <p className="fs-sm text-secondary">{t('frp.grantsEmpty')}</p>
-            <p className="fs-xs text-muted">{t('frp.grantsEmptyHint')}</p>
+        {/* 已授权：先按人分组，再逐条列出目标；谁能穿透什么一眼可查 */}
+        <div className="frp-grants-list">
+          <div className="frp-grants-list-head">
+            <h3 className="frp-grants-list-title">{t('frp.grantListTitle')}</h3>
+            <span className="frp-grants-list-hint">{t('frp.grantListHint')}</span>
           </div>
-        ) : (
-          <div className="grant-groups">
-            {groups.map(([name, list]) => (
-              <div className="grant-group" key={name}>
-                <div className="grant-group-head">
-                  <span className="grant-group-user mono">{name}</span>
-                  <span className="fs-xs text-muted">
-                    {t('frp.grantGroupCount', { n: list.length })}
-                  </span>
-                </div>
-                <div className="grant-chips">
-                  {list.map((item) => {
-                    const key = `${item.username}:${item.value}`;
-                    return (
-                      <span
-                        key={key}
-                        className={`grant-chip ${removing === key ? 'is-busy' : ''}`}
-                      >
-                        <span className="mono">{item.value}</span>
-                        <span className="grant-chip-kind">
-                          {item.kind === 'cidr'
-                            ? t('frp.grantKindCidr')
-                            : t('frp.grantKindIp')}
-                        </span>
-                        <button
-                          type="button"
-                          className="grant-chip-remove"
-                          title={t('frp.grantRemove', { value: item.value })}
-                          aria-label={t('frp.grantRemove', { value: item.value })}
-                          disabled={locked}
-                          onClick={() => void remove(item)}
+
+          {groups.length === 0 ? (
+            <div className="frp-grants-empty">
+              <span className="frp-grants-empty-icon" aria-hidden="true">
+                <IconUsers size={18} />
+              </span>
+              <p className="frp-grants-empty-title">{t('frp.grantsEmpty')}</p>
+              <p className="frp-grants-empty-desc">{t('frp.grantsEmptyHint')}</p>
+              <ul className="frp-grants-tips">
+                <li>{t('frp.grantsTip1')}</li>
+                <li>{t('frp.grantsTip2')}</li>
+              </ul>
+            </div>
+          ) : (
+            <div className="frp-grant-groups">
+              {groups.map(([name, list]) => (
+                <div className="frp-grant-group" key={name}>
+                  <div className="frp-grant-user">
+                    <span className="frp-avatar" aria-hidden="true">
+                      {name.slice(0, 1).toUpperCase()}
+                    </span>
+                    <span className="frp-grant-name">{name}</span>
+                    <span className="frp-grant-count">
+                      {t('frp.grantGroupCount', { n: list.length })}
+                    </span>
+                  </div>
+                  <div className="frp-grant-chips">
+                    {list.map((item) => {
+                      const key = `${item.username}:${item.value}`;
+                      return (
+                        <span
+                          key={key}
+                          className={`frp-chip${removing === key ? ' is-busy' : ''}`}
                         >
-                          ×
-                        </button>
-                      </span>
-                    );
-                  })}
+                          {item.value}
+                          <span className="frp-chip-kind">
+                            {item.kind === 'cidr'
+                              ? t('frp.grantKindCidr')
+                              : t('frp.grantKindIp')}
+                          </span>
+                          <button
+                            type="button"
+                            className="frp-chip-x"
+                            title={t('frp.grantRemove', { value: item.value })}
+                            aria-label={t('frp.grantRemove', { value: item.value })}
+                            disabled={locked}
+                            onClick={() => void remove(item)}
+                          >
+                            ×
+                          </button>
+                        </span>
+                      );
+                    })}
+                  </div>
                 </div>
-              </div>
-            ))}
+              ))}
+            </div>
+          )}
           </div>
-        )}
-        <p className="fs-xs text-muted">{t('frp.grantsNote')}</p>
+        </div>
+
+        <p className="frp-grants-note">
+          <IconInfo size={13} aria-hidden="true" />
+          <span>{t('frp.grantsNote')}</span>
+        </p>
       </div>
-    </Card>
+    </section>
   );
 }
 
 /* ---------------------------------------------------------------------------
-   日志
+   五、运行日志
    --------------------------------------------------------------------------- */
-function LogCard() {
+function LogSection() {
   const t = useT();
   const refresh = useRefreshInterval();
+  /* 日志默认收起：它是排障时才看的东西，平时摊在页面最底部只会把页面拉长。
+     收起时标题右侧仍显示行数，扫一眼就知道「有没有输出」，不用展开再确认。 */
+  const [open, setOpen] = useState(false);
+  const [serverId, setServerId] = useState("");
+  const logRef = useRef<HTMLDivElement>(null);
+  /* 每台服务端各有自己的日志：下拉切换，默认第一台。列表也带状态，
+     与 StatusSection 共用同一个 queryKey，不会多发请求。 */
+  const serversQuery = useQuery({
+    queryKey: ["frp", "servers"],
+    queryFn: frpApi.servers.list,
+    refetchInterval: refresh,
+  });
+  const servers = serversQuery.data?.servers ?? [];
+  const selected = serverId || servers[0]?.id || "";
   const logsQuery = useQuery({
-    queryKey: ["frp", "logs"],
-    queryFn: frpApi.logs,
+    queryKey: ["frp", "logs", selected],
+    queryFn: () => frpApi.logs(selected || undefined),
     refetchInterval: refresh,
   });
   const logs = logsQuery.data?.logs ?? [];
 
+  /* 日志是追加写的：展开后停在顶部，看到的是启动那几行，最新的错误在下面。
+     每次展开 / 行数增长都滚到底，省掉「先往下拖」这一步。 */
+  useEffect(() => {
+    if (!open) return;
+    const el = logRef.current;
+    if (el) el.scrollTop = el.scrollHeight;
+  }, [open, logs.length]);
+
   return (
-    <Card>
-      <CardHeader
+    <section className="frp-block">
+      <SectionHead
+        icon={<IconTerminal size={16} />}
         title={t('frp.logsTitle')}
-        icon={<IconNetwork size={16} />}
+        meta={logs.length > 0 ? t('frp.logsMeta', { n: logs.length }) : undefined}
+        expanded={open}
+        onToggle={() => setOpen((value) => !value)}
         actions={
-          <Button
-            variant="ghost"
-            size="sm"
-            icon={<IconRefresh size={14} />}
-            onClick={() => void logsQuery.refetch()}
-          >
-            {t('frp.refreshLogs')}
-          </Button>
+          <>
+            {servers.length > 0 ? (
+              <Select
+                aria-label={t('frp.logServerLabel')}
+                className="frp-log-server"
+                value={selected}
+                options={servers.map((server) => ({
+                  value: server.id,
+                  label: server.name,
+                }))}
+                onChange={(event) => setServerId(event.target.value)}
+              />
+            ) : null}
+            {/* 收起时不显示刷新：内容都没展开，刷新的结果也看不见 */}
+            {open ? (
+              <Button
+                variant="ghost"
+                size="sm"
+                icon={<IconRefresh size={14} />}
+                onClick={() => void logsQuery.refetch()}
+              >
+                {t('frp.refreshLogs')}
+              </Button>
+            ) : null}
+          </>
         }
       />
-      {logs.length > 0 ? (
-        <div className="log-viewer">
-          {logs.map((line, i) => (
-            <div className="log-line" key={i}>
-              <span className="log-line-num">{i + 1}</span>
-              <span className="log-line-text">{line}</span>
+      {open ? (
+        <div className="frp-board-body">
+          {logs.length > 0 ? (
+            <div
+              className="frp-log"
+              ref={logRef}
+              /* 日志块自己带滚动条：可聚焦后键盘用户能用方向键翻看 */
+              role="region"
+              aria-label={t('frp.logsTitle')}
+              tabIndex={0}
+            >
+              {logs.map((line, i) => (
+                <div className="frp-log-line" key={i}>
+                  <span className="frp-log-no">{i + 1}</span>
+                  <span className="frp-log-text">{line}</span>
+                </div>
+              ))}
             </div>
-          ))}
+          ) : (
+            <p className="frp-hint">{t('frp.noLogs')}</p>
+          )}
         </div>
-      ) : (
-        <p className="text-secondary fs-sm">{t('frp.noLogs')}</p>
-      )}
-    </Card>
+      ) : null}
+    </section>
   );
 }

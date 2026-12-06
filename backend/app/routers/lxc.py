@@ -1679,6 +1679,14 @@ async def clone_container(
     request: Request,
     user: Dict[str, Any] = Depends(security.require_permission("ct.clone")),
 ) -> Dict[str, Any]:
+    if not payload.confirm:
+        raise HTTPException(
+            status_code=400,
+            detail=i18n.pick(
+                "克隆会创建一个新容器，请显式确认后再提交（confirm=true）",
+                "Cloning creates a new container; set confirm=true to proceed",
+            ),
+        )
     client = get_client()
 
     # 与虚拟机克隆同样的节点范围校验：源节点 + 落点节点都要在可见范围内

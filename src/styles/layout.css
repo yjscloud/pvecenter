@@ -925,11 +925,14 @@
   cursor: pointer;
   white-space: nowrap;
   margin-bottom: -1px;
+  text-decoration: none;
   transition: color var(--transition-fast), border-color var(--transition-fast);
 }
 
 .tab:hover {
   color: var(--text-primary);
+  /* 页签用底部边框表示当前项，不再叠一层文字下划线 */
+  text-decoration: none;
 }
 
 .tab.is-active {
@@ -964,6 +967,52 @@
 
 .tab-panel {
   padding-top: 20px;
+}
+
+/* ---------------------------------------------------------------------------
+   子页面切换条（页签 + 右侧注脚）
+   ---------------------------------------------------------------------------
+   应急响应、SSH 安全、端口进程与安全基线共用：左侧是同一功能的几个子页面，
+   右侧放主机选择、态势注脚或次级动作。整条底部一条发丝线，不再各自画边框。 */
+.tabbar {
+  display: flex;
+  align-items: center;
+  gap: 6px 14px;
+  flex-wrap: wrap;
+  min-width: 0;
+  border-bottom: 1px solid var(--border);
+}
+
+/* 页签自己带 2px 下划线，这里不再重复画底线；剩余宽度留给右侧 */
+.tabbar > .tabs {
+  flex: 1 1 auto;
+  min-width: 0;
+  border-bottom: none;
+}
+
+.tabbar-side {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px 12px;
+  flex-wrap: wrap;
+  margin-left: auto;
+  padding-bottom: 2px;
+  min-width: 0;
+  color: var(--text-muted);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+
+/* 计数徽标的状态色：需要处理时给一档提示，0 值保持中性灰。
+   选择器要比 `.tab.is-active .tab-count` 具体一档，否则当前页的计数会被品牌色盖掉 */
+.tabbar .tab-count.is-warning {
+  background: var(--warning-dim);
+  color: var(--warning);
+}
+
+.tabbar .tab-count.is-danger {
+  background: var(--danger-dim);
+  color: var(--danger);
 }
 
 /* ---------------------------------------------------------------------------
@@ -2089,82 +2138,6 @@
 }
 
 /* ---------------------------------------------------------------------------
-   应急响应：左控制台 / 右「会发生什么」
-   --------------------------------------------------------------------------- */
-.inc-col {
-  display: flex;
-  flex-direction: column;
-  gap: 14px;
-  min-width: 0;
-}
-
-.inc-side-title {
-  font-size: var(--font-size-sm);
-  font-weight: 600;
-  color: var(--text-secondary);
-}
-
-/* 动作预览：按当前勾选实时列出「按下按钮后会发生什么」 */
-.inc-explain {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-}
-
-.inc-explain-item {
-  display: flex;
-  align-items: baseline;
-  gap: 10px;
-  padding: 9px 12px;
-  border: 1px solid var(--border-muted);
-  border-radius: var(--radius-sm);
-  background: var(--bg-elevated);
-  font-size: var(--font-size-sm);
-  color: var(--text-primary);
-}
-
-/* 被关掉的那一步：压暗，但仍然列出来，避免「以为它会断网」 */
-.inc-explain-item.is-off {
-  background: transparent;
-  border-style: dashed;
-  color: var(--text-muted);
-}
-
-.inc-explain-index {
-  flex-shrink: 0;
-  font-family: var(--font-mono);
-  font-size: var(--font-size-xs);
-  color: var(--accent);
-}
-
-.inc-explain-item.is-off .inc-explain-index {
-  color: var(--text-muted);
-}
-
-.inc-actions {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  flex-wrap: wrap;
-}
-
-.inc-hint {
-  color: var(--text-muted);
-  font-size: var(--font-size-xs);
-  line-height: 1.6;
-}
-
-/* 折叠说明里的段落：默认 13px 行高 1.55 太长，收一档更好读 */
-.inc-note {
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-  color: var(--text-secondary);
-  font-size: var(--font-size-sm);
-  line-height: 1.7;
-}
-
-/* ---------------------------------------------------------------------------
    子页面切换（同一功能下的「监测数据 / 配置」两个页面）
    ---------------------------------------------------------------------------
    和页面内 tab 不同的是：这是两个真实路由，点一下 URL 会变，浏览器前进后退
@@ -2906,19 +2879,37 @@
   border-radius: var(--radius);
 }
 
-/* 分类筛选条。做成一条独立白条（而不是塞进上面的工具栏）：
-   工具栏管「看哪一类模板（VM / 容器）」，这里管「看哪个系统」，
-   两件事拆开摆，用户不会把筛选当成第二个页签。 */
+/* 模板页：类型页签与「按系统」筛选合成一条工具栏。
+   左边是「看哪一类 → 看哪个系统」的连续选择链，右边是搜索与展示方式；
+   两者之间一条细竖线分隔，不画第二层卡片。 */
+.tpl-toolbar-main {
+  gap: 10px;
+  flex: 1 1 auto;
+}
+
+.tpl-toolbar-sep {
+  flex: none;
+  width: 1px;
+  height: 20px;
+  margin: 0 2px;
+  background: var(--border);
+}
+
+/* 窄屏：搜索框整行落到下面，类型与系统筛选仍在上排，避免一条工具栏挤成三层 */
+@media (max-width: 900px) {
+  .tpl-toolbar .toolbar-right {
+    flex: 1 1 100%;
+    justify-content: flex-start;
+  }
+}
+
+/* 分类筛选现在并进工具栏（见 .tpl-toolbar-main），不再单独一条白条。
+   这里只保留内部布局：不画边框、不占内边距，靠外层工具栏统一收边。 */
 .os-filter {
   display: flex;
   align-items: center;
   gap: 6px;
   flex-wrap: wrap;
-  padding: 8px 12px;
-  background: var(--bg-surface);
-  border: 1px solid var(--border);
-  border-radius: var(--radius);
-  box-shadow: var(--shadow-sm);
 }
 
 .os-filter-label {
@@ -3124,6 +3115,80 @@
 /* 标题右侧的徽章不参与收缩：名字再长，也应该由名字去省略号 */
 .tpl-card-head > .badge {
   flex: none;
+}
+
+/* 快速部署默认镜像的星标：选中时星形填色，一眼能扫出哪些卡已勾选 */
+.tpl-card-head > .tpl-feature-toggle {
+  flex: none;
+}
+
+.tpl-feature-toggle {
+  color: var(--text-muted);
+}
+
+.tpl-feature-toggle:hover:not(:disabled),
+.tpl-feature-toggle.is-on {
+  color: var(--accent);
+  background: var(--accent-dim);
+}
+
+.tpl-feature-toggle.is-on svg {
+  fill: currentColor;
+}
+
+/* 工具栏里的默认镜像摘要：紧跟类型页签，做成一枚紧凑胶囊。
+   完整规则说明交给 title，按钮只留「清理失效 / 清空」两个出口。 */
+.tpl-featured-inline {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: 0 1 auto;
+  max-width: 460px;
+  padding: 3px 6px 3px 4px;
+  border: 1px solid var(--border-muted);
+  border-radius: var(--radius-pill);
+  background: var(--bg-elevated);
+}
+
+.tpl-featured-inline .tpl-featured-mark {
+  width: 22px;
+  height: 22px;
+}
+
+.tpl-featured-inline .btn-sm {
+  height: 22px;
+  padding: 0 6px;
+  font-size: var(--font-size-xs);
+}
+
+.tpl-featured-mark {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  width: 30px;
+  height: 30px;
+  border-radius: var(--radius);
+  background: var(--bg-hover);
+  color: var(--text-muted);
+}
+
+.tpl-featured-mark.is-on {
+  color: var(--accent);
+  background: var(--accent-dim);
+}
+
+.tpl-featured-mark.is-on svg {
+  fill: currentColor;
+}
+
+.tpl-featured-title {
+  min-width: 0;
+  font-size: var(--font-size-xs);
+  color: var(--text-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 /* 卡片头像：38×38 的浅家族色方块，里面嵌 26×26 的官方 logo（见 .os-logo-card）。

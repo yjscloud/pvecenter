@@ -129,6 +129,10 @@ export const enCore: Partial<Record<MessageKey, string>> = {
   'userSelect.none': '(unassigned)',
   'userSelect.noMatch': 'No matching user',
   'userSelect.listAria': 'Users you can pick',
+  'searchMulti.remove': 'Remove {name}',
+  'searchMulti.noMatch': 'No matches',
+  'searchMulti.noOptions': 'Nothing to pick',
+  'searchMulti.listAria': 'Options',
 
   /* ------------------------------------------------ Reinstall a VM */
   'vmReinstall.menu': 'Reinstall system',

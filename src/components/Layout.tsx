@@ -228,12 +228,18 @@ function PageLoading() {
 export function PageShell({
   title,
   subtitle,
+  subtitleExtra,
   actions,
   children,
   className,
 }: {
   title: ReactNode;
   subtitle?: ReactNode;
+  /**
+   * 副标题旁的附加说明（如「主机来源与纳管方式」）：与副标题同一行，
+   * 不占正文一行 —— 带子页面切换的页面把它放这里，切换时下面的页签不会上下跳。
+   */
+  subtitleExtra?: ReactNode;
   actions?: ReactNode;
   children: ReactNode;
   /** 追加到 .page 上的类名：个别页面要单独调密度时用（如设置页） */
@@ -242,9 +248,16 @@ export function PageShell({
   return (
     <div className={`page${className ? ` ${className}` : ''}`}>
       <div className="page-header">
-        <div>
+        <div className="page-heading">
           <div className="page-title">{title}</div>
-          {subtitle ? <div className="page-subtitle">{subtitle}</div> : null}
+          {subtitle || subtitleExtra ? (
+            <div className={`page-subtitle${subtitleExtra ? ' has-extra' : ''}`}>
+              {subtitle}
+              {subtitleExtra ? (
+                <div className="page-subtitle-extra">{subtitleExtra}</div>
+              ) : null}
+            </div>
+          ) : null}
         </div>
         {actions ? <div className="page-actions">{actions}</div> : null}
       </div>

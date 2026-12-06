@@ -21,6 +21,8 @@ export interface ModalProps {
   title?: ReactNode;
   /** 标题下方描述 */
   description?: ReactNode;
+  /** 标题栏右侧操作（位于关闭按钮左边） */
+  headerActions?: ReactNode;
   children: ReactNode;
   /** 底部操作区 */
   footer?: ReactNode;
@@ -50,6 +52,7 @@ export function Modal({
   onClose,
   title,
   description,
+  headerActions,
   children,
   footer,
   size = 'md',
@@ -164,7 +167,7 @@ export function Modal({
         aria-label={typeof title === 'string' ? title : t('modal.dialogAria')}
         tabIndex={-1}
       >
-        {title || !hideClose ? (
+        {title || !hideClose || headerActions ? (
           <div className="modal-header">
             <div className="modal-header-text">
               {title ? <h2 className="modal-title">{title}</h2> : null}
@@ -172,10 +175,15 @@ export function Modal({
                 <p className="modal-description">{description}</p>
               ) : null}
             </div>
-            {!hideClose ? (
-              <IconButton label={t('modal.closeDialog')} onClick={onClose}>
-                <IconClose size={16} />
-              </IconButton>
+            {headerActions || !hideClose ? (
+              <div className="modal-header-actions">
+                {headerActions}
+                {!hideClose ? (
+                  <IconButton label={t('modal.closeDialog')} onClick={onClose}>
+                    <IconClose size={16} />
+                  </IconButton>
+                ) : null}
+              </div>
             ) : null}
           </div>
         ) : null}

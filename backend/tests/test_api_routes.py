@@ -682,6 +682,17 @@ class TestReadRoutes:
         assert empty["total_running"] == 0
         assert empty["by_cpu"] == []
 
+    def test_dashboard_capacity_is_admin_only(self, api) -> None:
+        """全平台容量预测只给管理面；持有 node.view 的普通账号不能直连绕过。"""
+        viewer = user_with_permissions(api, ["node.view"], "cap-viewer")
+        resp = api.get("/api/dashboard/capacity", headers=viewer)
+        assert resp.status_code == 403
+
+        assert (
+            api.get("/api/dashboard/capacity", headers=auth_headers(api)).status_code
+            == 200
+        )
+
     def test_task_listing(self, api) -> None:
         resp = api.get("/api/tasks", headers=auth_headers(api))
         assert resp.status_code == 200
@@ -1224,11 +1235,21 @@ class TestWriteRoutes:
     def test_clone_vm(self, api) -> None:
         resp = api.post(
             "/api/vms/pve1/9000/clone",
-            json={"newid": 110, "name": "cloned", "full": True},
+            json={"newid": 110, "name": "cloned", "full": True, "confirm": True},
             headers=auth_headers(api),
         )
         assert resp.status_code == 200
         assert resp.json()["vmid"] == 110
+
+    def test_clone_requires_explicit_confirmation(self, api) -> None:
+        """空请求体不能静默克隆：必须显式 confirm=true。"""
+        resp = api.post(
+            "/api/vms/pve1/9000/clone",
+            json={},
+            headers=auth_headers(api),
+        )
+        assert resp.status_code == 400
+        assert "confirm" in resp.text.lower() or "确认" in resp.text
 
     def test_config_update_strips_none_values(self, api) -> None:
         """Sending null for a field must not clear it on the Proxmox side."""
@@ -2112,6 +2133,22 @@ class TestUserQuota:
         assert body["quota"]["vm"]["count"] == 1
         assert body["quota"]["vm"]["cores"] is None
 
+    def test_missing_or_unknown_quota_field_is_rejected(self, api) -> None:
+        """缺少 quota 键或拼错键都必须 422，不能静默清空已有额度。"""
+        self._user(api, "quota-e")
+        self._put(api, "quota-e", {"vm": {"count": 2}})
+
+        for body in ({"vm": {"count": 1}}, {"qouta": None}, {}):
+            resp = api.put(
+                "/api/users/quota-e/quota",
+                json=body,
+                headers=auth_headers(api),
+            )
+            assert resp.status_code == 422, (body, resp.text)
+
+        # 额度保持原样，没有被清空
+        assert self._get(api, "quota-e")["quota"]["vm"]["count"] == 2
+
     def test_unknown_user_is_rejected(self, api) -> None:
         resp = api.put(
             "/api/users/nobody/quota",
@@ -2205,7 +2242,7 @@ class TestVmQuota:
         assert resp.status_code == 200, resp.text
         resp = api.post(
             "/api/vms/pve1/100/clone",
-            json={"newid": 106, "name": "c1", "full": True},
+            json={"newid": 106, "name": "c1", "full": True, "confirm": True},
             headers=operator,
         )
         assert resp.status_code == 403
@@ -2667,6 +2704,11 @@ class TestUserLifecycle:
         )
         assert updated.status_code == 200
         assert updated.json()["role"] == "operator"
+        # 写接口不得回传凭据字段（密码哈希 / TOTP secret / 恢复码）
+        assert not (
+            {"password_hash", "totp_secret", "totp_recovery"}
+            & set(updated.json())
+        )
 
         deleted = api.delete("/api/users/temp", headers=admin)
         assert deleted.status_code == 200
@@ -3269,6 +3311,10 @@ class TestRegistrationApproval:
         assert approved.status_code == 200, approved.text
         assert approved.json()["status"] == "active"
         assert approved.json()["role"] == "operator"
+        assert not (
+            {"password_hash", "totp_secret", "totp_recovery"}
+            & set(approved.json())
+        )
 
         # 审批通过后就能登录，且角色已生效
         login = self._login(api, "op1")

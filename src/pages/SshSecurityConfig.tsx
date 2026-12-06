@@ -1,27 +1,29 @@
 /* ==========================================================================
-   pvecenter — SSH 安全 · 主机与告警配置
+   pvecenter — SSH 安全 · 主机与告警配置（模块二）
 
-   为什么和「监测数据」拆成两个页面：
-
-   * 监测是每台机器每天都会看的滚动数据，配置是偶尔改一次、改错代价很高的设置；
-   * 混在一页里，监测数据会被两张大表单拖得很长，配置也容易被当成只读区块划过去；
-   * 拆开后「SSH 安全」这个菜单项下有两层：数据看 /ssh-security，改配置来这里。
+   SSH 安全是一个入口下的两个模块：顶部页签在「主机与告警配置 / 监测数据」
+   之间切换，这是配置那一格（也是入口默认落点）。配置是偶尔改一次、改错代价
+   很高的设置，与每天都要看的滚动数据分开，避免两张大表单把监测数据拖到几屏
+   之外。
 
    这里管两件事：
    * **受管主机**：面板用来 SSH 连上去读日志、管 fail2ban 的凭据；
    * **异常登录告警策略**：阈值、冷却、通知人，对所有主机生效。
+
+   桌面两侧并排（主机在左、策略在右），画布不足 1120px 时策略落到主机下方；
+   手机端主机表折成卡片，完成度检查收成 2×2 的小格。
    ========================================================================== */
 
 import { useMemo, useState } from 'react';
-import { Link } from 'react-router';
+import { useNavigate } from 'react-router';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { lxcApi, sshApi, sshFleetApi, vmsApi } from '../api/endpoints';
 import { errorMessage } from '../api/client';
 import { PageShell } from '../components/Layout';
-import { LocalHostCard } from '../components/LocalHostNotice';
+import { SshModuleNav, SSH_MONITOR_PATH } from '../components/SshModuleNav';
+import { SshChipTabs, SshStatBar } from '../components/SshChrome';
+import { LocalHostCard, ManagedSourcesHint, useLocalHost } from '../components/LocalHostNotice';
 import { PanelKeyCard } from '../components/PanelKeyCard';
-import { Card, CardHeader } from '../components/ui/Card';
-import { Badge } from '../components/ui/Badge';
 import { Button } from '../components/ui/Button';
 import { Field, Input, Select, Switch } from '../components/ui/Input';
 import { Table, type Column } from '../components/ui/Table';
@@ -29,21 +31,34 @@ import { Notice } from '../components/ui/EmptyState';
 import { Modal } from '../components/ui/Modal';
 import { ConfirmDialog } from '../components/ui/ConfirmDialog';
 import { UserSelect } from '../components/ui/UserSelect';
+import { useColumnSettings } from '../components/ui/ColumnSettings';
 import { PagerBar, usePaged } from '../hooks/usePaged';
 import {
   IconAlert,
+  IconCheck,
+  IconChevronDown,
+  IconChevronRight,
+  IconEdit,
+  IconKey,
   IconLink,
   IconPlus,
-  IconServer,
-  IconShield,
-  IconTerminal,
+  IconRefresh,
+  IconSearch,
+  IconShieldCheck,
   IconTrash,
+  IconUser,
 } from '../components/Icons';
 import { formatRelative } from '../utils/format';
 import { useAuth } from '../hooks/useAuth';
 import { useToast } from '../hooks/useToast';
 import { useT, type MessageKey } from '../i18n';
 import type { SshHost, SshPolicy } from '../api/types';
+
+/* 本页样式随页面懒加载，不进首屏包 */
+import '../styles/ssh-security.css';
+
+/** 受管主机列表的视图：待确认指纹是巡检时最需要先处理的一批 */
+type HostFilter = 'all' | 'enabled' | 'untrusted' | 'disabled';
 
 const LOG_SOURCES: Array<{ label: MessageKey; value: string }> = [
   { label: 'sshConfig.logSourceAuto', value: 'auto' },
@@ -62,12 +77,16 @@ const LOG_SOURCE_LABEL: Record<string, MessageKey> = {
 
 export function SshSecurityConfig() {
   const t = useT();
-  const { hasPermission, isAdmin } = useAuth();
+  const { hasPermission, isAdmin, user } = useAuth();
   const toast = useToast();
   const qc = useQueryClient();
+  const navigate = useNavigate();
   const canManage = hasPermission('ssh.manage');
 
   const [busy, setBusy] = useState(false);
+  /** 主机清单的视图筛选与搜索：默认看全部，待确认指纹是一眼要处理的那批 */
+  const [hostFilter, setHostFilter] = useState<HostFilter>('all');
+  const [hostSearch, setHostSearch] = useState('');
   const [editingHost, setEditingHost] = useState<SshHost | null>(null);
   const [hostDraft, setHostDraft] = useState<Record<string, unknown> | null>(null);
   const [deleteHost, setDeleteHost] = useState<SshHost | null>(null);
@@ -138,7 +157,45 @@ export function SshSecurityConfig() {
     return vmid ? `${String(hostDraft.node ?? '')}/${vmid}` : '';
   })();
   const policy = overviewQuery.data?.policy ?? null;
-  const hostPage = usePaged(hosts, 'hosts');
+
+  /* 页首状态带要读本机是否已导入；与下面的「面板本机」行共用同一条查询 */
+  const localHostInfo = useLocalHost();
+  const enabledHosts = hosts.filter((row) => row.enabled).length;
+  const disabledHosts = hosts.length - enabledHosts;
+  const policyOn = Boolean(policy?.enabled);
+  const ovLoading = hostsQuery.isLoading || overviewQuery.isLoading;
+  /* 「就绪」只看两件必须做的事：有启用的受管主机、告警策略开着。
+     本机导入是可选增强，未导入不该让整条状态带变成警告色。 */
+  const ready = enabledHosts > 0 && policyOn;
+  /* 已启用但还没确认指纹的主机：状态带直接点出来，省得用户逐行扫表格 */
+  const untrusted = hosts.filter((row) => row.enabled && !row.known_host).length;
+
+  /* 主机清单的过滤：与筛选片、搜索框同一口径；换筛选/关键词时回到第一页 */
+  const hostKeyword = hostSearch.trim().toLowerCase();
+  const filteredHosts = hosts.filter((row) => {
+    if (hostFilter === 'enabled' && !row.enabled) return false;
+    if (hostFilter === 'disabled' && row.enabled) return false;
+    if (hostFilter === 'untrusted' && !(row.enabled && !row.known_host)) return false;
+    if (!hostKeyword) return true;
+    return (
+      row.name.toLowerCase().includes(hostKeyword) ||
+      row.host.toLowerCase().includes(hostKeyword) ||
+      row.username.toLowerCase().includes(hostKeyword) ||
+      (row.owner ?? '').toLowerCase().includes(hostKeyword) ||
+      (row.vmid != null && String(row.vmid).includes(hostKeyword))
+    );
+  });
+  const hostPage = usePaged(filteredHosts, `hosts:${hostFilter}:${hostKeyword}`);
+
+  /** 状态带里的「下一步」跳到对应分节；两端页面都在同一个滚动容器里 */
+  const scrollToSection = (id: string) => {
+    document.getElementById(id)?.scrollIntoView({
+      behavior: window.matchMedia('(prefers-reduced-motion: reduce)').matches
+        ? 'auto'
+        : 'smooth',
+      block: 'start',
+    });
+  };
 
   /** 改派判定：有原主、选了新的人、且不是同一个人（收回与首次指派不算） */
   const ownerNext = ownerValue.trim();
@@ -421,291 +478,505 @@ export function SshSecurityConfig() {
     }
   };
 
+  /** 打开某台主机的监测页：状态列左边的信息单元格都可以点 */
+  const openMonitor = (row: SshHost) => {
+    if (!row.enabled) return;
+    navigate(`${SSH_MONITOR_PATH}?scope=${encodeURIComponent(row.id)}`);
+  };
+
+  /* 列序按「读一行要回答什么」排：这是哪台机器 → 怎么连的 / 通不通 → 开着没。
+     日志来源与归属是偶尔核对一次的低频信息，单独占两列会把中间拉出一片空白，
+     所以并进主机单元格第二行，让凭据紧挨着主机。 */
   const hostColumns: Array<Column<SshHost>> = [
     {
       key: 'name',
       header: t('sshConfig.colHost'),
-      render: (row) => (
-        <div>
-          <div className="fw-600 fs-sm">
-            {row.name}
-            {/* 面板下发虚拟机时自动登记的主机：凭据是面板统一密钥对、首连自动
-                信任指纹，和用户手工添加的那几台不是一回事，标出来免得混淆。 */}
-            {row.origin === 'panel' ? (
-              <Badge variant="neutral" size="sm">
-                {t('sshConfig.originPanel')}
-              </Badge>
-            ) : null}
-            {/* 绑定了虚拟机的（多半是手工添加后补的）：标出来让人一眼确认
-                「这台受管主机 = 那台机器」，否则只能靠地址猜。 */}
-            {row.vmid ? (
-              <Badge variant="neutral" size="sm" title={t('sshConfig.boundGuestHint')}>
-                {row.node ? `${row.node}/${row.vmid}` : `#${row.vmid}`}
-              </Badge>
-            ) : null}
-          </div>
-          <div className="fs-xs text-muted mono">
-            {row.username}@{row.host}:{row.port}
-          </div>
-        </div>
-      ),
-    },
-    {
-      key: 'auth',
-      header: t('sshConfig.colAuth'),
-      width: 150,
-      render: (row) => (
-        <span className="ssh-ip-cell">
-          <Badge variant={row.secret_set ? 'success' : 'warning'} size="sm">
-            {row.auth_type === 'password' ? t('sshConfig.authPassword') : t('sshConfig.authKey')}
-            {row.secret_set ? '' : t('sshConfig.authUnset')}
-          </Badge>
-          {row.use_sudo ? (
-            <Badge variant="neutral" size="sm">
-              sudo
-            </Badge>
-          ) : null}
-        </span>
-      ),
-    },
-    /* 归属：普通用户看到的列表里本来只有自己的机器，这一列主要是给管理员看的 */
-    ...(isAdmin
-      ? [
-          {
-            key: 'owner',
-            header: t('sshConfig.colOwner'),
-            width: 130,
-            render: (row: SshHost) =>
-              row.owner ? (
-                <span className="fs-sm mono">{row.owner}</span>
-              ) : (
-                <Badge
-                  variant="neutral"
-                  size="sm"
-                  title={t('sshConfig.adminOnlyTitle')}
-                >
-                  {t('sshConfig.adminOnly')}
-                </Badge>
-              ),
-          } as Column<SshHost>,
-        ]
-      : []),
-    {
-      key: 'fingerprint',
-      header: t('sshConfig.colFingerprint'),
-      width: 180,
       render: (row) => {
-        const bad = mismatch[row.id];
-        /* 不一致比「还没确认」更值得占这一格：前者可能有人在中间，
-           后者只是还没点过确认。 */
-        if (bad) {
-          return (
-            <div className="ssh-ip-cell">
-              <Badge variant="danger" size="sm" dot>
-                {t('sshConfig.fingerprintMismatch')}
-              </Badge>
+        /* 整格做成链接：点主机名 / 地址 / 空白处都能进它自己的监测页；
+           停用主机没有可采集的数据，不给入口，也不摆一个点了没反应的链接。 */
+        const content = (
+          <>
+            <div className="sshs-host-name">
+              {/* 长主机名先省略，不能把地址挤到第三行 —— 两行式单元格靠这个撑住 */}
+              <span className="sshs-host-title" title={row.name}>
+                {row.name}
+              </span>
+              {row.enabled ? (
+                <IconChevronRight
+                  size={13}
+                  className="sshs-host-caret"
+                  aria-hidden="true"
+                />
+              ) : null}
+              {/* 面板下发虚拟机时自动登记的主机：凭据是面板统一密钥对、首连自动
+                  信任指纹，和用户手工添加的那几台不是一回事，标出来免得混淆。 */}
+              {row.origin === 'panel' ? (
+                <span className="sshs-tag is-muted">{t('sshConfig.originPanel')}</span>
+              ) : null}
+              {/* 绑定了虚拟机的（多半是手工添加后补的）：标出来让人一眼确认
+                  「这台受管主机 = 那台机器」，否则只能靠地址猜。 */}
+              {row.vmid ? (
+                <span className="sshs-tag is-muted" title={t('sshConfig.boundGuestHint')}>
+                  {row.node ? `${row.node}/${row.vmid}` : `#${row.vmid}`}
+                </span>
+              ) : null}
+            </div>
+            <div className="sshs-host-meta">
+              <span className="sshs-addr mono">
+                <span className="sshs-addr-user">
+                  {row.username}@{row.host}
+                </span>
+                <span className="sshs-addr-port">:{row.port}</span>
+              </span>
+              {row.updated ? (
+                <span className="sshs-meta-item" title={t('sshConfig.colUpdated')}>
+                  {formatRelative(row.updated)}
+                </span>
+              ) : null}
+              <span className="sshs-meta-item" title={t('sshConfig.colLogSource')}>
+                {LOG_SOURCE_LABEL[row.log_source]
+                  ? t(LOG_SOURCE_LABEL[row.log_source])
+                  : row.log_source || '—'}
+              </span>
               <span
-                className="fs-xs text-muted mono"
-                title={t('sshConfig.fingerprintPair', {
-                  expected: bad.expected || '—',
-                  actual: bad.actual || '—',
-                })}
+                className="sshs-meta-item"
+                title={
+                  row.owner
+                    ? t('sshConfig.ownerShort', { name: row.owner })
+                    : t('sshConfig.adminOnlyTitle')
+                }
               >
-                {bad.actual ? `${bad.actual.slice(0, 16)}…` : '—'}
+                {row.owner ? `@${row.owner}` : t('sshConfig.adminOnly')}
               </span>
             </div>
-          );
-        }
-        return row.known_host ? (
-          <span className="fs-xs text-muted mono" title={row.known_host}>
-            {row.known_host.slice(0, 16)}…
-          </span>
-        ) : (
-          <Badge variant="warning" size="sm">
-            {t('sshConfig.unconfirmed')}
-          </Badge>
+          </>
         );
+        return <div className="sshs-host">{content}</div>;
       },
     },
     {
-      key: 'log_source',
-      header: t('sshConfig.colLogSource'),
-      width: 150,
-      render: (row) => (
-        <span className="fs-xs text-secondary">
-          {LOG_SOURCE_LABEL[row.log_source]
-            ? t(LOG_SOURCE_LABEL[row.log_source])
-            : row.log_source ?? '—'}
-        </span>
-      ),
-    },
-    {
-      key: 'updated',
-      header: t('sshConfig.colUpdated'),
-      width: 110,
-      render: (row) => (
-        <span className="fs-xs text-muted">
-          {row.updated ? formatRelative(row.updated) : '—'}
-        </span>
-      ),
+      key: 'credential',
+      header: t('sshConfig.colAuth'),
+      /* 两行内容里最长的是「未确认 + 信任指纹」，实测约 168px；
+         给 184px 刚够，再多就会从主机列抢走地址需要的宽度。 */
+      width: 184,
+      render: (row) => {
+        const bad = mismatch[row.id];
+        return (
+          <div className="sshs-authline">
+            <div className="sshs-badges">
+              {/* 正常情况下「私钥 / 口令」只是一条事实，不是需要被框出来的状态：
+                  无框标记足够，边框留给异常。缺凭据才是真正的告警。 */}
+              <span className="sshs-mark">
+                <IconKey size={12} aria-hidden="true" />
+                {row.auth_type === 'password'
+                  ? t('sshConfig.authPassword')
+                  : t('sshConfig.authKey')}
+              </span>
+              {row.secret_set ? null : (
+                <span className="sshs-pill is-danger">
+                  <IconAlert size={12} aria-hidden="true" />
+                  {t('sshConfig.authMissing')}
+                </span>
+              )}
+              {row.use_sudo ? <span className="sshs-pill is-quiet">sudo</span> : null}
+            </div>
+            <div className="sshs-badges">
+              {bad ? (
+                <span
+                  className="sshs-pill is-danger"
+                  title={t('sshConfig.fingerprintPair', {
+                    expected: bad.expected || '—',
+                    actual: bad.actual || '—',
+                  })}
+                >
+                  <IconAlert size={12} aria-hidden="true" />
+                  {t('sshConfig.fingerprintMismatch')}
+                </span>
+              ) : row.known_host ? (
+                /* 指纹已确认是常态：一行里如果每行都有边框胶囊，整张表会显得像
+                   一排按钮。常态用染色文字，只有异常才升格成胶囊。 */
+                <span className="sshs-mark is-ok" title={row.known_host}>
+                  <IconShieldCheck size={12} aria-hidden="true" />
+                  {t('sshConfig.fingerprintVerified')}
+                </span>
+              ) : (
+                <span className="sshs-pill is-warn">
+                  <span className="sshs-state-dot" aria-hidden="true" />
+                  {t('sshConfig.unconfirmed')}
+                </span>
+              )}
+              {/* 修指纹的动作紧挨着「未确认 / 指纹不一致」出现：状态在哪儿，
+                  补救入口就在哪儿，不必去行尾找。 */}
+              {canManage && !bad && !row.known_host ? (
+                <button
+                  type="button"
+                  className="sshs-inline-act"
+                  disabled={busy}
+                  onClick={() => void trustHost(row)}
+                >
+                  {t('sshConfig.trust')}
+                </button>
+              ) : null}
+              {/* 指纹与记录不一致时「信任指纹」那条路走不通（后端会以「可能遭遇
+                  中间人」拒绝），必须显式走重新信任 */}
+              {canManage && bad ? (
+                <button
+                  type="button"
+                  className="sshs-inline-act is-danger"
+                  disabled={busy}
+                  onClick={() => setRetrustTarget(row)}
+                >
+                  {t('sshConfig.retrust')}
+                </button>
+              ) : null}
+            </div>
+          </div>
+        );
+      },
     },
     {
       key: 'enabled',
       header: t('common.status'),
       width: 84,
+      /* 状态列与操作列不参与整行跳转 */
+      stopRowClick: true,
+      /* 状态用状态灯 + 文字：绿色留给「指纹已确认」那类安全信号，
+         否则一列全是彩色徽章，真正需要被看见的那条反而淹没在里面 */
       render: (row) => (
-        <Badge variant={row.enabled ? 'success' : 'neutral'} size="sm">
+        <span className={`sshs-status${row.enabled ? '' : ' is-off'}`}>
+          <span className="sshs-state-dot" aria-hidden="true" />
           {row.enabled ? t('common.enable') : t('sshConfig.disabled')}
-        </Badge>
+        </span>
       ),
     },
     {
       key: 'ops',
       header: t('common.actions'),
-      width: 284,
+      /* 「测试」+ 归属 / 编辑 / 移除三个图标：内容实测 164px，加上左右各 16px
+         内边距需要 196px；给到 200px 留一点余量，避免最后一个图标被裁掉。 */
+      width: 200,
       align: 'right',
+      stopRowClick: true,
       render: (row) =>
         canManage ? (
-          <span className="row-actions">
+          <span className="sshs-acts">
             <Button
               size="sm"
               variant="ghost"
+              className="sshs-act-text"
               disabled={busy}
               onClick={() => void testHost(row)}
             >
               {t('sshConfig.test')}
             </Button>
-            {row.known_host ? null : (
-              <Button
-                size="sm"
-                variant="ghost"
-                disabled={busy}
-                onClick={() => void trustHost(row)}
-              >
-                {t('sshConfig.trust')}
-              </Button>
-            )}
-            {/* 指纹与记录不一致时才会出现：这时「信任指纹」那条路是走不通的
-                （后端会以「可能遭遇中间人」拒绝），必须显式走重新信任 */}
-            {mismatch[row.id] ? (
-              <Button
-                size="sm"
-                variant="danger"
-                disabled={busy}
-                onClick={() => setRetrustTarget(row)}
-              >
-                {t('sshConfig.retrust')}
-              </Button>
-            ) : null}
+            {/* 「信任指纹 / 重新信任」跟着指纹状态走，放在凭据列（见 credential）；
+                这里只留与整台主机相关的低频动作，操作列的宽度才不会被行内容撑开。 */}
+            {/* 归属 / 编辑 / 移除是低频动作，收成图标按钮，把横向空间留给
+                主机名与指纹。每个都带 title 与 aria-label，图标不单独承担含义。 */}
             {isAdmin ? (
               <Button
                 size="sm"
                 variant="ghost"
                 title={t('sshConfig.ownerBtnTitle')}
+                aria-label={t('sshConfig.ownerBtnTitle')}
+                icon={<IconUser size={14} />}
                 onClick={() => {
                   setOwnerValue(row.owner ?? '');
                   setOwnerReason('');
                   setOwnerConfirming(false);
                   setOwnerTarget(row);
                 }}
-              >
-                {t('sshConfig.owner')}
-              </Button>
+              />
             ) : null}
             <Button
               size="sm"
               variant="ghost"
+              title={t('common.edit')}
+              aria-label={t('common.edit')}
+              icon={<IconEdit size={14} />}
               onClick={() => {
                 setEditingHost(row);
                 setHostDraft({ ...row, secret: '' });
               }}
-            >
-              {t('common.edit')}
-            </Button>
+            />
             <Button
               size="sm"
               variant="ghost"
               title={t('sshConfig.removeHostBtnTitle')}
+              aria-label={t('sshConfig.removeHostBtnTitle')}
+              icon={<IconTrash size={14} />}
               onClick={() => setDeleteHost(row)}
-            >
-              <IconTrash size={14} />
-            </Button>
+            />
           </span>
         ) : (
-          <span className="fs-xs text-muted">{t('sshConfig.readOnly')}</span>
+          <span className="sshs-muted">{t('sshConfig.readOnly')}</span>
         ),
     },
   ];
 
+  /* 列宽与列序都按账号记在本机：拖表头右缘调宽、拖表头本身换顺序，
+     刷新、切页、下次登录都会还原上一次的样子。
+     列序变过（日志来源 / 归属并进主机单元格），旧顺序作废，否则老用户
+     看不到新的默认排版 —— 隐藏偏好仍然保留。 */
+  const hostCols = useColumnSettings(hostColumns, 'ssh-hosts', 1);
+  const hostWidthKey = `${user?.username || 'anonymous'}:ssh-hosts`;
+
+  const statusTone = ovLoading ? 'accent' : ready && untrusted === 0 ? 'success' : 'warn';
+  const statusTitle = ovLoading
+    ? t('sshConfig.ovLoading')
+    : ready
+      ? t('sshConfig.ovReady')
+      : t('sshConfig.ovPending');
+  const statusText = ovLoading
+    ? t('sshConfig.ovLoadingHint')
+    : ready
+      ? t('sshConfig.ovReadyHint', { n: enabledHosts }) +
+        (untrusted > 0 ? t('sshConfig.ovReadyWarn', { n: untrusted }) : '')
+      : t('sshConfig.ovPendingHint');
+
+  const resetHostFilter = () => {
+    setHostFilter('all');
+    setHostSearch('');
+  };
+
   return (
     <PageShell
-      title={t('sshConfig.title')}
-      subtitle={t('sshConfig.subtitle')}
+      className="sshs-page"
+      title={t('ssh.pageTitle')}
+      subtitle={t('ssh.pageSubtitle')}
+      /* 来源说明挂在副标题旁：两个子页面都渲染同一行，切换时页签不会上下跳 */
+      subtitleExtra={<ManagedSourcesHint />}
       actions={
-        <Button
-          size="sm"
-          variant="ghost"
-          onClick={() => void overviewQuery.refetch()}
-          loading={overviewQuery.isFetching}
-        >
-          {t('common.refresh')}
-        </Button>
+        <div className="form-row">
+          <Button
+            size="sm"
+            variant="ghost"
+            icon={<IconRefresh size={14} />}
+            onClick={() => {
+              void overviewQuery.refetch();
+              void hostsQuery.refetch();
+            }}
+            loading={overviewQuery.isFetching}
+          >
+            {t('common.refresh')}
+          </Button>
+        </div>
       }
     >
-      <div className="subnav">
-        <span className="subnav-item is-active" aria-current="page">
-          <IconServer size={14} /> {t('sshConfig.title')}
+      {/* 模块切换 + 一句就绪状态：页签靠左，状态说明靠右，一条底线收口 */}
+      <SshModuleNav
+        active="config"
+        side={
+          <span className="sshs-topbar-note">
+            <span
+              className={
+                statusTone === 'success'
+                  ? 'is-ok'
+                  : statusTone === 'warn'
+                    ? 'is-warn'
+                    : 'is-live'
+              }
+            >
+              <span className="sshs-dot" aria-hidden="true" />
+              {statusTitle}
+            </span>
+            {!ovLoading && enabledHosts > 0 ? (
+              <span>{t('sshConfig.checkEnabled', { n: enabledHosts })}</span>
+            ) : null}
+            {!ovLoading && untrusted > 0 ? (
+              <span className="is-warn">{t('sshConfig.ovUntrusted', { n: untrusted })}</span>
+            ) : null}
+          </span>
+        }
+      />
+
+      {/* 读数带：主机、启用、待确认、告警、本机，一条看完 */}
+      <SshStatBar
+        ariaLabel={t('sshConfig.ovLabel')}
+        items={[
+          {
+            key: 'hosts',
+            label: t('sshConfig.ovHosts'),
+            value: ovLoading ? '—' : hosts.length,
+            hint: t('sshConfig.accessSectionHint'),
+          },
+          {
+            key: 'enabled',
+            label: t('sshConfig.ovEnabled'),
+            value: ovLoading ? '—' : enabledHosts,
+            hint: t('sshConfig.checkEnabled', { n: hosts.length }),
+          },
+          {
+            key: 'untrusted',
+            label: t('sshConfig.checkFingerprint'),
+            value: ovLoading ? '—' : untrusted,
+            hint:
+              untrusted > 0
+                ? t('sshConfig.checkFingerprintPending', { n: untrusted })
+                : t('sshConfig.checkFingerprintAll'),
+            tone: untrusted > 0 ? 'warning' : undefined,
+          },
+          {
+            key: 'policy',
+            label: t('sshConfig.checkAlert'),
+            value: policy ? (policyOn ? t('sshConfig.ovOn') : t('sshConfig.ovOff')) : '—',
+            hint:
+              policy && policyOn
+                ? t('sshConfig.policyShort', {
+                    n: policy.max_failures,
+                    hours: policy.window_hours,
+                  })
+                : t('sshConfig.checkAlertOff'),
+            tone: policy ? (policyOn ? undefined : 'warning') : undefined,
+          },
+          ...(isAdmin && !localHostInfo.container
+            ? [
+                {
+                  key: 'local',
+                  label: t('sshConfig.ovLocal'),
+                  value: localHostInfo.state
+                    ? localHostInfo.enabled
+                      ? t('sshConfig.ovLocalOn')
+                      : t('sshConfig.ovLocalOff')
+                    : '—',
+                  hint: t('sshConfig.checkLocalNote'),
+                  tone: (localHostInfo.state && !localHostInfo.enabled
+                    ? 'warning'
+                    : undefined) as 'warning' | undefined,
+                },
+              ]
+            : []),
+        ]}
+        note={<span>{t('sshConfig.hostsSubtitle')}</span>}
+      />
+
+      {/* 一句结论 + 一个下一步动作 */}
+      <div className={`sshs-verdictbar is-${statusTone}`} role="status">
+        <span className="sshs-verdictbar-icon" aria-hidden="true">
+          {ovLoading ? (
+            <IconRefresh size={14} />
+          ) : statusTone === 'success' ? (
+            <IconCheck size={14} />
+          ) : (
+            <IconAlert size={14} />
+          )}
         </span>
-        <Link className="subnav-item" to="/ssh-security">
-          <IconTerminal size={14} /> {t('sshConfig.subnavData')}
-        </Link>
+        <b className="sshs-verdictbar-title">{statusTitle}</b>
+        <span className="sshs-verdictbar-text">{statusText}</span>
+        {!ovLoading && untrusted > 0 ? (
+          <span className="sshs-verdictbar-action">
+            <Button
+              size="sm"
+              variant="secondary"
+              onClick={() => {
+                setHostFilter('untrusted');
+                scrollToSection('sshcfg-access-panel');
+              }}
+            >
+              {t('sshConfig.actionUntrusted', { n: untrusted })}
+            </Button>
+          </span>
+        ) : !ovLoading && !policyOn ? (
+          <span className="sshs-verdictbar-action">
+            <Button
+              size="sm"
+              variant="secondary"
+              onClick={() => scrollToSection('sshcfg-alert-panel')}
+            >
+              {t('sshConfig.ovNextPolicy')}
+            </Button>
+          </span>
+        ) : !ovLoading && enabledHosts === 0 && canManage ? (
+          <span className="sshs-verdictbar-action">
+            <Button size="sm" variant="secondary" onClick={startCreateHost}>
+              {t('sshConfig.ovNextHosts')}
+            </Button>
+          </span>
+        ) : null}
       </div>
 
-      <div className="section-block">
-        <div className="section-title">
-          <IconServer size={15} />
-          <span className="section-name">{t('sshConfig.hostsSection')}</span>
-          <span className="section-hint">
-            {t('sshConfig.hostsSectionHint')}
-          </span>
+      {/* 接入与凭据：受管主机表 + 本机 + 公钥 + 接入步骤，同属一块面板 */}
+      <section
+        className="sshs-panel"
+        id="sshcfg-access-panel"
+        aria-labelledby="sshcfg-access-title"
+      >
+        <div className="sshs-panel-head sshs-access-head">
+          <h2 className="sshs-panel-title" id="sshcfg-access-title">
+            {t('sshConfig.accessSection')}
+            <span className="sshs-count">{hosts.length}</span>
+          </h2>
+          <SshChipTabs<HostFilter>
+            value={hostFilter}
+            onChange={setHostFilter}
+            ariaLabel={t('sshConfig.hostsFilterAria')}
+            options={[
+              { value: 'all', label: t('sshConfig.filterAll'), count: hosts.length },
+              {
+                value: 'enabled',
+                label: t('sshConfig.filterEnabled'),
+                count: enabledHosts,
+              },
+              {
+                value: 'untrusted',
+                label: t('sshConfig.filterUntrusted'),
+                count: untrusted,
+                tone: 'warning',
+              },
+              {
+                value: 'disabled',
+                label: t('sshConfig.filterDisabled'),
+                count: disabledHosts,
+              },
+            ]}
+          />
+          <div className="sshs-tools">
+            <div className="sshs-search">
+              <Input
+                block={false}
+                value={hostSearch}
+                prefix={<IconSearch size={14} />}
+                placeholder={t('sshConfig.searchHosts')}
+                aria-label={t('sshConfig.searchHosts')}
+                onChange={(event) => setHostSearch(event.target.value)}
+              />
+            </div>
+            {hostSearch ? (
+              <button
+                type="button"
+                className="sshs-linkbtn"
+                onClick={() => setHostSearch('')}
+              >
+                {t('ssh.filterReset')}
+              </button>
+            ) : null}
+            {canManage && bindable.length > 0 ? (
+              <Button
+                size="sm"
+                variant="ghost"
+                loading={busy}
+                onClick={() => void autoBindGuests()}
+                title={t('sshConfig.autoBindHint')}
+              >
+                <IconLink size={14} /> {t('sshConfig.autoBind')}
+              </Button>
+            ) : null}
+            {canManage ? (
+              <Button size="sm" variant="primary" onClick={startCreateHost}>
+                <IconPlus size={14} /> {t('sshConfig.addHost')}
+              </Button>
+            ) : null}
+          </div>
         </div>
 
-        <Card collapsible={false}>
-          <CardHeader
-            title={t('sshConfig.hostsTitle', { n: hosts.length })}
-            subtitle={t('sshConfig.hostsSubtitle')}
-            icon={<IconServer size={16} />}
-            actions={
-              canManage && hosts.length ? (
-                <div className="flex items-center gap-8">
-                  {/* 存量手工主机多半没填关联，逐台补太枯燥 —— 按地址自动认一次。
-                      只在候选唯一时才绑，认不出的留在列表里等人工确认。 */}
-                  {bindable.length > 0 ? (
-                    <Button
-                      size="sm"
-                      variant="ghost"
-                      loading={busy}
-                      onClick={() => void autoBindGuests()}
-                      title={t('sshConfig.autoBindHint')}
-                    >
-                      <IconLink size={14} /> {t('sshConfig.autoBind')}
-                    </Button>
-                  ) : null}
-                  <Button size="sm" variant="primary" onClick={startCreateHost}>
-                    <IconPlus size={14} /> {t('sshConfig.addHost')}
-                  </Button>
-                </div>
-              ) : null
-            }
-          />
-          {testResult ? (
+        {testResult ? (
+          <div className="sshs-panel-body">
             <Notice
-              /* 指纹不一致属于「需要你处理」而不是「一份自检报告」：
-                 换成红色提示，并把重新信任的入口直接摆在提示条里 */
               tone={testResult.mismatch ? 'danger' : 'info'}
               title={t('sshConfig.testTitle', { name: testResult.name })}
               action={
-                <span className="row-actions">
+                <span className="sshs-acts">
                   {testResult.mismatch ? (
                     <Button
                       size="sm"
@@ -724,41 +995,103 @@ export function SshSecurityConfig() {
             >
               {testResult.text}
             </Notice>
-          ) : null}
-          {hosts.length ? (
-            <>
+          </div>
+        ) : null}
+
+        {hostsQuery.isLoading ? (
+          <div className="sshs-panel-body">
+            <p className="sshs-loading">{t('common.loading')}</p>
+          </div>
+        ) : hosts.length === 0 ? (
+          <div className="sshs-panel-body sshs-empty-block">
+            <p className="sshs-empty">{t('sshConfig.emptyText')}</p>
+            {canManage ? (
+              <Button size="sm" variant="primary" onClick={startCreateHost}>
+                <IconPlus size={14} /> {t('sshConfig.addFirstHost')}
+              </Button>
+            ) : null}
+          </div>
+        ) : filteredHosts.length === 0 ? (
+          <div className="sshs-panel-body">
+            <p className="sshs-filter-empty">
+              {hostKeyword ? t('sshConfig.filterSearchEmpty') : t('sshConfig.filterEmpty')}
+              <button type="button" className="sshs-linkbtn" onClick={resetHostFilter}>
+                {t('ssh.filterReset')}
+              </button>
+            </p>
+          </div>
+        ) : (
+          <>
+            <div className="sshs-tablewrap">
               <Table
                 caption={t('sshConfig.hostsSection')}
+                className="sshs-hosts-table"
                 rows={hostPage.rows}
-                columns={hostColumns}
+                columns={hostCols.columns}
                 rowKey={(row) => row.id}
                 loading={hostsQuery.isLoading}
+                mobileCards
+                storageKey={hostWidthKey}
+                onColumnMove={hostCols.move}
+                onRowClick={openMonitor}
+                isRowClickable={(row) => row.enabled}
+                rowTitle={(row) =>
+                  row.enabled
+                    ? t('sshConfig.viewMonitorTitle', { name: row.name })
+                    : t('sshConfig.hostDisabledHint')
+                }
               />
-              <PagerBar pager={hostPage} />
-            </>
-          ) : (
-            <div className="ssh-empty">
-              <div className="ssh-empty-text">
-                {t('sshConfig.emptyText')}
-              </div>
-              {canManage ? (
-                <Button size="sm" variant="primary" onClick={startCreateHost}>
-                  <IconPlus size={14} /> {t('sshConfig.addFirstHost')}
-                </Button>
-              ) : null}
             </div>
-          )}
-        </Card>
-      </div>
+            {filteredHosts.length > hostPage.pageSize ? (
+              <PagerBar pager={hostPage} />
+            ) : null}
+          </>
+        )}
 
-      {/* 面板本机：已导入时才渲染。它不是受管主机（没有凭据、不走 SSH），
-          所以单独一张卡片，只提供「移出」；容器部署下本机没有意义，不渲染。 */}
-      <LocalHostCard />
+        {/* 本机与密钥：低频开关，收在表格下面，保持一条发丝线分隔 */}
+        {isAdmin ? (
+          <div className="sshs-panel-sub">
+            <div className="sshs-sub-head">
+              <h3 className="sshs-sub-title">{t('sshConfig.extrasTitle')}</h3>
+              <span className="sshs-sub-note">{t('sshConfig.extrasHint')}</span>
+            </div>
+            {!localHostInfo.container ? <LocalHostCard /> : null}
+            <PanelKeyCard />
+            <details className="sshs-fold">
+              <summary>
+                <span className="sshs-fold-title">{t('sshConfig.guideTitle')}</span>
+                <span className="sshs-fold-note">{t('sshConfig.guideNote')}</span>
+                <IconChevronDown size={14} className="sshs-fold-caret" />
+              </summary>
+              <div className="sshs-fold-body">
+                <ol className="sshs-guide">
+                  <li>{t('sshConfig.guide1')}</li>
+                  <li>{t('sshConfig.guide2')}</li>
+                  <li>{t('sshConfig.guide3')}</li>
+                </ol>
+              </div>
+            </details>
+          </div>
+        ) : null}
+      </section>
 
-      {/* 面板 SSH 公钥：下发虚拟机时用它注入公钥，之后面板自己 SSH 进去采集。
-          做成独立组件，避免把这一页再撑长。 */}
-      <PanelKeyCard />
+      <PolicyPanel
+        policy={policy}
+        loading={overviewQuery.isLoading}
+        canManage={canManage}
+        onSave={async (next) => {
+          try {
+            await sshApi.savePolicy(next);
+            toast.success(t('sshConfig.policySaved'));
+            await overviewQuery.refetch();
+          } catch (err) {
+            toast.error(t('sshConfig.saveFailed'), errorMessage(err));
+            throw err;
+          }
+        }}
+      />
 
+      {/* 归属改派：主机归属决定四套安全数据的可见范围，所以覆盖式写入要两次确认 */}
       <Modal
         open={Boolean(ownerTarget)}
         onClose={() => {
@@ -798,19 +1131,15 @@ export function SshSecurityConfig() {
           </>
         }
       >
-        {/* 可搜索的用户下拉：归属在库里就是用户名字符串，手打拼错一个字母
-            等于「指派给一个不存在的人」—— 接口照收，界面上却谁也看不到这台机器 */}
         <UserSelect
           label={t('sshConfig.ownerField')}
           hint={t('sshConfig.ownerHint')}
           value={ownerValue}
           onChange={(next) => {
             setOwnerValue(next);
-            /* 换了目标就退出确认态：否则「选错人 + 已在确认态」一次点击就提交了 */
             setOwnerConfirming(false);
           }}
         />
-
         <Input
           label={t('sshConfig.ownerReason')}
           hint={t('sshConfig.ownerReasonHint')}
@@ -819,7 +1148,6 @@ export function SshSecurityConfig() {
           maxLength={120}
           onChange={(e) => setOwnerReason(e.target.value)}
         />
-
         {ownerIsTransfer ? (
           <Notice
             tone={ownerConfirming ? 'danger' : 'warning'}
@@ -835,30 +1163,7 @@ export function SshSecurityConfig() {
         ) : null}
       </Modal>
 
-      {policy ? (
-        <div className="section-block">
-          <div className="section-title">
-            <IconAlert size={15} />
-            <span className="section-name">{t('sshConfig.policySection')}</span>
-            <span className="section-hint">{t('sshConfig.policySectionHint')}</span>
-          </div>
-          <PolicyCard
-            policy={policy}
-            canManage={canManage}
-            onSave={async (next) => {
-              try {
-                await sshApi.savePolicy(next);
-                toast.success(t('sshConfig.policySaved'));
-                await overviewQuery.refetch();
-              } catch (err) {
-                toast.error(t('sshConfig.saveFailed'), errorMessage(err));
-                throw err;
-              }
-            }}
-          />
-        </div>
-      ) : null}
-
+      {/* 添加 / 编辑主机 */}
       {hostDraft ? (
         <Modal
           open
@@ -890,37 +1195,33 @@ export function SshSecurityConfig() {
             </>
           }
         >
-          <div className="dyn-list">
-            <div className="field-row">
-              <Field label={t('common.name')} hint={t('sshConfig.nameHint')}>
-                <Input
-                  value={String(hostDraft.name ?? '')}
-                  onChange={(e) => setHostDraft({ ...hostDraft, name: e.target.value })}
-                  placeholder="pve-1"
-                />
-              </Field>
-              <Field label={t('sshConfig.fieldHost')} required>
-                <Input
-                  value={String(hostDraft.host ?? '')}
-                  onChange={(e) => setHostDraft({ ...hostDraft, host: e.target.value })}
-                  placeholder="10.0.0.10"
-                  mono
-                />
-              </Field>
-              <Field label={t('sshConfig.fieldPort')}>
-                <Input
-                  type="number"
-                  min={1}
-                  max={65535}
-                  value={Number(hostDraft.port ?? 22)}
-                  onChange={(e) => setHostDraft({ ...hostDraft, port: Number(e.target.value) })}
-                />
-              </Field>
-            </div>
-
-            {/* 对应哪台虚拟机：关联之后，虚拟机详情页的「问 AI」能直接定位到这台
-                主机；不关联就只能靠 IP 猜（地址会变、也会撞车）。面板下发的主机
-                这项由面板维护、接口改不动，所以置灰并说明。 */}
+          <div className="sshs-grid2">
+            <Field label={t('common.name')} hint={t('sshConfig.nameHint')}>
+              <Input
+                value={String(hostDraft.name ?? '')}
+                onChange={(e) => setHostDraft({ ...hostDraft, name: e.target.value })}
+                placeholder="pve-1"
+              />
+            </Field>
+            <Field label={t('sshConfig.fieldHost')} required>
+              <Input
+                value={String(hostDraft.host ?? '')}
+                onChange={(e) => setHostDraft({ ...hostDraft, host: e.target.value })}
+                placeholder="10.0.0.10"
+                mono
+              />
+            </Field>
+            <Field label={t('sshConfig.fieldPort')}>
+              <Input
+                type="number"
+                min={1}
+                max={65535}
+                value={Number(hostDraft.port ?? 22)}
+                onChange={(e) =>
+                  setHostDraft({ ...hostDraft, port: Number(e.target.value) })
+                }
+              />
+            </Field>
             <Field
               label={t('sshConfig.fieldGuest')}
               hint={
@@ -937,78 +1238,73 @@ export function SshSecurityConfig() {
                 searchable
               />
             </Field>
-
-            <div className="field-row">
-              <Field label={t('sshConfig.fieldUser')} required>
-                <Input
-                  value={String(hostDraft.username ?? '')}
-                  onChange={(e) => setHostDraft({ ...hostDraft, username: e.target.value })}
-                  placeholder="root"
-                  mono
-                />
-              </Field>
-              <Field label={t('sshConfig.fieldAuth')}>
-                <Select
-                  value={String(hostDraft.auth_type ?? 'key')}
-                  onChange={(e) => setHostDraft({ ...hostDraft, auth_type: e.target.value })}
-                  options={[
-                    { label: t('sshConfig.authKey'), value: 'key' },
-                    { label: t('sshConfig.authPassword'), value: 'password' },
-                  ]}
-                />
-              </Field>
-              <Field label={t('sshConfig.colLogSource')}>
-                <Select
-                  value={String(hostDraft.log_source ?? 'auto')}
-                  onChange={(e) => setHostDraft({ ...hostDraft, log_source: e.target.value })}
-                  options={LOG_SOURCES.map((item) => ({
-                    label: t(item.label),
-                    value: item.value,
-                  }))}
-                />
-              </Field>
-            </div>
-
-            <Field
-              label={
-                hostDraft.auth_type === 'password'
-                  ? t('sshConfig.fieldPassword')
-                  : t('sshConfig.fieldPrivateKey')
-              }
-              required={!editingHost}
-              hint={editingHost ? t('sshConfig.secretHint') : undefined}
-            >
+            <Field label={t('sshConfig.fieldUser')} required>
               <Input
-                type={hostDraft.auth_type === 'password' ? 'password' : undefined}
-                value={String(hostDraft.secret ?? '')}
-                onChange={(e) => setHostDraft({ ...hostDraft, secret: e.target.value })}
-                placeholder={
-                  hostDraft.auth_type === 'password'
-                    ? '••••••••'
-                    : '-----BEGIN OPENSSH PRIVATE KEY-----'
-                }
+                value={String(hostDraft.username ?? '')}
+                onChange={(e) => setHostDraft({ ...hostDraft, username: e.target.value })}
+                placeholder="root"
                 mono
               />
             </Field>
-
-            <div className="form-row" style={{ alignItems: 'center' }}>
-              <Switch
-                checked={Boolean(hostDraft.use_sudo)}
-                onChange={(v) => setHostDraft({ ...hostDraft, use_sudo: v })}
-                label={t('sshConfig.sudoSwitch')}
-                hint={t('sshConfig.sudoSwitchHint')}
+            <Field label={t('sshConfig.fieldAuth')}>
+              <Select
+                value={String(hostDraft.auth_type ?? 'key')}
+                onChange={(e) => setHostDraft({ ...hostDraft, auth_type: e.target.value })}
+                options={[
+                  { label: t('sshConfig.authKey'), value: 'key' },
+                  { label: t('sshConfig.authPassword'), value: 'password' },
+                ]}
               />
-              <Switch
-                checked={Boolean(hostDraft.enabled ?? true)}
-                onChange={(v) => setHostDraft({ ...hostDraft, enabled: v })}
-                label={t('sshConfig.enabledSwitch')}
+            </Field>
+            <Field label={t('sshConfig.colLogSource')}>
+              <Select
+                value={String(hostDraft.log_source ?? 'auto')}
+                onChange={(e) => setHostDraft({ ...hostDraft, log_source: e.target.value })}
+                options={LOG_SOURCES.map((item) => ({
+                  label: t(item.label),
+                  value: item.value,
+                }))}
               />
-            </div>
-
-            <Notice tone="info">
-              {t('sshConfig.firstConnectNotice')}
-            </Notice>
+            </Field>
           </div>
+
+          <Field
+            label={
+              hostDraft.auth_type === 'password'
+                ? t('sshConfig.fieldPassword')
+                : t('sshConfig.fieldPrivateKey')
+            }
+            required={!editingHost}
+            hint={editingHost ? t('sshConfig.secretHint') : undefined}
+          >
+            <Input
+              type={hostDraft.auth_type === 'password' ? 'password' : undefined}
+              value={String(hostDraft.secret ?? '')}
+              onChange={(e) => setHostDraft({ ...hostDraft, secret: e.target.value })}
+              placeholder={
+                hostDraft.auth_type === 'password'
+                  ? '••••••••'
+                  : '-----BEGIN OPENSSH PRIVATE KEY-----'
+              }
+              mono
+            />
+          </Field>
+
+          <div className="form-row">
+            <Switch
+              checked={Boolean(hostDraft.use_sudo)}
+              onChange={(v) => setHostDraft({ ...hostDraft, use_sudo: v })}
+              label={t('sshConfig.sudoSwitch')}
+              hint={t('sshConfig.sudoSwitchHint')}
+            />
+            <Switch
+              checked={Boolean(hostDraft.enabled ?? true)}
+              onChange={(v) => setHostDraft({ ...hostDraft, enabled: v })}
+              label={t('sshConfig.enabledSwitch')}
+            />
+          </div>
+
+          <Notice tone="info">{t('sshConfig.firstConnectNotice')}</Notice>
         </Modal>
       ) : null}
 
@@ -1022,9 +1318,6 @@ export function SshSecurityConfig() {
         onConfirm={() => void removeHost()}
       />
 
-      {/* 「重新信任」：指纹不一致时唯一走得通的路，所以把两个指纹并排摆出来 ——
-          用户要判断的正是「这串新指纹是不是我预期的那把（比如重装后的代码签名）」，
-          只给一个按钮、不给对比，等于让人闭着眼睛点确认。 */}
       <ConfirmDialog
         open={Boolean(retrustTarget)}
         title={t('sshConfig.retrustTitle', { name: retrustTarget?.name ?? '' })}
@@ -1043,7 +1336,7 @@ export function SshSecurityConfig() {
               <span className="fp-compare-label">
                 {t('sshConfig.fingerprintRecorded')}
               </span>
-              <span className="fp-compare-value">
+              <span className="fp-compare-value mono">
                 {mismatch[retrustTarget.id]?.expected || retrustTarget.known_host || '—'}
               </span>
             </div>
@@ -1051,7 +1344,7 @@ export function SshSecurityConfig() {
               <span className="fp-compare-label">
                 {t('sshConfig.fingerprintActual')}
               </span>
-              <span className="fp-compare-value">
+              <span className="fp-compare-value mono">
                 {mismatch[retrustTarget.id]?.actual || '—'}
               </span>
             </div>
@@ -1063,140 +1356,223 @@ export function SshSecurityConfig() {
 }
 
 /* -------------------------------------------------------------- 告警策略 */
-function PolicyCard({
+function PolicyPanel({
   policy,
+  loading = false,
   canManage,
   onSave,
 }: {
-  policy: SshPolicy;
+  policy: SshPolicy | null;
+  loading?: boolean;
   canManage: boolean;
   onSave: (next: SshPolicy) => Promise<void>;
 }) {
   const t = useT();
   const [draft, setDraft] = useState<SshPolicy | null>(null);
   const [busy, setBusy] = useState(false);
-  const value = draft ?? policy;
-  const dirty = Boolean(draft) && JSON.stringify(draft) !== JSON.stringify(policy);
+  const value = policy ? draft ?? policy : null;
+  const dirty =
+    Boolean(draft && policy) && JSON.stringify(draft) !== JSON.stringify(policy);
+
+  const save = async () => {
+    if (!draft) return;
+    setBusy(true);
+    try {
+      await onSave(draft);
+      setDraft(null);
+    } catch {
+      /* 失败时保留草稿，方便直接重试 */
+    } finally {
+      setBusy(false);
+    }
+  };
 
   return (
-    <Card collapsible={false}>
-      <CardHeader
-        title={t('sshConfig.policyTitle')}
-        subtitle={t('sshConfig.policySubtitle')}
-        icon={<IconShield size={16} />}
-        actions={
-          canManage ? (
-            <>
-              {dirty ? (
-                <Badge variant="warning" size="sm" dot>
-                  {t('sshConfig.unsaved')}
-                </Badge>
-              ) : null}
-              {dirty ? (
-                <Button size="sm" variant="ghost" onClick={() => setDraft(null)} disabled={busy}>
-                  {t('sshConfig.revert')}
-                </Button>
-              ) : null}
-              <Button
-                size="sm"
-                variant="primary"
-                loading={busy}
-                disabled={!dirty}
-                title={dirty ? t('sshConfig.savePolicyTitle') : t('sshConfig.nothingToSave')}
-                onClick={async () => {
-                  if (!draft) return;
-                  setBusy(true);
-                  try {
-                    await onSave(draft);
-                    setDraft(null);
-                  } catch {
-                    /* 失败时保留草稿，方便直接重试 */
-                  } finally {
-                    setBusy(false);
-                  }
-                }}
-              >
-                {t('sshConfig.savePolicy')}
-              </Button>
-            </>
-          ) : null
-        }
-      />
-      <div className="dyn-list">
-        <div className="form-row" style={{ alignItems: 'center' }}>
-          <Switch
-            checked={value.enabled}
-            disabled={!canManage}
-            onChange={(v) => setDraft({ ...value, enabled: v })}
-            label={t('sshConfig.policyEnabled')}
-            hint={t('sshConfig.policyEnabledHint')}
-          />
-          <Switch
-            checked={value.alert_unknown_ip}
-            disabled={!canManage}
-            onChange={(v) => setDraft({ ...value, alert_unknown_ip: v })}
-            label={t('sshConfig.policyUnknownIp')}
-            hint={t('sshConfig.policyUnknownIpHint')}
-          />
-        </div>
-
-        <div className="field-row">
-          <Field label={t('sshConfig.maxFailures')} required>
-            <Input
-              type="number"
-              min={1}
-              max={10000}
-              value={value.max_failures}
-              disabled={!canManage}
-              onChange={(e) => setDraft({ ...value, max_failures: Number(e.target.value) })}
-            />
-          </Field>
-          <Field label={t('sshConfig.windowHours')} hint={t('sshConfig.windowHint')}>
-            <Input
-              type="number"
-              min={1}
-              max={168}
-              value={value.window_hours}
-              disabled={!canManage}
-              onChange={(e) => setDraft({ ...value, window_hours: Number(e.target.value) })}
-            />
-          </Field>
-          <Field label={t('sshConfig.cooldown')}>
-            <Input
-              type="number"
-              min={1}
-              max={1440}
-              value={value.cooldown_minutes}
-              disabled={!canManage}
-              onChange={(e) => setDraft({ ...value, cooldown_minutes: Number(e.target.value) })}
-            />
-          </Field>
-        </div>
-
-        <div className="field-row">
-          <Field label={t('sshConfig.notifyUser')} hint={t('sshConfig.notifyUserHint')}>
-            <Input
-              value={value.notify_user}
-              disabled={!canManage}
-              onChange={(e) => setDraft({ ...value, notify_user: e.target.value })}
-              placeholder={t('sshConfig.notifyUserPlaceholder')}
-            />
-          </Field>
-          <Field label={t('sshConfig.ignoreIps')} hint={t('sshConfig.ignoreIpsHint')}>
-            <Input
-              value={value.ignore_ips}
-              disabled={!canManage}
-              onChange={(e) => setDraft({ ...value, ignore_ips: e.target.value })}
-              placeholder="10.0.0.1,10.0.0.2"
-              mono
-            />
-          </Field>
-        </div>
-
-        <Notice tone="info">
-          {t('sshConfig.remoteNotice')}
-        </Notice>
+    <section
+      className="sshs-panel"
+      id="sshcfg-alert-panel"
+      aria-labelledby="sshcfg-alert-title"
+    >
+      <div className="sshs-panel-head">
+        <h2 className="sshs-panel-title" id="sshcfg-alert-title">
+          {t('sshConfig.alertingSection')}
+        </h2>
+        {value ? (
+          <span className={`sshs-state${value.enabled ? ' is-ok' : ' is-off'}`}>
+            <span className="sshs-state-dot" aria-hidden="true" />
+            {value.enabled ? t('sshConfig.ovOn') : t('sshConfig.ovOff')}
+          </span>
+        ) : null}
+        <span className="sshs-panel-note">{t('sshConfig.alertingSectionHint')}</span>
+        {!canManage ? <span className="sshs-muted">{t('sshConfig.readOnly')}</span> : null}
       </div>
-    </Card>
+
+      {!value ? (
+        <div className="sshs-panel-body">
+          {loading ? (
+            <p className="sshs-loading">{t('common.loading')}</p>
+          ) : (
+            <Notice tone="warning" title={t('sshConfig.policyUnavailable')} />
+          )}
+        </div>
+      ) : (
+        <div className="sshs-panel-body">
+          <div className="sshs-policy">
+            <div className="sshs-policy-cell">
+              <div className="sshs-policy-head">
+                <span className="sshs-policy-title">
+                  {t('sshConfig.policyToggleBand')}
+                </span>
+                <span className="sshs-policy-note" title={t('sshConfig.policySubtitle')}>
+                  {value.enabled
+                    ? t('sshConfig.policySummary', {
+                        n: value.max_failures,
+                        hours: value.window_hours,
+                        cooldown: value.cooldown_minutes,
+                      })
+                    : t('sshConfig.policySummaryOff')}
+                </span>
+              </div>
+              <div className="sshs-switchlist">
+                <Switch
+                  checked={value.enabled}
+                  disabled={!canManage}
+                  onChange={(v) => setDraft({ ...value, enabled: v })}
+                  label={t('sshConfig.policyEnabled')}
+                  hint={t('sshConfig.policyEnabledHint')}
+                />
+                <Switch
+                  checked={value.alert_unknown_ip}
+                  disabled={!canManage}
+                  onChange={(v) => setDraft({ ...value, alert_unknown_ip: v })}
+                  label={t('sshConfig.policyUnknownIp')}
+                  hint={t('sshConfig.policyUnknownIpHint')}
+                />
+              </div>
+            </div>
+
+            <div className="sshs-policy-cell">
+              <div className="sshs-policy-head">
+                <span className="sshs-policy-title">
+                  {t('sshConfig.policyThresholdBand')}
+                </span>
+                <span className="sshs-policy-note">{t('sshConfig.policySubtitle')}</span>
+              </div>
+              <div className="sshs-grid3">
+                <Field label={t('sshConfig.maxFailures')} required>
+                  <Input
+                    type="number"
+                    min={1}
+                    max={10000}
+                    aria-label={t('sshConfig.maxFailures')}
+                    value={value.max_failures}
+                    disabled={!canManage}
+                    onChange={(event) =>
+                      setDraft({ ...value, max_failures: Number(event.target.value) })
+                    }
+                  />
+                </Field>
+                <Field label={t('sshConfig.windowHours')} hint={t('sshConfig.windowHint')}>
+                  <Input
+                    type="number"
+                    min={1}
+                    max={168}
+                    aria-label={t('sshConfig.windowHours')}
+                    value={value.window_hours}
+                    disabled={!canManage}
+                    onChange={(event) =>
+                      setDraft({ ...value, window_hours: Number(event.target.value) })
+                    }
+                  />
+                </Field>
+                <Field label={t('sshConfig.cooldown')}>
+                  <Input
+                    type="number"
+                    min={1}
+                    max={1440}
+                    aria-label={t('sshConfig.cooldown')}
+                    value={value.cooldown_minutes}
+                    disabled={!canManage}
+                    onChange={(event) =>
+                      setDraft({ ...value, cooldown_minutes: Number(event.target.value) })
+                    }
+                  />
+                </Field>
+              </div>
+            </div>
+
+            <div className="sshs-policy-cell">
+              <div className="sshs-policy-head">
+                <span className="sshs-policy-title">
+                  {t('sshConfig.policyNotifyBand')}
+                </span>
+              </div>
+              <div className="sshs-grid2">
+                <Field label={t('sshConfig.notifyUser')} hint={t('sshConfig.notifyUserHint')}>
+                  <Input
+                    value={value.notify_user}
+                    aria-label={t('sshConfig.notifyUser')}
+                    disabled={!canManage}
+                    onChange={(event) =>
+                      setDraft({ ...value, notify_user: event.target.value })
+                    }
+                    placeholder={t('sshConfig.notifyUserPlaceholder')}
+                  />
+                </Field>
+                <Field label={t('sshConfig.ignoreIps')} hint={t('sshConfig.ignoreIpsHint')}>
+                  <Input
+                    value={value.ignore_ips}
+                    aria-label={t('sshConfig.ignoreIps')}
+                    disabled={!canManage}
+                    onChange={(event) =>
+                      setDraft({ ...value, ignore_ips: event.target.value })
+                    }
+                    placeholder="10.0.0.1,10.0.0.2"
+                    mono
+                  />
+                </Field>
+              </div>
+              <p className="sshs-note">{t('sshConfig.remoteNotice')}</p>
+            </div>
+          </div>
+
+          {canManage ? (
+            <div className="sshs-policy-foot">
+              <span className="sshs-note">
+                {dirty ? (
+                  <span className="sshs-dirty">{t('sshConfig.dirtyHint')}</span>
+                ) : (
+                  t('sshConfig.saveHint')
+                )}
+              </span>
+              <span className="sshs-card-tools">
+                {dirty ? (
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    disabled={busy}
+                    onClick={() => setDraft(null)}
+                  >
+                    {t('sshConfig.revert')}
+                  </Button>
+                ) : null}
+                <Button
+                  size="sm"
+                  variant="primary"
+                  loading={busy}
+                  disabled={!dirty}
+                  title={
+                    dirty ? t('sshConfig.savePolicyTitle') : t('sshConfig.nothingToSave')
+                  }
+                  onClick={() => void save()}
+                >
+                  {t('sshConfig.savePolicy')}
+                </Button>
+              </span>
+            </div>
+          ) : null}
+        </div>
+      )}
+    </section>
   );
 }

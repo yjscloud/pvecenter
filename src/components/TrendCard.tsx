@@ -67,10 +67,15 @@ export const BASELINE_TREND_SERIES: TrendSeries[] = [
   { key: 'warn', labelKey: 'trend.warn', type: 'line', axis: 'right', color: SERIES_COLORS.warn },
 ];
 
-/** 端口趋势：问题合计（面积）+ 可疑进程（折线，更严重） */
+/**
+ * 端口趋势：可疑进程（面积，更严重）+ 非预期开放端口（折线）。
+ *
+ * 全平台聚合与单机都只保证有 fail / warn：全平台压根没有 issues 字段，
+ * 早先按 issues + fail 画，总览里那条面积永远是空的。
+ */
 export const PORTS_TREND_SERIES: TrendSeries[] = [
-  { key: 'issues', labelKey: 'trend.issues', type: 'area', axis: 'left', color: SERIES_COLORS.issues },
-  { key: 'fail', labelKey: 'trend.suspicious', type: 'line', axis: 'left', color: SERIES_COLORS.fail },
+  { key: 'fail', labelKey: 'trend.suspicious', type: 'area', axis: 'left', color: SERIES_COLORS.fail },
+  { key: 'warn', labelKey: 'ports.kpi.unexpected', type: 'line', axis: 'left', color: SERIES_COLORS.warn },
 ];
 
 /** X 轴刻度：跨度大于一周就只标「月-日」，否则交给 formatTimeLabel */
@@ -91,6 +96,8 @@ export function TrendCard({
   series,
   loading,
   error,
+  bare = false,
+  height = 180,
 }: {
   title: string;
   subtitle?: string;
@@ -98,6 +105,10 @@ export function TrendCard({
   series: TrendSeries[];
   loading?: boolean;
   error?: unknown;
+  /** 不套 Card：由调用方把曲线嵌进自己的版面（端口进程页的一体化面板） */
+  bare?: boolean;
+  /** 图表高度，默认 180 */
+  height?: number;
 }) {
   const t = useT();
   const points = trend?.points ?? [];
@@ -115,85 +126,89 @@ export function TrendCard({
   const hasRight = series.some((s) => s.axis === 'right');
   const leftDomain = series.find((s) => s.axis === 'left')?.domain;
 
+  const body = loading ? (
+    <ChartSkeleton height={height} />
+  ) : error ? (
+    <ErrorState title={t('trend.loadFailed')} message={t('trend.loadFailedMsg')} />
+  ) : !hasData ? (
+    <EmptyState
+      title={t('trend.empty')}
+      description={t('trend.emptyDesc')}
+      compact
+    />
+  ) : (
+    <div style={{ width: '100%', height }}>
+      <ResponsiveContainer width="100%" height="100%">
+        <ComposedChart data={data} margin={{ top: 8, right: 8, bottom: 0, left: -12 }}>
+          <CartesianGrid vertical={false} {...GRID_STYLE} />
+          <XAxis
+            dataKey="ts"
+            tickFormatter={(v: number) => axisTick(v, span || 86_400 * 7)}
+            minTickGap={40}
+            {...AXIS_STYLE}
+          />
+          {hasLeft ? (
+            <YAxis
+              yAxisId="left"
+              domain={leftDomain ?? [0, 'auto']}
+              width={40}
+              {...AXIS_STYLE}
+            />
+          ) : null}
+          {hasRight ? (
+            <YAxis
+              yAxisId="right"
+              orientation="right"
+              allowDecimals={false}
+              width={36}
+              {...AXIS_STYLE}
+            />
+          ) : null}
+          <Tooltip
+            labelFormatter={(v) => formatTimeLabel(Number(v), span || 86_400 * 7)}
+            contentStyle={{ fontSize: 12 }}
+          />
+          {series.map((s) =>
+            s.type === 'area' ? (
+              <Area
+                key={s.key}
+                yAxisId={s.axis}
+                type="monotone"
+                dataKey={s.key}
+                name={t(s.labelKey)}
+                stroke={s.color}
+                strokeWidth={2.2}
+                fill={s.color}
+                fillOpacity={0.14}
+                connectNulls
+                animationDuration={450}
+              />
+            ) : (
+              <Line
+                key={s.key}
+                yAxisId={s.axis}
+                type="monotone"
+                dataKey={s.key}
+                name={t(s.labelKey)}
+                stroke={s.color}
+                strokeWidth={2}
+                dot={false}
+                connectNulls
+                animationDuration={450}
+              />
+            ),
+          )}
+        </ComposedChart>
+      </ResponsiveContainer>
+    </div>
+  );
+
+  if (bare) return <div className="trend-inline">{body}</div>;
+
   return (
     <Card>
       <CardHeader title={title} subtitle={subtitle} icon={<span className="fs-lg">📉</span>} />
-      {loading ? (
-        <ChartSkeleton height={180} />
-      ) : error ? (
-        <ErrorState title={t('trend.loadFailed')} message={t('trend.loadFailedMsg')} />
-      ) : !hasData ? (
-        <EmptyState
-          title={t('trend.empty')}
-          description={t('trend.emptyDesc')}
-          compact
-        />
-      ) : (
-        <div style={{ width: '100%', height: 180 }}>
-          <ResponsiveContainer width="100%" height="100%">
-            <ComposedChart data={data} margin={{ top: 8, right: 8, bottom: 0, left: -12 }}>
-              <CartesianGrid vertical={false} {...GRID_STYLE} />
-              <XAxis
-                dataKey="ts"
-                tickFormatter={(v: number) => axisTick(v, span || 86_400 * 7)}
-                minTickGap={40}
-                {...AXIS_STYLE}
-              />
-              {hasLeft ? (
-                <YAxis
-                  yAxisId="left"
-                  domain={leftDomain ?? [0, 'auto']}
-                  width={40}
-                  {...AXIS_STYLE}
-                />
-              ) : null}
-              {hasRight ? (
-                <YAxis
-                  yAxisId="right"
-                  orientation="right"
-                  allowDecimals={false}
-                  width={36}
-                  {...AXIS_STYLE}
-                />
-              ) : null}
-              <Tooltip
-                labelFormatter={(v) => formatTimeLabel(Number(v), span || 86_400 * 7)}
-                contentStyle={{ fontSize: 12 }}
-              />
-              {series.map((s) =>
-                s.type === 'area' ? (
-                  <Area
-                    key={s.key}
-                    yAxisId={s.axis}
-                    type="monotone"
-                    dataKey={s.key}
-                    name={t(s.labelKey)}
-                    stroke={s.color}
-                    strokeWidth={2.2}
-                    fill={s.color}
-                    fillOpacity={0.14}
-                    connectNulls
-                    animationDuration={450}
-                  />
-                ) : (
-                  <Line
-                    key={s.key}
-                    yAxisId={s.axis}
-                    type="monotone"
-                    dataKey={s.key}
-                    name={t(s.labelKey)}
-                    stroke={s.color}
-                    strokeWidth={2}
-                    dot={false}
-                    connectNulls
-                    animationDuration={450}
-                  />
-                ),
-              )}
-            </ComposedChart>
-          </ResponsiveContainer>
-        </div>
-      )}
+      {body}
     </Card>
   );
 }

@@ -1,0 +1,4386 @@
+/* ==========================================================================
+   pvecenter — 内网穿透（frps 服务端 / frpc 客户端）
+
+   两个子页面共用一块「面板 + 细线分区」的骨架：更少的卡片边框、更清晰的
+   信息层级，靠字号、留白和一条条发丝线把内容分开，而不是给每段套一个框。
+
+   客户端页的阅读顺序：运行状态 → 逐台连接 → 规则 → 授权 → 日志；
+   服务端页的顺序：整体读数 → 服务端清单。所有彩色只表达状态，
+   装饰性的强调色只出现在当前状态标记与主操作上。
+   ========================================================================== */
+
+.page.frp-page {
+  --page-gap: 14px;
+  /* 规则行里的字段共用一套「细边 + 轻阴影」。阴影比 --shadow-sm 稍深一档：
+     浅色主题下白色输入框压在白色行底上，只靠 --shadow-sm 几乎看不出来 */
+  --frp-field-shadow: 0 1px 2px rgba(0, 0, 0, 0.09);
+  /* 分区内部按**面板宽度**换行，而不是窗口宽度：侧边栏收起后同一块内容区
+     会宽出近 200px，用媒体查询判断这时会误判成「窄屏」 */
+  container-type: inline-size;
+}
+
+/* 深色主题底色本来就近黑，阴影要压得更实才看得出层次 */
+:root[data-theme='dark'] .page.frp-page {
+  --frp-field-shadow: 0 1px 2px rgba(0, 0, 0, 0.5);
+}
+
+.frp-page .page-header {
+  align-items: center;
+  margin-bottom: 0;
+}
+
+/* 包住启停按钮的那层 span：只用来承接 title 提示（禁用的按钮本身收不到
+   鼠标事件），display:inline-flex 保证不影响页头的对齐与间距 */
+.frp-header-action {
+  display: inline-flex;
+}
+
+.frp-page .tabbar {
+  margin-bottom: 0;
+}
+
+.frp-nav-note {
+  color: var(--text-muted);
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+}
+
+.frp-text-link {
+  color: var(--accent);
+  font-size: 12px;
+  text-decoration: none;
+  white-space: nowrap;
+}
+
+.frp-text-link:hover {
+  text-decoration: underline;
+}
+
+/* ------------------------------------------------------------------ 面板 */
+.frp-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  min-width: 0;
+}
+
+/* 运行概况 + 用户授权并排：**同一张卡片**的两栏，中间一条竖线分隔。
+   两栏等宽（1:1），「状态读数」与「授权操作」占用同样大的位置，不会一边
+   明显压过另一边。两块各自成为宽度容器，指标格与授权表单按**自己那一栏**
+   的宽度换行。窄页（≤960px）改为上下堆叠，分隔线转成横线。 */
+.frp-duo {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 0;
+  /* 两栏内容长度不同，栏高各自按内容收口；拉齐高度会在短的那一栏里留下
+     一片没有信息的空白。 */
+  align-items: start;
+  min-width: 0;
+  background: var(--bg-surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  box-shadow: var(--shadow-sm);
+  overflow: hidden;
+}
+
+.frp-duo.is-solo {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+/* 两栏内部的 section 不再各自成卡：边框 / 圆角 / 阴影都交给外层，
+   子块只保留自己的内边距与标题分隔线。 */
+.frp-duo > .frp-block {
+  container-type: inline-size;
+  background: transparent;
+  border: 0;
+  border-radius: 0;
+  box-shadow: none;
+}
+
+.frp-duo > .frp-block + .frp-block {
+  border-left: 1px solid var(--border-muted);
+}
+
+.frp-block {
+  min-width: 0;
+  background: var(--bg-surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  box-shadow: var(--shadow-sm);
+  /* 圆角切掉分区直角的底色，提示条与设置带才能干净地贴到面板边缘 */
+  overflow: hidden;
+}
+
+/* 运行概况与授权同处一张卡：不再给概况单加上品牌色渐变，
+   否则同一张卡里出现两种底色，又变回「两块拼起来」的样子。 */
+
+/* 规则区：卡片里不再是一条条通栏，而是「策略设置」与规则表两块圆角面板。
+   抬头下沿不再画线，改由下面第一块面板自己带边框。 */
+.frp-block.is-rules > .frp-board-head {
+  padding-bottom: 12px;
+  border-bottom: 0;
+}
+
+.frp-block.is-rules > .frp-notices,
+.frp-block.is-rules > .frp-scope {
+  margin: 0 16px 10px;
+  border: 1px solid var(--border-muted);
+  border-radius: var(--radius-lg);
+  overflow: hidden;
+}
+
+/* 没有规则时，空态也放在同一块面板里，避免卡片中间突然一块空白 */
+.frp-rulebox {
+  margin: 0 16px 16px;
+  border: 1px solid var(--border-muted);
+  border-radius: var(--radius-lg);
+  overflow: hidden;
+  background: var(--bg-surface);
+}
+
+/* ------------------------------------------------------------------ 分区抬头 */
+.frp-board-head {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px 16px;
+  flex-wrap: wrap;
+  padding: 16px 20px 14px;
+  border-bottom: 1px solid var(--border-muted);
+}
+
+.frp-board-heading {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  flex: 1 1 20rem;
+  min-width: 0;
+}
+
+.frp-board-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin: 0;
+  color: var(--text-primary);
+  font-size: var(--font-size-md);
+  font-weight: 600;
+  line-height: 1.45;
+}
+
+.frp-board-icon {
+  display: inline-flex;
+  flex: none;
+  color: var(--accent);
+}
+
+.frp-meta {
+  padding: 1px 8px;
+  border: 1px solid var(--border-muted);
+  border-radius: var(--radius-pill);
+  background: var(--bg-elevated);
+  color: var(--text-secondary);
+  font-size: 11px;
+  font-weight: 400;
+  line-height: 1.5;
+  white-space: nowrap;
+}
+
+.frp-board-desc {
+  margin: 0;
+  max-width: 78ch;
+  color: var(--text-secondary);
+  font-size: 12px;
+  line-height: 1.65;
+  text-wrap: pretty;
+}
+
+.frp-board-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  margin-left: auto;
+}
+
+.frp-board-body {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  min-width: 0;
+  padding: 16px 20px 18px;
+}
+
+.frp-board-foot {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  margin: 0;
+  padding: 11px 20px 12px;
+  border-top: 1px solid var(--border-muted);
+  color: var(--text-muted);
+  font-size: 11.5px;
+  line-height: 1.6;
+}
+
+.frp-board-foot svg {
+  flex: none;
+  margin-top: 2px;
+}
+
+/* 可折叠分区的标题本身就是开关 */
+.frp-board-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.frp-board-toggle:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+  border-radius: var(--radius-sm);
+}
+
+.frp-chevron {
+  display: inline-flex;
+  flex: none;
+  color: var(--text-secondary);
+  transition: transform var(--transition-fast);
+}
+
+.frp-board-toggle[aria-expanded='false'] .frp-chevron {
+  transform: rotate(-90deg);
+}
+
+/* ------------------------------------------------------------------ 状态区 */
+.frp-overview-body {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  min-width: 0;
+  padding: 18px 20px;
+}
+
+/* 一张「现在怎么样」的说明块：左侧一条状态色窄边，内容只有状态、目标、
+   一句下一步。没有第二层卡片，也不放动作按钮（启停在页头）。 */
+.frp-hero {
+  position: relative;
+  display: flex;
+  align-items: flex-start;
+  gap: 14px;
+  padding: 15px 16px;
+  border: 1px solid var(--border-muted);
+  border-radius: var(--radius-md);
+  background: var(--bg-surface);
+  overflow: hidden;
+}
+
+.frp-hero::before {
+  content: '';
+  position: absolute;
+  inset: 0 auto 0 0;
+  width: 3px;
+  background: var(--border);
+}
+
+.frp-hero.is-on::before {
+  background: var(--success);
+}
+
+/* 部分在跑：左边那条状态色改成警示色 —— 「有一台停了」不能看起来和全绿一样 */
+.frp-hero.is-partial::before {
+  background: var(--warning);
+}
+
+.frp-hero-mark {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  width: 42px;
+  height: 42px;
+  border: 1px solid var(--border-muted);
+  border-radius: 10px;
+  background: var(--bg-elevated);
+  color: var(--text-secondary);
+}
+
+.frp-hero.is-on .frp-hero-mark {
+  border-color: color-mix(in srgb, var(--success) 30%, var(--border));
+  background: var(--success-dim);
+  color: var(--success);
+}
+
+.frp-hero.is-partial .frp-hero-mark {
+  border-color: color-mix(in srgb, var(--warning) 30%, var(--border));
+  background: var(--warning-dim);
+  color: var(--warning);
+}
+
+.frp-hero-body {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.frp-hero-top {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.frp-hero-target {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  flex-wrap: wrap;
+  color: var(--text-secondary);
+  font-size: 12.5px;
+  line-height: 1.5;
+}
+
+.frp-hero-target strong {
+  color: var(--text-primary);
+  font-size: 13.5px;
+  font-weight: 600;
+}
+
+.frp-hero-target code {
+  padding: 1px 6px;
+  border: 1px solid var(--border-muted);
+  border-radius: var(--radius-sm);
+  background: var(--bg-elevated);
+  color: var(--text-secondary);
+  font-size: 11.5px;
+}
+
+/* 多台时的连接目标：一台一枚小 chip，圆点跟着该台自己的状态走。
+   一台时仍是上面那条「名称 + 地址」的平铺写法，不套 chip。 */
+.frp-targets {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 10px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.frp-target {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  max-width: 100%;
+  padding: 2px 9px;
+  border: 1px solid var(--border-muted);
+  border-radius: var(--radius-pill);
+  background: var(--bg-elevated);
+  font-size: 11.5px;
+  line-height: 1.6;
+}
+
+.frp-target .frp-dot {
+  color: var(--text-muted);
+}
+
+.frp-target.is-on .frp-dot {
+  color: var(--success);
+}
+
+.frp-target strong {
+  min-width: 0;
+  overflow: hidden;
+  color: var(--text-secondary);
+  font-size: 12.5px;
+  font-weight: 600;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.frp-target.is-on strong {
+  color: var(--text-primary);
+}
+
+/* chip 自己已经有边界了，地址不再套一层框 */
+.frp-target code {
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--text-muted);
+  font-size: 11px;
+}
+
+/* 只在「已停止」时出文字：在跑的那台有绿点就够了 */
+.frp-target-state {
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+
+.frp-hero-idle {
+  color: var(--text-secondary);
+}
+
+.frp-hero-hint {
+  margin: 2px 0 0;
+  color: var(--text-secondary);
+  font-size: 11.5px;
+  line-height: 1.65;
+  text-wrap: pretty;
+}
+
+.frp-hero-hint a {
+  color: var(--accent);
+}
+
+/* 进程状态：小圆点 + 文字。运行中用脉冲，但幅度只够读出来「在动」 */
+.frp-state {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: var(--font-size-base);
+  font-weight: 600;
+  line-height: 1.4;
+  white-space: nowrap;
+}
+
+.frp-state.is-on {
+  color: var(--success);
+}
+
+.frp-state.is-off {
+  color: var(--text-secondary);
+}
+
+/* 有服务端没在跑：状态行用警示色，避免「运行中」被一台在跑的盖住 */
+.frp-state.is-partial {
+  color: var(--warning);
+}
+
+.frp-state.is-on .frp-dot {
+  animation: pulse-dot 1.8s ease-in-out infinite;
+}
+
+.frp-dot {
+  display: inline-block;
+  flex: none;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: currentColor;
+}
+
+/* 读数格：一张细线网格，标签退后、数值优先。比一排小卡片更容易横向比较 */
+.frp-kpis {
+  display: grid;
+  grid-template-columns: repeat(6, minmax(0, 1fr));
+  gap: 1px;
+  border: 1px solid var(--border-muted);
+  border-radius: var(--radius-md);
+  background: var(--border-muted);
+  overflow: hidden;
+}
+
+.frp-kpi {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  padding: 11px 14px 12px;
+  background: var(--bg-surface);
+}
+
+.frp-kpi-label {
+  color: var(--text-muted);
+  font-size: 10.5px;
+  line-height: 1.5;
+  letter-spacing: 0.02em;
+}
+
+.frp-kpi-value {
+  color: var(--text-primary);
+  font-size: 15px;
+  font-weight: 600;
+  line-height: 1.35;
+  overflow-wrap: anywhere;
+}
+
+.frp-kpi.is-mono .frp-kpi-value {
+  font-family: var(--font-mono);
+  font-size: 13.5px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+}
+
+.frp-kpi.is-text .frp-kpi-value {
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.frp-kpi-sub {
+  color: var(--text-secondary);
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  line-height: 1.5;
+}
+
+.frp-kpi.is-muted .frp-kpi-value {
+  color: var(--text-muted);
+}
+
+.frp-kpi.is-warning .frp-kpi-value {
+  color: var(--warning);
+}
+
+/* ------------------------------------------------------------------ 逐台连接 */
+/* 运行概况不再单列「各服务端连接」：页头的连接目标已经逐台标出状态，
+   启停入口在「服务端」页，这里重复一遍只会让状态区变长。 */
+
+/* 自动拉起：状态区底部的一条设置行 */
+.frp-switch-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 16px;
+  flex-wrap: wrap;
+  padding-top: 14px;
+  border-top: 1px solid var(--border-muted);
+}
+
+.frp-switch-main {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  flex: 1 1 22rem;
+  min-width: 0;
+}
+
+.frp-switch-main .switch-field {
+  flex: none;
+  margin-top: 1px;
+}
+
+.frp-switch-text {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.frp-switch-label {
+  color: var(--text-primary);
+  font-size: var(--font-size-sm);
+  font-weight: 500;
+  line-height: 1.5;
+}
+
+.frp-switch-hint {
+  margin: 0;
+  max-width: 86ch;
+  color: var(--text-secondary);
+  font-size: 11px;
+  line-height: 1.6;
+  text-wrap: pretty;
+}
+
+.frp-overview-notice .notice {
+  width: 100%;
+}
+
+.frp-notice-next {
+  margin-top: 4px;
+  color: var(--text-muted);
+}
+
+/* ------------------------------------------------------------------ 状态标签 */
+.frp-tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  color: var(--text-secondary);
+  font-size: 11.5px;
+  line-height: 1.5;
+  white-space: nowrap;
+}
+
+.frp-tag.is-success {
+  color: var(--success);
+}
+
+.frp-tag.is-warning {
+  color: var(--warning);
+}
+
+.frp-tag.is-muted {
+  color: var(--text-muted);
+}
+
+/* 「未保存」不带圆点：它讲的是这一行的编辑状态，不是链路状态 */
+.frp-tag.is-plain {
+  color: var(--warning);
+}
+
+/* 规则行里的状态做成浅色胶囊：底色是状态色自己的 10%，不额外描边 */
+.frp-rule-status .frp-tag {
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: color-mix(in srgb, currentColor 10%, transparent);
+}
+
+/* ------------------------------------------------------------------ 策略条带 */
+/* 管理员的端口区间 / 网段拦截：一条通栏的浅底带，横向放两组设置。
+   浅底只负责把「设置」与「内容」分开，不再套第二层卡片。 */
+/* ------------------------------------------------------------------ 策略设置 */
+/* 端口区间与面板网段拦截都是「先定规矩、再建规则」的设置项：收进一块独立的
+   浅色面板，表头写明这是策略，正文两栏并排、中间一条竖线分开。 */
+.frp-policy-panel {
+  margin: 0 16px 10px;
+  border: 1px solid var(--border-muted);
+  border-radius: var(--radius-lg);
+  overflow: hidden;
+  background: var(--bg-base);
+}
+
+.frp-policy-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  /* 左右留白与下面两个条目一致：图标左缘正好落在条目文字那条竖线上 */
+  padding: 12px 16px;
+  background: var(--bg-elevated);
+  border-bottom: 1px solid var(--border-muted);
+}
+
+.frp-policy-head-icon {
+  display: inline-flex;
+  flex: none;
+  color: var(--text-muted);
+}
+
+.frp-policy-head-title {
+  color: var(--text-primary);
+  font-size: 12.5px;
+  font-weight: 600;
+  line-height: 1.5;
+  white-space: nowrap;
+}
+
+/* 面板只对管理员显示：把「不受白名单限制」这个前提直接写在标题旁 */
+.frp-policy-head-chip {
+  padding: 1px 9px;
+  border-radius: var(--radius-pill);
+  background: var(--bg-hover);
+  color: var(--text-secondary);
+  font-size: 11px;
+  line-height: 18px;
+  white-space: nowrap;
+}
+
+.frp-policybar {
+  display: grid;
+  /* 两个条目是并列的两条策略，没有主次：等宽均分，左右留白一致 */
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  align-items: stretch;
+  background: transparent;
+}
+
+.frp-policy-item {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  min-width: 0;
+  padding: 10px 16px 12px;
+}
+
+.frp-policy-item + .frp-policy-item {
+  border-left: 1px solid var(--border-muted);
+}
+
+.frp-policy-line {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px 14px;
+  flex-wrap: wrap;
+  min-height: 30px;
+}
+
+.frp-policy-label {
+  color: var(--text-primary);
+  font-size: 12.5px;
+  font-weight: 500;
+  line-height: 1.5;
+  white-space: nowrap;
+}
+
+.frp-policy-hint {
+  margin: 0;
+  /* 行长上限比正文略宽：两栏并排时限制不生效，只剩通栏时才靠它收住行长 */
+  max-width: 74ch;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  /* 策略说明固定最多两行：超出截断，避免长文案把两个策略格撑高 */
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+  color: var(--text-secondary);
+  font-size: 12px;
+  line-height: 1.6;
+  text-wrap: pretty;
+}
+
+.frp-range-control {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-left: auto;
+}
+
+/* 起止端口共用一个外框：读起来是「一个区间」，而不是两个互不相干的字段 */
+.frp-range {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  height: 30px;
+  padding: 0 6px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg-surface);
+  transition:
+    border-color var(--transition-fast),
+    box-shadow var(--transition-fast);
+}
+
+.frp-range:focus-within {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px var(--focus-ring);
+}
+
+.frp-range.is-invalid {
+  border-color: var(--danger);
+}
+
+.frp-range input {
+  width: 66px;
+  height: 100%;
+  padding: 0 2px;
+  border: 0;
+  outline: none;
+  background: transparent;
+  color: var(--text-primary);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  text-align: center;
+  font-variant-numeric: tabular-nums;
+  appearance: textfield;
+  -moz-appearance: textfield;
+}
+
+.frp-range input::-webkit-outer-spin-button,
+.frp-range input::-webkit-inner-spin-button {
+  -webkit-appearance: none;
+  margin: 0;
+}
+
+.frp-range-sep {
+  color: var(--text-muted);
+  font-size: var(--font-size-sm);
+  user-select: none;
+}
+
+.frp-range-error {
+  flex: 1 0 100%;
+  color: var(--danger);
+  font-size: 11px;
+}
+
+/* 普通用户的可见范围：一行读完「能指向谁、端口用哪段」 */
+.frp-scope {
+  display: flex;
+  align-items: center;
+  gap: 6px 10px;
+  flex-wrap: wrap;
+  padding: 9px 20px;
+  border-bottom: 1px solid var(--border-muted);
+  background: var(--bg-elevated);
+  color: var(--text-secondary);
+  font-size: 11.5px;
+}
+
+.frp-scope-icon {
+  display: inline-flex;
+  flex: none;
+  color: var(--accent);
+}
+
+.frp-scope-label {
+  color: var(--text-secondary);
+  white-space: nowrap;
+}
+
+.frp-scope-range {
+  color: var(--text-primary);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  white-space: nowrap;
+}
+
+.frp-scope-chip {
+  padding: 0 6px;
+  border: 1px solid var(--border-muted);
+  border-radius: var(--radius-sm);
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  line-height: 18px;
+  white-space: nowrap;
+}
+
+.frp-scope-chip.is-granted {
+  border-color: var(--accent-border);
+  color: var(--accent);
+}
+
+.frp-scope-sep {
+  width: 1px;
+  height: 12px;
+  background: var(--border);
+}
+
+/* 「为什么我的机器不在列表里」：另起一行，与主行同一档灰 */
+.frp-scope-hint {
+  flex: 1 1 100%;
+  color: var(--text-secondary);
+  font-size: 11px;
+  line-height: 1.6;
+}
+
+.frp-scope-hint.is-error {
+  color: var(--warning);
+}
+
+/* ------------------------------------------------------------------ 提醒条 */
+.frp-notices {
+  display: flex;
+  flex-direction: column;
+  border-bottom: 1px solid var(--border-muted);
+}
+
+/* 面板里不做「圆角小卡片套大卡片」：提醒通栏贴边，只用底色与细线区分，
+   底色与面板相混，而不是把通知的原色块整片贴上去 */
+.frp-notices .notice {
+  padding: 10px 20px;
+  border: 0;
+  border-radius: 0;
+}
+
+.frp-notices .notice + .notice {
+  border-top: 1px solid var(--border-muted);
+}
+
+.frp-notices .notice-warning {
+  background: color-mix(in srgb, var(--warning) 6%, var(--bg-surface));
+}
+
+.frp-notices .notice-danger {
+  background: color-mix(in srgb, var(--danger) 6%, var(--bg-surface));
+}
+
+.frp-notices .notice-info {
+  background: color-mix(in srgb, var(--accent) 5%, var(--bg-surface));
+}
+
+/* ------------------------------------------------------------------ 规则列表
+   一条规则是一行「可编辑的数据」：第一行是名称、归属与状态，第二行是
+   服务端与端口映射。字段平时读起来是文本，悬停 / 聚焦才露出边框，
+   避免一屏十几个输入框边框把页面变成表单堆叠。 */
+.frp-rulelist {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+/* 规则表头：宽屏（≥1100）才出现，列宽与下面每条规则共用同一套网格轨道。
+   普通用户看不到别人的规则，归属列对他只是重复自己的名字，因此单独给一份
+   少了 owner 列的模板。 */
+.frp-ruleboard {
+  margin: 0 16px 16px;
+  /* 宽度探针是绝对定位的，锚在这块面板上量宽度，不受页面布局影响 */
+  position: relative;
+  /* 规则表自己是一块圆角面板：和上面的「策略设置」并排看，是同一层内容 */
+  border: 1px solid var(--border-muted);
+  border-radius: var(--radius-lg);
+  overflow: hidden;
+  background: var(--bg-surface);
+  /* 整块面板就是一张表：表头、列表、分页都挂在这一套轨道上（subgrid），
+     所以列宽只算一次 —— 各列按自己的内容取宽，表头与每一行不会各算各的。
+
+     真列之间还夹着一条弹性间隔轨道 [g*]：多出来的宽度由这些间隔平分。
+     这正是「值短、格子也别太宽」的解法 —— 列体贴着内容，空白落在列与列
+     之间，而不是撑在某一列里。间隔最小 10px，保证窄档也不挤；
+     再宽的部分由面板的 max-width 兜住，不会一路拉成很宽的缝 */
+  --frp-cols:
+    [name] max-content [g1] minmax(10px, 1fr)
+    [server] max-content [g2] minmax(10px, 1fr)
+    [ip] max-content [g3] minmax(10px, 1fr)
+    [lport] max-content [g4] minmax(10px, 1fr)
+    [rport] max-content [g5] minmax(10px, 1fr)
+    /* 公网地址列按「本页最长的那条地址」定宽（--frp-public-w 由页面量出后写到
+       这块面板上）：整列只有一个宽度，所有行的地址框一样长 */
+    [public] minmax(min(var(--frp-public-w, 178px), 40%), max-content) [g6] minmax(10px, 1fr)
+    [created] max-content [g7] minmax(10px, 1fr)
+    [status] max-content [g8] minmax(10px, 1fr)
+    [actions] max-content;
+}
+
+.frp-ruleboard.is-owner {
+  --frp-cols:
+    [owner] max-content [g0] minmax(10px, 1fr)
+    [name] max-content [g1] minmax(10px, 1fr)
+    [server] max-content [g2] minmax(10px, 1fr)
+    [ip] max-content [g3] minmax(10px, 1fr)
+    [lport] max-content [g4] minmax(10px, 1fr)
+    [rport] max-content [g5] minmax(10px, 1fr)
+    [public] minmax(min(var(--frp-public-w, 178px), 40%), max-content) [g6] minmax(10px, 1fr)
+    [created] max-content [g7] minmax(10px, 1fr)
+    [status] max-content [g8] minmax(10px, 1fr)
+    [actions] max-content;
+}
+
+/* 量宽度用的探针：和真实地址框同一套字号 / 内边距 / 复制按钮位置，
+   绝对定位在面板左上角外、不可见、不占位，量出的宽度写回 --frp-public-w */
+.frp-copy.is-probe {
+  position: absolute;
+  top: 0;
+  left: -9999px;
+  width: auto;
+  min-width: 0;
+  visibility: hidden;
+  pointer-events: none;
+}
+
+/* 探针里的复制按钮占位：宽度与真实图标按钮一致 */
+.frp-copy-sizer {
+  flex: none;
+  width: 24px;
+  height: 24px;
+}
+
+.frp-rulehead {
+  display: none;
+}
+
+.frp-rule {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+  padding: 12px 20px 12px;
+  border-top: 1px solid var(--border-muted);
+  transition: background var(--transition-fast);
+}
+
+.frp-rule:first-child {
+  border-top: 0;
+}
+
+.frp-rule:hover {
+  background: color-mix(in srgb, var(--accent) 2.2%, transparent);
+}
+
+.frp-rule.is-stale {
+  background: color-mix(in srgb, var(--warning) 4%, transparent);
+}
+
+.frp-rule.is-stale:hover {
+  background: color-mix(in srgb, var(--warning) 6.5%, transparent);
+}
+
+.frp-rule.is-dirty {
+  background: color-mix(in srgb, var(--accent) 3%, transparent);
+}
+
+.frp-rule-head {
+  display: grid;
+  grid-template-columns: 8px minmax(0, 1fr) auto;
+  align-items: start;
+  gap: 4px 14px;
+  min-width: 0;
+}
+
+.frp-rule-indicator {
+  width: 7px;
+  height: 7px;
+  margin-top: 7px;
+  border-radius: 50%;
+  background: var(--text-muted);
+  box-shadow: 0 0 0 3px color-mix(in srgb, currentColor 12%, transparent);
+}
+
+.frp-rule-indicator.is-on {
+  color: var(--success);
+  background: var(--success);
+}
+
+.frp-rule-indicator.is-stale {
+  color: var(--warning);
+  background: var(--warning);
+}
+
+.frp-rule-indicator.is-off {
+  color: var(--text-muted);
+  background: var(--text-muted);
+}
+
+.frp-rule-id {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  min-width: 0;
+}
+
+.frp-rule-name {
+  /* 名称也是一个铺满整格的输入框：和 IP / 端口同宽同高，表格看起来才是
+     一排对齐的字段，而不是长短不一的标签 */
+  width: 100%;
+  height: 26px;
+  margin: 0;
+  padding: 0 6px;
+  border: 1px solid var(--border-muted);
+  border-radius: var(--radius-sm);
+  background: var(--bg-surface);
+  box-shadow: var(--frp-field-shadow);
+  color: var(--text-primary);
+  font-family: inherit;
+  font-size: 12.5px;
+  font-weight: 500;
+  line-height: 1.4;
+  text-overflow: ellipsis;
+  outline: none;
+  transition:
+    border-color var(--transition-fast),
+    background var(--transition-fast),
+    box-shadow var(--transition-fast);
+}
+
+.frp-rule-name:hover:not(:disabled) {
+  border-color: var(--border);
+}
+
+.frp-rule-name:focus {
+  border-color: var(--accent);
+  background: var(--bg-surface);
+  box-shadow:
+    0 0 0 3px var(--focus-ring),
+    var(--frp-field-shadow);
+}
+
+.frp-rule-name:disabled {
+  /* 只读行仍保留字段外形，底色压回面板色：能看出「这里现在不能改」 */
+  background: var(--bg-base);
+  color: var(--text-primary);
+  cursor: default;
+}
+
+.frp-rule-sub {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  min-width: 0;
+  color: var(--text-muted);
+  font-size: 11px;
+  line-height: 1.5;
+  font-variant-numeric: tabular-nums;
+}
+
+.frp-rule-sub .frp-owner {
+  color: var(--text-secondary);
+  font-weight: 500;
+}
+
+.frp-owner.is-none {
+  color: var(--warning);
+}
+
+.frp-rule-sep {
+  color: var(--border);
+}
+
+.frp-rule-status {
+  display: flex;
+  align-items: center;
+  gap: 4px 8px;
+  flex-wrap: wrap;
+}
+
+.frp-rule-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 2px;
+}
+
+.frp-rule-actions .btn-icon-only {
+  opacity: 0.6;
+  transition: opacity var(--transition-fast);
+}
+
+.frp-rule:hover .frp-rule-actions .btn-icon-only,
+.frp-rule-actions .btn-icon-only:focus-visible,
+.frp-rule.is-dirty .frp-rule-actions .btn-icon-only {
+  opacity: 1;
+}
+
+/* 数据带：服务端 → 内网目标 → 公网端口 → 公网地址（+ 创建时间） */
+.frp-rule-flow {
+  display: grid;
+  grid-template-columns:
+    minmax(140px, 0.85fr)
+    minmax(190px, 1.2fr)
+    minmax(96px, 0.5fr)
+    minmax(180px, 1.15fr);
+  align-items: end;
+  gap: 8px 20px;
+  min-width: 0;
+  padding-left: 22px;
+}
+
+.frp-flow-group {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.frp-flow-label {
+  color: var(--text-muted);
+  font-size: 10.5px;
+  line-height: 1.5;
+}
+
+.frp-flow-pair {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  min-width: 0;
+}
+
+/* 「IP : 端口」保持成组：IP 占满剩下的宽度，端口框留住位数需要的宽度 */
+.frp-flow-pair .frp-inline {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.frp-flow-pair .frp-inline.is-port {
+  flex: 0 0 76px;
+  width: 76px;
+}
+
+.frp-flow-colon {
+  color: var(--text-muted);
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  user-select: none;
+}
+
+/* 行内输入：一格一个字段，细边 + 轻阴影标出「这里能改」；宽度铺满所在列，
+   同一列的值从同一条竖线开始，表格才整齐 */
+.frp-inline {
+  width: 100%;
+  height: 26px;
+  padding: 0 6px;
+  border: 1px solid var(--border-muted);
+  border-radius: var(--radius-sm);
+  background: var(--bg-surface);
+  box-shadow: var(--frp-field-shadow);
+  color: var(--text-primary);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  outline: none;
+  transition:
+    border-color var(--transition-fast),
+    background var(--transition-fast),
+    box-shadow var(--transition-fast);
+}
+
+.frp-inline:hover:not(:disabled) {
+  border-color: var(--border);
+}
+
+.frp-inline:focus {
+  border-color: var(--accent);
+  background: var(--bg-surface);
+  box-shadow:
+    0 0 0 3px var(--focus-ring),
+    var(--frp-field-shadow);
+}
+
+.frp-inline:disabled {
+  /* 只读行仍保留字段外形，底色压回面板色 */
+  background: var(--bg-base);
+  color: var(--text-secondary);
+  cursor: default;
+}
+
+/* 端口是「填一个确定的数字」，上下箭头只会把数字挤到一边 */
+.frp-inline[type='number']::-webkit-outer-spin-button,
+.frp-inline[type='number']::-webkit-inner-spin-button {
+  -webkit-appearance: none;
+  margin: 0;
+}
+
+.frp-inline[type='number'] {
+  -moz-appearance: textfield;
+  appearance: textfield;
+}
+
+/* 服务端下拉也是这一行的字段之一：细边 + 轻阴影，宽度铺满所在列 */
+.frp-flow-group .select-wrap {
+  width: 100%;
+  max-width: 100%;
+}
+
+.frp-flow-group .select {
+  height: 26px;
+  padding: 0 24px 0 6px;
+  border-color: var(--border-muted);
+  background: var(--bg-surface);
+  box-shadow: var(--frp-field-shadow);
+  font-size: 12px;
+  text-overflow: ellipsis;
+}
+
+.frp-flow-group .select:hover {
+  border-color: var(--border);
+}
+
+.frp-flow-group .select:focus {
+  border-color: var(--accent);
+  background: var(--bg-surface);
+}
+
+.frp-flow-group .select-arrow {
+  right: 5px;
+}
+
+.frp-server-chip {
+  display: inline-block;
+  max-width: 100%;
+  overflow: hidden;
+  padding: 3px 8px;
+  border: 1px solid var(--border-muted);
+  border-radius: var(--radius-sm);
+  background: var(--bg-elevated);
+  color: var(--text-primary);
+  font-size: 11.5px;
+  line-height: 1.5;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.frp-server-chip.is-none {
+  color: var(--warning);
+}
+
+/* 规则所属的服务端没在跑：这条隧道不会通，chip 提前用警示色标出来
+   （悬停有完整说明，见 title） */
+.frp-server-chip.is-down {
+  color: var(--warning);
+  border-color: color-mix(in srgb, var(--warning) 35%, var(--border-muted));
+}
+
+/* 规则行里的服务端就是表格里的一格值：不额外画框（可编辑时本身是下拉框） */
+.frp-rule .frp-server-chip {
+  padding: 0 6px;
+  border-color: transparent;
+  background: transparent;
+}
+
+/* 公网地址：和别的字段同一个输入框外形，右边留一个复制按钮。
+   地址是拿去连的，值得一键复制；复制按钮固定在框内右端 */
+.frp-copy {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  width: 100%;
+  min-width: 0;
+  height: 26px;
+  border: 1px solid var(--border-muted);
+  border-radius: var(--radius-sm);
+  background: var(--bg-surface);
+  box-shadow: var(--frp-field-shadow);
+}
+
+.frp-copy-text {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  padding: 0 6px;
+  color: var(--text-primary);
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  line-height: 26px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.frp-copy .btn-icon-only {
+  position: relative;
+  flex: none;
+  width: 24px;
+  height: 24px;
+  /* 复制按钮常驻在地址列右端，悬停整行时再提亮：不用先猜哪里能点 */
+  margin-left: auto;
+  opacity: 0.45;
+  transition: opacity var(--transition-fast);
+}
+
+/* 复制图标视觉上仍是 24px，热区向外多出 6px：不必精确命中一个小方块 */
+.frp-copy .btn-icon-only::after {
+  content: '';
+  position: absolute;
+  inset: -6px;
+  border-radius: var(--radius-sm);
+}
+
+.frp-rule:hover .frp-copy .btn-icon-only,
+.frp-copy .btn-icon-only:focus-visible {
+  opacity: 1;
+}
+
+/* 创建时间：地址右侧的一列只读信息，与地址同高、不抢眼 */
+.frp-created {
+  overflow: hidden;
+  height: 26px;
+  color: var(--text-muted);
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-variant-numeric: tabular-nums;
+  line-height: 26px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.frp-cell-muted {
+  display: block;
+  overflow: hidden;
+  color: var(--text-secondary);
+  font-size: 11.5px;
+  line-height: 26px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.frp-rule-note {
+  margin: 0;
+  padding-left: 22px;
+  color: var(--warning);
+  font-size: 11px;
+  line-height: 1.6;
+}
+
+/* 分页条接管规则面板下沿 */
+.frp-ruleboard > .pagination {
+  margin: 0;
+  padding: 10px 20px;
+  border-top: 1px solid var(--border-muted);
+}
+
+/* 宽屏下面板本身是网格：分页条不参与列轨道，跨满一整行 */
+@container (min-width: 1100px) {
+  .frp-ruleboard > .pagination {
+    grid-column: 1 / -1;
+  }
+}
+
+/* ------------------------------------------------------------------ 空态 / 引导 */
+.frp-empty {
+  display: flex;
+  align-items: flex-start;
+  gap: 14px;
+  padding: 16px;
+  border: 1px solid var(--border-muted);
+  border-radius: var(--radius-md);
+  background: var(--bg-elevated);
+}
+
+.frp-empty-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  width: 36px;
+  height: 36px;
+  border-radius: 10px;
+  background: var(--accent-dim);
+  color: var(--accent);
+}
+
+.frp-empty-text {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.frp-empty-title {
+  margin: 0 0 3px;
+  color: var(--text-primary);
+  font-size: var(--font-size-base);
+  font-weight: 600;
+  line-height: 1.5;
+}
+
+.frp-empty .btn {
+  flex: none;
+  margin-left: auto;
+}
+
+.frp-hint {
+  margin: 0;
+  max-width: 520px;
+  color: var(--text-secondary);
+  font-size: 11.5px;
+  line-height: 1.65;
+  text-wrap: pretty;
+}
+
+.frp-hint.is-error {
+  color: var(--warning);
+}
+
+/* 服务端页的空态：左边说「这是什么、下一步」，右边三步说明怎么填 */
+.frp-onboard {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1.05fr);
+  gap: 34px;
+  align-items: start;
+  padding: 26px 24px;
+  background:
+    linear-gradient(
+      150deg,
+      color-mix(in srgb, var(--accent) 4%, var(--bg-surface)) 0,
+      var(--bg-surface) 62%
+    );
+}
+
+.frp-onboard.is-single {
+  grid-template-columns: minmax(0, 1fr);
+  max-width: 620px;
+}
+
+.frp-onboard-intro {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 10px;
+  max-width: 460px;
+}
+
+.frp-onboard-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 44px;
+  height: 44px;
+  border-radius: 12px;
+  background: var(--accent-dim);
+  color: var(--accent);
+}
+
+.frp-onboard-title {
+  margin: 0;
+  color: var(--text-primary);
+  font-size: var(--font-size-lg);
+  font-weight: 600;
+  line-height: 1.45;
+}
+
+.frp-onboard-desc {
+  margin: 0;
+  color: var(--text-secondary);
+  font-size: 12.5px;
+  line-height: 1.7;
+  text-wrap: pretty;
+}
+
+.frp-steps {
+  display: flex;
+  flex-direction: column;
+  margin: 0;
+  padding: 4px 0 0;
+  list-style: none;
+}
+
+.frp-step {
+  position: relative;
+  display: flex;
+  gap: 12px;
+  padding-bottom: 16px;
+}
+
+.frp-step:last-child {
+  padding-bottom: 0;
+}
+
+/* 三步之间的竖线：说明它们是一条顺序，而不是三张并列的说明卡 */
+.frp-step:not(:last-child)::before {
+  content: '';
+  position: absolute;
+  top: 26px;
+  bottom: 2px;
+  left: 10.5px;
+  width: 1px;
+  background: var(--border);
+}
+
+.frp-step-no {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  width: 22px;
+  height: 22px;
+  border: 1px solid var(--accent-border);
+  border-radius: 50%;
+  background: var(--bg-surface);
+  color: var(--accent);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  line-height: 1;
+}
+
+.frp-step-body {
+  min-width: 0;
+  padding-top: 1px;
+}
+
+.frp-step-body strong {
+  display: block;
+  color: var(--text-primary);
+  font-size: 12.5px;
+  font-weight: 600;
+  line-height: 1.5;
+}
+
+.frp-step-body p {
+  margin: 2px 0 0;
+  color: var(--text-secondary);
+  font-size: 11.5px;
+  line-height: 1.65;
+  text-wrap: pretty;
+}
+
+/* ------------------------------------------------------------------ 服务端页 */
+.frp-serverlist {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.frp-server {
+  /* 一张服务端卡：抬头（身份 + 操作）→ 实时读数与配置明细 → 网关接入。
+     旧版把全部读数挤成一条通栏，超宽屏上会被 1fr 拉开成大片空白；现在
+     读数收进左侧底色块，配置明细独占右栏，宽度变化时先堆叠、再折列 */
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+  padding: 10px 16px 9px;
+  border-top: 1px solid var(--border-muted);
+  transition: background var(--transition-fast);
+}
+
+.frp-server:first-child {
+  border-top: 0;
+}
+
+.frp-server:hover {
+  background: color-mix(in srgb, var(--accent) 2.2%, transparent);
+}
+
+/* 抬头：左侧身份可点进监控，右侧操作按钮始终收在同一角 */
+.frp-server-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px 16px;
+  min-width: 0;
+}
+
+.frp-server-mark {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 36px;
+  height: 36px;
+  flex: none;
+  border: 1px solid var(--border-muted);
+  border-radius: 10px;
+  background: var(--bg-elevated);
+  color: var(--text-secondary);
+}
+
+/* 身份块：图标与「名称 + 地址」并排。地址会很长，min-width:0 让省略号生效 */
+.frp-server-ident {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+}
+
+.frp-server-mark.is-on {
+  border-color: color-mix(in srgb, var(--success) 30%, var(--border));
+  background: var(--success-dim);
+  color: var(--success);
+}
+
+.frp-server-main {
+  min-width: 0;
+}
+
+.frp-server-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.frp-server-name {
+  overflow: hidden;
+  color: var(--text-primary);
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1.5;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* 节点名是运行监控的入口：整块身份区可点，悬停时名字与箭头一起变品牌色。
+   操作按钮在另一列，不会被这块链接吃掉点击 */
+.frp-server-ident-link {
+  border-radius: 10px;
+  color: inherit;
+  text-decoration: none;
+}
+
+.frp-server-ident-link:focus-visible {
+  outline: 2px solid color-mix(in srgb, var(--accent) 45%, transparent);
+  outline-offset: 2px;
+}
+
+.frp-server-ident-link:hover .frp-server-name,
+.frp-server-ident-link:hover .frp-server-name-go {
+  color: var(--accent);
+}
+
+.frp-server-name-go {
+  flex: none;
+  color: var(--text-muted);
+  transition:
+    color var(--transition-fast),
+    transform var(--transition-fast);
+}
+
+.frp-server-ident-link:hover .frp-server-name-go {
+  transform: translateX(1px);
+}
+
+.frp-server-addr {
+  display: inline-block;
+  overflow: hidden;
+  margin-left: 2px;
+  color: var(--text-secondary);
+  font-size: 11px;
+  line-height: 1.5;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* 节点行里的证书到期标记：与状态标签同一行，只在剩余不足 30 天（或已过期）
+   时出现；用浅底胶囊把「该续期了」从地址、标签里区分出来，鼠标悬停看做法 */
+.frp-cert-tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 8px;
+  border-radius: 999px;
+  background: var(--warning-dim);
+  color: var(--warning);
+  font-size: 11px;
+  line-height: 1.6;
+  white-space: nowrap;
+  cursor: help;
+}
+
+.frp-cert-tag svg {
+  flex: none;
+}
+
+.frp-cert-tag.is-danger {
+  background: var(--danger-dim);
+  color: var(--danger);
+}
+
+/* 一行读数带：两组等分整行，组内单元格等比伸展，右侧不再空一大片。
+   中间一条淡竖线分组，窄屏才折行；字号比旧版略大，仍保持单行读数 */
+.frp-server-band {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  gap: 8px 0;
+  min-width: 0;
+}
+
+.frp-band-group {
+  display: flex;
+  flex: 1 1 0;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  gap: 8px 14px;
+  min-width: 0;
+}
+
+.frp-band-group.is-details {
+  flex: 1 1 0;
+}
+
+.frp-band-group.is-metrics + .frp-band-group.is-details {
+  margin-left: 18px;
+  padding-left: 18px;
+  border-left: 1px solid var(--border-muted);
+}
+
+.frp-band-cell {
+  display: flex;
+  flex: 1 1 0;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 82px;
+  max-width: none;
+}
+
+/* 公网入口通常最长，等比占两格；其余字段平分剩余宽度 */
+.frp-band-cell.is-wide {
+  flex: 2 1 0;
+  min-width: 140px;
+}
+
+.frp-band-label {
+  color: var(--text-muted);
+  font-size: 11px;
+  line-height: 1.4;
+  white-space: nowrap;
+}
+
+.frp-band-value {
+  overflow: hidden;
+  color: var(--text-primary);
+  font-size: 13.5px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.4;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.frp-band-value.is-mono {
+  font-family: var(--font-mono);
+  font-size: 12.5px;
+}
+
+.frp-band-value.is-muted {
+  color: var(--text-secondary);
+  font-weight: 400;
+}
+
+/* 上下行沿用曲线配色：列表与监控页读同一组颜色 */
+.frp-band-cell.is-in .frp-band-value {
+  color: var(--chart-success);
+}
+
+.frp-band-cell.is-out .frp-band-value {
+  color: var(--chart-purple);
+}
+
+/* 今日重启次数非零时贴在运行时长后面，不额外占一行 */
+.frp-band-warn {
+  color: var(--warning);
+  font-style: normal;
+  font-weight: 600;
+}
+
+.frp-band-empty {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--text-muted);
+  font-size: 12.5px;
+  line-height: 1.5;
+}
+
+.frp-band-cell .frp-tag {
+  font-size: 12px;
+}
+
+.frp-band-empty svg {
+  flex: none;
+  opacity: 0.7;
+}
+
+/* 最近一次报错：独立一行、单行省略，卡片高度不随报错长度变化 */
+.frp-server-issue {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  margin: 0;
+  padding: 5px 10px;
+  color: var(--warning);
+  font-size: 11.5px;
+  line-height: 1.5;
+}
+
+.frp-server-issue svg {
+  flex: none;
+  opacity: 0.75;
+}
+
+.frp-server-issue > span {
+  overflow: hidden;
+  font-family: var(--font-mono);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* 每台 frps 底部一条通栏：网关状态、地址与安装 / 更新入口。用虚线而非实线
+   与上面的读数分开 —— 这一条讲的是「面板与这台机器的连接」 */
+.frp-gateway {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 14px;
+  min-width: 0;
+  padding: 5px 2px 0;
+  border-top: 1px dashed var(--border-muted);
+  color: var(--text-secondary);
+  font-size: 11.5px;
+  line-height: 1.5;
+}
+
+.frp-gateway-head {
+  display: flex;
+  flex: 1 1 100%;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+
+/* 「自动添加服务端」：对话框顶部一块淡色说明区，生成命令后换成命令块 */
+.frp-auto-setup {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px 14px;
+  border: 1px solid var(--border-muted);
+  border-radius: 10px;
+  background: var(--surface-muted);
+}
+
+.frp-auto-head {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.frp-auto-title {
+  color: var(--text-primary);
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.frp-auto-desc {
+  color: var(--text-secondary);
+  font-size: 12px;
+  line-height: 1.55;
+}
+
+.frp-auto-cmd {
+  max-height: 150px;
+  margin: 0;
+  overflow: auto;
+  padding: 10px 12px;
+  border: 1px solid var(--border-muted);
+  border-radius: 8px;
+  background: var(--surface-sunken, rgba(0, 0, 0, 0.18));
+  color: var(--text-primary);
+  font-size: 11.5px;
+  line-height: 1.6;
+  white-space: pre-wrap;
+  word-break: break-all;
+}
+
+.frp-auto-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.frp-auto-hint {
+  margin: 0;
+  color: var(--text-muted);
+  font-size: 11.5px;
+  line-height: 1.55;
+}
+
+/* 「自动安装 / 更新 frps」：整块高亮，开关固定在右侧；开启后换成强调色描边，
+   一眼能看出这条命令会动主机上的 frps。 */
+.frp-auto-install {
+  display: flex;
+  align-items: flex-start;
+  gap: 14px;
+  padding: 12px 14px;
+  border: 1px solid var(--border);
+  border-left: 3px solid var(--border-strong, var(--border));
+  border-radius: 9px;
+  background: var(--bg-surface);
+  transition:
+    border-color 140ms ease,
+    background 140ms ease,
+    box-shadow 140ms ease;
+}
+
+.frp-auto-install.is-on {
+  border-color: var(--accent);
+  border-left-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 7%, var(--bg-surface));
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 10%, transparent);
+}
+
+.frp-auto-install-body {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 0;
+}
+
+.frp-auto-install-title {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  color: var(--text-primary);
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.frp-auto-install-title svg {
+  flex: none;
+  color: var(--accent);
+}
+
+.frp-auto-install-tag {
+  padding: 1px 6px;
+  border: 1px solid color-mix(in srgb, var(--accent) 45%, transparent);
+  border-radius: var(--radius-pill);
+  background: color-mix(in srgb, var(--accent) 12%, transparent);
+  color: var(--accent);
+  font-size: 10.5px;
+  font-weight: 500;
+  line-height: 1.5;
+}
+
+.frp-auto-install-desc {
+  margin: 0;
+  color: var(--text-secondary);
+  font-size: 12px;
+  line-height: 1.6;
+}
+
+.frp-auto-install-hint {
+  margin: 0;
+  color: var(--text-muted);
+  font-size: 11.5px;
+  line-height: 1.55;
+}
+
+.frp-auto-steps {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin: 2px 0 0;
+  padding: 0;
+  list-style: none;
+  counter-reset: frp-step;
+}
+
+.frp-auto-steps li {
+  position: relative;
+  padding-left: 20px;
+  color: var(--text-secondary);
+  font-size: 11.5px;
+  line-height: 1.6;
+  counter-increment: frp-step;
+}
+
+.frp-auto-steps li::before {
+  position: absolute;
+  top: 1px;
+  left: 0;
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  background: color-mix(in srgb, var(--accent) 16%, transparent);
+  color: var(--accent);
+  content: counter(frp-step);
+  font-size: 9.5px;
+  font-weight: 600;
+  line-height: 14px;
+  text-align: center;
+}
+
+.frp-auto-install-switch {
+  flex: none;
+  align-items: center;
+  padding-top: 1px;
+}
+
+/* 开关开启后的安全说明：替换二进制，但不碰已有配置 */
+.frp-auto-safe {
+  display: flex;
+  gap: 6px;
+  margin: 0;
+  color: var(--text-muted);
+  font-size: 11.5px;
+  line-height: 1.55;
+}
+
+.frp-auto-safe svg {
+  flex: none;
+  margin-top: 2px;
+  color: var(--success, var(--accent));
+}
+
+/* 命令块上方：这条命令带不带 frps 安装 / 选项是否已过期 */
+.frp-auto-cmd-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.frp-auto-chip {
+  padding: 1px 8px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-pill);
+  color: var(--text-muted);
+  font-size: 11px;
+  line-height: 1.6;
+}
+
+.frp-auto-chip.is-on {
+  border-color: color-mix(in srgb, var(--accent) 45%, transparent);
+  background: color-mix(in srgb, var(--accent) 12%, transparent);
+  color: var(--accent);
+}
+
+.frp-auto-stale {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: var(--warning);
+  font-size: 11.5px;
+}
+
+/* 手填表单：分组标题 + 两列；窄屏退化成单列 */
+.frp-form-section {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.frp-form-section-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 10px;
+  padding-bottom: 7px;
+  border-bottom: 1px solid var(--border-muted);
+}
+
+.frp-form-section-title {
+  color: var(--text-primary);
+  font-size: 12.5px;
+  font-weight: 600;
+}
+
+.frp-form-section-hint {
+  color: var(--text-muted);
+  font-size: 11.5px;
+}
+
+.frp-form-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 14px;
+}
+
+@media (max-width: 620px) {
+  .frp-form-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+/* 自动区与手填字段之间的分隔：中间的「或者手动填写」让两条路径不打架 */
+.frp-auto-divider {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  color: var(--text-muted);
+  font-size: 11.5px;
+}
+
+.frp-auto-divider::before,
+.frp-auto-divider::after {
+  flex: 1;
+  height: 1px;
+  background: var(--border-muted);
+  content: '';
+}
+
+.frp-gateway-url {
+  flex: 1 1 auto;
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+  color: var(--text-muted);
+  font-size: 11px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* 安装 / 更新按钮固定在行尾：状态与地址再长也不会把它挤出可视区 */
+.frp-gateway-head .btn {
+  flex: none;
+  margin-left: auto;
+}
+
+.frp-gateway-hint {
+  flex: 1 1 240px;
+  min-width: 0;
+  margin: 0;
+  overflow: hidden;
+  color: var(--text-muted);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.frp-gateway-hint.is-error {
+  color: var(--warning);
+}
+
+.frp-server-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 4px;
+  flex: none;
+}
+
+.frp-token-clear {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--text-secondary);
+  font-size: var(--font-size-sm);
+  cursor: pointer;
+}
+
+/* 节点开放范围：全部 / 指定用户 / 指定租户三段。用分段控件而不是下拉，
+   因为这是一次三选一，选中结果要一直看得见；窄屏允许折行，不挤成小字。 */
+.frp-access-field {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+
+.frp-access-label {
+  color: var(--text-secondary);
+  font-size: 12.5px;
+  font-weight: 600;
+}
+
+.frp-access-modes {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-self: flex-start;
+  max-width: 100%;
+  gap: 2px;
+  padding: 2px;
+  border: 1px solid var(--border-muted);
+  border-radius: var(--radius-sm);
+  background: var(--bg-elevated);
+}
+
+.frp-access-mode {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 28px;
+  padding: 0 12px;
+  border: 0;
+  border-radius: calc(var(--radius-sm) - 2px);
+  background: transparent;
+  color: var(--text-secondary);
+  font-family: inherit;
+  font-size: 12px;
+  cursor: pointer;
+  transition:
+    color var(--transition-fast),
+    background var(--transition-fast);
+}
+
+.frp-access-mode:hover {
+  color: var(--text-primary);
+  background: color-mix(in srgb, var(--accent) 5%, transparent);
+}
+
+.frp-access-mode.is-active {
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  font-weight: 600;
+  box-shadow: var(--shadow-sm);
+}
+
+.frp-access-mode:focus-visible {
+  outline: none;
+  box-shadow: 0 0 0 3px var(--focus-ring);
+}
+
+.frp-access-mode-count {
+  color: var(--text-muted);
+  font-size: 11px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+}
+
+.frp-access-hint {
+  margin: 0;
+  color: var(--text-muted);
+  font-size: 11.5px;
+  line-height: 1.65;
+  text-wrap: pretty;
+}
+
+/* ------------------------------------------------------------------ 用户授权 */
+.frp-grants-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 380px) minmax(0, 1fr);
+  align-items: start;
+  gap: 22px;
+  min-width: 0;
+}
+
+.frp-composer {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 14px 16px 15px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--bg-elevated);
+}
+
+.frp-composer-head {
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+  min-width: 0;
+}
+
+.frp-composer-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  width: 26px;
+  height: 26px;
+  margin-top: 1px;
+  border: 1px solid var(--border-muted);
+  border-radius: 7px;
+  background: var(--bg-surface);
+  color: var(--accent);
+}
+
+.frp-composer-heading {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.frp-composer-title {
+  margin: 0;
+  color: var(--text-primary);
+  font-size: var(--font-size-sm);
+  font-weight: 600;
+  line-height: 1.5;
+}
+
+.frp-composer-desc {
+  margin: 0;
+  color: var(--text-secondary);
+  font-size: 11.5px;
+  line-height: 1.6;
+  text-wrap: pretty;
+}
+
+.frp-composer-form {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+}
+
+.frp-composer-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px 12px;
+  flex-wrap: wrap;
+}
+
+/* 按钮旁的一行状态说明：现在缺什么、下一步做什么 */
+.frp-composer-status {
+  flex: 1 1 12rem;
+  min-width: 0;
+  color: var(--text-secondary);
+  font-size: 11px;
+  line-height: 1.55;
+}
+
+.frp-composer-actions .btn {
+  margin-left: auto;
+}
+
+/* 输入即预览：提交前把「将添加哪些目标、哪些格式不对」摊开给人看 */
+.frp-parse {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  padding: 9px 11px;
+  border: 1px solid var(--border-muted);
+  border-radius: var(--radius-sm);
+  background: var(--bg-surface);
+}
+
+.frp-parse-head {
+  display: flex;
+  align-items: baseline;
+  gap: 6px 12px;
+  flex-wrap: wrap;
+}
+
+.frp-parse-label {
+  color: var(--text-primary);
+  font-size: 11.5px;
+  font-weight: 500;
+}
+
+.frp-parse-warn {
+  color: var(--danger);
+  font-size: 11.5px;
+}
+
+.frp-parse-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.frp-parse-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 26px;
+  padding: 0 9px;
+  border: 1px solid var(--accent-border);
+  border-radius: var(--radius-pill);
+  background: var(--accent-dim);
+  color: var(--text-primary);
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  white-space: nowrap;
+}
+
+.frp-parse-chip em {
+  color: var(--text-secondary);
+  font-family: var(--font-sans);
+  font-size: 10.5px;
+  font-style: normal;
+}
+
+.frp-parse-chip.is-invalid {
+  border-color: color-mix(in srgb, var(--danger) 45%, transparent);
+  background: var(--danger-dim);
+  color: var(--danger);
+}
+
+.frp-parse-chip.is-invalid em {
+  color: var(--danger);
+}
+
+/* 成功回执：留在表单里，不随 toast 一起消失 */
+.frp-inline-ok {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  color: var(--success);
+  font-size: 11.5px;
+  line-height: 1.6;
+}
+
+.frp-inline-ok svg {
+  flex: none;
+}
+
+.frp-grants-list {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.frp-grants-list-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 6px 14px;
+  flex-wrap: wrap;
+  padding-bottom: 9px;
+  border-bottom: 1px solid var(--border-muted);
+}
+
+.frp-grants-list-title {
+  margin: 0;
+  color: var(--text-primary);
+  font-size: var(--font-size-sm);
+  font-weight: 600;
+  line-height: 1.5;
+}
+
+.frp-grants-list-hint {
+  color: var(--text-secondary);
+  font-size: 11.5px;
+  line-height: 1.5;
+}
+
+.frp-grant-groups {
+  display: flex;
+  flex-direction: column;
+}
+
+/* 分组行：用户（头像 + 名字 + 计数）固定一列，目标 chip 在右侧换行铺开 */
+.frp-grant-group {
+  display: grid;
+  grid-template-columns: minmax(120px, 148px) minmax(0, 1fr);
+  align-items: start;
+  gap: 12px;
+  padding: 11px 0;
+  border-bottom: 1px solid var(--border-muted);
+}
+
+.frp-grant-group:last-child {
+  padding-bottom: 2px;
+  border-bottom: 0;
+}
+
+.frp-grant-user {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 8px;
+  min-width: 0;
+  padding-top: 1px;
+  color: var(--text-primary);
+  font-size: 12.5px;
+  font-weight: 500;
+  overflow-wrap: anywhere;
+}
+
+/* 头像取用户名首字：分组之间靠这枚圆形色块一眼区分 */
+.frp-avatar {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  width: 24px;
+  height: 24px;
+  border-radius: 50%;
+  background: var(--accent-dim);
+  color: var(--accent);
+  font-family: var(--font-sans);
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1;
+  text-transform: uppercase;
+}
+
+.frp-grant-name {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.frp-grant-count {
+  padding: 0 6px;
+  border-radius: var(--radius-pill);
+  background: var(--bg-base);
+  color: var(--text-secondary);
+  font-size: 10.5px;
+  font-weight: 400;
+  font-variant-numeric: tabular-nums;
+  line-height: 18px;
+}
+
+.frp-grant-chips {
+  display: flex;
+  flex: 1 1 auto;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-width: 0;
+}
+
+.frp-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 28px;
+  padding: 0 4px 0 10px;
+  border: 1px solid var(--border-muted);
+  border-radius: var(--radius-pill);
+  background: var(--bg-base);
+  color: var(--text-primary);
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  white-space: nowrap;
+}
+
+.frp-chip.is-busy {
+  opacity: 0.5;
+}
+
+.frp-chip-kind {
+  color: var(--text-secondary);
+  font-family: var(--font-sans);
+  font-size: 10.5px;
+}
+
+.frp-chip-x {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 15px;
+  line-height: 1;
+  cursor: pointer;
+  transition:
+    background var(--transition-fast),
+    color var(--transition-fast);
+}
+
+.frp-chip-x:hover:not(:disabled) {
+  background: var(--danger-dim);
+  color: var(--danger);
+}
+
+.frp-chip-x:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+.frp-chip-x:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+
+/* 空态：先说「这里什么都没有」，再说「什么时候会需要」 */
+.frp-grants-empty {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 6px;
+  margin-top: 12px;
+  padding: 16px;
+  border: 1px solid var(--border-muted);
+  border-radius: var(--radius-md);
+  background: var(--bg-elevated);
+}
+
+.frp-grants-empty-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 30px;
+  height: 30px;
+  margin-bottom: 2px;
+  border-radius: 8px;
+  background: var(--accent-dim);
+  color: var(--accent);
+}
+
+.frp-grants-empty-title {
+  margin: 0;
+  color: var(--text-primary);
+  font-size: var(--font-size-sm);
+  font-weight: 600;
+  line-height: 1.5;
+}
+
+.frp-grants-empty-desc {
+  margin: 0;
+  color: var(--text-secondary);
+  font-size: 11.5px;
+  line-height: 1.65;
+}
+
+.frp-grants-tips {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin: 4px 0 0;
+  padding: 0;
+  list-style: none;
+  color: var(--text-secondary);
+  font-size: 11.5px;
+  line-height: 1.6;
+}
+
+.frp-grants-tips li {
+  position: relative;
+  padding-left: 16px;
+}
+
+.frp-grants-tips li::before {
+  content: '';
+  position: absolute;
+  top: 0.62em;
+  left: 3px;
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: var(--accent);
+}
+
+.frp-grants-note {
+  display: flex;
+  align-items: flex-start;
+  gap: 7px;
+  margin: 0;
+  color: var(--text-muted);
+  font-size: 11.5px;
+  line-height: 1.65;
+}
+
+.frp-grants-note svg {
+  flex: none;
+  margin-top: 3px;
+}
+
+/* ------------------------------------------------------------------ 运行日志 */
+.frp-log-server {
+  width: 150px;
+}
+
+.frp-log {
+  max-height: 340px;
+  overflow: auto;
+  padding: 9px 0;
+  border: 1px solid var(--border-muted);
+  border-radius: var(--radius-md);
+  background: var(--bg-base);
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  line-height: 1.75;
+  scrollbar-width: thin;
+}
+
+.frp-log:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+
+.frp-log-line {
+  display: flex;
+  gap: 12px;
+  padding: 0 12px;
+}
+
+.frp-log-line:hover {
+  background: var(--bg-hover);
+}
+
+.frp-log-no {
+  flex: none;
+  min-width: 32px;
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+  user-select: none;
+}
+
+.frp-log-text {
+  flex: 1 1 auto;
+  min-width: 0;
+  color: var(--text-secondary);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+/* ------------------------------------------------------------------ 规则行密度 */
+/* 中宽及以上：一条规则压成一行 —— 身份在左、端口映射在中、操作在右。
+   端口映射在这段宽度先排两列，宽屏再展开成四列；规则多时一屏能扫到
+   更多条，不必上下跳。 */
+@container (min-width: 700px) {
+  .frp-rule {
+    display: grid;
+    grid-template-columns: 8px minmax(180px, 0.95fr) minmax(0, 2.1fr) auto;
+    align-items: center;
+    gap: 4px 16px;
+    padding: 9px 20px 10px;
+  }
+
+  /* 拆掉 head 这层盒子，让圆点 / 身份 / 操作直接参与整行的网格 */
+  .frp-rule-head {
+    display: contents;
+  }
+
+  .frp-rule-indicator {
+    grid-column: 1;
+    grid-row: 1;
+    margin-top: 0;
+    align-self: center;
+  }
+
+  .frp-rule-id {
+    grid-column: 2;
+    grid-row: 1;
+  }
+
+  .frp-rule-flow {
+    grid-column: 3;
+    grid-row: 1;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    padding-left: 0;
+    align-items: center;
+  }
+
+  .frp-rule-actions {
+    grid-column: 4;
+    grid-row: 1;
+  }
+
+  .frp-rule-note {
+    grid-column: 2 / -1;
+    padding-left: 0;
+  }
+}
+
+@container (min-width: 1100px) {
+  /* 宽屏下规则列表就是一张表。列轨道只定义一次（在 .frp-ruleboard 的
+     --frp-cols 上），表头与每条规则用 subgrid 继承下来 —— 列宽按内容取，
+     两边不会因为各写一遍而错位，也不会把短值列硬撑成大格 */
+  .frp-ruleboard {
+    display: grid;
+    grid-template-columns: var(--frp-cols);
+    /* 默认的 normal 会把剩余空间分给弹性间隔轨道；写成 stretch / start
+       反而会让整块空白堆到右侧 */
+    justify-content: normal;
+    align-content: start;
+    /* 列间距由 --frp-cols 里的弹性间隔轨道负责，这里不再叠加 gap */
+    column-gap: 0;
+    /* 表格铺满整块面板（左右各留基础的 16px 内缩）：
+       多出来的宽度全部由间隔轨道平分，空白就落在列与列之间。
+       不要在这里限宽居中 —— 在超宽屏上那会把一行表格缩成悬浮在
+       中间的一条，两侧各空出几百像素，比列间距大得多 */
+  }
+
+  .frp-rulehead {
+    display: grid;
+    grid-template-columns: subgrid;
+    grid-column: 1 / -1;
+    align-items: center;
+    column-gap: inherit;
+    padding: 5px 20px;
+    /* 表头是一整条浅色带：一眼分清「列名」和「数据行」，颜色只借一点
+       品牌蓝，不引入第二种灰 */
+    background: color-mix(in srgb, var(--accent) 7%, var(--bg-surface));
+    border-bottom: 1px solid var(--border-muted);
+    color: var(--text-primary);
+    font-size: var(--font-size-sm);
+    font-weight: 600;
+    line-height: 1.5;
+  }
+
+  .frp-rulelist {
+    display: grid;
+    grid-template-columns: subgrid;
+    grid-column: 1 / -1;
+  }
+
+  .frp-rulehead > span {
+    grid-row: 1;
+    overflow: hidden;
+    text-align: left;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .frp-rulehead-owner { grid-column: owner; }
+  .frp-rulehead-name { grid-column: name; }
+  .frp-rulehead-server { grid-column: server; }
+  .frp-rulehead-ip { grid-column: ip; }
+  .frp-rulehead-lport { grid-column: lport; }
+  .frp-rulehead-rport { grid-column: rport; }
+  .frp-rulehead-public { grid-column: public; }
+  .frp-rulehead-created { grid-column: created; }
+  .frp-rulehead-status { grid-column: status; }
+  .frp-rulehead-actions { grid-column: actions; }
+
+  .frp-rule {
+    display: grid;
+    grid-template-columns: subgrid;
+    grid-column: 1 / -1;
+    align-items: center;
+    column-gap: inherit;
+    padding: 3px 20px;
+  }
+
+  /* 拆掉中间几层包装，让每个字段直接落在自己的列上 */
+  .frp-rule-head,
+  .frp-rule-id,
+  .frp-rule-sub,
+  .frp-rule-flow,
+  .frp-flow-group.is-target,
+  .frp-flow-pair {
+    display: contents;
+  }
+
+  /* 状态自成一列后，行首的圆点与「·」都多余了 */
+  .frp-rule-indicator,
+  .frp-rule-sep,
+  .frp-flow-colon {
+    display: none;
+  }
+
+  /* 字段名搬到表头后，行内的那份只留给读屏软件 */
+  .frp-flow-label {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    margin: -1px;
+    padding: 0;
+    overflow: hidden;
+    clip: rect(0 0 0 0);
+    white-space: nowrap;
+    border: 0;
+  }
+
+  .frp-rule-name {
+    grid-column: name;
+    grid-row: 1;
+    /* 宽度交给下面的内容自适应：这里只定位置与内边距 */
+    margin: 0;
+    padding: 0 6px;
+  }
+
+  .frp-owner {
+    grid-column: owner;
+    grid-row: 1;
+    justify-self: start;
+    max-width: 100%;
+    padding: 3px 10px;
+    /* 归属是「谁建的」这一条属性，做成浅底胶囊，和右侧可编辑的输入框分开 */
+    border-radius: var(--radius-pill);
+    background: var(--bg-hover);
+    color: var(--text-secondary);
+    font-size: 11.5px;
+    line-height: 18px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .frp-rule-status {
+    grid-column: status;
+    grid-row: 1;
+    flex-wrap: nowrap;
+  }
+
+  /* 「未保存」由行底色与保存 / 撤销按钮表达，不再挤占状态列 */
+  .frp-rule-status .frp-tag.is-plain {
+    display: none;
+  }
+
+  .frp-rule-actions {
+    grid-column: actions;
+    grid-row: 1;
+  }
+
+  .frp-flow-group.is-server {
+    grid-column: server;
+    grid-row: 1;
+  }
+
+  .frp-flow-group.is-remote {
+    grid-column: rport;
+    grid-row: 1;
+  }
+
+  .frp-flow-group.is-public {
+    grid-column: public;
+    grid-row: 1;
+  }
+
+  .frp-flow-group.is-created {
+    grid-column: created;
+    grid-row: 1;
+  }
+
+  .frp-flow-pair > .frp-inline {
+    grid-column: ip;
+    grid-row: 1;
+  }
+
+  .frp-flow-pair > .frp-inline.is-port {
+    grid-column: lport;
+    grid-row: 1;
+  }
+
+  /* 行里的字段都是网格项：列宽仍由 --frp-cols 分配，字段自己按内容取宽。
+     一个 5 位端口不该占满整列，一串 IPv6 也不该被截断；左缘仍与表头对齐，
+     读起来还是一张对齐的表，只是每一格的值贴着自己的内容 */
+  .frp-flow-pair > .frp-inline,
+  .frp-flow-pair > .frp-inline.is-port,
+  .frp-flow-group.is-remote > .frp-inline {
+    width: auto;
+    align-self: center;
+  }
+
+  /* 内容自适应：宽度跟值的长短走，而不是一律铺满整列。网格项默认 stretch，
+     所以还要 justify-self: start，否则宽度仍会被拉满 */
+  .frp-rule-name,
+  .frp-inline,
+  .frp-flow-group .select-wrap,
+  .frp-flow-group .select {
+    justify-self: start;
+    max-width: 100%;
+  }
+
+  /* 服务端 / 端口 / 创建时间是包了一层的外框，也要按内容收窄 */
+  .frp-flow-group.is-server,
+  .frp-flow-group.is-remote,
+  .frp-flow-group.is-created {
+    justify-self: start;
+    max-width: 100%;
+  }
+
+  /* 公网地址反过来：铺满整列。列的宽度由该列最长的那条地址决定（见
+     --frp-cols 里的 --frp-public-w），所以每一行的地址框都和最长的一样长，
+     短地址不会缩成一小截 —— 整列读下来是一条整齐的竖边 */
+  .frp-flow-group.is-public {
+    justify-self: stretch;
+    min-width: 0;
+    max-width: 100%;
+  }
+
+  /* 名称列按内容取宽后仍可拉伸：长名字有地方显示，短名字不会撑出一大片空 */
+  .frp-rule-name {
+    min-width: 0;
+  }
+
+  @supports (field-sizing: content) {
+    .frp-rule-name,
+    .frp-inline {
+      width: auto;
+      field-sizing: content;
+    }
+  }
+
+  /* 没有 field-sizing 的浏览器退回铺满整列：对齐方式不变，只是不再随内容收窄 */
+  @supports not (field-sizing: content) {
+    .frp-rule-name,
+    .frp-inline,
+    .frp-flow-pair > .frp-inline,
+    .frp-flow-pair > .frp-inline.is-port,
+    .frp-flow-group.is-remote > .frp-inline {
+      width: 100%;
+    }
+  }
+
+  /* 空端口（还没填）不塌成一个点：至少留出一位数加内边距的宽度 */
+  .frp-flow-pair > .frp-inline.is-port,
+  .frp-flow-group.is-remote > .frp-inline.is-port {
+    min-width: 46px;
+  }
+
+  /* 地址框铺满所在列：列宽已由「最长地址」定好，这里不再按自身内容收窄 */
+  .frp-copy {
+    width: 100%;
+    min-width: 0;
+  }
+
+  /* 地址文本可以缩，按钮不缩：长地址省略时复制图标仍在框内右端 */
+  .frp-copy-text {
+    flex: 1 1 auto;
+    min-width: 0;
+  }
+
+  /* 表格里的每个值就是一个标准输入框：高度取全站通用的 34px，
+     行高压到 44px（上下各 5px），字段才不会像塞进格子里的细条 */
+  .frp-rule-name,
+  .frp-inline,
+  .frp-copy,
+  .frp-flow-group .select {
+    height: 34px;
+  }
+
+  /* 平时的字段是「纯文本」：不画边框、不填底色，只有悬停 / 聚焦时才露出
+     输入框。整行十几个白框会让表格像一张待填的表单 */
+  .frp-rule-name,
+  .frp-inline,
+  .frp-flow-group .select {
+    border-color: transparent;
+    background: transparent;
+    box-shadow: none;
+  }
+
+  .frp-rule-name:disabled,
+  .frp-inline:disabled {
+    background: transparent;
+  }
+
+  /* 公网地址是这一行唯一带框的值：浅底 + 细边，一眼看出「能复制」 */
+  .frp-copy {
+    height: 38px;
+    border-radius: var(--radius);
+    background: var(--bg-base);
+    box-shadow: none;
+  }
+
+  .frp-rule-name {
+    padding: 0 8px;
+    font-size: 13px;
+    font-weight: 400;
+  }
+
+  .frp-inline {
+    padding: 0 8px;
+    font-size: 12.5px;
+  }
+
+  .frp-copy-text {
+    padding: 0 8px;
+    font-size: 12px;
+    line-height: 36px;
+  }
+
+  .frp-created {
+    height: 34px;
+    font-size: 11px;
+    line-height: 34px;
+  }
+
+  /* 没有公网地址时显示的占位文本，同样按 34px 的字段高居中 */
+  .frp-cell-muted {
+    line-height: 34px;
+  }
+
+  /* 失效说明单独占一行，从名称列一直铺到最右 */
+  .frp-rule-note {
+    grid-row: 2;
+    grid-column: name / -1;
+    padding-left: 0;
+  }
+}
+
+/* ------------------------------------------------------------------ 运行监控 */
+/* 监控面板：抬头是时间范围与刷新，单节点正文按数据类型分页（流量 / 客户端 /
+   代理 / 可用性 / 网关），总览仍按「指标 → 曲线 → 节点对比」从上到下排。
+   曲线只在内部面板里画，不再各自套一层大卡片 —— 一页出现七八个边框，读者
+   会先看到框、后看到数据。 */
+.frp-monitor {
+  container-type: inline-size;
+}
+
+.frp-monitor-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px 20px;
+  padding: 15px 20px 14px;
+  border-bottom: 1px solid var(--border-muted);
+}
+
+.frp-monitor-heading {
+  flex: 1 1 320px;
+  min-width: 0;
+}
+
+.frp-monitor-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0;
+  color: var(--text-primary);
+  font-size: 14px;
+  font-weight: 600;
+  line-height: 1.5;
+}
+
+.frp-monitor-title svg {
+  flex: none;
+  color: var(--accent);
+}
+
+.frp-monitor-desc {
+  margin: 4px 0 0;
+  color: var(--text-secondary);
+  font-size: 11.5px;
+  line-height: 1.55;
+}
+
+.frp-monitor-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+/* 节点切换与时间范围都用「胶囊里的分段控件」：一次只有一个选中值，
+   选中态靠白底 + 轻阴影浮起，不靠品牌色铺满整块 */
+.frp-monitor-nodes,
+.frp-monitor-range {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  padding: 3px;
+  border: 1px solid var(--border-muted);
+  border-radius: 999px;
+  background: var(--surface-muted);
+}
+
+.frp-monitor-nodes {
+  max-width: 100%;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.frp-monitor-nodes::-webkit-scrollbar {
+  display: none;
+}
+
+.frp-monitor-node,
+.frp-monitor-range-btn {
+  flex: none;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--text-secondary);
+  line-height: 1.5;
+  white-space: nowrap;
+  cursor: pointer;
+  transition:
+    background var(--transition-fast),
+    color var(--transition-fast);
+}
+
+.frp-monitor-node {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 11px;
+  font-size: 11.5px;
+}
+
+.frp-monitor-range-btn {
+  padding: 4px 9px;
+  font-size: 11px;
+}
+
+.frp-monitor-node:hover,
+.frp-monitor-range-btn:hover {
+  color: var(--text-primary);
+}
+
+.frp-monitor-node.is-active,
+.frp-monitor-range-btn.is-active {
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  box-shadow: var(--shadow-sm);
+}
+
+.frp-monitor-node .frp-dot {
+  background: var(--text-muted);
+}
+
+.frp-monitor-node .frp-dot.is-live {
+  background: var(--success);
+}
+
+.frp-monitor-node-name {
+  max-width: 130px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.frp-monitor-body {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  padding: 16px 20px 18px;
+}
+
+.frp-monitor-charts {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 16px;
+}
+
+/* 总览是「大曲线 + 窄环形图」：流量曲线占大头，代理构成只做一列补充 */
+.frp-monitor-charts.is-overview {
+  grid-template-columns: minmax(0, 1.9fr) minmax(240px, 1fr);
+}
+
+.frp-monitor-panel {
+  min-width: 0;
+  padding: 12px 14px 8px;
+  border: 1px solid var(--border-muted);
+  border-radius: var(--radius-md);
+  background: var(--bg-base);
+}
+
+/* 证书续期提示：只在剩余不足 30 天（或已过期）时出现，紧贴「网关与进程」标题，
+   不去挤下面两组明细；平时不占位置。 */
+.frp-cert-renew {
+  margin: 2px 0 10px;
+}
+
+.frp-cert-renew .notice {
+  font-size: 12px;
+  flex-wrap: wrap;
+  row-gap: 8px;
+}
+
+/* 按可用宽度自己换行：正文至少留 220px，放不下就把按钮整块落到下一行，
+   不去按视口断点猜——同一个面板在侧边栏展开 / 收起时宽度差很多。 */
+.frp-cert-renew .notice-content {
+  min-width: 220px;
+}
+
+.frp-cert-renew .notice-action {
+  margin-left: auto;
+}
+
+.frp-monitor-panel-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 4px 10px;
+  padding: 2px 2px 6px;
+}
+
+.frp-monitor-panel-head h3 {
+  margin: 0;
+  color: var(--text-primary);
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1.5;
+}
+
+.frp-monitor-panel-head span {
+  color: var(--text-muted);
+  font-size: 10.5px;
+  line-height: 1.5;
+}
+
+/* 环形图下方的类型明细：颜色块 + 类型名 + 数量 + 占比，一眼读完 */
+.frp-type-list {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px 14px;
+  padding: 4px 2px 6px;
+}
+
+.frp-type-item {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  color: var(--text-secondary);
+  font-size: 11px;
+  line-height: 1.5;
+}
+
+.frp-type-swatch {
+  width: 8px;
+  height: 8px;
+  flex: none;
+  border-radius: 2px;
+}
+
+.frp-type-name {
+  flex: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.frp-type-item strong {
+  color: var(--text-primary);
+  font-variant-numeric: tabular-nums;
+  font-weight: 600;
+}
+
+.frp-type-item em {
+  min-width: 30px;
+  color: var(--text-muted);
+  font-style: normal;
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+}
+
+/* 关键读数只在「在线 / 告警」时染色；普通数字保持主文本色，避免整排都在喊 */
+.frp-monitor .frp-kpi.is-live .frp-kpi-value {
+  color: var(--success);
+}
+
+.frp-monitor .frp-kpi.is-warning .frp-kpi-value {
+  color: var(--warning);
+}
+
+.frp-monitor .frp-kpi.is-danger .frp-kpi-value {
+  color: var(--danger);
+}
+
+/* 单节点状态条：在线状态、网关地址、版本、在线时长、最近采样排成一行 */
+.frp-monitor-strip {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 16px;
+  padding: 9px 12px;
+  border: 1px solid var(--border-muted);
+  border-radius: var(--radius-md);
+  background: var(--surface-muted);
+  color: var(--text-secondary);
+  font-size: 11.5px;
+  line-height: 1.5;
+}
+
+.frp-monitor-strip-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+}
+
+.frp-monitor-strip-item svg {
+  flex: none;
+  color: var(--text-muted);
+}
+
+.frp-monitor-strip-item code {
+  max-width: 340px;
+  overflow: hidden;
+  color: var(--text-muted);
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* 节点对比卡：同一组读数固定在相同位置，横向扫一眼就能比出高低 */
+.frp-nodes {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(248px, 1fr));
+  gap: 12px;
+}
+
+.frp-node-card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+  padding: 12px 14px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--bg-surface);
+  color: inherit;
+  text-align: left;
+  cursor: pointer;
+  transition:
+    border-color var(--transition-fast),
+    box-shadow var(--transition-fast);
+}
+
+.frp-node-card:hover {
+  border-color: color-mix(in srgb, var(--accent) 34%, var(--border));
+  box-shadow: var(--shadow-sm);
+}
+
+.frp-node-card-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.frp-node-card-mark {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  flex: none;
+  border: 1px solid var(--border-muted);
+  border-radius: 8px;
+  background: var(--bg-elevated);
+  color: var(--text-secondary);
+}
+
+.frp-node-card-mark.is-on {
+  border-color: color-mix(in srgb, var(--success) 30%, var(--border));
+  background: var(--success-dim);
+  color: var(--success);
+}
+
+.frp-node-card-name {
+  flex: 1;
+  overflow: hidden;
+  font-size: 12.5px;
+  font-weight: 600;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.frp-node-card-stats {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.frp-node-card-stats span {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+}
+
+.frp-node-card-stats em {
+  color: var(--text-muted);
+  font-size: 10px;
+  font-style: normal;
+  line-height: 1.4;
+}
+
+.frp-node-card-stats strong {
+  overflow: hidden;
+  color: var(--text-primary);
+  font-size: 12.5px;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.4;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.frp-node-card-rate {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  color: var(--text-secondary);
+  font-size: 10.5px;
+  line-height: 1.5;
+}
+
+.frp-node-card-rate strong {
+  color: var(--text-primary);
+  font-variant-numeric: tabular-nums;
+  font-weight: 600;
+}
+
+.frp-node-card-share {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.frp-node-card-share-bar {
+  flex: 1;
+  height: 4px;
+  overflow: hidden;
+  border-radius: 2px;
+  background: var(--border-muted);
+}
+
+.frp-node-card-share-bar > span {
+  display: block;
+  height: 100%;
+  border-radius: 2px;
+  background: var(--accent);
+}
+
+.frp-node-card-share em {
+  flex: none;
+  color: var(--text-muted);
+  font-size: 10px;
+  font-style: normal;
+}
+
+.frp-monitor-hint {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 0;
+  padding: 8px 10px;
+  border: 1px dashed var(--border-muted);
+  border-radius: var(--radius);
+  color: var(--text-muted);
+  font-size: 11.5px;
+  line-height: 1.5;
+}
+
+.frp-monitor-hint svg {
+  flex: none;
+}
+
+/* 宽度不够时曲线先改单列；两块并排的图在 900px 以下每块只剩 ~400px，
+   刻度与图例会挤在一起 */
+@container (max-width: 1100px) {
+  .frp-monitor-charts,
+  .frp-monitor-charts.is-overview {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+/* 列间距已经由弹性间隔轨道表达（14–48px），不再按断点额外收放：
+   窄档时间隔自动收到下限，宽档自动放到上限，中间连续过渡 */
+
+/* 四列放不下的宽度回到两列：字段名留在行内，不硬挤成四列 */
+@container (max-width: 1099px) {
+  .frp-rule-flow {
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+    padding-left: 0;
+  }
+
+  /* 创建时间是次要信息：两列时再给它一整行，只会把每条规则撑高一倍 */
+  .frp-flow-group.is-created {
+    display: none;
+  }
+}
+
+/* 窄页把并排的两块拆开：再挤下去授权表单和指标格都会变形 */
+@container (max-width: 960px) {
+  .frp-duo {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  /* 上下堆叠时竖线改成横线，否则会有一条悬在卡片中间的线 */
+  .frp-duo > .frp-block + .frp-block {
+    border-left: 0;
+    border-top: 1px solid var(--border-muted);
+  }
+}
+
+@container (max-width: 1100px) {
+  .frp-kpis {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+
+  .frp-grants-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  /* 窄屏两组各占整行：读数铺满整张卡片，竖线改横线 */
+  .frp-band-group,
+  .frp-band-group.is-details {
+    flex: 1 1 100%;
+  }
+
+  .frp-band-group.is-metrics + .frp-band-group.is-details {
+    margin: 2px 0 0;
+    padding: 6px 0 0;
+    border-top: 1px solid var(--border-muted);
+    border-left: 0;
+  }
+
+  .frp-onboard {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 22px;
+  }
+}
+
+@container (max-width: 1080px) {
+  /* 说明文字固定两行，两栏并排时每栏要留够 2 行所需的宽度：
+     再窄就把两组策略上下叠起来，而不是让说明被截断看不全 */
+  .frp-policybar {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .frp-policy-item + .frp-policy-item {
+    border-left: 0;
+    border-top: 1px solid var(--border-muted);
+  }
+
+  .frp-rule-note {
+    padding-left: 0;
+  }
+
+  .frp-summary {
+    align-items: flex-start;
+  }
+}
+
+@container (max-width: 700px) {
+  .frp-monitor-head {
+    padding: 14px;
+  }
+
+  .frp-monitor-body {
+    gap: 14px;
+    padding: 14px;
+  }
+
+  .frp-monitor-controls {
+    width: 100%;
+  }
+
+  .frp-monitor-nodes {
+    width: 100%;
+  }
+
+  .frp-monitor-range {
+    flex: 1 1 auto;
+    justify-content: center;
+  }
+
+  .frp-node-card-stats {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .frp-board-head {
+    padding: 14px 14px 13px;
+  }
+
+  .frp-board-body,
+  .frp-overview-body {
+    padding: 14px;
+  }
+
+  .frp-board-actions {
+    width: 100%;
+    margin-left: 0;
+  }
+
+  .frp-kpis {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .frp-rule {
+    padding: 10px 14px 11px;
+  }
+
+  .frp-rule-head {
+    row-gap: 4px;
+  }
+
+  .frp-rule-name {
+    max-width: 100%;
+  }
+
+  .frp-notices .notice {
+    padding: 10px 14px;
+  }
+
+  .frp-scope {
+    padding: 9px 14px;
+  }
+
+  .frp-summary {
+    padding: 12px 14px;
+  }
+
+  .frp-summary-item {
+    padding: 0 14px;
+  }
+
+  .frp-server {
+    padding: 12px 14px;
+  }
+
+  /* 中等宽度仍等分整行：只收紧间隔和单格下限，不让信息缩回左侧 */
+  .frp-band-group {
+    gap: 8px 10px;
+  }
+
+  .frp-band-cell {
+    min-width: 76px;
+  }
+
+  .frp-band-cell.is-wide {
+    min-width: 130px;
+  }
+
+  .frp-ruleboard > .pagination {
+    padding: 10px 14px;
+  }
+
+  .frp-board-foot {
+    padding: 10px 14px 11px;
+  }
+
+  .frp-onboard {
+    padding: 20px 16px;
+  }
+
+  .frp-empty {
+    flex-wrap: wrap;
+  }
+
+  .frp-empty .btn {
+    margin-left: 50px;
+  }
+}
+
+@container (max-width: 520px) {
+  /* 手机上一行塞不下「节点切换 + 时间范围 + 刷新」，各占一整行更易点 */
+  .frp-monitor-controls .btn {
+    width: 100%;
+    justify-content: center;
+  }
+
+  .frp-monitor-strip-item code {
+    max-width: 180px;
+  }
+
+  .frp-monitor-cumulative {
+    display: block;
+  }
+
+  /* 手机上再留 16px 外边距，内容就只剩一条窄缝：面板贴到卡片内沿 */
+  .frp-policy-panel,
+  .frp-ruleboard,
+  .frp-rulebox,
+  .frp-block.is-rules > .frp-notices,
+  .frp-block.is-rules > .frp-scope {
+    margin-right: 10px;
+    margin-left: 10px;
+  }
+
+  /* 手机屏太窄，两行放不下这两段说明；宁可多折一行，也不要把话截断 */
+  .frp-policy-hint {
+    display: block;
+    -webkit-line-clamp: none;
+  }
+
+  .frp-hero {
+    flex-direction: column;
+    gap: 10px;
+  }
+
+  /* 手机上一行两组：服务端 / 内网目标，公网端口 / 公网地址。
+     公网地址最长，给它多一点宽度，端口映射整体只占两行。 */
+  .frp-rule-flow {
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1.6fr);
+    gap: 8px 16px;
+  }
+
+  /* 单列时「IP : 端口」不再被拉满整行，靠在一起才读得出是一组 */
+  .frp-flow-pair {
+    max-width: 190px;
+  }
+
+  .frp-server {
+    gap: 10px;
+  }
+
+  .frp-server-mark {
+    width: 32px;
+    height: 32px;
+  }
+
+  .frp-server-head {
+    align-items: flex-start;
+  }
+
+  .frp-server-actions {
+    width: 100%;
+    justify-content: flex-start;
+  }
+
+  /* 手机屏每组两列：公网入口独占一行，其余字段仍均匀铺满 */
+  .frp-band-cell {
+    flex: 1 1 45%;
+    min-width: 0;
+  }
+
+  .frp-band-cell.is-wide {
+    flex: 1 1 100%;
+    min-width: 0;
+  }
+
+  .frp-summary-stats {
+    width: 100%;
+  }
+
+  .frp-summary-item {
+    padding: 0 12px;
+  }
+
+  .frp-summary-item:first-child {
+    padding-left: 0;
+  }
+
+  .frp-summary-note {
+    flex: 1 1 100%;
+  }
+
+  .frp-empty {
+    flex-direction: column;
+  }
+
+  .frp-empty .btn {
+    width: 100%;
+    margin-left: 0;
+    justify-content: center;
+  }
+
+  .frp-composer-actions {
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  .frp-composer-status {
+    flex: 0 0 auto;
+  }
+
+  .frp-composer-actions .btn {
+    width: 100%;
+    margin-left: 0;
+    justify-content: center;
+  }
+
+  .frp-range-control {
+    width: 100%;
+    margin-left: 0;
+  }
+
+  .frp-range {
+    flex: 1 1 auto;
+    justify-content: center;
+  }
+
+  .frp-range input {
+    flex: 1 1 auto;
+    width: auto;
+    min-width: 0;
+  }
+
+  .frp-policy-line {
+    align-items: flex-start;
+  }
+
+  .frp-grant-group {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 7px;
+  }
+
+  .frp-grant-user {
+    padding-top: 0;
+  }
+
+  .frp-log-server {
+    width: 100%;
+  }
+
+  .frp-board-actions .select-wrap {
+    width: 100%;
+  }
+}
+
+/* 触屏没有 hover：复制按钮、行内可编辑的边界要常显，
+   否则它们看起来只是纯文本，用户不知道能点、能改 */
+@media (hover: none) {
+  .frp-copy .btn-icon-only,
+  .frp-rule-actions .btn-icon-only {
+    opacity: 1;
+  }
+
+  .frp-rule-name,
+  .frp-inline {
+    border-color: var(--border-muted);
+  }
+}
+
+/* ------------------------------------------------------------------ 监控明细 */
+/* 单节点视图的「网关与进程 / 服务端配置」并排两块；窄屏统一堆叠。 */
+.frp-monitor-insights {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 16px;
+}
+
+/* 页签下面一行说明：这一页看的是哪类数据、口径是什么，换页不丢上下文 */
+.frp-monitor-tabdesc {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  margin: -8px 0 0;
+  color: var(--text-muted);
+  font-size: 11.5px;
+  line-height: 1.55;
+}
+
+.frp-monitor-tabdesc svg {
+  flex: none;
+  margin-top: 2px;
+}
+
+/* 窄屏五个页签一行放不下：折成两行，别让最后一项被裁在边缘外 */
+@container (max-width: 700px) {
+  .frp-monitor .tabbar > .tabs {
+    flex-wrap: wrap;
+    overflow-x: visible;
+    row-gap: 2px;
+  }
+
+  .frp-monitor .tabbar .tab {
+    padding: 8px 8px;
+  }
+}
+
+/* 流量页：流量趋势占满一行，下面「连接与代理」与「代理类型」各占一列；
+   容器窄到 1100px 以下时由通用断点改单列。两块高度不一致，按顶部对齐，
+   不让曲线面板被拉高出一截空白 */
+.frp-monitor-charts.is-traffic {
+  align-items: start;
+}
+
+.frp-monitor-charts.is-traffic > :first-child {
+  grid-column: 1 / -1;
+}
+
+.frp-detail-stats {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(118px, 1fr));
+  gap: 10px 16px;
+  padding: 6px 2px 8px;
+}
+
+.frp-detail-stat {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.frp-detail-stat-label {
+  color: var(--text-muted);
+  font-size: 11px;
+  line-height: 1.5;
+}
+
+.frp-detail-stat-value {
+  overflow: hidden;
+  color: var(--text-primary);
+  font-size: 15px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.4;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.frp-detail-stat-sub {
+  overflow: hidden;
+  color: var(--text-muted);
+  font-size: 10.5px;
+  line-height: 1.5;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.frp-detail-stat.is-live .frp-detail-stat-value {
+  color: var(--success);
+}
+
+.frp-detail-stat.is-warning .frp-detail-stat-value {
+  color: var(--warning);
+}
+
+.frp-detail-stat.is-danger .frp-detail-stat-value {
+  color: var(--danger);
+}
+
+.frp-detail-stat.is-muted .frp-detail-stat-value {
+  color: var(--text-muted);
+}
+
+.frp-detail-empty {
+  margin: 0;
+  padding: 10px 2px 12px;
+  color: var(--text-muted);
+  font-size: 11.5px;
+  line-height: 1.5;
+}
+
+/* 漂移清单：每条规则一个小胶囊，长名单折行而不是撑破面板 */
+.frp-drift-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 10px;
+  margin-top: 6px;
+}
+
+.frp-drift-item {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 6px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--warning) 10%, transparent);
+  font-size: 11px;
+}
+
+.frp-drift-item code {
+  color: var(--text-primary);
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+}
+
+.frp-drift-item em {
+  color: var(--text-muted);
+  font-size: 10px;
+  font-style: normal;
+}
+
+.frp-drift-more {
+  align-self: center;
+  color: var(--text-muted);
+  font-size: 11px;
+}
+
+/* 突增：比漂移更急，用同样胶囊形状但带警示图标 */
+.frp-spike-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 10px;
+  padding: 2px 2px 8px;
+}
+
+.frp-spike {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 9px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--warning) 12%, transparent);
+  color: var(--warning);
+  font-size: 11px;
+}
+
+.frp-spike svg {
+  flex: none;
+}
+
+.frp-spike code {
+  color: var(--text-primary);
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+}
+
+.frp-spike strong {
+  font-weight: 600;
+}
+
+.frp-spike em {
+  color: var(--text-muted);
+  font-size: 10px;
+  font-style: normal;
+}
+
+/* 明细表：窄屏横向滚动，不把「状态 / 流量」压成竖排 */
+.frp-table-wrap {
+  overflow-x: auto;
+  padding: 0 2px 8px;
+}
+
+.frp-detail-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 11.5px;
+}
+
+.frp-detail-table th {
+  padding: 7px 10px;
+  border-bottom: 1px solid var(--border-muted);
+  color: var(--text-muted);
+  font-weight: 500;
+  text-align: left;
+  white-space: nowrap;
+}
+
+.frp-detail-table td {
+  padding: 8px 10px;
+  border-bottom: 1px solid var(--border-muted);
+  color: var(--text-secondary);
+  white-space: nowrap;
+}
+
+.frp-detail-table tr:last-child td {
+  border-bottom: 0;
+}
+
+.frp-detail-table tbody tr:hover td {
+  background: var(--surface-muted);
+}
+
+.frp-detail-table .is-num {
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+}
+
+/* 名称列承载「名字 + 入口」两行：窄屏下省掉独立列，表格才放得下 */
+.frp-detail-name {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.frp-detail-name-main {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.frp-detail-name code {
+  color: var(--text-primary);
+  font-family: var(--font-mono);
+  font-size: 11px;
+}
+
+.frp-detail-sub {
+  color: var(--text-muted);
+  font-family: var(--font-mono);
+  font-size: 10px;
+}
+
+.frp-traffic-cell span {
+  display: block;
+  line-height: 1.55;
+}
+
+.frp-pill {
+  display: inline-block;
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: var(--surface-muted);
+  color: var(--text-secondary);
+  font-size: 10px;
+  letter-spacing: 0.02em;
+}
+
+/* 配置快照：key/value 两列，长值单行省略 */
+.frp-config-list {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px 14px;
+  padding: 2px 2px 10px;
+}
+
+.frp-config-item {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+
+.frp-config-item em {
+  color: var(--text-muted);
+  font-size: 10.5px;
+  font-style: normal;
+  white-space: nowrap;
+}
+
+.frp-config-item strong {
+  overflow: hidden;
+  color: var(--text-primary);
+  font-size: 11px;
+  font-weight: 500;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+@container (max-width: 1080px) {
+  .frp-monitor-insights {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+@container (max-width: 700px) {
+  .frp-detail-stats {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .frp-config-list {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .frp-detail-table th,
+  .frp-detail-table td {
+    padding: 7px 8px;
+  }
+}
+
+/* ------------------------------------------------ 单节点监控：优先级布局 */
+/* 顶部只放「一眼要看到」的三块：客户端、网关与进程、服务端配置。KPI 用四格
+   而不是六格 —— 把在线时长让给状态条、把上下行合成一格，避免重复读数。 */
+.frp-kpis.is-four {
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+}
+
+.frp-kpi-dual {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+/* 一张卡里放两组读数（可用性/区间流量、网关/进程）：中间一条竖线分隔，
+   窄屏改成横线并上下堆叠。 */
+.frp-detail-groups {
+  display: grid;
+  grid-template-columns: minmax(0, 1.2fr) minmax(0, 1fr);
+}
+
+.frp-detail-group {
+  min-width: 0;
+  padding: 2px 18px 4px 2px;
+}
+
+.frp-detail-group + .frp-detail-group {
+  padding-right: 2px;
+  padding-left: 18px;
+  border-left: 1px solid var(--border-muted);
+}
+
+.frp-detail-group-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 5px 10px;
+  padding: 2px 0 0;
+}
+
+.frp-detail-group-head h4 {
+  margin: 0;
+  color: var(--text-primary);
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.5;
+}
+
+.frp-detail-group-head span {
+  color: var(--text-muted);
+  font-size: 10.5px;
+  line-height: 1.5;
+}
+
+/* 累计计数器只在区间流量下方做一行脚注：它和「区间流量」的口径不同，
+   但不能独占一条横条，否则两个相近的数字会让人分不清看哪个。 */
+.frp-cumulative-note {
+  margin: 0;
+  padding: 0 2px 10px;
+  color: var(--text-muted);
+  font-size: 10.5px;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.6;
+}
+
+@container (max-width: 1100px) {
+  .frp-kpis.is-four {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .frp-detail-groups {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .frp-detail-group {
+    padding: 2px 2px 6px;
+  }
+
+  .frp-detail-group + .frp-detail-group {
+    padding: 10px 2px 4px;
+    border-top: 1px solid var(--border-muted);
+    border-left: 0;
+  }
+}
+
+/* 列表折叠：默认只露前几条，展开后放进固定高度的内滚动区，长列表不再把整页
+   推长；表头吸顶，滚到第 50 行也知道自己在看哪一列。 */
+.frp-table-wrap.is-scroll {
+  max-height: min(60vh, 420px);
+  overflow-y: auto;
+}
+
+.frp-table-wrap.is-scroll thead th {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  background: var(--bg-base);
+}
+
+.frp-list-toggle {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  width: 100%;
+  padding: 8px 10px 9px;
+  border: 0;
+  border-top: 1px solid var(--border-muted);
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 11.5px;
+  line-height: 1.5;
+  cursor: pointer;
+}
+
+.frp-list-toggle:hover {
+  background: var(--surface-muted);
+  color: var(--text-primary);
+}

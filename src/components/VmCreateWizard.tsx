@@ -842,6 +842,21 @@ export function VmCreateWizard({
     setForm((f) => ({ ...f, cloneFull: Boolean(defaults.full_clone) }));
   }, [open, vmDefaultsQuery.data]);
 
+  /* 预填面板默认「接入安全管控」（「设置 → 创建默认值」）。与上面两项同样每次
+     打开只填一次：用户在初始化那一步点过开关之后，默认值再来回填就等于把他刚
+     改的选择顶掉。开关本身仍可随意改，默认值只是初值。 */
+  const managePrefilledRef = useRef(false);
+  useEffect(() => {
+    if (!open) {
+      managePrefilledRef.current = false;
+      return;
+    }
+    const defaults = vmDefaultsQuery.data;
+    if (managePrefilledRef.current || !defaults) return;
+    managePrefilledRef.current = true;
+    setForm((f) => ({ ...f, ciManage: Boolean(defaults.manage) }));
+  }, [open, vmDefaultsQuery.data]);
+
   /* 默认选中一套具体连接：让所有取数都带上它，
      否则后端会走「未指定连接 → 合并所有 PVE」的分支，节点列表会混入别的主机。
      优先落在顶栏「集群作用域」选的那一套 —— 用户刚把作用域切到 B，进向导却
@@ -1062,6 +1077,9 @@ export function VmCreateWizard({
   /* 面板默认克隆方式：只用来给「链接 / 完整」两张卡片标一个「默认」（见下面
      第 2 步的 clone-method 卡片），不改写用户已选的值 */
   const panelDefaultFull = Boolean(vmDefaultsQuery.data?.full_clone);
+  /* 面板默认「接入安全管控」：开关旁标出「默认开启 / 默认关闭」，让人一眼看出
+     现在这个勾选是不是按面板默认来的（用户改了也仍然照实标默认值） */
+  const panelDefaultManage = Boolean(vmDefaultsQuery.data?.manage);
 
   /* 模板**不预选**：装哪套系统必须由用户自己确认（与快速部署、容器向导同一规则）。
      列表一到就铺出可选模板，不再替他把第一张填进 cloneFrom —— 列表顺序取决于
@@ -1265,6 +1283,11 @@ export function VmCreateWizard({
         description: form.description || undefined,
         start_on_boot: form.startOnBoot,
         cloudinit,
+        /* 克隆路径也认「接入安全管控」：后端在克隆委派之前就把面板公钥写进
+           cloud-init，克隆完成后登记受管主机（快速部署走的正是这条路）。
+           开关只长在「已开启初始化」的那一块里，没开初始化就不提交 —— 否则
+           面板会登记一台用户根本没见过的受管主机。 */
+        manage: sshNavOff || !form.ciEnabled ? false : form.ciManage,
         clone_from: {
           vmid: selectedCloneSource.vmid,
           node: selectedCloneSource.node,
@@ -1322,9 +1345,10 @@ export function VmCreateWizard({
         boot_order: form.bootOrder || undefined,
         start_on_boot: form.startOnBoot,
         cloudinit,
-        /* 接入安全管控只在「全新创建 + cloud-init + 静态 IP」下有意义：
-           克隆走的是后端另一条路径（原样复制源机配置），不看这个开关。 */
-        manage: sshNavOff ? false : form.ciManage,
+        /* 接入安全管控：入口被面板级开关关掉时一律不提交（否则会登记一台
+           看都看不到的受管主机）。开关只在「已开启初始化」时出现，没开初始化
+           也就不提交；默认值预填的勾选只有用户打开初始化后才生效。 */
+        manage: sshNavOff || !form.ciEnabled ? false : form.ciManage,
         tags: form.tags || undefined,
         description: form.description || undefined,
       };
@@ -2930,7 +2954,18 @@ export function VmCreateWizard({
                     机器会被登记成受管主机，而看受管主机的页面都在那个入口下面 */}
                 {sshNavOff ? null : (
                   <Switch
-                    label={t('vmCreate.ciManage')}
+                    label={
+                      <>
+                        {t('vmCreate.ciManage')}
+                        {vmDefaultsQuery.data ? (
+                          <span className="create-default-tag">
+                            {panelDefaultManage
+                              ? t('vmCreate.ciManageDefaultOn')
+                              : t('vmCreate.ciManageDefaultOff')}
+                          </span>
+                        ) : null}
+                      </>
+                    }
                     checked={form.ciManage}
                     onChange={(v) => update('ciManage', v)}
                     hint={

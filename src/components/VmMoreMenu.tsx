@@ -331,6 +331,7 @@ function CloneMiniDialog({
           name: name || undefined,
           full,
           target_storage: storage || undefined,
+          confirm: true,
         }),
         {
           title: t('guestList.cloneTask', { name: vm.name || vm.vmid }),

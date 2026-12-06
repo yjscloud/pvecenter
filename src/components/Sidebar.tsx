@@ -171,7 +171,7 @@ function readCollapsedSections(): string[] {
  * 就变成「勾了没处看」。两处判定必须同源，所以路径只写一遍
  * （见 QuickDeployForm 与 VmCreateWizard）。
  */
-export const SSH_SECURITY_NAV_PATH = '/ssh-security/config';
+export const SSH_SECURITY_NAV_PATH = '/ssh-security';
 
 /**
  * 「AI 排查助手」入口的路径。
@@ -313,9 +313,9 @@ export const NAV_SECTIONS: NavSection[] = [
     titleKey: 'nav.section.security',
     items: [
       {
-        /* 默认落在「主机与告警配置」而不是监测数据：SSH 凭据与告警策略是这台
-           面板真正要人去配的东西，监测数据配好了就只是看。两个页面顶部都有一组
-           subnav 可以互相跳，所以监测数据并没有变成不可达 —— 只是深了一层。 */
+        /* 一个入口、两个模块：页面顶部用页签在「主机与告警配置 / 监测数据」之间
+           切换。入口默认落在配置上：先确认受管主机、指纹与告警规则，再去看
+           监测数据；/ssh-security/monitor 可直达监测页。 */
         to: SSH_SECURITY_NAV_PATH,
         labelKey: 'nav.sshSecurity',
         icon: <IconTerminal size={18} />,

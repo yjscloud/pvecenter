@@ -856,6 +856,26 @@ export function ConnectionManager({
       onClose={closeForm}
       title={editingId ? t('conn.editTitle') : t('conn.addTitle')}
       description={editingId ? t('conn.editDesc') : t('conn.addDesc')}
+      /* 「新增连接」标题栏右侧给批量接入留个入口：单台手填与批量脚本是
+         同一件事的两条路，用户读表单时才发现自己要接几十台，不必退回去找。 */
+      headerActions={
+        editingId ? undefined : (
+          <Button
+            variant="secondary"
+            size="sm"
+            className="conn-onboard-header-btn"
+            icon={<IconTerminal size={14} />}
+            disabled={!isAdmin}
+            title={t('conn.onboardEntryHint')}
+            onClick={() => {
+              closeForm();
+              setOnboardOpen(true);
+            }}
+          >
+            {t('conn.onboardEntry')}
+          </Button>
+        )
+      }
       size="lg"
       footer={
         <div className="wizard-footer">

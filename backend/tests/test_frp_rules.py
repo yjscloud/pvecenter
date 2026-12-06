@@ -369,6 +369,28 @@ class TestFrpRuleApi:
         resp = api.put(f"/api/frp/rules/{rule_id}", headers=headers, json={"name": "renamed"})
         assert resp.status_code == 422
 
+    def test_created_at_is_stamped_once_and_kept_on_update(self, api) -> None:
+        """创建时间新建时写下，之后改名 / 改地址都不会把它抹掉。
+
+        界面上它是只读列，取不到就是「—」；如果保存时被清成 0，用户会以为
+        这条隧道是「刚刚建的」或者干脆没有记录。
+        """
+        headers = auth_headers(api)
+        created = api.post("/api/frp/rules", headers=headers, json=RULE)
+        assert created.status_code == 200, created.text
+        stamped = created.json()["created_at"]
+        assert stamped > 0
+        rule_id = created.json()["id"]
+
+        resp = api.put(
+            f"/api/frp/rules/{rule_id}", headers=headers, json={**RULE, "name": "renamed"}
+        )
+        assert resp.status_code == 200, resp.text
+        assert resp.json()["created_at"] == stamped
+
+        rules = api.get("/api/frp/rules", headers=headers).json()["rules"]
+        assert next(r for r in rules if r["id"] == rule_id)["created_at"] == stamped
+
     def test_port_outside_tcp_range_is_rejected_at_the_edge(self, api) -> None:
         """超出 1–65535 由 Pydantic 直接 422。"""
         headers = auth_headers(api)
@@ -678,3 +700,388 @@ class TestFrpGrants:
             json={"username": "nobody-here", "value": "203.0.113.9"},
         )
         assert resp.status_code == 404
+
+
+class TestFrpMultiServerApi:
+    """多台 frps 服务端 + 规则选择服务端。"""
+
+    @staticmethod
+    def _server(name: str, addr: str, port: int = 7000) -> Dict[str, Any]:
+        return {
+            "name": name,
+            "server_addr": addr,
+            "server_port": port,
+            "public_addr": f"public-{name}.example.com",
+            "token": "t0ken",
+        }
+
+    def test_crud_and_rule_binding(self, api) -> None:
+        headers = auth_headers(api)
+
+        a = api.post("/api/frp/servers", headers=headers, json=self._server("A", "a.example.com"))
+        assert a.status_code == 200, a.text
+        b = api.post("/api/frp/servers", headers=headers, json=self._server("B", "b.example.com", 7001))
+        assert b.status_code == 200, b.text
+        a_id, b_id = a.json()["id"], b.json()["id"]
+        assert a_id != b_id
+        assert a.json()["token_set"] is True and "token" not in a.json()
+        # 添加日期由服务端写入；列表也要带上，供界面展示
+        assert a.json()["created_at"] > 0
+
+        listed = api.get("/api/frp/servers", headers=headers).json()["servers"]
+        assert [s["id"] for s in listed] == [a_id, b_id]
+        assert all(s["running"] is False for s in listed)
+        assert all(s["created_at"] > 0 for s in listed)
+
+        # 同一公网端口在两台服务端上不冲突
+        first = api.post(
+            "/api/frp/rules",
+            headers=headers,
+            json={**RULE, "server_id": a_id, "remote_port": 40001},
+        )
+        assert first.status_code == 200, first.text
+        assert first.json()["server_id"] == a_id
+        assert first.json()["server_name"] == "A"
+        assert first.json()["public_host"] == "public-A.example.com"
+
+        second = api.post(
+            "/api/frp/rules",
+            headers=headers,
+            json={**RULE, "server_id": b_id, "remote_port": 40001},
+        )
+        assert second.status_code == 200, second.text
+
+        # 规则列表 / 合并视图都按服务端分组
+        rules = api.get("/api/frp/rules", headers=headers).json()
+        assert {r["server_id"] for r in rules["rules"]} == {a_id, b_id}
+        groups = api.get("/api/frp/effective", headers=headers).json()["servers"]
+        assert len(groups) == 2
+        assert {g["id"]: len(g["config"]["proxies"]) for g in groups} == {
+            a_id: 1,
+            b_id: 1,
+        }
+
+        # 端口占用：单台口径按选中的那台算，全局口径按台累加。
+        # 两台都占 40000 —— 并集只会得到 1 个端口，那就是运行概况读数偏小的 bug。
+        policy = api.get("/api/frp/policy", headers=headers).json()
+        assert policy["used_remote_ports"] == [40001]
+        assert policy["port_usage"]["servers"] == 2
+        assert policy["port_usage"]["used"] == 2
+        span = policy["remote_port_max"] - policy["remote_port_min"] + 1
+        assert policy["port_usage"]["capacity"] == span * 2
+        scoped = api.get(
+            f"/api/frp/policy?server_id={b_id}", headers=headers
+        ).json()
+        assert scoped["used_remote_ports"] == [40001]
+
+        # 名下还有规则时不能删服务端
+        denied = api.delete(f"/api/frp/servers/{a_id}", headers=headers)
+        assert denied.status_code == 400
+
+        # 编辑服务端：token 不回显，未传则保持原值
+        edited = api.put(
+            f"/api/frp/servers/{a_id}",
+            headers=headers,
+            json={"name": "A2", "server_addr": "a2.example.com", "server_port": 7050},
+        )
+        assert edited.status_code == 200, edited.text
+        assert edited.json()["token_set"] is True
+        # 改配置不能把「添加日期」刷新成今天
+        assert edited.json()["created_at"] == a.json()["created_at"]
+
+        # 迁走 / 删掉规则后即可删除服务端
+        api.delete(f"/api/frp/rules/{first.json()['id']}", headers=headers)
+        deleted = api.delete(f"/api/frp/servers/{a_id}", headers=headers)
+        assert deleted.status_code == 200, deleted.text
+        assert len(api.get("/api/frp/servers", headers=headers).json()["servers"]) == 1
+
+    def test_unknown_server_is_rejected(self, api) -> None:
+        resp = api.post(
+            "/api/frp/rules",
+            headers=auth_headers(api),
+            json={**RULE, "server_id": "not-there"},
+        )
+        assert resp.status_code == 404
+
+    def test_server_rows_carry_per_server_port_usage(self, api) -> None:
+        """列表每行带「这台」的端口占用与区间：不同 frps 的端口空间互不干扰。
+
+        卡片上那一格是「已占 / 区间容量」，所以必须按台算；两台各占一个端口
+        时，两行各自都只应是 1 个，而不是把这台的端口算到那台头上。
+        """
+        headers = auth_headers(api)
+        a = api.post(
+            "/api/frp/servers", headers=headers, json=self._server("A", "a.example.com")
+        )
+        b = api.post(
+            "/api/frp/servers", headers=headers, json=self._server("B", "b.example.com", 7001)
+        )
+        a_id, b_id = a.json()["id"], b.json()["id"]
+        for sid, port in ((a_id, 40001), (b_id, 40002)):
+            created = api.post(
+                "/api/frp/rules",
+                headers=headers,
+                json={**RULE, "name": f"t-{sid}", "server_id": sid, "remote_port": port},
+            )
+            assert created.status_code == 200, created.text
+
+        rows = {
+            row["id"]: row
+            for row in api.get("/api/frp/servers", headers=headers).json()["servers"]
+        }
+        assert rows[a_id]["used_ports"] == [40001]
+        assert rows[b_id]["used_ports"] == [40002]
+        # 区间全平台一份，每行都带着，前端据此算容量
+        for row in rows.values():
+            assert (row["port_min"], row["port_max"]) == (
+                frpguard.REMOTE_PORT_MIN,
+                frpguard.REMOTE_PORT_MAX,
+            )
+            # 没在跑时运行时长为空，界面显示「—」而不是 0
+            assert row["uptime_seconds"] is None
+            # 日志摘要只给管理员（此用例用管理员令牌，字段应当在）
+            assert "restarts_today" in row
+
+    def test_server_rows_hide_log_summary_from_users(self, api) -> None:
+        """普通用户拿不到日志摘要：那里有连不上 frps 的真实原因，与 /logs 同门。"""
+        admin = auth_headers(api)
+        alice = user_with_permissions(
+            api, ["frp.view", "frp.manage"], "row-alice"
+        )
+        created = api.post(
+            "/api/frp/servers",
+            headers=admin,
+            json={**self._server("open", "o.example.com"), "open_to_all": True},
+        )
+        assert created.status_code == 200, created.text
+        rows = api.get("/api/frp/servers", headers=alice).json()["servers"]
+        assert rows, "普通用户应能看到对其开放的节点"
+        unset = {"restarts_today", "last_error"} & set(rows[0])
+        assert not unset, f"日志摘要不应下发给普通用户：{unset}"
+        # 端口占用是公开读数，普通用户仍然看得到
+        assert "used_ports" in rows[0]
+
+    def test_server_access_can_be_limited_to_users(self, api) -> None:
+        """节点开放名单：普通用户只看得到被授权的节点，规则也会随之暂停。"""
+        admin = auth_headers(api)
+        alice = user_with_permissions(api, ["frp.view", "frp.manage"], "acl-alice")
+        bob = user_with_permissions(api, ["frp.view", "frp.manage"], "acl-bob")
+
+        created = api.post(
+            "/api/frp/servers",
+            headers=admin,
+            json={
+                **self._server("restricted", "r.example.com"),
+                "open_to_all": False,
+                "allowed_users": ["acl-alice"],
+            },
+        )
+        assert created.status_code == 200, created.text
+        sid = created.json()["id"]
+
+        # 管理员看得到全部节点与名单；未授权的用户看不到这台
+        admin_rows = api.get("/api/frp/servers", headers=admin).json()
+        row = next(s for s in admin_rows["servers"] if s["id"] == sid)
+        assert row["open_to_all"] is False
+        assert row["allowed_users"] == ["acl-alice"]
+        assert "acl-alice" in admin_rows["users"]
+        assert sid in {
+            s["id"] for s in api.get("/api/frp/servers", headers=alice).json()["servers"]
+        }
+        assert sid not in {
+            s["id"] for s in api.get("/api/frp/servers", headers=bob).json()["servers"]
+        }
+
+        # 未授权用户在写入阶段就被挡住（不是建完再默默失效）
+        denied = api.post(
+            "/api/frp/rules", headers=bob, json={**RULE, "server_id": sid}
+        )
+        assert denied.status_code == 403
+        assert "未对用户 acl-bob 开放" in denied.json()["detail"]
+
+        # 授权用户（由管理员代建）的规则正常创建
+        allowed = api.post(
+            "/api/frp/rules",
+            headers=admin,
+            json={**RULE, "username": "acl-alice", "server_id": sid, "remote_port": 40001},
+        )
+        assert allowed.status_code == 200, allowed.text
+        rule_id = allowed.json()["id"]
+
+        # 收回授权：规则保留但标记为 access 失效，且不再进入合并配置
+        tightened = api.put(
+            f"/api/frp/servers/{sid}",
+            headers=admin,
+            json={"open_to_all": False, "allowed_users": []},
+        )
+        assert tightened.status_code == 200, tightened.text
+        rules = api.get("/api/frp/rules", headers=admin).json()["rules"]
+        target = next(r for r in rules if r["id"] == rule_id)
+        assert target["stale"] is True
+        assert target["stale_kind"] == "access"
+        groups = api.get("/api/frp/effective", headers=admin).json()["servers"]
+        group = next(g for g in groups if g["id"] == sid)
+        assert group["config"]["proxies"] == []
+
+        # 重新开放后自动恢复，不需要重建规则
+        reopened = api.put(
+            f"/api/frp/servers/{sid}",
+            headers=admin,
+            json={"open_to_all": True},
+        )
+        assert reopened.status_code == 200, reopened.text
+        target = next(
+            r
+            for r in api.get("/api/frp/rules", headers=admin).json()["rules"]
+            if r["id"] == rule_id
+        )
+        assert target["stale"] is False
+        groups = api.get("/api/frp/effective", headers=admin).json()["servers"]
+        group = next(g for g in groups if g["id"] == sid)
+        assert [p["name"] for p in group["config"]["proxies"]] == ["acl-alice_tunnel-1"]
+
+    def test_server_access_can_be_limited_to_tenants(self, api) -> None:
+        """节点按租户开放：同租户成员可用，跨租户成员看不到节点也建不了规则。"""
+        admin = auth_headers(api)
+        for tenant_id, name in (("acl-t1", "ACL 租户一"), ("acl-t2", "ACL 租户二")):
+            resp = api.post(
+                "/api/tenants",
+                headers=admin,
+                json={"id": tenant_id, "name": name},
+            )
+            assert resp.status_code in (200, 201), resp.text
+
+        def tenant_user(tenant_id: str, username: str) -> dict:
+            role = f"{username}-role"
+            created_role = api.post(
+                "/api/roles",
+                headers=admin,
+                json={
+                    "id": role,
+                    "name": role,
+                    "permissions": ["frp.view", "frp.manage"],
+                },
+            )
+            assert created_role.status_code in (200, 201), created_role.text
+            created = api.post(
+                "/api/users",
+                headers=admin,
+                json={
+                    "username": username,
+                    "password": "Unit-Test-Pa55word",
+                    "role": role,
+                    "tenant_id": tenant_id,
+                },
+            )
+            assert created.status_code in (200, 201), created.text
+            login = api.post(
+                "/api/auth/login",
+                json={"username": username, "password": "Unit-Test-Pa55word"},
+            )
+            assert login.status_code == 200, login.text
+            return {"Authorization": f"Bearer {login.json()['access_token']}"}
+
+        alice = tenant_user("acl-t1", "acl-t-alice")
+        bob = tenant_user("acl-t2", "acl-t-bob")
+
+        created = api.post(
+            "/api/frp/servers",
+            headers=admin,
+            json={
+                **self._server("tenant", "t.example.com"),
+                "open_to_all": False,
+                "allowed_tenants": ["acl-t1"],
+            },
+        )
+        assert created.status_code == 200, created.text
+        sid = created.json()["id"]
+
+        # 管理员回填租户名单，并能从列表里拿到租户候选（含名称）
+        admin_rows = api.get("/api/frp/servers", headers=admin).json()
+        row = next(s for s in admin_rows["servers"] if s["id"] == sid)
+        assert row["allowed_tenants"] == ["acl-t1"]
+        tenant_names = {t["id"]: t["name"] for t in admin_rows["tenants"]}
+        assert tenant_names["acl-t1"] == "ACL 租户一"
+        # 普通用户拿不到租户候选清单
+        assert api.get("/api/frp/servers", headers=alice).json()["tenants"] == []
+
+        # 同租户成员看得到节点，跨租户成员看不到
+        assert sid in {
+            s["id"] for s in api.get("/api/frp/servers", headers=alice).json()["servers"]
+        }
+        assert sid not in {
+            s["id"] for s in api.get("/api/frp/servers", headers=bob).json()["servers"]
+        }
+
+        denied = api.post(
+            "/api/frp/rules", headers=bob, json={**RULE, "server_id": sid}
+        )
+        assert denied.status_code == 403
+
+        allowed = api.post(
+            "/api/frp/rules",
+            headers=admin,
+            json={**RULE, "username": "acl-t-alice", "server_id": sid, "remote_port": 40001},
+        )
+        assert allowed.status_code == 200, allowed.text
+        rule_id = allowed.json()["id"]
+
+        # 收回租户授权：规则保留但暂停，合并配置里没有它
+        tightened = api.put(
+            f"/api/frp/servers/{sid}",
+            headers=admin,
+            json={"open_to_all": False, "allowed_tenants": []},
+        )
+        assert tightened.status_code == 200, tightened.text
+        target = next(
+            r
+            for r in api.get("/api/frp/rules", headers=admin).json()["rules"]
+            if r["id"] == rule_id
+        )
+        assert target["stale"] is True
+        assert target["stale_kind"] == "access"
+        group = next(
+            g
+            for g in api.get("/api/frp/effective", headers=admin).json()["servers"]
+            if g["id"] == sid
+        )
+        assert group["config"]["proxies"] == []
+
+        # 重新开放租户后自动恢复
+        reopened = api.put(
+            f"/api/frp/servers/{sid}",
+            headers=admin,
+            json={"open_to_all": False, "allowed_tenants": ["acl-t1"]},
+        )
+        assert reopened.status_code == 200, reopened.text
+        group = next(
+            g
+            for g in api.get("/api/frp/effective", headers=admin).json()["servers"]
+            if g["id"] == sid
+        )
+        assert [p["name"] for p in group["config"]["proxies"]] == [
+            "acl-t-alice_tunnel-1"
+        ]
+
+        # 用户名单与租户名单是并集：改成只列 bob 本人后，bob 也能用（alice 被挡）
+        switched = api.put(
+            f"/api/frp/servers/{sid}",
+            headers=admin,
+            json={"open_to_all": False, "allowed_tenants": [], "allowed_users": ["acl-t-bob"]},
+        )
+        assert switched.status_code == 200, switched.text
+        assert sid in {
+            s["id"] for s in api.get("/api/frp/servers", headers=bob).json()["servers"]
+        }
+        assert sid in {
+            s["id"] for s in api.get("/api/frp/rules", headers=bob).json()["servers"]
+        }
+        assert sid not in {
+            s["id"] for s in api.get("/api/frp/servers", headers=alice).json()["servers"]
+        }
+        group = next(
+            g
+            for g in api.get("/api/frp/effective", headers=admin).json()["servers"]
+            if g["id"] == sid
+        )
+        assert group["config"]["proxies"] == []

@@ -70,7 +70,11 @@ export interface NicSegmentFieldsProps {
   showPool?: boolean;
   /** 批量场景的附加网卡：只能是 DHCP，用徽标说明原因 */
   forceDhcp?: boolean;
-  /** 地址由池按台分配（批量主网卡）：不渲染地址输入框 */
+  /**
+   * 地址由池按台分配（批量主网卡）：不渲染地址输入框。
+   *
+   * 快速部署也传 true —— 它的地址框摆在结果条里（与逐台地址同一套卡片）。
+   */
   hideAddress?: boolean;
   /**
    * 即使不渲染地址输入框，也照常从池里预填第一个空闲地址。

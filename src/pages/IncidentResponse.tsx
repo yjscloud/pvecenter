@@ -25,11 +25,12 @@ import {
 } from '../api/endpoints';
 import { errorMessage } from '../api/client';
 import { PageShell } from '../components/Layout';
-import { Card, CardHeader, StatCell, StatStrip } from '../components/ui/Card';
+import { StatCell, StatStrip } from '../components/ui/Card';
 import { Badge } from '../components/ui/Badge';
 import { Button } from '../components/ui/Button';
 import { Field, Input, Select, Switch, Textarea } from '../components/ui/Input';
 import { Table, type Column } from '../components/ui/Table';
+import { Spinner } from '../components/ui/Spinner';
 import { ConfirmDialog } from '../components/ui/ConfirmDialog';
 import {
   CollapsibleCard,
@@ -50,6 +51,7 @@ import { useAuth } from '../hooks/useAuth';
 import { useToast } from '../hooks/useToast';
 import { useT, type MessageKey } from '../i18n';
 import { formatBytes, formatDateTime } from '../utils/format';
+import '../styles/incident.css';
 import type {
   ProtectedBackup,
   ProtectedBackupState,
@@ -74,6 +76,9 @@ const STEP_LABEL: Record<string, MessageKey> = {
   power: 'incident.step.power',
   protect: 'incident.step.protect',
 };
+
+/** 页面分区：两个域各自独立，默认停在处置台 */
+type IncidentTabKey = 'isolation' | 'backup';
 
 function StepList({ result }: { result: QuarantineResult }) {
   const t = useT();
@@ -180,6 +185,20 @@ export function IncidentResponse() {
   /* 从虚拟机列表跳过来时可能带 ``?connection=``：列表还没回来、或旧链接里没有
      连接信息时，用它兜住处置目标的连接。 */
   const connectionParam = searchParams.get('connection') ?? '';
+
+  /* 两个分区写进 ``?tab=``（与用户管理同一套做法）：刷新、分享、后退都能回到
+     同一个视图，默认停在处置台。 */
+  const tab: IncidentTabKey =
+    searchParams.get('tab') === 'backup' ? 'backup' : 'isolation';
+  const setTab = (next: IncidentTabKey) => {
+    const params = new URLSearchParams(searchParams);
+    if (next === 'isolation') {
+      params.delete('tab');
+    } else {
+      params.set('tab', next);
+    }
+    setSearchParams(params);
+  };
 
   const parsed = useMemo(() => {
     const [node, vmidText] = target.split('/');
@@ -515,6 +534,41 @@ export function IncidentResponse() {
     [items],
   );
 
+  const isolatedCount = isolationItems.length;
+  const issueCount = stats.missing + stats.changed;
+  /* 数据还没回来时不能说「一切正常」：应急页最忌讳把加载态读成结论 */
+  const postureLoading = isolationQuery.isLoading || protectedQuery.isLoading;
+  const postureTone = postureLoading
+    ? 'accent'
+    : issueCount
+      ? 'danger'
+      : isolatedCount
+        ? 'accent'
+        : 'success';
+  const postureIcon = postureLoading ? (
+    <Spinner size={16} />
+  ) : issueCount ? (
+    <IconAlert size={17} />
+  ) : isolatedCount ? (
+    <IconLock size={17} />
+  ) : (
+    <IconShield size={17} />
+  );
+  const postureTitle = postureLoading
+    ? t('incident.overviewLoadingTitle')
+    : issueCount
+      ? t('incident.overviewIssueTitle', { n: issueCount })
+      : isolatedCount
+        ? t('incident.overviewIsolatedTitle', { n: isolatedCount })
+        : t('incident.overviewClearTitle');
+  const postureHint = postureLoading
+    ? t('incident.overviewLoadingHint')
+    : issueCount
+      ? t('incident.overviewIssueHint')
+      : isolatedCount
+        ? t('incident.overviewIsolatedHint')
+        : t('incident.overviewClearHint');
+
   /* 按当前勾选实时排出的动作清单：让「立即隔离」按下去之前就能看清会发生什么，
      而不是点完再从结果里读。 */
   const plannedSteps: Array<{ on: boolean; key: MessageKey; offKey: MessageKey }> = [
@@ -668,6 +722,7 @@ export function IncidentResponse() {
     <PageShell
       title={t('incident.title')}
       subtitle={t('incident.subtitle')}
+      className="inc-page"
       actions={
         <Button
           size="sm"
@@ -684,21 +739,136 @@ export function IncidentResponse() {
         </Button>
       }
     >
-      {/* ============================================== 虚拟机隔离 */}
-      <div className="section-block">
-        <div className="section-title">
-          <IconLock size={15} />
-          <span className="section-name">{t('incident.isoSection')}</span>
-          <span className="section-hint">{t('incident.isoSectionHint')}</span>
+      {/* 两个域分成两个分区：处置台是「正在出事」的入口，备份防护是「平时守」
+          的一摊事。并排堆在一页会让两套操作互相稀释注意力。 */}
+      <div className="tabs" role="tablist" aria-label={t('incident.tabsAria')}>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={tab === 'isolation'}
+          className={`tab ${tab === 'isolation' ? 'is-active' : ''}`}
+          onClick={() => setTab('isolation')}
+        >
+          <span className="tab-icon" aria-hidden="true">
+            <IconLock size={14} />
+          </span>
+          {t('incident.isoSection')}
+          <span
+            className={`tab-count${isolatedCount ? ' is-warning' : ''}`}
+            aria-hidden="true"
+          >
+            {isolationQuery.isLoading ? '—' : isolatedCount}
+          </span>
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={tab === 'backup'}
+          className={`tab ${tab === 'backup' ? 'is-active' : ''}`}
+          onClick={() => setTab('backup')}
+        >
+          <span className="tab-icon" aria-hidden="true">
+            <IconShield size={14} />
+          </span>
+          {t('incident.backupSection')}
+          <span className="tab-count" aria-hidden="true">
+            {protectedQuery.isLoading ? '—' : stats.total}
+          </span>
+          {issueCount ? (
+            <span
+              className="tab-alert"
+              role="img"
+              aria-label={t('incident.metric.issueHint')}
+              title={t('incident.metric.issueHint')}
+            />
+          ) : null}
+        </button>
+      </div>
+
+      {tab === 'isolation' ? (
+        <>
+      {/* 页首态势带：一眼看清「现在有没有事、有几件」 */}
+      <section
+        className={`inc-overview is-${postureTone}`}
+        aria-label={t('incident.overviewAria')}
+        aria-busy={postureLoading || undefined}
+      >
+        <div className="inc-ov-lead">
+          <span className="inc-ov-signal" aria-hidden="true">
+            {postureIcon}
+          </span>
+          <div className="inc-ov-text">
+            <div className="inc-ov-kicker">{t('incident.overviewKicker')}</div>
+            <div className="inc-ov-title">{postureTitle}</div>
+            <div className="inc-ov-sub">{postureHint}</div>
+          </div>
         </div>
+        <div className="inc-ov-metrics">
+          <div
+            className={`inc-ov-metric${isolatedCount ? ' is-active' : ''}`}
+            title={t('incident.metric.isolatedHint')}
+          >
+            <span className="inc-ov-value">
+              {isolationQuery.isLoading ? '—' : isolatedCount}
+            </span>
+            <span className="inc-ov-label">{t('incident.metric.isolated')}</span>
+          </div>
+          <div className="inc-ov-metric" title={t('incident.kpi.totalHint')}>
+            <span className="inc-ov-value">
+              {protectedQuery.isLoading ? '—' : stats.total}
+            </span>
+            <span className="inc-ov-label">{t('incident.kpi.total')}</span>
+          </div>
+          <div
+            className={`inc-ov-metric${issueCount ? ' is-danger' : ''}`}
+            title={
+              issueCount
+                ? t('incident.metric.issueHint')
+                : t('incident.metric.issueNone')
+            }
+          >
+            <span className="inc-ov-value">
+              {protectedQuery.isLoading ? '—' : issueCount}
+            </span>
+            <span className="inc-ov-label">{t('incident.metric.issue')}</span>
+          </div>
+          <div className="inc-ov-metric" title={t('incident.kpi.pveProtectedHint')}>
+            <span className="inc-ov-value">
+              {protectedQuery.isLoading ? '—' : stats.pveProtected}
+            </span>
+            <span className="inc-ov-label">{t('incident.kpi.pveProtected')}</span>
+          </div>
+        </div>
+      </section>
 
-        <Card collapsible={false}>
-          <CardHeader
-            title={t('incident.targetTitle')}
-            subtitle={t('incident.targetSubtitle')}
-            icon={<IconAlert size={16} />}
-          />
+      {/* ============================================== 处置台 + 隔离清单 */}
+      <section className="inc-panel" aria-labelledby="inc-console-title">
+        <header className="inc-panel-head">
+          <span className="inc-panel-icon" aria-hidden="true">
+            <IconLock size={17} />
+          </span>
+          <div className="inc-panel-text">
+            <h2 className="inc-panel-title" id="inc-console-title">
+              {t('incident.isoSection')}
+            </h2>
+            <p className="inc-panel-desc">{t('incident.isoSectionHint')}</p>
+          </div>
+          <div className="inc-panel-actions">
+            {parsed && statusQuery.data ? (
+              <Badge
+                variant={statusQuery.data.isolated ? 'warning' : 'success'}
+                dot
+                size="sm"
+              >
+                {statusQuery.data.isolated
+                  ? t('incident.isolatedShort')
+                  : t('incident.notIsolated')}
+              </Badge>
+            ) : null}
+          </div>
+        </header>
 
+        <div className="inc-band">
           {!canIsolate ? (
             <Notice tone="info" title={t('incident.needPermTitle')}>
               {t('incident.needPermPre')}
@@ -706,10 +876,14 @@ export function IncidentResponse() {
               {t('incident.needPermMid')}
             </Notice>
           ) : (
-            <>
+            <div className="inc-console">
               {/* 状态横幅：一进页面就知道这台机器现在是死是活 */}
               {statusQuery.isError ? (
-                <Notice tone="warning" title={t('incident.statusReadError')}>
+                <Notice
+                  tone="warning"
+                  title={t('incident.statusReadError')}
+                  icon={<IconAlert size={16} />}
+                >
                   {errorMessage(statusQuery.error)}
                 </Notice>
               ) : null}
@@ -717,6 +891,13 @@ export function IncidentResponse() {
               {statusQuery.data ? (
                 <Notice
                   tone={statusQuery.data.isolated ? 'warning' : 'success'}
+                  icon={
+                    statusQuery.data.isolated ? (
+                      <IconAlert size={16} />
+                    ) : (
+                      <IconCheck size={16} />
+                    )
+                  }
                   title={
                     statusQuery.data.isolated
                       ? t('incident.isolatedTitle', {
@@ -746,97 +927,99 @@ export function IncidentResponse() {
                 </Notice>
               ) : null}
 
-              <div className="split-panel is-even">
-                {/* 左：控制台 */}
-                <div className="inc-col">
-                  <div className="dyn-row">
+              <div className="inc-grid">
+                {/* 左：按 1 → 2 → 3 排好的处置流程 */}
+                <div className="inc-controls">
+                  <div className="inc-field-group">
+                    <div className="inc-field-head">
+                      <span className="inc-step-no" aria-hidden="true">
+                        1
+                      </span>
+                      <span>{t('incident.selectVmLabel')}</span>
+                      {parsed ? (
+                        <span className="inc-field-meta mono">
+                          {parsed.node} / {parsed.vmid}
+                        </span>
+                      ) : null}
+                    </div>
                     <Select
-                      label={t('incident.selectVmLabel')}
+                      aria-label={t('incident.selectVmLabel')}
                       placeholder={t('incident.selectVmPlaceholder')}
                       value={target}
                       onChange={(event) => setTarget(event.target.value)}
                       options={vmOptions}
                       searchable
                     />
-                    <Select
-                      label={t('incident.step.power')}
-                      value={powerAction}
-                      onChange={(event) =>
-                        setPowerAction(event.target.value as 'none' | 'shutdown' | 'stop')
-                      }
-                      options={[
-                        { label: t('incident.powerShutdown'), value: 'shutdown' },
-                        { label: t('incident.powerNone'), value: 'none' },
-                        { label: t('incident.powerStop'), value: 'stop' },
-                      ]}
-                    />
                   </div>
 
-                  <div className="dyn-row">
-                    <Switch
-                      checked={snapshot}
-                      onChange={setSnapshot}
-                      label={t('incident.snapSwitch')}
-                      hint={t('incident.snapSwitchHint')}
-                    />
-                    <Switch
-                      checked={cutNetwork}
-                      onChange={setCutNetwork}
-                      label={t('incident.netSwitch')}
-                      hint={t('incident.netSwitchHint')}
-                    />
-                    <Switch
-                      checked={protect}
-                      onChange={setProtect}
-                      label={t('incident.protectSwitch')}
-                      hint={t('incident.protectSwitchHint')}
-                    />
-                  </div>
-
-                  <Textarea
-                    label={t('incident.noteLabel')}
-                    hint={t('incident.noteHint')}
-                    rows={2}
-                    value={note}
-                    onChange={(event) => setNote(event.target.value)}
-                  />
-
-                  <div className="inc-actions">
-                    <Button
-                      variant="danger"
-                      icon={<IconLock size={15} />}
-                      loading={busy}
-                      disabled={!parsed}
-                      onClick={() => void runQuarantine()}
-                    >
-                      {t('incident.isolateNow')}
-                    </Button>
-                    <Button
-                      variant="secondary"
-                      loading={busy}
-                      disabled={!parsed || !statusQuery.data?.isolated}
-                      onClick={() => void runRelease(false)}
-                    >
-                      {t('incident.release')}
-                    </Button>
-                    <Button
-                      variant="secondary"
-                      loading={busy}
-                      disabled={!parsed || !statusQuery.data?.isolated}
-                      onClick={() => setPowerOnConfirm(true)}
-                    >
-                      {t('incident.releasePowerOn')}
-                    </Button>
-                  </div>
-                  <div className="inc-hint">
-                    {t('incident.actionsHint')}
+                  <div className="inc-field-group">
+                    <div className="inc-field-head">
+                      <span className="inc-step-no" aria-hidden="true">
+                        2
+                      </span>
+                      <span>{t('incident.optionsStep')}</span>
+                      <span className="inc-field-meta">
+                        {t('incident.optionsStepHint')}
+                      </span>
+                    </div>
+                    <div className="inc-option-grid">
+                      <div className="inc-option-tile">
+                        <span className="inc-option-label">
+                          {t('incident.step.power')}
+                        </span>
+                        <Select
+                          aria-label={t('incident.step.power')}
+                          value={powerAction}
+                          onChange={(event) =>
+                            setPowerAction(
+                              event.target.value as 'none' | 'shutdown' | 'stop',
+                            )
+                          }
+                          options={[
+                            { label: t('incident.powerShutdown'), value: 'shutdown' },
+                            { label: t('incident.powerNone'), value: 'none' },
+                            { label: t('incident.powerStop'), value: 'stop' },
+                          ]}
+                        />
+                      </div>
+                      <Switch
+                        checked={snapshot}
+                        onChange={setSnapshot}
+                        label={t('incident.snapSwitch')}
+                        hint={t('incident.snapSwitchHint')}
+                      />
+                      <Switch
+                        checked={cutNetwork}
+                        onChange={setCutNetwork}
+                        label={t('incident.netSwitch')}
+                        hint={t('incident.netSwitchHint')}
+                      />
+                      <Switch
+                        checked={protect}
+                        onChange={setProtect}
+                        label={t('incident.protectSwitch')}
+                        hint={t('incident.protectSwitchHint')}
+                      />
+                    </div>
                   </div>
                 </div>
 
                 {/* 右：动作预览 / 上次结果 —— 让危险操作在按下之前就能看清 */}
-                <div className="inc-col">
-                  <div className="inc-side-title">
-                    {lastResult ? t('incident.lastResult') : t('incident.previewTitle')}
+                <aside
+                  className="inc-preview"
+                  aria-label={t('incident.previewTitle')}
+                >
+                  <div className="inc-preview-head">
+                    <span className="inc-preview-title">
+                      {lastResult
+                        ? t('incident.lastResult')
+                        : t('incident.previewTitle')}
+                    </span>
+                    {lastResult ? null : (
+                      <span className="inc-preview-tag">
+                        {t('incident.previewLive')}
+                      </span>
+                    )}
                   </div>
 
                   {lastResult ? (
@@ -856,44 +1039,112 @@ export function IncidentResponse() {
                       ) : null}
                     </>
                   ) : (
-                    <div className="inc-explain">
-                      {plannedSteps.map((step, index) => (
-                        <div
-                          key={step.key}
-                          className={`inc-explain-item ${step.on ? '' : 'is-off'}`}
-                        >
-                          <span className="inc-explain-index" aria-hidden="true">
-                            {index + 1}
-                          </span>
-                          <span>{step.on ? t(step.key) : t(step.offKey)}</span>
-                        </div>
-                      ))}
+                    <>
+                      <div className="inc-plan">
+                        {plannedSteps.map((step, index) => (
+                          <div
+                            key={step.key}
+                            className={`inc-plan-item${step.on ? '' : ' is-off'}`}
+                          >
+                            <span className="inc-plan-dot" aria-hidden="true">
+                              {index + 1}
+                            </span>
+                            <span className="inc-plan-text">
+                              {step.on ? t(step.key) : t(step.offKey)}
+                            </span>
+                          </div>
+                        ))}
+                      </div>
                       {!parsed ? (
-                        <div className="inc-hint">{t('incident.pickVmHint')}</div>
+                        <div className="inc-preview-empty">
+                          <IconInfo size={14} />
+                          <span>{t('incident.pickVmHint')}</span>
+                        </div>
                       ) : null}
+                    </>
+                  )}
+
+                  {lastResult ? null : (
+                    <div className="inc-preview-foot">
+                      <IconInfo size={13} />
+                      <span>{t('incident.previewFoot')}</span>
                     </div>
                   )}
+                </aside>
+              </div>
+
+              {/* 备注单独占一行：左右两列高度更均衡，长备注也有足够的书写宽度 */}
+              <div className="inc-field-group">
+                <div className="inc-field-head">
+                  <span className="inc-step-no" aria-hidden="true">
+                    3
+                  </span>
+                  <span>{t('incident.noteLabel')}</span>
+                  <span className="inc-field-meta">{t('incident.noteHint')}</span>
+                </div>
+                <Textarea
+                  rows={2}
+                  placeholder={t('incident.notePlaceholder')}
+                  value={note}
+                  onChange={(event) => setNote(event.target.value)}
+                />
+              </div>
+
+              <div className="inc-actionbar">
+                <div className="inc-actionbar-hint">
+                  {parsed ? (
+                    <>
+                      <span className="inc-actionbar-target mono">
+                        {parsed.node} / {parsed.vmid}
+                      </span>
+                      {t('incident.actionsHint')}
+                    </>
+                  ) : (
+                    t('incident.pickVmHint')
+                  )}
+                </div>
+                <div className="inc-actions">
+                  <Button
+                    variant="danger"
+                    className="inc-primary-action"
+                    icon={<IconLock size={15} />}
+                    loading={busy}
+                    disabled={!parsed}
+                    onClick={() => void runQuarantine()}
+                  >
+                    {t('incident.isolateNow')}
+                  </Button>
+                  <Button
+                    variant="secondary"
+                    loading={busy}
+                    disabled={!parsed || !statusQuery.data?.isolated}
+                    onClick={() => void runRelease(false)}
+                  >
+                    {t('incident.release')}
+                  </Button>
+                  <Button
+                    variant="ghost"
+                    loading={busy}
+                    disabled={!parsed || !statusQuery.data?.isolated}
+                    onClick={() => setPowerOnConfirm(true)}
+                  >
+                    {t('incident.releasePowerOn')}
+                  </Button>
                 </div>
               </div>
-            </>
+            </div>
           )}
-        </Card>
-      </div>
-
-      {/* ============================================== 隔离清单（面板登记） */}
-      <div className="section-block">
-        <div className="section-title">
-          <IconLock size={15} />
-          <span className="section-name">{t('incident.isoListSection')}</span>
-          <span className="section-hint">{t('incident.isoListSectionHint')}</span>
         </div>
 
-        <Card collapsible={false}>
-          <CardHeader
-            title={t('incident.isoListTitle', { n: isolationItems.length })}
-            subtitle={t('incident.isoListSubtitle')}
-            icon={<IconLock size={16} />}
-          />
+        {/* 隔离清单：同一个面板的下半段，处置完顺手就能核对 */}
+        <div className="inc-band inc-band--list">
+          <div className="inc-band-head">
+            <span className="inc-band-title">
+              <IconLock size={14} />
+              {t('incident.isoListTitle', { n: isolationItems.length })}
+            </span>
+            <span className="inc-band-note">{t('incident.isoListSubtitle')}</span>
+          </div>
 
           {isolationQuery.isError ? (
             <ErrorState
@@ -902,33 +1153,62 @@ export function IncidentResponse() {
               onRetry={() => void isolationQuery.refetch()}
             />
           ) : isolationItems.length ? (
-            <Table
-              columns={isolationColumns}
-              rows={isolationItems}
-              rowKey={(row) => `${row.conn_id}:${row.node}/${row.vmid}`}
-              caption={t('incident.isoListCaption')}
-              dense
-              emptyTitle={t('incident.isoListEmptyTitle')}
-            />
+            <div className="inc-table">
+              <Table
+                columns={isolationColumns}
+                rows={isolationItems}
+                rowKey={(row) => `${row.conn_id}:${row.node}/${row.vmid}`}
+                caption={t('incident.isoListCaption')}
+                dense
+                emptyTitle={t('incident.isoListEmptyTitle')}
+              />
+            </div>
           ) : (
             <EmptyState
               title={t('incident.isoListEmptyTitle')}
               description={t('incident.isoListEmptyDesc')}
-              icon={<IconLock size={26} />}
+              icon={<IconLock size={22} />}
+              compact
             />
           )}
-        </Card>
-      </div>
+        </div>
+      </section>
+        </>
+      ) : null}
 
       {/* ============================================== 备份防删 */}
-      <div className="section-block">
-        <div className="section-title">
-          <IconShield size={15} />
-          <span className="section-name">{t('incident.backupSection')}</span>
-          <span className="section-hint">{t('incident.backupSectionHint')}</span>
-        </div>
+      {tab === 'backup' ? (
+      <section className="inc-panel" aria-labelledby="inc-backup-title">
+        <header className="inc-panel-head">
+          <span className="inc-panel-icon" aria-hidden="true">
+            <IconShield size={17} />
+          </span>
+          <div className="inc-panel-text">
+            <h2 className="inc-panel-title" id="inc-backup-title">
+              {t('incident.backupSection')}
+            </h2>
+            <p className="inc-panel-desc">{t('incident.backupSectionHint')}</p>
+          </div>
+          <div className="inc-panel-actions">
+            {canBackup ? (
+              <Button
+                size="sm"
+                variant="secondary"
+                icon={<IconShield size={14} />}
+                loading={busy}
+                onClick={() => void verifyNow()}
+              >
+                {t('incident.verifyNow')}
+              </Button>
+            ) : null}
+          </div>
+        </header>
 
-        <StatStrip columns={4}>
+        <StatStrip
+          columns={4}
+          variant="flush"
+          label={t('incident.backupSection')}
+        >
           <StatCell
             label={t('incident.kpi.total')}
             value={stats.total}
@@ -965,47 +1245,16 @@ export function IncidentResponse() {
           />
         </StatStrip>
 
-        <CollapsibleCard
-          title={t('incident.immutableTitle')}
-          icon={<IconInfo size={15} />}
-        >
-          <div className="inc-note">
-            <p>
-              {t('incident.worm1a')}<b>{t('incident.worm1b')}</b>{t('incident.worm1c')}
-            </p>
-            <p>
-              {t('incident.worm2a')}<b>{t('incident.worm2b')}</b>{t('incident.worm2c')}
-              <span className="mono"> protected</span>{t('incident.worm2d')}
-            </p>
-            <p>
-              {t('incident.worm3a')}<b>{t('incident.worm3b')}</b>{t('incident.worm3c')}
-              <b>{t('incident.worm3d')}</b>{t('incident.worm3e')}
-            </p>
-          </div>
-        </CollapsibleCard>
-
-      <Card collapsible={false}>
-        <CardHeader
-          title={t('incident.protectedTitle', { n: items.length })}
-          subtitle={t('incident.protectedSubtitle')}
-          icon={<IconShield size={16} />}
-          actions={
-            canBackup ? (
-              <Button
-                size="sm"
-                variant="secondary"
-                icon={<IconShield size={14} />}
-                loading={busy}
-                onClick={() => void verifyNow()}
-              >
-                {t('incident.verifyNow')}
-              </Button>
-            ) : null
-          }
-        />
-
         {canBackup ? (
-          <div className="create-bar">
+          <div className="inc-band inc-form-band">
+            <div className="inc-band-head">
+              <span className="inc-band-title">
+                {t('incident.protectFormTitle')}
+              </span>
+              <span className="inc-band-note">
+                {t('incident.protectFormHint')}
+              </span>
+            </div>
             <div className="field-row">
               <Field
                 label={t('common.node')}
@@ -1085,36 +1334,80 @@ export function IncidentResponse() {
           </div>
         ) : null}
 
-        {protectedQuery.isError ? (
-          <ErrorState
-            title={t('incident.listLoadFailed')}
-            message={errorMessage(protectedQuery.error)}
-            onRetry={() => void protectedQuery.refetch()}
-          />
-        ) : items.length ? (
-          <Table
-            columns={columns}
-            rows={items}
-            rowKey={(row) => `${row.connection ?? ''}:${row.volid}`}
-            caption={t('incident.caption')}
-            dense
-            emptyTitle={t('incident.emptyTitle')}
-          />
-        ) : (
-          <EmptyState
-            title={t('incident.emptyTitle')}
-            description={t('incident.emptyDesc')}
-            icon={<IconShield size={26} />}
-          />
-        )}
-
-        {protectedQuery.data?.note ? (
-          <div className="fs-xs text-muted" style={{ marginTop: 10 }}>
-            {protectedQuery.data.note}
+        <div className="inc-band inc-band--list">
+          <div className="inc-band-head">
+            <span className="inc-band-title">
+              <IconShield size={14} />
+              {t('incident.protectedTitle', { n: items.length })}
+            </span>
+            <span className="inc-band-note">
+              {t('incident.protectedSubtitle')}
+            </span>
           </div>
-        ) : null}
-        </Card>
-      </div>
+
+          {protectedQuery.isError ? (
+            <ErrorState
+              title={t('incident.listLoadFailed')}
+              message={errorMessage(protectedQuery.error)}
+              onRetry={() => void protectedQuery.refetch()}
+            />
+          ) : items.length ? (
+            <div className="inc-table">
+              <Table
+                columns={columns}
+                rows={items}
+                rowKey={(row) => `${row.connection ?? ''}:${row.volid}`}
+                caption={t('incident.caption')}
+                dense
+                emptyTitle={t('incident.emptyTitle')}
+              />
+            </div>
+          ) : (
+            <EmptyState
+              title={t('incident.emptyTitle')}
+              description={t('incident.emptyDesc')}
+              icon={<IconShield size={22} />}
+              compact
+            />
+          )}
+
+          {protectedQuery.data?.note ? (
+            <div className="inc-footnote">{protectedQuery.data.note}</div>
+          ) : null}
+        </div>
+
+        <div className="inc-panel-foot">
+          <div className="inc-disclosure">
+            <CollapsibleCard
+              title={t('incident.immutableTitle')}
+              icon={<IconInfo size={15} />}
+            >
+              <div className="inc-note">
+                <p>
+                  {t('incident.worm1a')}
+                  <b>{t('incident.worm1b')}</b>
+                  {t('incident.worm1c')}
+                </p>
+                <p>
+                  {t('incident.worm2a')}
+                  <b>{t('incident.worm2b')}</b>
+                  {t('incident.worm2c')}
+                  <span className="mono"> protected</span>
+                  {t('incident.worm2d')}
+                </p>
+                <p>
+                  {t('incident.worm3a')}
+                  <b>{t('incident.worm3b')}</b>
+                  {t('incident.worm3c')}
+                  <b>{t('incident.worm3d')}</b>
+                  {t('incident.worm3e')}
+                </p>
+              </div>
+            </CollapsibleCard>
+          </div>
+        </div>
+      </section>
+      ) : null}
 
       <ConfirmDialog
         open={Boolean(unprotectTarget)}

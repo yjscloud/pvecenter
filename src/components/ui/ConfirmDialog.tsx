@@ -146,6 +146,8 @@ export interface ConfirmOptions {
   cancelText?: string;
   danger?: boolean;
   requireText?: string;
+  /** danger 时是否强调「不可撤销」；可恢复的操作传 false，别把话说反 */
+  irreversible?: boolean;
   /** 挂载容器：在会全屏的界面里（如控制台）传全屏元素，否则弹窗会被全屏挡住 */
   container?: HTMLElement | null;
 }
@@ -189,6 +191,7 @@ export function useConfirm(): [
       confirmText={state.options.confirmText}
       cancelText={state.options.cancelText}
       danger={state.options.danger}
+      irreversible={state.options.irreversible}
       requireText={state.options.requireText}
       container={state.options.container}
       onCancel={() => close(false)}

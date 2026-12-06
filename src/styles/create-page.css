@@ -2627,7 +2627,8 @@
 /* ---- 快速部署：网络 ----
    设置在上、结果在下，分两层读：
      1) 两列设置：左边「获取方式」两张卡，右边「网段」下拉；
-     2) 一条全宽结果条：大号地址 + 网桥 / VLAN / 网关 / 空闲。
+     2) 一条全宽结果条：大号地址 + 网桥 / VLAN / 网关 / 空闲。地址框也在
+        结果条里 —— 单台是一张地址卡，多台是逐台地址表，两者同一套样式。
    不再左右分栏 —— 结果卡比控件高，控件下方会空出一大块灰底，看着像没填完。 */
 .quick-net {
   /* 面板自己当容器：什么时候折成一列取决于这块面板有多宽，而不是视口 ——
@@ -3123,6 +3124,22 @@
   font-size: var(--font-size-xs);
   font-weight: var(--font-weight-semibold);
   color: var(--text-secondary);
+}
+
+/* 开关旁的「面板默认开启 / 关闭」小标记：把「这个勾选的初值从哪来」写在开关
+   边上。用户改了勾选也照实显示默认值，所以不能画成勾选状态本身。 */
+.create-default-tag {
+  display: inline-block;
+  margin-left: 6px;
+  padding: 1px 7px;
+  border-radius: var(--radius-pill);
+  background: var(--accent-dim);
+  color: var(--accent);
+  font-size: var(--font-size-xs);
+  font-weight: 500;
+  line-height: 1.6;
+  vertical-align: middle;
+  white-space: nowrap;
 }
 
 .quick-clone-mode {
@@ -4229,6 +4246,11 @@
   overflow-y: auto;
   overscroll-behavior: contain;
   list-style: none;
+}
+
+/* 单台：只有一张地址卡。按多台时一张卡的宽度收着，不把输入框拉满整行 */
+.quick-ip-rows.is-single {
+  grid-template-columns: minmax(0, 320px);
 }
 
 /* 一台一张窄卡：序号 / 实例名 / 状态在上，地址独占整行 —— 卡片自身就有

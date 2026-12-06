@@ -1718,13 +1718,16 @@ async def put_vm_defaults(
     request: Request,
     user: Dict[str, Any] = Depends(security.require_permission("settings.manage")),
 ) -> Dict[str, Any]:
-    """保存默认 DNS 与默认克隆方式。
+    """保存默认 DNS、默认克隆方式与默认接入安全管控。
 
     DNS 留空 = 不干预，创建/克隆时完全继承 DHCP / RA 下发的 DNS；
     full_clone 只是各创建入口预选的初值（False 链接克隆 / True 完整克隆），
-    用户在快速部署、自定义部署、模板页克隆里都可以单独改。
+    manage 同样是初值（是否预选「接入安全管控」），用户在快速部署、自定义部署
+    里都可以单独改。
     """
-    saved = await defaults.set_vm_defaults(payload.dns, payload.full_clone)
+    saved = await defaults.set_vm_defaults(
+        payload.dns, payload.full_clone, payload.manage
+    )
     await security.audit(
         request,
         user,
@@ -1733,6 +1736,7 @@ async def put_vm_defaults(
         detail={
             "dns": saved["dns"] or "(空)",
             "full_clone": "完整克隆" if saved["full_clone"] else "链接克隆",
+            "manage": "默认开启" if saved["manage"] else "默认关闭",
         },
     )
     return saved

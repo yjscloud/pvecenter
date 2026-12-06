@@ -2,7 +2,7 @@
    pvecenter — 模板管理
    ========================================================================== */
 
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate } from 'react-router';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
@@ -53,11 +53,12 @@ import {
   IconDownload,
   IconChevronDown,
   IconFilter,
+  IconStar,
 } from '../components/Icons';
 import { OsLogo } from '../components/OsLogo';
 import { formatBytes, formatUptime, formatUptimeShort, parseTags } from '../utils/format';
-import { vmTemplateDiskText } from '../utils/templatePick';
-import { isTaskSuccess, ostypeLabel } from '../utils/status'
+import { templateImageKey, vmTemplateDiskText } from '../utils/templatePick';
+import { ctTemplateName, isTaskSuccess, ostypeLabel } from '../utils/status'
 import {
   groupTagged,
   osFamilyLabel,
@@ -76,10 +77,35 @@ import { useAuth } from '../hooks/useAuth';
 import { useNodeStorages } from '../hooks/useNodeStorages';
 import type {
   CtSystemTemplate,
+  FeaturedTemplate,
   StorageDownloadResult,
   TemplateItem,
   VmSummary,
 } from '../api/types';
+
+/** 配置未加载时的稳定空数组：避免每次渲染新建一份，连带重算键集合 */
+const EMPTY_FEATURED: FeaturedTemplate[] = [];
+
+/** 默认镜像条目的身份：qemu 用 VMID，lxc 用 volid（vztmpl 文件没有 VMID） */
+function featuredIdentity(entry: FeaturedTemplate): string {
+  return entry.volid
+    ? `${entry.connection_id ?? ''}|${entry.node}|${entry.volid}`
+    : `${entry.connection_id ?? ''}|${entry.node}|${entry.vmid ?? ''}`;
+}
+
+/** vztmpl 的镜像键：名称先去掉扩展名 / 架构后缀，与快速部署的聚合键一致 */
+function ctImageKey(tpl: CtSystemTemplate): string {
+  return templateImageKey({
+    name: ctTemplateName(tpl.name),
+    connection_id: tpl.connection_id,
+    node: tpl.node,
+    volid: tpl.volid,
+  });
+}
+
+function ctFeaturedIdentity(tpl: CtSystemTemplate): string {
+  return `${tpl.connection_id ?? ''}|${tpl.node}|${tpl.volid}`;
+}
 
 /** 模板类型标签页：虚拟机模板与容器模板分开看，混在一屏里不好区分 */
 type TemplateTab = 'qemu' | 'lxc';
@@ -100,6 +126,7 @@ export function Templates() {
   const navigate = useNavigate();
   const queryClient = useQueryClient();
   const runner = useTaskRunner();
+  const toast = useToast();
   const { hasPermission } = useAuth();
   /* 模板页有两种写操作，权限不同：
        * 克隆（用模板建机器）→ `template.clone`
@@ -125,6 +152,8 @@ export function Templates() {
     navigate(`/lxc/new?${params.toString()}`);
   };
   const [busy, setBusy] = useState(false);
+  /** 快速部署默认镜像保存中：勾选会整份替换，连续点不能各写各的 */
+  const [featuredBusy, setFeaturedBusy] = useState(false);
   const [tab, setTab] = useState<TemplateTab>('qemu');
   const [view, setView] = useState<ViewMode>('cards');
   /* 分类筛选：'all' 或某个操作系统家族。卡片与列表**共用这一份** ——
@@ -154,6 +183,27 @@ export function Templates() {
     queryFn: () => templatesApi.list(),
     enabled: pveReady,
     refetchInterval: pveReady ? refresh : false,
+  });
+
+  /* 快速部署默认镜像：与模板列表分开取。
+     列表可能几十张、还要逐台读 config；这份配置只有一个 settings 键，普通
+     用户也要读（快速部署按它决定首屏显示哪些卡）。 */
+  const featuredQuery = useQuery({
+    queryKey: ['templates', 'featured', 'qemu'],
+    queryFn: () => templatesApi.featured(),
+    enabled: pveReady,
+    staleTime: 30_000,
+    retry: false,
+  });
+
+  /* 容器系统模板（vztmpl）的默认镜像：与虚拟机模板分开一份配置。
+     容器模板页签可能关掉，但配置仍要在快速部署里读，所以这里不按 ctNavOff 禁用。 */
+  const lxcFeaturedQuery = useQuery({
+    queryKey: ['templates', 'featured', 'lxc'],
+    queryFn: () => templatesApi.featured('lxc'),
+    enabled: pveReady,
+    staleTime: 30_000,
+    retry: false,
   });
 
   /* 容器**系统模板**（vztmpl 文件）。
@@ -189,6 +239,116 @@ export function Templates() {
     () => templates.filter((t) => (t.guest_type ?? 'qemu') !== 'lxc'),
     [templates],
   );
+  /* 未受搜索 / 分类筛选影响的虚拟机模板：勾选一张镜像时要把它在**各节点、各
+     连接**上的副本一起记下来，否则换节点部署时那张卡就认不出来。 */
+  const allVmTemplates = useMemo(
+    () =>
+      (templatesQuery.data ?? []).filter(
+        (tpl) => (tpl.guest_type ?? 'qemu') !== 'lxc',
+      ),
+    [templatesQuery.data],
+  );
+
+  const featuredEntries = featuredQuery.data?.templates ?? EMPTY_FEATURED;
+  const featuredKeys = useMemo(
+    () => new Set(featuredEntries.map((entry) => entry.key).filter(Boolean)),
+    [featuredEntries],
+  );
+  const featuredIdentities = useMemo(
+    () =>
+      new Set(
+        featuredEntries.map(
+          (entry) => `${entry.connection_id ?? ''}|${entry.node}|${entry.vmid}`,
+        ),
+      ),
+    [featuredEntries],
+  );
+  const liveFeaturedKeys = useMemo(
+    () => new Set(allVmTemplates.map((tpl) => templateImageKey(tpl))),
+    [allVmTemplates],
+  );
+  const liveFeaturedIdentities = useMemo(
+    () =>
+      new Set(
+        allVmTemplates.map(
+          (tpl) => `${tpl.connection_id ?? ''}|${tpl.node}|${tpl.vmid}`,
+        ),
+      ),
+    [allVmTemplates],
+  );
+
+  const isTemplateFeatured = useCallback(
+    (tpl: TemplateItem) =>
+      featuredKeys.has(templateImageKey(tpl)) ||
+      featuredIdentities.has(
+        `${tpl.connection_id ?? ''}|${tpl.node}|${tpl.vmid}`,
+      ),
+    [featuredIdentities, featuredKeys],
+  );
+
+  /* 配置里有、当前模板列表里已找不到的条目：模板删除 / 改名后会出现。
+     不要在拉取列表时自动删 —— 节点临时离线也会让列表变空，一次抖动就清掉
+     管理员的推荐是不可接受的。 */
+  const staleFeatured = useMemo(() => {
+    if (!featuredQuery.data || !templatesQuery.data) return [];
+    return featuredEntries.filter(
+      (entry) =>
+        !liveFeaturedKeys.has(entry.key) &&
+        !liveFeaturedIdentities.has(
+          `${entry.connection_id ?? ''}|${entry.node}|${entry.vmid}`,
+        ),
+    );
+  }, [
+    featuredEntries,
+    featuredQuery.data,
+    liveFeaturedIdentities,
+    liveFeaturedKeys,
+    templatesQuery.data,
+  ]);
+  /* ---- 容器系统模板的默认镜像 ----
+     vztmpl 是文件：身份用 volid，形状用 ctTemplateName 去掉扩展名后的归一化名。
+     共享存储的同一个卷后端只列一条，本地存储的同名文件按节点算不同副本。 */
+  const allCtSystemRaw = vztmplQuery.data ?? [];
+  const ctFeaturedEntries = lxcFeaturedQuery.data?.templates ?? EMPTY_FEATURED;
+  const ctFeaturedKeys = useMemo(
+    () => new Set(ctFeaturedEntries.map((entry) => entry.key).filter(Boolean)),
+    [ctFeaturedEntries],
+  );
+  const ctFeaturedIdentities = useMemo(
+    () => new Set(ctFeaturedEntries.map(featuredIdentity)),
+    [ctFeaturedEntries],
+  );
+  const ctLiveKeys = useMemo(
+    () => new Set(allCtSystemRaw.map(ctImageKey)),
+    [allCtSystemRaw],
+  );
+  const ctLiveIdentities = useMemo(
+    () => new Set(allCtSystemRaw.map(ctFeaturedIdentity)),
+    [allCtSystemRaw],
+  );
+
+  const isCtFeatured = useCallback(
+    (tpl: CtSystemTemplate) =>
+      ctFeaturedKeys.has(ctImageKey(tpl)) ||
+      ctFeaturedIdentities.has(ctFeaturedIdentity(tpl)),
+    [ctFeaturedIdentities, ctFeaturedKeys],
+  );
+
+  const staleCtFeatured = useMemo(() => {
+    if (!lxcFeaturedQuery.data || !vztmplQuery.data) return [];
+    return ctFeaturedEntries.filter(
+      (entry) =>
+        !ctLiveKeys.has(entry.key) &&
+        !ctLiveIdentities.has(featuredIdentity(entry)),
+    );
+  }, [
+    ctFeaturedEntries,
+    ctLiveIdentities,
+    ctLiveKeys,
+    lxcFeaturedQuery.data,
+    vztmplQuery.data,
+  ]);
+
   /* 「已转为模板的容器」：这一类是机器，能克隆 */
   const ctTemplates = useMemo(
     () => templates.filter((t) => t.guest_type === 'lxc'),
@@ -314,6 +474,203 @@ export function Templates() {
     void queryClient.invalidateQueries({ queryKey: ['cluster'] });
   };
 
+  /* ---- 快速部署默认镜像：整份替换 ------------------------------------------
+     勾选一张镜像时把它在各个节点 / 连接上的副本一起写入，而不是只写当前这一
+     份 —— 快速部署换到另一台节点时，匹配的就是同一张镜像的另一份副本。 */
+  const saveFeatured = useCallback(
+    async (next: FeaturedTemplate[], message: string) => {
+      setFeaturedBusy(true);
+      try {
+        await templatesApi.setFeatured(next);
+        await queryClient.invalidateQueries({
+          queryKey: ['templates', 'featured'],
+        });
+        toast.success(message);
+      } catch (err) {
+        toast.error(t('templates.featuredSaveFailed'), errorMessage(err));
+      } finally {
+        setFeaturedBusy(false);
+      }
+    },
+    [queryClient, t, toast],
+  );
+
+  const toggleFeatured = useCallback(
+    (tpl: TemplateItem) => {
+      if (!canManage || featuredBusy) return;
+      const key = templateImageKey(tpl);
+      const identity = `${tpl.connection_id ?? ''}|${tpl.node}|${tpl.vmid}`;
+      const sameCopy = (entry: FeaturedTemplate) =>
+        `${entry.connection_id ?? ''}|${entry.node}|${entry.vmid}` === identity;
+      const on = featuredKeys.has(key) || featuredIdentities.has(identity);
+
+      if (on) {
+        void saveFeatured(
+          featuredEntries.filter(
+            (entry) => entry.key !== key && !sameCopy(entry),
+          ),
+          t('templates.featuredSaved'),
+        );
+        return;
+      }
+
+      /* 同一张镜像的副本可能分布在不同节点上；勾一张等于勾这一整张镜像。
+         名称相同但 VMID 不同 = 不同副本，它们都要进配置。 */
+      const next = [...featuredEntries];
+      for (const variant of allVmTemplates) {
+        if (templateImageKey(variant) !== key) continue;
+        if (
+          next.some(
+            (entry) =>
+              `${entry.connection_id ?? ''}|${entry.node}|${entry.vmid}` ===
+              `${variant.connection_id ?? ''}|${variant.node}|${variant.vmid}`,
+          )
+        ) {
+          continue;
+        }
+        next.push({
+          connection_id: variant.connection_id ?? '',
+          node: variant.node,
+          vmid: variant.vmid,
+          name: variant.name,
+          rootfs_gb: variant.rootfs_gb ?? null,
+          key,
+        });
+      }
+      void saveFeatured(next, t('templates.featuredSaved'));
+    },
+    [
+      allVmTemplates,
+      canManage,
+      featuredBusy,
+      featuredEntries,
+      featuredIdentities,
+      featuredKeys,
+      saveFeatured,
+      t,
+    ],
+  );
+
+  const clearFeatured = useCallback(() => {
+    if (!canManage || featuredBusy) return;
+    void saveFeatured([], t('templates.featuredCleared'));
+  }, [canManage, featuredBusy, saveFeatured, t]);
+
+  const pruneFeatured = useCallback(() => {
+    if (!canManage || featuredBusy) return;
+    void saveFeatured(
+      featuredEntries.filter(
+        (entry) =>
+          liveFeaturedKeys.has(entry.key) ||
+          liveFeaturedIdentities.has(
+            `${entry.connection_id ?? ''}|${entry.node}|${entry.vmid}`,
+          ),
+      ),
+      t('templates.featuredPruned'),
+    );
+  }, [
+    canManage,
+    featuredBusy,
+    featuredEntries,
+    liveFeaturedIdentities,
+    liveFeaturedKeys,
+    saveFeatured,
+    t,
+  ]);
+
+  const saveCtFeatured = useCallback(
+    async (next: FeaturedTemplate[], message: string) => {
+      setFeaturedBusy(true);
+      try {
+        await templatesApi.setFeatured(next, 'lxc');
+        await queryClient.invalidateQueries({
+          queryKey: ['templates', 'featured'],
+        });
+        toast.success(message);
+      } catch (err) {
+        toast.error(t('templates.featuredSaveFailed'), errorMessage(err));
+      } finally {
+        setFeaturedBusy(false);
+      }
+    },
+    [queryClient, t, toast],
+  );
+
+  const toggleCtFeatured = useCallback(
+    (tpl: CtSystemTemplate) => {
+      if (!canManage || featuredBusy) return;
+      const key = ctImageKey(tpl);
+      const identity = ctFeaturedIdentity(tpl);
+      const on = ctFeaturedKeys.has(key) || ctFeaturedIdentities.has(identity);
+
+      if (on) {
+        void saveCtFeatured(
+          ctFeaturedEntries.filter(
+            (entry) => entry.key !== key && featuredIdentity(entry) !== identity,
+          ),
+          t('templates.featuredSaved'),
+        );
+        return;
+      }
+
+      const next = [...ctFeaturedEntries];
+      for (const variant of allCtSystemRaw) {
+        if (ctImageKey(variant) !== key) continue;
+        if (
+          next.some(
+            (entry) => featuredIdentity(entry) === ctFeaturedIdentity(variant),
+          )
+        ) {
+          continue;
+        }
+        next.push({
+          connection_id: variant.connection_id ?? '',
+          node: variant.node,
+          volid: variant.volid,
+          name: variant.name,
+          size: variant.size ?? null,
+          key,
+        });
+      }
+      void saveCtFeatured(next, t('templates.featuredSaved'));
+    },
+    [
+      allCtSystemRaw,
+      canManage,
+      ctFeaturedEntries,
+      ctFeaturedIdentities,
+      ctFeaturedKeys,
+      featuredBusy,
+      saveCtFeatured,
+      t,
+    ],
+  );
+
+  const clearCtFeatured = useCallback(() => {
+    if (!canManage || featuredBusy) return;
+    void saveCtFeatured([], t('templates.featuredCleared'));
+  }, [canManage, featuredBusy, saveCtFeatured, t]);
+
+  const pruneCtFeatured = useCallback(() => {
+    if (!canManage || featuredBusy) return;
+    void saveCtFeatured(
+      ctFeaturedEntries.filter(
+        (entry) =>
+          ctLiveKeys.has(entry.key) ||
+          ctLiveIdentities.has(featuredIdentity(entry)),
+      ),
+      t('templates.featuredPruned'),
+    );
+  }, [
+    canManage,
+    ctFeaturedEntries,
+    ctLiveIdentities,
+    ctLiveKeys,
+    featuredBusy,
+    saveCtFeatured,
+    t,
+  ]);
+
   /* 把一台非模板机器转成模板。
      转换弹窗与创建向导里的那个页签共用这一份 —— 两条路径的行为、报错和刷新
      必须一致，各写一份迟早会分叉。
@@ -402,7 +759,7 @@ export function Templates() {
       {
         key: 'actions',
         header: '',
-        width: 120,
+        width: 160,
         align: 'right',
         locked: true,
         label: t('common.actions'),
@@ -411,6 +768,13 @@ export function Templates() {
             className="form-row"
             style={{ gap: 6, justifyContent: 'flex-end' }}
           >
+            {canManage ? (
+              <FeaturedStar
+                on={isCtFeatured(tpl)}
+                disabled={featuredBusy}
+                onToggle={() => toggleCtFeatured(tpl)}
+              />
+            ) : null}
             <Button
               size="sm"
               variant="ghost"
@@ -423,7 +787,7 @@ export function Templates() {
         ),
       },
     ],
-    [canCreateCt, t],
+    [canCreateCt, canManage, featuredBusy, isCtFeatured, t, toggleCtFeatured],
   );
 
   const templateColumns = useMemo<Array<Column<TemplateItem>>>(
@@ -500,13 +864,22 @@ export function Templates() {
       {
         key: 'actions',
         header: t('templates.colActions'),
-        width: 170,
+        width: 200,
         align: 'right',
         locked: true,
         label: t('templates.colActions'),
         render: (tpl) => (
           /* row-actions：与列表页一致的操作单元格（右对齐、紧凑间距） */
           <span className="row-actions">
+            {/* 快速部署默认镜像只对虚拟机模板有意义：容器新建走 vztmpl 文件，
+                不是这里的模板机。 */}
+            {activeTab === 'qemu' && canManage ? (
+              <FeaturedStar
+                on={isTemplateFeatured(tpl)}
+                disabled={featuredBusy}
+                onToggle={() => toggleFeatured(tpl)}
+              />
+            ) : null}
             <Button
               size="sm"
               variant="primary"
@@ -545,7 +918,16 @@ export function Templates() {
         ),
       },
     ],
-    [canClone, canManage, navigate, activeTab, t],
+    [
+      canClone,
+      canManage,
+      navigate,
+      activeTab,
+      t,
+      featuredBusy,
+      isTemplateFeatured,
+      toggleFeatured,
+    ],
   );
 
   return (
@@ -652,11 +1034,14 @@ export function Templates() {
         </ul>
       </CollapsibleCard>
 
-      {/* ---- 工具栏：类型标签页 + 搜索 + 展示方式 ---- */}
+      {/* ---- 工具栏：类型页签 + 按系统筛选 + 默认镜像 + 搜索 + 展示方式 ----
+          原先「VM / 容器」与「按系统」是两条独立白条，页面顶上并排出现两块
+          卡片，看着像两组同级的页签。现在合成一条：左边是「看哪一类 → 看哪个
+          系统 → 默认镜像」这一条连续的选择链（细竖线分隔），右边是搜索与展示方式。 */}
       <div
-        className={`toolbar${view === 'cards' || showChips ? ' is-standalone' : ''}`}
+        className={`toolbar tpl-toolbar${view === 'cards' || showChips ? ' is-standalone' : ''}`}
       >
-        <div className="toolbar-left">
+        <div className="toolbar-left tpl-toolbar-main">
           <SegmentedControl<TemplateTab>
             value={activeTab}
             onChange={setTab}
@@ -680,6 +1065,124 @@ export function Templates() {
                   ]
             }
           />
+          {/* 分类筛选：卡片与列表**共用**。只在真的有两类以上系统时出现 ——
+              全是一个系统时点它不会让列表有任何变化，纯属噪音。 */}
+          {showChips ? (
+            <>
+              <span className="tpl-toolbar-sep" aria-hidden="true" />
+              <div
+                className="os-filter"
+                role="group"
+                aria-label={t('templates.filterAria')}
+              >
+                <span className="os-filter-label">
+                  <IconFilter size={13} aria-hidden="true" />
+                  {t('templates.filterLabel')}
+                </span>
+                <button
+                  type="button"
+                  className={`os-chip${activeFamily === 'all' ? ' is-on' : ''}`}
+                  aria-pressed={activeFamily === 'all'}
+                  onClick={() => setFamilyFilter('all')}
+                >
+                  {t('templates.filterAll')}
+                  <span className="os-chip-count">
+                    {familyChips.reduce((sum, chip) => sum + chip.count, 0)}
+                  </span>
+                </button>
+                {familyChips.map((chip) => (
+                  <button
+                    type="button"
+                    key={chip.family.key}
+                    className={`os-chip${activeFamily === chip.family.key ? ' is-on' : ''}`}
+                    data-os={chip.family.key}
+                    aria-pressed={activeFamily === chip.family.key}
+                    onClick={() => setFamilyFilter(chip.family.key)}
+                  >
+                    <OsLogo family={chip.family} size="chip" />
+                    {osFamilyLabel(chip.family, t)}
+                    <span className="os-chip-count">{chip.count}</span>
+                  </button>
+                ))}
+              </div>
+            </>
+          ) : null}
+
+          {/* 快速部署默认镜像：排在「按系统」之后，作为筛选链末端的配置入口。
+              完整规则说明放 title，避免把工具栏撑成第二行；星标散在每张卡片上，
+              这里只留总量与两个出口。虚拟机与容器各有一份配置，按页签切换。 */}
+          {canManage ? (
+            <>
+              <span className="tpl-toolbar-sep" aria-hidden="true" />
+              <div
+                className="tpl-featured-inline"
+                title={
+                  activeTab === 'qemu'
+                    ? t('templates.featuredHint')
+                    : t('templates.featuredHintLxc')
+                }
+              >
+                <span
+                  className={`tpl-featured-mark${
+                    (activeTab === 'qemu'
+                      ? featuredKeys.size
+                      : ctFeaturedKeys.size)
+                      ? ' is-on'
+                      : ''
+                  }`}
+                  aria-hidden="true"
+                >
+                  <IconStar size={14} />
+                </span>
+                <span className="tpl-featured-title">
+                  {activeTab === 'qemu'
+                    ? featuredKeys.size
+                      ? t('templates.featuredCount', { n: featuredKeys.size })
+                      : t('templates.featuredEmpty')
+                    : ctFeaturedKeys.size
+                      ? t('templates.featuredCountLxc', {
+                          n: ctFeaturedKeys.size,
+                        })
+                      : t('templates.featuredEmptyLxc')}
+                </span>
+                {(activeTab === 'qemu'
+                  ? staleFeatured.length
+                  : staleCtFeatured.length) ? (
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    disabled={featuredBusy}
+                    onClick={
+                      activeTab === 'qemu' ? pruneFeatured : pruneCtFeatured
+                    }
+                  >
+                    {t('templates.featuredPrune', {
+                      n:
+                        activeTab === 'qemu'
+                          ? staleFeatured.length
+                          : staleCtFeatured.length,
+                    })}
+                  </Button>
+                ) : null}
+                {(activeTab === 'qemu'
+                  ? featuredKeys.size
+                  : ctFeaturedKeys.size) ? (
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    disabled={featuredBusy}
+                    onClick={
+                      activeTab === 'qemu' ? clearFeatured : clearCtFeatured
+                    }
+                  >
+                    {t('templates.featuredClear')}
+                  </Button>
+                ) : null}
+              </div>
+            </>
+          ) : null}
+        </div>
+        <div className="toolbar-right">
           <Input
             value={search}
             onChange={(e) => setSearch(e.target.value)}
@@ -687,8 +1190,6 @@ export function Templates() {
             block={false}
             aria-label={t('templates.searchAria')}
           />
-        </div>
-        <div className="toolbar-right">
           <SegmentedControl<ViewMode>
             value={view}
             onChange={setView}
@@ -767,46 +1268,6 @@ export function Templates() {
         </Card>
       ) : (
         <>
-          {/* 分类筛选条：卡片与列表**共用**。只在真的有两类以上系统时才占一行 ——
-              全是一个系统时点它不会让列表有任何变化，纯属噪音。 */}
-          {showChips ? (
-            <div
-              className="os-filter"
-              role="group"
-              aria-label={t('templates.filterAria')}
-            >
-              <span className="os-filter-label">
-                <IconFilter size={13} aria-hidden="true" />
-                {t('templates.filterLabel')}
-              </span>
-              <button
-                type="button"
-                className={`os-chip${activeFamily === 'all' ? ' is-on' : ''}`}
-                aria-pressed={activeFamily === 'all'}
-                onClick={() => setFamilyFilter('all')}
-              >
-                {t('templates.filterAll')}
-                <span className="os-chip-count">
-                  {familyChips.reduce((sum, chip) => sum + chip.count, 0)}
-                </span>
-              </button>
-              {familyChips.map((chip) => (
-                <button
-                  type="button"
-                  key={chip.family.key}
-                  className={`os-chip${activeFamily === chip.family.key ? ' is-on' : ''}`}
-                  data-os={chip.family.key}
-                  aria-pressed={activeFamily === chip.family.key}
-                  onClick={() => setFamilyFilter(chip.family.key)}
-                >
-                  <OsLogo family={chip.family} size="chip" />
-                  {osFamilyLabel(chip.family, t)}
-                  <span className="os-chip-count">{chip.count}</span>
-                </button>
-              ))}
-            </div>
-          ) : null}
-
           {/* 容器系统模板（vztmpl 文件）：用来**新建**容器，不是拿来克隆的机器。
               两类在 PVE 里都叫「模板」，这里分开列并各自标名 —— 混成一个列表
               会让人以为点「克隆」就能用这些文件建出机器来。
@@ -840,6 +1301,13 @@ export function Templates() {
                                 family={group.family}
                                 canCreate={canCreateCt}
                                 onCreate={() => goCreateCt(tpl)}
+                                featured={isCtFeatured(tpl)}
+                                featuredBusy={featuredBusy}
+                                onToggleFeatured={
+                                  canManage
+                                    ? () => toggleCtFeatured(tpl)
+                                    : undefined
+                                }
                               />
                             ))}
                           </div>
@@ -899,6 +1367,16 @@ export function Templates() {
                                       ? `/lxc/${tpl.node}/${tpl.vmid}`
                                       : `/vms/${tpl.node}/${tpl.vmid}`,
                                   )
+                                }
+                                featured={
+                                  activeTab === 'qemu' &&
+                                  isTemplateFeatured(tpl)
+                                }
+                                featuredBusy={featuredBusy}
+                                onToggleFeatured={
+                                  activeTab === 'qemu' && canManage
+                                    ? () => toggleFeatured(tpl)
+                                    : undefined
                                 }
                               />
                             ))}
@@ -1098,12 +1576,20 @@ function CtSystemTemplateCard({
   family,
   canCreate,
   onCreate,
+  featured = false,
+  featuredBusy = false,
+  onToggleFeatured,
 }: {
   template: CtSystemTemplate;
   /** 分组时算好的家族：卡片头像、左侧色条都用它，不再自己判一遍 */
   family: OsFamily;
   canCreate: boolean;
   onCreate: () => void;
+  /** 是否已勾选为容器快速部署默认镜像 */
+  featured?: boolean;
+  featuredBusy?: boolean;
+  /** 不传 = 不显示星标（普通用户） */
+  onToggleFeatured?: () => void;
 }) {
   const t = useT();
   return (
@@ -1124,6 +1610,13 @@ function CtSystemTemplateCard({
             {template.connection_name ? ` · ${template.connection_name}` : ''}
           </span>
         </div>
+        {onToggleFeatured ? (
+          <FeaturedStar
+            on={featured}
+            disabled={featuredBusy}
+            onToggle={onToggleFeatured}
+          />
+        ) : null}
         <Badge variant="neutral" size="sm">
           {t('templates.ctSystemBadge')}
         </Badge>
@@ -1156,6 +1649,32 @@ function CtSystemTemplateCard({
   );
 }
 
+/** 快速部署默认镜像的星标开关：卡片与列表共用，同一个动作只有一套说法 */
+function FeaturedStar({
+  on,
+  disabled,
+  onToggle,
+}: {
+  on: boolean;
+  disabled?: boolean;
+  onToggle: () => void;
+}) {
+  const t = useT();
+  return (
+    <IconButton
+      label={
+        on ? t('templates.featuredRemove') : t('templates.featuredAdd')
+      }
+      className={`tpl-feature-toggle${on ? ' is-on' : ''}`}
+      aria-pressed={on}
+      disabled={disabled}
+      onClick={onToggle}
+    >
+      <IconStar size={15} />
+    </IconButton>
+  );
+}
+
 function TemplateCard({
   template,
   family,
@@ -1164,6 +1683,9 @@ function TemplateCard({
   onClone,
   onDelete,
   onOpen,
+  featured = false,
+  featuredBusy = false,
+  onToggleFeatured,
 }: {
   template: TemplateItem;
   /** 分组时算好的家族：卡片头像、家族色条都用它 */
@@ -1173,6 +1695,11 @@ function TemplateCard({
   onClone: () => void;
   onDelete: () => void;
   onOpen: () => void;
+  /** 是否已勾选为快速部署默认镜像 */
+  featured?: boolean;
+  featuredBusy?: boolean;
+  /** 不传 = 不显示星标（普通用户 / 容器模板） */
+  onToggleFeatured?: () => void;
 }) {
   const t = useT();
   const tags = parseTags(template.tags);
@@ -1191,6 +1718,13 @@ function TemplateCard({
             {template.connection_name ? ` · ${template.connection_name}` : ''}
           </span>
         </div>
+        {onToggleFeatured ? (
+          <FeaturedStar
+            on={featured}
+            disabled={featuredBusy}
+            onToggle={onToggleFeatured}
+          />
+        ) : null}
         {/* 类型由标签页区分，卡片上只标「模板」 */}
         <Badge variant="accent" size="sm">
           {t('templates.badge')}
@@ -1449,6 +1983,7 @@ function CloneTemplateDialog({
               target_storage: targetStorage || undefined,
               target_node: targetNode || undefined,
               description: description || undefined,
+              confirm: true,
             },
             template.connection_id,
           ),

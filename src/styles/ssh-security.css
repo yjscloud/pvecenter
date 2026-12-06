@@ -1,0 +1,2140 @@
+/* ==========================================================================
+   pvecenter — SSH 安全（监测数据 / 主机与告警配置）
+
+   与「端口进程」页同一套版式语言：
+     · 顶栏一条读数带，结论压成一条可操作的细条；
+     · 监测页四个视图（攻击来源 / 封禁防护 / 登录活动 / 已知 IP）共用一张
+       面板，视图切换、筛选、搜索都在面板标题行；
+     · 配置页受管主机一张表，本机、公钥、接入步骤收到表下的发丝线分节；
+     · 行高按 12–13px 字阶收紧，数字与地址是视觉重点，说明退到辅助灰。
+
+   度量：字阶只用 11 / 12 / 13 三档（不再出现 10.5、11.5 这种半像素值，
+   小字在某些缩放比下会发虚），间距统一落在 4px 的倍数上，各板块从同一处
+   起笔 —— 面板标题、表头、单元格的左边界都对齐到同一条 16px 内衬线。
+
+   语义色仍走主题令牌（--danger / --warning / --success / --accent），
+   不写死色值，深浅色都只换令牌取值。
+   ========================================================================== */
+
+.page.sshs-page {
+  --sshs-gap: 16px;
+  /* 面板 / 表格的统一内衬：标题、表头、单元格从同一条线起笔 */
+  --sshs-gutter: 16px;
+  --page-gap: var(--sshs-gap);
+}
+
+.page.sshs-page .page-header {
+  align-items: center;
+  gap: 12px 18px;
+}
+
+.page.sshs-page .page-subtitle {
+  margin-top: 2px;
+  font-size: var(--font-size-sm);
+  line-height: 1.6;
+}
+
+/* ------------------------------------------------------------------ 顶栏
+   模块切换（监测 / 配置）是页签条（.tabbar，见 layout.css），作用域选择与
+   状态说明放在页签右侧：.sshs-topbar-note 里是一句句可折行的短读数。 */
+.sshs-page .tabbar-side .select-wrap {
+  min-width: 190px;
+  max-width: 260px;
+}
+
+/* 作用域选择器是一个「可输入的下拉框」，组件只给了放大镜。
+   补一个箭头，让它同时读得出「点开能换主机」—— 否则会被当成纯搜索框。 */
+.sshs-page .tabbar-side .input-wrap::after {
+  content: '';
+  flex: none;
+  width: 6px;
+  height: 6px;
+  border-right: 1.5px solid var(--text-muted);
+  border-bottom: 1.5px solid var(--text-muted);
+  transform: rotate(45deg) translate(-1px, -1px);
+  transition: transform var(--transition-fast);
+  pointer-events: none;
+}
+
+.sshs-page .tabbar-side .target-select.is-open .input-wrap::after {
+  transform: rotate(225deg) translate(-1px, -1px);
+}
+
+.sshs-topbar-note {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px 10px;
+  flex-wrap: wrap;
+  min-width: 0;
+  color: var(--text-secondary);
+  font-size: var(--font-size-sm);
+  font-variant-numeric: tabular-nums;
+}
+
+.sshs-topbar-note > span {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  white-space: nowrap;
+}
+
+/* 读数之间用一条极淡的竖线分开：一串日期 / 窗口 / 来源挤在一起时，
+   没有分隔就只能靠猜哪几个字属于同一项。 */
+.sshs-topbar-note > span + span::before {
+  content: '';
+  flex: none;
+  width: 1px;
+  height: 10px;
+  margin-right: 9px;
+  background: currentColor;
+  opacity: 0.22;
+}
+
+.sshs-topbar-note .is-ok {
+  color: var(--success);
+}
+
+.sshs-topbar-note .is-warn {
+  color: var(--warning);
+}
+
+.sshs-topbar-note .is-live {
+  color: var(--accent);
+}
+
+/* ------------------------------------------------------------------ 读数带 */
+.sshs-statbar {
+  display: flex;
+  align-items: stretch;
+  min-width: 0;
+  background: var(--bg-surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  box-shadow: var(--shadow-sm);
+  overflow-x: auto;
+  scrollbar-width: thin;
+}
+
+.sshs-stat {
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  gap: 2px;
+  flex: 1 1 0;
+  min-width: 104px;
+  padding: 10px 16px;
+  border-left: 1px solid var(--border-muted);
+}
+
+.sshs-stat:first-child {
+  border-left: 0;
+}
+
+.sshs-stat-value {
+  color: var(--text-primary);
+  font-size: 20px;
+  font-weight: 600;
+  line-height: 1.1;
+  letter-spacing: -0.01em;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.sshs-stat-label {
+  color: var(--text-secondary);
+  font-size: 11px;
+  line-height: 1.3;
+  white-space: nowrap;
+}
+
+.sshs-stat.is-accent .sshs-stat-value {
+  color: var(--accent);
+}
+
+.sshs-stat.is-warning .sshs-stat-value {
+  color: var(--warning);
+}
+
+.sshs-stat.is-danger .sshs-stat-value {
+  color: var(--danger);
+}
+
+.sshs-stat.is-success .sshs-stat-value {
+  color: var(--success);
+}
+
+.sshs-statbar-note {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  flex: 0 0 auto;
+  padding: 0 16px;
+  border-left: 1px solid var(--border-muted);
+  color: var(--text-secondary);
+  font-size: var(--font-size-sm);
+  white-space: nowrap;
+}
+
+/* ------------------------------------------------------------------ 结论条
+   一句话 + 一个动作；tone 只染左侧竖线与图标，不铺整块底色。 */
+.sshs-verdictbar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  padding: 8px 12px;
+  border: 1px solid var(--border);
+  border-left: 3px solid var(--text-muted);
+  border-radius: var(--radius);
+  background: var(--bg-surface);
+  box-shadow: var(--shadow-sm);
+}
+
+.sshs-verdictbar.is-accent {
+  border-left-color: var(--accent);
+  background: linear-gradient(90deg, var(--accent-dim), transparent 32%), var(--bg-surface);
+}
+
+.sshs-verdictbar.is-success {
+  border-left-color: var(--success);
+  background: linear-gradient(90deg, var(--success-dim), transparent 32%), var(--bg-surface);
+}
+
+.sshs-verdictbar.is-warn {
+  border-left-color: var(--warning);
+  background: linear-gradient(90deg, var(--warning-dim), transparent 32%), var(--bg-surface);
+}
+
+.sshs-verdictbar.is-danger {
+  border-left-color: var(--danger);
+  background: linear-gradient(90deg, var(--danger-dim), transparent 32%), var(--bg-surface);
+}
+
+.sshs-verdictbar-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  width: 24px;
+  height: 24px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-hover);
+  color: var(--text-secondary);
+}
+
+.sshs-verdictbar.is-accent .sshs-verdictbar-icon {
+  background: var(--accent-dim);
+  color: var(--accent);
+}
+
+.sshs-verdictbar.is-success .sshs-verdictbar-icon {
+  background: var(--success-dim);
+  color: var(--success);
+}
+
+.sshs-verdictbar.is-warn .sshs-verdictbar-icon {
+  background: var(--warning-dim);
+  color: var(--warning);
+}
+
+.sshs-verdictbar.is-danger .sshs-verdictbar-icon {
+  background: var(--danger-dim);
+  color: var(--danger);
+}
+
+.sshs-verdictbar-title {
+  flex: none;
+  color: var(--text-primary);
+  font-size: var(--font-size-base);
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.sshs-verdictbar-text {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-secondary);
+  font-size: var(--font-size-sm);
+  line-height: 1.5;
+}
+
+.sshs-verdictbar-action {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+}
+
+/* 细条里的动作只是「下一步」，不该和页面主按钮一样高 */
+.sshs-verdictbar-action .btn {
+  height: 28px;
+}
+
+/* ------------------------------------------------------------------ 面板
+   标题层级只到 --font-size-md（14px）：与全局 .card-title 同高。
+   以前这里是 16px，比应用里所有卡片标题都大，和其他面板并排时只有它「鼓」出来。 */
+.sshs-panel {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  background: var(--bg-surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  box-shadow: var(--shadow-sm);
+  overflow: hidden;
+}
+
+.sshs-panel-head {
+  display: flex;
+  align-items: center;
+  gap: 8px 12px;
+  flex-wrap: wrap;
+  min-width: 0;
+  padding: 12px var(--sshs-gutter, 16px);
+  border-bottom: 1px solid var(--border-muted);
+}
+
+.sshs-panel-title {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 7px;
+  margin: 0;
+  color: var(--text-primary);
+  font-size: var(--font-size-md);
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.sshs-panel-note {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-secondary);
+  font-size: var(--font-size-sm);
+}
+
+/* 计数徽标：比正文小一档，避免和标题一样重 */
+.sshs-count {
+  padding: 0 7px;
+  border-radius: var(--radius-pill);
+  background: var(--bg-hover);
+  color: var(--text-secondary);
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 17px;
+  font-variant-numeric: tabular-nums;
+}
+
+.sshs-tools {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-left: auto;
+  min-width: 0;
+  /* 工具组内部不换行：宁可整组落到下一行，也不让「添加主机」单独掉到
+     搜索框下面。窄屏（≤767）再放开，让搜索框独占一行。 */
+  flex-wrap: nowrap;
+}
+
+.sshs-search {
+  flex: 0 1 220px;
+  min-width: 150px;
+}
+
+.sshs-search .input-wrap {
+  width: 100%;
+  height: 30px;
+}
+
+.sshs-panel-body {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+  padding: 14px var(--sshs-gutter, 16px);
+}
+
+/* 面板内的分节：不做第二层卡片，只用一条发丝线 */
+.sshs-panel-sub {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  padding: 4px var(--sshs-gutter, 16px) 14px;
+  border-top: 1px solid var(--border);
+}
+
+.sshs-sub-head {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  flex-wrap: wrap;
+  min-width: 0;
+  padding: 12px 0 6px;
+}
+
+/* 这一节在表格下方，与面板标题同级（14px）—— 它靠发丝线 + 说明文字与上方
+   表格区分；再降一档就会和主机名同大，用户翻到底部认不出换了主题。 */
+.sshs-sub-title {
+  margin: 0;
+  color: var(--text-primary);
+  font-size: var(--font-size-md);
+  font-weight: 600;
+  letter-spacing: 0;
+}
+
+.sshs-sub-note {
+  min-width: 0;
+  max-width: 72ch;
+  color: var(--text-secondary);
+  font-size: var(--font-size-sm);
+  line-height: 1.65;
+}
+
+.sshs-panel-sub .sshcfg-row,
+.sshs-panel-sub .sshcfg-disclosure {
+  padding-top: 10px;
+  padding-bottom: 4px;
+  border-top: 1px solid var(--border-muted);
+}
+
+/* ------------------------------------------------------------------ 筛选片 */
+.sshs-chiptabs {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.sshs-chiptab {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 28px;
+  padding: 0 10px;
+  border: 1px solid transparent;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text-secondary);
+  font-family: inherit;
+  font-size: var(--font-size-sm);
+  white-space: nowrap;
+  transition:
+    background var(--transition-fast),
+    color var(--transition-fast);
+}
+
+.sshs-chiptab:hover {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+
+/* 选中的筛选片只染底色与字色，不描边：它是「视图内的一个条件」，
+   层级要低于上方的视图切换，实心边框会让三行导航看起来一样重。 */
+.sshs-chiptab.is-active {
+  background: var(--accent-dim);
+  color: var(--accent);
+  font-weight: 500;
+}
+
+.sshs-chiptab em {
+  min-width: 16px;
+  padding: 0 4px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-hover);
+  color: var(--text-muted);
+  font-size: 11px;
+  font-style: normal;
+  line-height: 15px;
+  font-variant-numeric: tabular-nums;
+  text-align: center;
+}
+
+.sshs-chiptab.is-active em {
+  background: color-mix(in srgb, var(--accent) 14%, transparent);
+  color: var(--accent);
+}
+
+.sshs-chiptab.is-danger:not(.is-active) em {
+  background: var(--danger-dim);
+  color: var(--danger);
+}
+
+.sshs-chiptab.is-warning:not(.is-active) em {
+  background: var(--warning-dim);
+  color: var(--warning);
+}
+
+.sshs-chiptab:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+/* ------------------------------------------------------------------ 表格 */
+.sshs-tablewrap {
+  min-width: 0;
+}
+
+/* 面板已有一层外框：表格去掉自己的边框与圆角 */
+.sshs-tablewrap .table-container {
+  border: 0;
+  border-radius: 0;
+}
+
+.sshs-tablewrap .table {
+  min-width: 640px;
+}
+
+.sshs-tablewrap .table thead th {
+  background: var(--bg-elevated);
+  color: var(--text-secondary);
+  font-size: var(--font-size-sm);
+  font-weight: 500;
+  letter-spacing: 0;
+  padding: 9px var(--sshs-gutter, 16px);
+}
+
+/* 表头里的排序按钮默认是 600，和不可排序的列放在一起会一深一浅；
+   统一成 500，靠箭头而不是字重表达「这列可以点」。 */
+.sshs-tablewrap .th-sort-btn {
+  font-weight: 500;
+}
+
+/* 未排序时的双向箭头自带 0.35 透明度，缩到 12px 后几乎看不见，
+   远看像一串省略号；抬到 0.55 才读得出「可排序」。 */
+.sshs-tablewrap .th-sort-icon svg {
+  opacity: 0.55;
+}
+
+.sshs-tablewrap .table tbody tr {
+  transition: background var(--transition-fast);
+}
+
+/* 主机 / 凭据两列装的是两行内容：上下 9px 让单行落到 ~56px，
+   既比单行数据表松，也不会像 12px 那样把整张表撑得发虚。
+   选择器带上 .sshs-tablewrap 是为了压过通用 .table-dense 的 6px。 */
+.sshs-tablewrap .sshs-hosts-table tbody td {
+  padding: 9px var(--sshs-gutter, 16px);
+}
+
+/* 单元格与表头用同一条内衬线：以前正文是 10px、表头是 16px，
+   同一列的字会差半个字宽，整张表看起来是歪的。 */
+.sshs-tablewrap .table-dense tbody td {
+  padding: 8px var(--sshs-gutter, 16px);
+}
+
+/* 主机表是「配置清单」而不是报表：去掉斑马纹，只留发丝线与悬停底色 */
+.sshs-hosts-table tbody tr:nth-child(even) {
+  background: transparent;
+}
+
+/* 行悬停只换底色。左侧那条 2px 强调线是「这一行能点」的暗示，
+   放进不可点的监测表里会让人以为点一下能展开 —— 只留给主机表。 */
+.sshs-tablewrap .table tbody tr:hover {
+  background: var(--bg-hover);
+}
+
+.sshs-tablewrap .sshs-hosts-table tbody tr.is-clickable:hover {
+  box-shadow: inset 2px 0 0 var(--accent);
+}
+
+.sshs-tablewrap .pagination {
+  margin: 0;
+  padding: 8px 16px;
+  border: 0;
+  border-top: 1px solid var(--border-muted);
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+}
+
+.sshs-tablewrap .table-container-empty {
+  border: 0;
+}
+
+/* ------------------------------------------------------------------ 行内件 */
+.sshs-ip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.sshs-ip > .mono {
+  color: var(--text-primary);
+  font-size: 12px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+.sshs-ident {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.sshs-ident > .mono {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-primary);
+  font-size: var(--font-size-base);
+  font-weight: 500;
+}
+
+.sshs-cell-strong {
+  color: var(--text-primary);
+  font-size: var(--font-size-base);
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+}
+
+/* 主机名旁的「面板下发 / pve/108」：只做辅助辨识，字号跟元信息同档、
+   高度略低于正文行，不能和主机名争视觉重量。 */
+.sshs-tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 18px;
+  padding: 0 6px;
+  border: 1px solid transparent;
+  border-radius: var(--radius-pill);
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1;
+  white-space: nowrap;
+}
+
+.sshs-tag.is-danger {
+  color: var(--danger);
+  background: var(--danger-dim);
+  border-color: color-mix(in srgb, var(--danger) 20%, transparent);
+}
+
+.sshs-tag.is-warn {
+  color: var(--warning);
+  background: var(--warning-dim);
+  border-color: color-mix(in srgb, var(--warning) 20%, transparent);
+}
+
+.sshs-tag.is-ok {
+  color: var(--success);
+  background: var(--success-dim);
+  border-color: color-mix(in srgb, var(--success) 20%, transparent);
+}
+
+.sshs-tag.is-muted {
+  color: var(--text-muted);
+  background: var(--bg-hover);
+}
+
+.sshs-tag-dot {
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: currentColor;
+}
+
+.sshs-vol {
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  width: 100%;
+}
+
+.sshs-vol-track {
+  flex: 1 1 auto;
+  min-width: 28px;
+  max-width: 74px;
+  height: 4px;
+  border-radius: var(--radius-pill);
+  overflow: hidden;
+  background: var(--bg-hover);
+}
+
+.sshs-vol-fill {
+  display: block;
+  height: 100%;
+  border-radius: inherit;
+  background: var(--accent);
+}
+
+.sshs-vol-fill.is-high {
+  background: var(--danger);
+}
+
+.sshs-vol-num {
+  min-width: 34px;
+  color: var(--text-primary);
+  font-size: 12px;
+  font-weight: 600;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
+.sshs-vol-num.is-high {
+  color: var(--danger);
+}
+
+.sshs-users {
+  display: block;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-secondary);
+  font-size: var(--font-size-sm);
+}
+
+.sshs-acts {
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+/* 行内次要操作压成无边框小按钮，避免右侧出现三四个描边块。
+   高度 28px、字号 12px：24px / 11px 的点击目标太小，也读不清。 */
+.sshs-tablewrap .sshs-acts .btn {
+  height: 28px;
+  padding: 0 8px;
+  border-color: transparent;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: var(--font-size-sm);
+  font-weight: 500;
+}
+
+/* 文字动作（「测试」）与右侧图标组之间拉开一点距离，五个元素均匀铺开
+   会显得散；用一条极淡的竖线做分隔，视觉上收成一个动作区。 */
+.sshs-tablewrap .sshs-acts .sshs-act-text {
+  margin-right: 2px;
+  position: relative;
+}
+
+.sshs-tablewrap .sshs-acts .sshs-act-text::after {
+  content: '';
+  position: absolute;
+  top: 50%;
+  right: -5px;
+  width: 1px;
+  height: 12px;
+  background: var(--border-muted);
+  transform: translateY(-50%);
+}
+
+.sshs-tablewrap .sshs-acts .btn:hover:not(:disabled) {
+  border-color: transparent;
+  background: var(--accent-dim);
+  color: var(--accent);
+}
+
+.sshs-tablewrap .sshs-acts .btn-danger {
+  color: var(--danger);
+}
+
+.sshs-tablewrap .sshs-acts .btn-danger:hover:not(:disabled) {
+  background: var(--danger-dim);
+  color: var(--danger);
+}
+
+.sshs-muted {
+  color: var(--text-muted);
+  font-size: var(--font-size-sm);
+}
+
+.sshs-empty {
+  margin: 0;
+  color: var(--text-muted);
+  font-size: var(--font-size-xs);
+  line-height: 1.6;
+}
+
+.sshs-loading {
+  margin: 0;
+  padding: 4px 0;
+  color: var(--text-secondary);
+  font-size: var(--font-size-sm);
+}
+
+.sshs-empty-block {
+  flex-direction: row;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px 14px;
+  flex-wrap: wrap;
+}
+
+.sshs-empty-block .sshs-empty {
+  flex: 1 1 260px;
+}
+
+.sshs-filter-empty {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin: 0;
+  padding: 2px 0;
+  color: var(--text-secondary);
+  font-size: var(--font-size-sm);
+}
+
+.sshs-linkbtn {
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--accent);
+  font: inherit;
+  font-size: var(--font-size-sm);
+  cursor: pointer;
+}
+
+.sshs-linkbtn:hover {
+  text-decoration: underline;
+}
+
+.sshs-linkbtn:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+  border-radius: 2px;
+}
+
+/* ------------------------------------------------------------------ 顶部状态 */
+.sshs-state {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  color: var(--text-secondary);
+  font-size: var(--font-size-sm);
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.sshs-state.is-ok {
+  color: var(--success);
+}
+
+.sshs-state.is-warn {
+  color: var(--warning);
+}
+
+.sshs-state.is-danger {
+  color: var(--danger);
+}
+
+.sshs-state.is-off {
+  color: var(--text-muted);
+}
+
+.sshs-state-dot,
+.sshs-dot {
+  flex: none;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: currentColor;
+}
+
+/* ------------------------------------------------------------------ 封禁防护 */
+.sshs-f2b {
+  gap: 10px;
+}
+
+.sshs-f2b-bar {
+  display: flex;
+  align-items: center;
+  gap: 6px 12px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.sshs-f2b-note {
+  min-width: 0;
+  color: var(--text-muted);
+  font-size: var(--font-size-sm);
+  font-variant-numeric: tabular-nums;
+}
+
+.sshs-f2b-action {
+  margin-left: auto;
+}
+
+.sshs-statline {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  border: 1px solid var(--border-muted);
+  border-radius: var(--radius);
+  background: var(--bg-elevated);
+  overflow: hidden;
+}
+
+.sshs-statline > div {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  padding: 8px 12px;
+}
+
+.sshs-statline > div + div {
+  border-left: 1px solid var(--border-muted);
+}
+
+.sshs-statline b {
+  color: var(--text-primary);
+  font-size: 16px;
+  font-weight: 600;
+  line-height: 1.2;
+  letter-spacing: -0.01em;
+  font-variant-numeric: tabular-nums;
+}
+
+.sshs-statline b.is-danger {
+  color: var(--danger);
+}
+
+.sshs-statline span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-muted);
+  font-size: 11px;
+}
+
+.sshs-jails {
+  display: flex;
+  flex-direction: column;
+  border: 1px solid var(--border-muted);
+  border-radius: var(--radius);
+  overflow: hidden;
+}
+
+.sshs-jail + .sshs-jail {
+  border-top: 1px solid var(--border-muted);
+}
+
+.sshs-jail-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  margin: 0;
+  padding: 9px 12px;
+  border: 0;
+  background: none;
+  font: inherit;
+  color: inherit;
+  text-align: left;
+  cursor: pointer;
+  transition: background var(--transition-fast);
+}
+
+.sshs-jail-head:hover {
+  background: var(--bg-hover);
+}
+
+.sshs-jail.is-open .sshs-jail-head {
+  background: var(--bg-elevated);
+}
+
+.sshs-jail-head:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+
+.sshs-jail-icon {
+  display: inline-flex;
+  flex: none;
+  color: var(--text-muted);
+}
+
+.sshs-jail-head:hover .sshs-jail-icon,
+.sshs-jail.is-open .sshs-jail-icon {
+  color: var(--accent);
+}
+
+.sshs-jail-main {
+  flex: 1;
+  min-width: 0;
+}
+
+.sshs-jail-name {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  color: var(--text-primary);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.sshs-jail-sub {
+  display: block;
+  margin-top: 2px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-muted);
+  font-size: var(--font-size-sm);
+  line-height: 1.45;
+  font-variant-numeric: tabular-nums;
+}
+
+.sshs-jail-num {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  flex: none;
+  min-width: 44px;
+  line-height: 1.15;
+}
+
+.sshs-jail-num b {
+  color: var(--text-primary);
+  font-size: 15px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+  font-variant-numeric: tabular-nums;
+}
+
+.sshs-jail-num b.is-danger {
+  color: var(--danger);
+}
+
+.sshs-jail-num span {
+  color: var(--text-muted);
+  font-size: 11px;
+  white-space: nowrap;
+}
+
+.sshs-jail-chevron {
+  display: inline-flex;
+  flex: none;
+  color: var(--text-muted);
+  transition: transform var(--transition);
+}
+
+.sshs-jail.is-open .sshs-jail-chevron {
+  transform: rotate(180deg);
+}
+
+.sshs-jail-body {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 2px 12px 12px 38px;
+  border-top: 1px solid var(--border-muted);
+  margin-top: 8px;
+}
+
+.sshs-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 24px;
+  padding: 0 4px 0 8px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-pill);
+  background: var(--bg-surface);
+  color: var(--text-secondary);
+  font-family: var(--font-mono);
+  font-size: var(--font-size-sm);
+}
+
+.sshs-chip-x {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: none;
+  color: var(--text-muted);
+  cursor: pointer;
+}
+
+.sshs-chip-x:hover:not(:disabled) {
+  background: var(--danger-dim);
+  color: var(--danger);
+}
+
+.sshs-chip-x:disabled {
+  cursor: not-allowed;
+  opacity: 0.4;
+}
+
+.sshs-chip-x:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+/* 手动封禁：输入框 + 按钮一行，提示独占下一行。
+   Input 外面始终有一层 .field（即使没有标签），flex 尺寸要挂在它身上 ——
+   挂在 .input-wrap 上时，那一层是纵向 flex，flex-basis 会被当成高度，
+   输入框会被拉成一整块大方框。 */
+.sshs-banbar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding-top: 12px;
+  border-top: 1px dashed var(--border-muted);
+}
+
+.sshs-banbar .field {
+  flex: 0 1 280px;
+  min-width: 0;
+}
+
+.sshs-banbar .input-wrap {
+  height: 32px;
+}
+
+.sshs-banbar .btn {
+  height: 32px;
+}
+
+.sshs-banbar-hint {
+  flex: 1 1 200px;
+  color: var(--text-muted);
+  font-size: var(--font-size-sm);
+  line-height: 1.5;
+}
+
+.sshs-jail-form {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+  padding-top: 10px;
+  border-top: 1px solid var(--border-muted);
+}
+
+.sshs-jail-form-head {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  flex-wrap: wrap;
+  color: var(--text-primary);
+  font-size: var(--font-size-sm);
+  font-weight: 600;
+}
+
+.sshs-jail-form-head span {
+  color: var(--text-muted);
+  font-size: 11px;
+  font-weight: 400;
+}
+
+.sshs-fields {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr)) auto;
+  gap: 9px;
+  align-items: end;
+}
+
+.sshs-fields > .btn {
+  justify-self: start;
+}
+
+/* ------------------------------------------------------------------ 折叠区 */
+.sshs-fold {
+  min-width: 0;
+  border-top: 1px solid var(--border-muted);
+}
+
+.sshs-fold > summary {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  padding: 9px 0;
+  list-style: none;
+  cursor: pointer;
+}
+
+.sshs-fold > summary::-webkit-details-marker {
+  display: none;
+}
+
+.sshs-fold > summary:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+  border-radius: var(--radius-sm);
+}
+
+.sshs-fold-title {
+  color: var(--text-primary);
+  font-size: var(--font-size-base);
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.sshs-fold-note {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-muted);
+  font-size: var(--font-size-sm);
+}
+
+.sshs-fold-caret {
+  flex: none;
+  margin-left: auto;
+  color: var(--text-muted);
+  transition: transform var(--transition);
+}
+
+.sshs-fold[open] .sshs-fold-caret {
+  transform: rotate(180deg);
+}
+
+.sshs-fold-body {
+  padding: 2px 0 6px;
+}
+
+/* ------------------------------------------------------------------ 告警策略 */
+.sshs-policy {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1.2fr) minmax(0, 1.1fr);
+  min-width: 0;
+  border: 1px solid var(--border-muted);
+  border-radius: var(--radius);
+  background: var(--bg-surface);
+  overflow: hidden;
+}
+
+.sshs-policy-cell {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+  padding: 10px 12px;
+}
+
+.sshs-policy-cell + .sshs-policy-cell {
+  border-left: 1px solid var(--border-muted);
+}
+
+.sshs-policy-head {
+  display: flex;
+  align-items: baseline;
+  gap: 4px 10px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.sshs-policy-title {
+  color: var(--text-primary);
+  font-size: var(--font-size-sm);
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.sshs-policy-note {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-muted);
+  font-size: 11px;
+}
+
+.sshs-policy-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding-top: 10px;
+  border-top: 1px solid var(--border-muted);
+}
+
+.sshs-switchlist {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.sshs-grid2 {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 9px 12px;
+  min-width: 0;
+}
+
+.sshs-grid3 {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 9px;
+  min-width: 0;
+}
+
+.sshs-card-tools {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.sshs-note {
+  margin: 0;
+  color: var(--text-muted);
+  font-size: var(--font-size-sm);
+  line-height: 1.55;
+}
+
+.sshs-dirty {
+  color: var(--warning);
+  font-size: var(--font-size-sm);
+  font-weight: 600;
+}
+
+/* ------------------------------------------------------------------ 脚注 */
+.sshs-footnote {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  margin: 0;
+  padding: 0 2px;
+  color: var(--text-muted);
+  font-size: var(--font-size-sm);
+  line-height: 1.6;
+}
+
+.sshs-footnote svg {
+  flex: none;
+  margin-top: 1px;
+}
+
+/* ------------------------------------------------------------------ 配置页：主机表 */
+.sshs-host {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+/* 整行可点（状态 / 操作列除外）：悬停或键盘聚焦时把主机名与箭头提成主色 */
+.sshs-hosts-table tbody tr.is-clickable:hover .sshs-host-name,
+.sshs-hosts-table tbody tr.is-clickable:hover .sshs-host-caret {
+  color: var(--accent);
+}
+
+.sshs-hosts-table tbody tr.is-clickable:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+
+.sshs-host-caret {
+  flex: none;
+  color: var(--text-muted);
+  transition: color var(--transition-fast);
+}
+
+.sshs-host-name {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  /* 名称行不换行：长主机名自己省略，标签始终留在同一行。
+     允许换行的话，一个长名字会把 pve/106 顶到下一行，整行从两行变三行。 */
+  flex-wrap: nowrap;
+  min-width: 0;
+  color: var(--text-primary);
+  /* 13px：比分区标题低一档，比正文高一档 —— 一行里唯一该被锁定的锚点 */
+  font-size: var(--font-size-base);
+  font-weight: 600;
+  line-height: 1.35;
+}
+
+/* 名称先省略再换行：两行式单元格的高度不能被长主机名撑成三行 */
+.sshs-host-title {
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sshs-host-meta {
+  display: flex;
+  align-items: baseline;
+  gap: 3px 12px;
+  flex-wrap: wrap;
+  min-width: 0;
+  color: var(--text-secondary);
+  font-size: var(--font-size-sm);
+  line-height: 1.5;
+}
+
+/* 地址永远不参与「先换行」的竞争：它是这一行的身份证，被挤到第二行
+   意味着整行要从两行变三行。时限缩其它元信息，必要时让它们整体下移。 */
+.sshs-addr {
+  display: inline-flex;
+  align-items: baseline;
+  min-width: 0;
+  flex: 0 1 auto;
+  color: var(--text-primary);
+  font-size: var(--font-size-sm);
+  white-space: nowrap;
+}
+
+.sshs-addr-user {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.sshs-addr-port {
+  flex: none;
+  color: var(--text-muted);
+}
+
+/* 时间 / 日志来源 / 归属：同一次序的次要信息，用弱化色区分层级 */
+.sshs-meta-item {
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+
+.sshs-authline {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.sshs-badges {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+/* 常态标记（认证方式 / 指纹已确认）：只染色不描边。
+   一行里每行都挂两三个带边框胶囊，整张表看起来就像一排按钮 ——
+   边框留给真正需要被框出来的异常态。 */
+.sshs-mark {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  color: var(--text-secondary);
+  font-size: var(--font-size-sm);
+  font-weight: 500;
+  line-height: 1;
+  white-space: nowrap;
+}
+
+.sshs-mark svg {
+  flex: none;
+  color: var(--text-muted);
+}
+
+.sshs-mark.is-ok {
+  color: var(--success);
+}
+
+.sshs-mark.is-ok svg {
+  color: currentColor;
+}
+
+/* 异常 / 需要强调时才用胶囊：图标 + 文案，靠底色与字色分语义。 */
+.sshs-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 20px;
+  padding: 0 7px;
+  border: 1px solid var(--border-muted);
+  border-radius: var(--radius-pill);
+  background: var(--bg-hover);
+  color: var(--text-secondary);
+  font-size: var(--font-size-sm);
+  font-weight: 500;
+  line-height: 1;
+  white-space: nowrap;
+}
+
+.sshs-pill svg {
+  flex: none;
+}
+
+/* 行内的轻量动作（信任指纹 / 重新信任）：不是按钮块，而是一句可点的文字。
+   它跟在指纹状态后面，层级必须低于状态本身，否则整行又会冒出第二个焦点。 */
+.sshs-inline-act {
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--accent);
+  font: inherit;
+  font-size: var(--font-size-sm);
+  line-height: 1;
+  cursor: pointer;
+  white-space: nowrap;
+  border-bottom: 1px solid color-mix(in srgb, var(--accent) 30%, transparent);
+  transition:
+    color var(--transition-fast),
+    border-color var(--transition-fast);
+}
+
+.sshs-inline-act:hover {
+  color: var(--accent-hover);
+  border-bottom-color: currentColor;
+}
+
+.sshs-inline-act.is-danger {
+  color: var(--danger);
+  border-bottom-color: color-mix(in srgb, var(--danger) 30%, transparent);
+}
+
+.sshs-inline-act:disabled {
+  color: var(--text-muted);
+  border-bottom-color: transparent;
+  cursor: not-allowed;
+}
+
+.sshs-inline-act:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+  border-radius: 2px;
+}
+
+.sshs-pill.is-quiet {
+  border-color: transparent;
+  background: transparent;
+  color: var(--text-muted);
+}
+
+.sshs-pill.is-ok {
+  border-color: color-mix(in srgb, var(--success) 22%, transparent);
+  background: var(--success-dim);
+  color: var(--success);
+}
+
+.sshs-pill.is-warn {
+  border-color: color-mix(in srgb, var(--warning) 22%, transparent);
+  background: var(--warning-dim);
+  color: var(--warning);
+}
+
+.sshs-pill.is-danger {
+  border-color: color-mix(in srgb, var(--danger) 24%, transparent);
+  background: var(--danger-dim);
+  color: var(--danger);
+  font-weight: 600;
+}
+
+.sshs-pill.is-off {
+  color: var(--text-muted);
+}
+
+/* 启用 / 停用：只留状态灯 + 文字，不铺底色 —— 一列绿底胶囊会盖掉
+   「指纹已确认 / 未确认 / 未设置凭据」这些真正需要被扫到的东西。
+   有状态灯做第二重编码，字重不必到 600。 */
+.sshs-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  color: var(--success);
+  font-size: var(--font-size-sm);
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+.sshs-status .sshs-state-dot {
+  width: 6px;
+  height: 6px;
+}
+
+.sshs-status.is-off {
+  color: var(--text-muted);
+}
+
+/* ------------------------------------------------------------------ 接入步骤 */
+.sshs-guide {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px 18px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  counter-reset: sshs-guide;
+}
+
+.sshs-guide li {
+  position: relative;
+  padding-left: 24px;
+  color: var(--text-secondary);
+  font-size: var(--font-size-sm);
+  line-height: 1.7;
+}
+
+.sshs-guide li::before {
+  counter-increment: sshs-guide;
+  content: counter(sshs-guide);
+  position: absolute;
+  left: 0;
+  top: 3px;
+  display: grid;
+  place-items: center;
+  width: 17px;
+  height: 17px;
+  border-radius: 50%;
+  background: var(--accent-dim);
+  color: var(--accent);
+  font-size: 11px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
+
+/* ------------------------------------------------------------------ 共用行
+   LocalHostCard / PanelKeyCard 两个组件两页之外也在用，类名保持 sshcfg-*。 */
+.sshcfg-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+
+.sshcfg-row-icon {
+  display: inline-flex;
+  flex: none;
+  color: var(--text-muted);
+}
+
+.sshcfg-row-text {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  flex: 1;
+  min-width: 0;
+}
+
+.sshcfg-row-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  color: var(--text-primary);
+  font-size: var(--font-size-base);
+  font-weight: 600;
+  line-height: 1.35;
+}
+
+.sshcfg-row-desc {
+  margin: 0;
+  max-width: 72ch;
+  color: var(--text-secondary);
+  font-size: var(--font-size-sm);
+  line-height: 1.65;
+}
+
+.sshcfg-row-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: none;
+}
+
+.sshcfg-state {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  color: var(--text-secondary);
+  font-size: var(--font-size-sm);
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+.sshcfg-state.is-ok {
+  color: var(--success);
+}
+
+.sshcfg-state.is-warn {
+  color: var(--warning);
+}
+
+.sshcfg-state.is-off {
+  color: var(--text-muted);
+}
+
+.sshcfg-state-dot {
+  flex: none;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: currentColor;
+}
+
+.sshcfg-readonly {
+  flex: none;
+  color: var(--text-secondary);
+  font-size: var(--font-size-sm);
+}
+
+.sshcfg-disclosure {
+  min-width: 0;
+}
+
+.sshcfg-disclosure-head {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  width: 100%;
+  margin: 0;
+  padding: 2px 0;
+  border: 0;
+  background: none;
+  font: inherit;
+  color: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.sshcfg-disclosure-head:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+  border-radius: var(--radius-sm);
+}
+
+.sshcfg-disclosure-head:hover .sshcfg-row-icon,
+.sshcfg-disclosure.is-open .sshcfg-row-icon {
+  color: var(--accent);
+}
+
+.sshcfg-disclosure-chevron {
+  display: inline-flex;
+  flex: none;
+  color: var(--text-muted);
+  transition: transform var(--transition);
+}
+
+.sshcfg-disclosure.is-open .sshcfg-disclosure-chevron {
+  transform: rotate(180deg);
+}
+
+.sshcfg-disclosure-body {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+  padding: 9px 0 4px 25px;
+}
+
+.sshcfg-disclosure-body textarea {
+  max-width: 100%;
+}
+
+/* 重新信任时并排看两个指纹：这是用户唯一需要逐字核对的信息 */
+.fp-compare {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+
+.fp-compare-row {
+  display: grid;
+  grid-template-columns: 76px minmax(0, 1fr);
+  gap: 6px 12px;
+  align-items: baseline;
+  padding-bottom: 8px;
+  border-bottom: 1px solid var(--border-muted);
+}
+
+.fp-compare-row:last-child {
+  padding-bottom: 0;
+  border-bottom: 0;
+}
+
+.fp-compare-label {
+  color: var(--text-muted);
+  font-size: 11px;
+}
+
+.fp-compare-value {
+  color: var(--text-secondary);
+  font-size: 11px;
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+}
+
+/* ------------------------------------------------------------------ 响应式 */
+@media (max-width: 1180px) {
+  .sshs-policy {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .sshs-policy-cell:nth-child(3) {
+    grid-column: 1 / -1;
+    border-top: 1px solid var(--border-muted);
+    border-left: 0;
+  }
+}
+
+/* 接入与凭据的工具组：搜索 + 自动关联 + 添加主机。
+   宽屏时跟在筛选片右侧一行；放不下时整组落到第二行并铺满，
+   搜索框吃掉剩余宽度，两个按钮贴右 —— 不再让「添加主机」单独掉到搜索框下面。 */
+.sshs-access-head .sshs-tools {
+  flex: 1 1 auto;
+  justify-content: flex-end;
+}
+
+.sshs-access-head .sshs-search {
+  flex: 0 1 220px;
+}
+
+@media (max-width: 1120px) {
+  .sshs-access-head .sshs-tools {
+    flex: 1 1 100%;
+    margin-left: 0;
+    justify-content: flex-start;
+  }
+
+  .sshs-access-head .sshs-search {
+    flex: 1 1 auto;
+    min-width: 150px;
+  }
+}
+
+/* 手机宽度连搜索框和两个按钮都排不下：搜索框独占一行，按钮换到下一行 */
+@media (max-width: 520px) {
+  .sshs-access-head .sshs-tools {
+    flex-wrap: wrap;
+  }
+
+  .sshs-access-head .sshs-search {
+    flex: 1 1 100%;
+  }
+}
+
+/* 平板宽度下先把低频列收起，保证主机名与操作不被挤成两行。
+   配置页的「日志来源 / 归属」已并进主机单元格，不再需要单独的两列做取舍；
+   这条规则保留给监测页仍标了 sshs-col-optional 的列。 */
+@media (min-width: 768px) and (max-width: 940px) {
+  .sshs-tablewrap .sshs-col-optional {
+    display: none;
+  }
+}
+
+@media (max-width: 960px) {
+  .sshs-policy {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .sshs-policy-cell + .sshs-policy-cell,
+  .sshs-policy-cell:nth-child(3) {
+    grid-column: auto;
+    border-top: 1px solid var(--border-muted);
+    border-left: 0;
+  }
+
+  .sshs-fields {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .sshs-fields > .btn {
+    grid-column: 1 / -1;
+  }
+
+  .sshs-guide {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  /* 页签右侧放不下「作用域 + 读数」时，整组换到下一行并靠左；
+     读数再独占一行。以前宽度只勉强够，最后一项会从右边溢出被裁掉。 */
+  .sshs-page .tabbar-side {
+    flex: 1 1 100%;
+    margin-left: 0;
+    justify-content: flex-start;
+  }
+
+  .sshs-page .tabbar-side .sshs-topbar-note {
+    flex: 1 1 240px;
+  }
+
+  /* 面板标题行同样：搜索框附在最后一列只会孤零零地贴在右边，
+     整行铺满反而更清楚。 */
+  .sshs-panel-head .sshs-tools {
+    flex: 1 1 100%;
+    margin-left: 0;
+  }
+
+  .sshs-panel-head .sshs-search {
+    flex: 1 1 auto;
+    min-width: 0;
+  }
+
+  /* 结论条在大屏是一行；窄桌面一行放不下时正文整行展开，
+     而不是把结论截成省略号 —— 那句话正是这一页的结论。 */
+  .sshs-verdictbar {
+    flex-wrap: wrap;
+  }
+
+  .sshs-verdictbar-text {
+    flex-basis: 100%;
+    white-space: normal;
+  }
+
+  .sshs-verdictbar-action {
+    margin-left: auto;
+  }
+}
+
+@media (max-width: 767px) {
+  .page.sshs-page {
+    --sshs-gap: 12px;
+    --sshs-gutter: 12px;
+  }
+
+  .sshs-tablewrap .table {
+    min-width: 0;
+  }
+
+  /* 卡片自身已有 12px 内衬，单元格再叠 10px 会让内容缩进 22px，
+     窄屏上白白吃掉一行宽度；改成卡片出内衬、单元格只留纵向间距。 */
+  .sshs-tablewrap .table-cards tbody tr {
+    padding: 6px 14px;
+  }
+
+  .sshs-tablewrap .table-cards tbody td {
+    padding: 8px 0;
+  }
+
+  .sshs-tablewrap .table-cards tbody td:last-child {
+    border-bottom: 0;
+  }
+
+  /* 主机表在手机上折成卡片：主机单元格独占首行，其余单元格「标签 → 值」。
+     选择器必须比 `.sshs-tablewrap .sshs-hosts-table tbody td` 更具体，
+     否则卡片内的边距会被桌面端那条压掉。 */
+  .sshs-tablewrap .sshs-hosts-table .table-cards tbody tr {
+    padding: 10px 14px;
+  }
+
+  .sshs-tablewrap .sshs-hosts-table .table-cards tbody td {
+    padding: 8px 0;
+  }
+
+  /* 多行值（凭据）时标签跟第一行对齐，不要垂直居中 */
+  .sshs-tablewrap .sshs-hosts-table .table-cards tbody td::before {
+    align-self: flex-start;
+    padding-top: 3px;
+  }
+
+  .sshs-tablewrap .sshs-hosts-table .table-cards tbody td:first-child {
+    display: block;
+    padding: 0 0 8px;
+    border-bottom: 1px solid var(--border-muted);
+    text-align: left;
+  }
+
+  .sshs-tablewrap .sshs-hosts-table .table-cards tbody td:first-child::before {
+    display: none;
+  }
+
+  .sshs-tablewrap .sshs-hosts-table .table-cards tbody td:last-child {
+    padding-top: 8px;
+    border-bottom: 0;
+  }
+
+  /* 操作：按钮与「操作」标签同一行右对齐。四个动作总宽约 174px，
+     卡片内宽足够并排；拆成两行会白多出 50px 高度。 */
+  .sshs-tablewrap .sshs-hosts-table .table-cards .sshs-acts {
+    flex: 0 1 auto;
+    justify-content: flex-end;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+
+  .sshs-tablewrap .sshs-hosts-table .table-cards .sshs-acts .btn {
+    padding: 0 10px;
+  }
+
+  .sshs-tablewrap .sshs-hosts-table .table-cards .sshs-acts .sshs-act-text {
+    margin-right: 0;
+  }
+
+  .sshs-tablewrap .sshs-hosts-table .table-cards .sshs-acts .sshs-act-text::after {
+    display: none;
+  }
+
+  /* 卡片里的名称和地址都可以折行：宁可占两行，也不要出现
+     「root@172.16.149.1… :22」这种关键信息被省略号吞掉的地址 */
+  .sshs-tablewrap .sshs-hosts-table .table-cards .sshs-host-title,
+  .sshs-tablewrap .sshs-hosts-table .table-cards .sshs-addr {
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+
+  .sshs-tablewrap .sshs-hosts-table .table-cards .sshs-addr-user {
+    overflow: visible;
+    text-overflow: clip;
+  }
+
+  /* 读数带在手机上不再横向滚动：去掉最小宽度，五项按等分铺满。
+     以前最小宽度 82–96px，五个加起来超过屏宽，最后一项被裁掉半个字，
+     还要横向拖动才看得到。 */
+  .sshs-statbar {
+    overflow: visible;
+  }
+
+  .sshs-stat {
+    min-width: 0;
+    padding: 9px 10px;
+    justify-content: flex-start;
+  }
+
+  .sshs-stat-label {
+    white-space: normal;
+    line-height: 1.3;
+  }
+
+  .sshs-statbar-note {
+    display: none;
+  }
+
+  .sshs-tablewrap .pagination {
+    padding: 8px var(--sshs-gutter, 16px);
+  }
+
+  .sshs-tools {
+    width: 100%;
+    margin-left: 0;
+  }
+
+  .sshs-search {
+    flex: 1 1 auto;
+    min-width: 0;
+  }
+
+  /* 桌面为了和筛选片齐平把搜索框压到 30px；手机上是唯一输入口，
+     抬回接近全局 34px 的触控高度，点起来不至于要瞄准。 */
+  .sshs-search .input-wrap {
+    height: 38px;
+  }
+
+  .sshs-banbar .input-wrap,
+  .sshs-banbar .btn {
+    height: 40px;
+  }
+
+  /* 28px 的行内按钮是桌面密度；手机上按触控目标抬到 40px */
+  .sshs-tablewrap .table-cards .sshs-acts .btn {
+    height: 40px;
+  }
+
+  .sshs-verdictbar-action .btn {
+    height: 40px;
+  }
+
+  .sshs-verdictbar-text {
+    line-height: 1.55;
+  }
+
+  .sshs-topbar-note {
+    font-size: 11px;
+  }
+
+  /* 手机上读数本来就折行，行首再挂一条竖线会像项目符号 */
+  .sshs-topbar-note > span + span::before {
+    display: none;
+  }
+
+  .sshs-panel-sub .sshcfg-row {
+    flex-wrap: wrap;
+    /* 说明可能折成好几行：图标跟标题第一行对齐，不要浮在整块文字的中间 */
+    align-items: flex-start;
+  }
+
+  .sshs-panel-sub .sshcfg-row-icon {
+    margin-top: 2px;
+  }
+
+  .sshs-panel-sub .sshcfg-row-actions {
+    width: 100%;
+    justify-content: flex-end;
+  }
+
+  /* 折叠行的说明在手机上会被省略号吃掉半句，宁可折成两行 */
+  .sshs-fold-note {
+    white-space: normal;
+    overflow: visible;
+    text-overflow: clip;
+    line-height: 1.5;
+  }
+
+  /* 说明折成两行后，标题要跟第一行对齐，而不是浮在两行中间 */
+  .sshs-fold > summary {
+    align-items: flex-start;
+  }
+
+  .sshs-fold-caret {
+    margin-top: 2px;
+  }
+}
+
+@media (max-width: 520px) {
+  /* 五个读数在手机上排成三 + 二两行：一行五等分时最长的标签（如
+     「异常登录告警」）会被迫折成「异常登录告」+「警」，读起来很别扭。
+     六列网格让第二行的两项各占三列，正好铺满。 */
+  .sshs-statbar {
+    display: grid;
+    grid-template-columns: repeat(6, minmax(0, 1fr));
+  }
+
+  .sshs-stat {
+    grid-column: span 2;
+    padding: 8px 10px;
+    justify-content: flex-start;
+  }
+
+  .sshs-stat:nth-child(n + 4) {
+    grid-column: span 3;
+    border-top: 1px solid var(--border-muted);
+  }
+
+  .sshs-stat:nth-child(4) {
+    border-left: 0;
+  }
+
+  /* 只有四项时（未导入本机）最后一项独占一行，右下角不留空格 */
+  .sshs-stat:last-child:nth-child(4) {
+    grid-column: span 6;
+  }
+
+  .sshs-stat-value {
+    font-size: 18px;
+  }
+
+  .sshs-f2b-bar {
+    gap: 6px 8px;
+  }
+
+  .sshs-f2b-action {
+    margin-left: 0;
+  }
+
+  .sshs-grid3,
+  .sshs-grid2 {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .sshs-chiptab,
+  .sshs-fold-caret,
+  .sshs-jail-chevron,
+  .sshcfg-disclosure-chevron {
+    transition: none;
+  }
+}

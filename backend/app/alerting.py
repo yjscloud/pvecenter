@@ -777,6 +777,11 @@ NOTIFY_SOURCES: List[Dict[str, str]] = [
         "description": "任意一套 PVE 集群失去仲裁（含非默认读取的连接）",
     },
     {
+        "id": "frp",
+        "label": "内网穿透（frps）",
+        "description": "frps 网关离线、客户端骤降、配置漂移、流量突增与网关证书临期",
+    },
+    {
         "id": "quota",
         "label": "用户资源额度",
         "description": "某人的额度快用完或已超出（通知发给本人）",
@@ -804,6 +809,7 @@ SOURCE_PBSGUARD = "pbsguard"
 SOURCE_QUORUM = "quorum"
 SOURCE_QUOTA = "quota"
 SOURCE_ROOTCAUSE = "alert_rootcause"
+SOURCE_FRP = "frp"
 #: 资源告警的子域：父开关（SOURCE_RESOURCE）关掉时一并失效。
 #: 拆域的是「一类指标」，不是单个指标 —— 十几个开关没人记得住，
 #: 而按可用性 / 性能 / 容量 / 备份时效分开，正好对应四种处置方式。

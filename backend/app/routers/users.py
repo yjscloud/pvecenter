@@ -203,26 +203,21 @@ async def list_users(
     return await store.list_users(status=status, tenant_id=tenant_id)
 
 
-@router.get("/users/{username}")
-async def get_user(
-    username: str,
-    user: Dict[str, Any] = Depends(
-        security.require_any_permission("users.view", "tenant.view")
-    ),
-) -> Dict[str, Any]:
-    found = await store.get_user(username)
-    # 跨租户按「不存在」处理：承认存在等于泄露别的租户有哪些账号
-    if found:
-        security.ensure_can_view_account(user, found)
-    if not found:
-        raise HTTPException(status_code=404, detail=f"用户 {username} 不存在")
+def _user_view(found: Dict[str, Any]) -> Dict[str, Any]:
+    """用户接口的统一返回形状：**绝不包含**凭据字段。
+
+    ``store.get_user`` 返回的是数据库原始行，登录校验需要其中的
+    ``password_hash``，但任何 HTTP 响应都不该把它带出去。写接口（改资料、
+    审批通过 / 拒绝）过去直接 ``return updated``，于是管理员和租户管理员能
+    拿到 bcrypt 哈希、TOTP secret 与恢复码；这里收成一个白名单。
+    """
     return {
-        "id": found["id"],
-        "username": found["username"],
-        "role": found["role"],
-        "email": found["email"] or "",
-        "enabled": bool(found["enabled"]),
-        "created": found["created"],
+        "id": found.get("id"),
+        "username": str(found.get("username") or ""),
+        "role": str(found.get("role") or ""),
+        "email": found.get("email") or "",
+        "enabled": bool(found.get("enabled", True)),
+        "created": found.get("created", 0),
         "status": found.get("status", store.STATUS_ACTIVE),
         # None = 继承角色权限；有值 = 用户级覆盖（界面据此预填勾选）
         "permissions_override": found.get("permissions_override"),
@@ -237,6 +232,22 @@ async def get_user(
         # 所属租户（存量账号恒为 default）
         "tenant_id": found.get("tenant_id") or "default",
     }
+
+
+@router.get("/users/{username}")
+async def get_user(
+    username: str,
+    user: Dict[str, Any] = Depends(
+        security.require_any_permission("users.view", "tenant.view")
+    ),
+) -> Dict[str, Any]:
+    found = await store.get_user(username)
+    # 跨租户按「不存在」处理：承认存在等于泄露别的租户有哪些账号
+    if found:
+        security.ensure_can_view_account(user, found)
+    if not found:
+        raise HTTPException(status_code=404, detail=f"用户 {username} 不存在")
+    return _user_view(found)
 
 
 @router.post("/users")
@@ -486,8 +497,10 @@ async def update_user(
         detail["sessions_revoked"] = revoked["sessions"]
         detail["api_tokens_revoked"] = revoked["api_tokens"]
 
+    if not updated:
+        raise HTTPException(status_code=404, detail=f"用户 {username} 不存在")
     await security.audit(request, user, "user.update", target=username, detail=detail)
-    return updated
+    return _user_view(updated)
 
 
 # --------------------------------------------------------- 资源额度（用户级）
@@ -722,6 +735,8 @@ async def approve_user(
         tenant_provided=wanted_tenant is not None,
     )
 
+    if not updated:
+        raise HTTPException(status_code=404, detail=f"用户 {username} 不存在")
     background_tasks.add_task(
         _notify_decision_bg,
         updated,
@@ -741,7 +756,7 @@ async def approve_user(
             "mail": "审批结果邮件已转入后台发送",
         },
     )
-    return updated
+    return _user_view(updated)
 
 
 @router.post("/users/{username}/reject")
@@ -768,6 +783,8 @@ async def reject_user(
     await security.ensure_can_manage_account(user, existing)
 
     updated = await store.update_user(username, status=store.STATUS_REJECTED)
+    if not updated:
+        raise HTTPException(status_code=404, detail=f"用户 {username} 不存在")
 
     reason = (payload.reason or "").strip()
     background_tasks.add_task(
@@ -778,7 +795,7 @@ async def reject_user(
         request, user, "user.reject", target=username,
         detail={"reason": reason, "mail": "审批结果邮件已转入后台发送"},
     )
-    return updated
+    return _user_view(updated)
 
 
 @router.delete("/users/{username}")

@@ -134,7 +134,21 @@ const HostAudit = lazyPage(() => import('./pages/HostAudit'), 'HostAudit', ['app
 const Snapshots = lazyPage(() => import('./pages/Snapshots'), 'Snapshots', ['app', 'compute']);
 const Backups = lazyPage(() => import('./pages/Backups'), 'Backups', ['app', 'compute']);
 const Tasks = lazyPage(() => import('./pages/Tasks'), 'Tasks', ['app', 'node']);
-const Frp = lazyPage(() => import('./pages/Frp'), 'Frp', ['app', 'monitor']);
+const FrpClient = lazyPage(
+  () => import('./pages/Frp'),
+  'FrpClient',
+  ['app', 'monitor'],
+);
+const FrpServers = lazyPage(
+  () => import('./pages/FrpServers'),
+  'FrpServers',
+  ['app', 'monitor'],
+);
+const FrpServerMonitor = lazyPage(
+  () => import('./pages/FrpServerMonitor'),
+  'FrpServerMonitor',
+  ['app', 'monitor'],
+);
 const Alerts = lazyPage(() => import('./pages/Alerts'), 'Alerts', ['app', 'monitor']);
 const Notifications = lazyPage(() => import('./pages/Notifications'), 'Notifications', [
   'app',
@@ -543,20 +557,23 @@ export function App() {
           }
         />
         {/* SSH 登录安全：本机日志统计 + fail2ban 管控；配置单独一页。
-            这两页读的是主机级数据（登录爆破记录），默认仅管理员可见 */}
-        <Route
-          path="/ssh-security"
-          element={
-            <RequirePermission perm="ssh.view">
-              <SshSecurity />
-            </RequirePermission>
-          }
-        />
+            默认落在「主机与告警配置」—— 先确认受管主机与告警规则，再去看监测
+            数据；/ssh-security/monitor 可直达监测页。这两页读的是主机级数据
+            （登录爆破记录），默认仅管理员可见 */}
+        <Route path="/ssh-security" element={<Navigate to="/ssh-security/config" replace />} />
         <Route
           path="/ssh-security/config"
           element={
             <RequirePermission perm="ssh.view">
               <SshSecurityConfig />
+            </RequirePermission>
+          }
+        />
+        <Route
+          path="/ssh-security/monitor"
+          element={
+            <RequirePermission perm="ssh.view">
+              <SshSecurity />
             </RequirePermission>
           }
         />
@@ -637,11 +654,41 @@ export function App() {
             </RequirePermission>
           }
         />
+        {/* 内网穿透拆成两个子页面：/frp 落到日常用的客户端页，服务端单独一页 */}
+        <Route path="/frp" element={<Navigate to="/frp/client" replace />} />
         <Route
-          path="/frp"
+          path="/frp/client"
           element={
             <RequirePermission perm="frp.view">
-              <Frp />
+              <FrpClient />
+            </RequirePermission>
+          }
+        />
+        <Route
+          path="/frp/servers"
+          element={
+            <RequirePermission perm="frp.view">
+              <FrpServers />
+            </RequirePermission>
+          }
+        />
+        {/* 单台服务端的运行监控：网关读数接口仅管理员可读（settings.manage），
+            守卫与之一致，避免非管理员进来只看到一屏 403。
+            第二段 :tab 是数据子页面（流量 / 客户端 / 代理 / 可用性 / 网关），
+            缺省落到流量页，旧链接不受影响 */}
+        <Route
+          path="/frp/servers/:serverId/monitor"
+          element={
+            <RequirePermission perm="settings.manage">
+              <FrpServerMonitor />
+            </RequirePermission>
+          }
+        />
+        <Route
+          path="/frp/servers/:serverId/monitor/:tab"
+          element={
+            <RequirePermission perm="settings.manage">
+              <FrpServerMonitor />
             </RequirePermission>
           }
         />

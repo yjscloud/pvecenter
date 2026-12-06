@@ -28,7 +28,7 @@ BACKEND_DIR = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(BACKEND_DIR))
 os.environ.setdefault("SECRET_KEY", "test-secret-key-for-unit-tests-only")
 
-from app import database, security, store  # noqa: E402
+from app import database, pve, security, store  # noqa: E402
 
 ADMIN = {"role": "admin", "username": "admin", "regions": []}
 REGION_ADMIN = {"role": "region_admin", "username": "ra", "regions": ["华东", "华北"]}
@@ -125,6 +125,26 @@ def test_ensure_region_allowed_rejects_outside(monkeypatch: pytest.MonkeyPatch) 
 
     monkeypatch.setattr(store, "connection_region", lambda cid: "华东")
     security.ensure_region_allowed(REGION_ADMIN, "c1")  # 不抛
+
+
+def test_collect_vms_rejects_out_of_region_connection(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """硬指定区域外连接时，VM 列表必须在取数前 403，而不是先请求上游再过滤。"""
+    monkeypatch.setattr(store, "connection_region", lambda cid: "华南")
+
+    async def scenario() -> None:
+        from app.routers.vms import collect_vms
+
+        token = pve.set_request_connection("c1")
+        try:
+            with pytest.raises(HTTPException) as exc:
+                await collect_vms(user=REGION_ADMIN)
+            assert exc.value.status_code == 403
+        finally:
+            pve.reset_request_connection(token)
+
+    _run(scenario)
 
 
 # ----------------------------------------------------------- 节点可见性

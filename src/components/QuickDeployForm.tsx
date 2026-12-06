@@ -13,16 +13,20 @@
    部署位置是**三级联动**：区域 / 机房 → 目标 PVE 集群 → 节点。选定集群后按
    各节点的内存 / CPU / 磁盘空闲度打分，自动落到较宽裕的一台；用户手动选过
    之后不再覆盖（见下面的推荐与 pickNode）。位置收在**一行摘要 + 可展开**里，
-   网络由系统自动选地址、只显示只读摘要；镜像之后紧跟一块「存储」（可选的
-   额外数据盘，见 ExtraDiskSection），登录信息独立成块再放其后
+   网络那块系统会自动选网段，地址默认由 DHCP 下发；切到静态时预填空闲地址，
+   **单台时地址仍可手改**（就摆在结果条里的地址卡上，与多台的逐台地址同一套
+   卡片，只是只有一张）；镜像之后紧跟一块「存储」（可选的额外数据盘，见
+   ExtraDiskSection），登录信息独立成块再放其后
    （用户名随系统确定，密码在此设置）；完整克隆的开关放在镜像区标题栏右上角，
    打开后存储下拉直接出现在镜像下方，不再有「高级选项」折叠。
 
    规格首屏按容器宽度自适应：先每档一张入口，再补上各档的下一档，张数正好铺满
-   一行（最多 8 张），标题栏「查看更多规格」再打开完整选择器；镜像未选时最多
-   先给 5 张快捷卡（每个系统最多一张、同一镜像的多个节点副本只占一张），行尾一张
-   同高的「更多模板」卡展开完整列表，选中后就地打勾、不再收成摘要卡。镜像**不沿用上次的选择**：
-   每次打开都是未选状态，由用户自己确认。
+   一行（最多 8 张），标题栏「查看更多规格」再打开完整选择器；镜像快捷卡**只排
+   一行**，显示哪些由管理员在系统模板页勾选的默认镜像决定，一行能放几张由容器
+   实际宽度算（ResizeObserver），放不下的从行尾「更多模板」进入完整列表。同一
+   镜像的多个节点副本只占一张；配置态下不再按发行版去重（管理员选了两版就都
+   显示），未配置时回退到原规则。镜像**不沿用上次的选择**：每次打开都是未选
+   状态，由用户自己确认。
 
    顺序按运维的实际填写习惯排：**先起名，再选规格与位置，最后选镜像与网络**。
    规格由管理员在「设置 → 资源规格」里定义，用户不必自己算核数与内存。
@@ -34,9 +38,9 @@
      变成一台机器」，与模板本就是一回事。存储下拉框只在「磁盘真要落到某个
      存储上」时出现：链接克隆不写任何存储（磁盘留在模板所在存储），摆一个
      必填的下拉框只会让人以为必须选。
-   * **静态 IP**：绝大多数机器要固定地址，所以默认静态，并从「网络 → IP 地址池」
-     里自动挑一个空闲地址（可改）。池子为空时退回 DHCP，而不是让用户卡在
-     一个选不出东西的下拉框前。
+   * **DHCP 优先**：默认由所选网段的 DHCP 服务器下发地址，不占用「网络 → IP 地址池」
+     里的静态地址。需要固定地址时切到静态，系统从池里自动挑一个空闲地址（可改）；
+     一个可用池都没有时静态无从选起，会自动留在 DHCP。
 
    下单走两条路，但只有一层业务逻辑：数量 1 仍发 POST /api/vms / /api/lxc；
    数量 > 1 发 POST /api/vms/batch / /api/lxc/batch。后端批量入口只在外面加
@@ -84,6 +88,7 @@ import {
   clusterTemplateItems,
   ctTemplatePickItems,
   elsewhereTemplatesHint,
+  type TemplateCluster,
   vmTemplatePickItems,
 } from '../utils/templatePick';
 import { isPathDisabled, SSH_SECURITY_NAV_PATH } from './Sidebar';
@@ -155,8 +160,17 @@ const SPEC_PREVIEW_MAX = 8;
 const SPEC_CARD_MIN_WIDTH = 172;
 const SPEC_CARD_GAP = 8;
 
-/** 首屏最多铺几张镜像快捷卡（卡片按内容收窄；同发行版只出一张）。 */
-const IMAGE_PREVIEW_MAX = 5;
+/** 镜像快捷卡不设「最多几张」：显示哪些由系统模板页的默认镜像决定，
+ *  一行能放几张由容器实际宽度算（见 quickTemplateCards）。 */
+
+/** 镜像行的固定顺序：实时系统盘容量从小到大，读不到垫底，同容量按名称稳定排 */
+function clusterByDisk(a: TemplateCluster, b: TemplateCluster): number {
+  return (
+    (a.representative.capacityBytes ?? Infinity) -
+      (b.representative.capacityBytes ?? Infinity) ||
+    a.name.localeCompare(b.name, undefined, { numeric: true })
+  );
+}
 
 /** 镜像卡里「非文字」部分的宽度：左右内边距 22 + 边框 2 + 图标 34 + 图文间距 10 */
 const IMAGE_CARD_CHROME = 68;
@@ -226,7 +240,7 @@ interface QuickNic {
 
 let nicSeq = 0;
 
-function blankNic(ipMode: IpMode = 'static'): QuickNic {
+function blankNic(ipMode: IpMode = 'dhcp'): QuickNic {
   nicSeq += 1;
   return {
     id: `nic-${nicSeq}`,
@@ -323,7 +337,8 @@ export function QuickDeployForm({
   const [fullClone, setFullClone] = useState(false);
   /* 额外数据盘：规格里的磁盘是系统盘，这里加的是随实例一起建的数据盘 */
   const [extraDisks, setExtraDisks] = useState<ExtraDisk[]>([]);
-  /* 默认静态：机器一般要固定地址；网段与地址由下面的 effect 自动挑 */
+  /* 默认 DHCP：地址由所选网段的 DHCP 服务器下发；要固定地址再切静态，
+     网段与地址由下面的 effect 自动挑 */
   const [nics, setNics] = useState<QuickNic[]>(() => [blankNic()]);
   const [ciUser, setCiUser] = useState('root');
   const [password, setPassword] = useState('');
@@ -362,6 +377,9 @@ export function QuickDeployForm({
 
   /** 已经按面板默认值预选过克隆方式：每次打开只填一次，不覆盖用户的选择 */
   const cloneDefaultRef = useRef(false);
+
+  /** 已经按面板默认值预选过「接入安全管控」：同样每次打开只填一次 */
+  const manageDefaultRef = useRef(false);
 
   /* 用户手动选过节点：之后不再被「按资源空闲度推荐」的自动选择覆盖。
      换集群时复位（新集群的节点是另一批，推荐也该重算）。 */
@@ -425,6 +443,10 @@ export function QuickDeployForm({
        上一次开了完整克隆就悄悄沿用下去，等于替用户改了磁盘语义 */
     setFullClone(false);
     cloneDefaultRef.current = false;
+    /* 接入安全管控先落回关闭，再等默认值回来预选：理由同上，别把上一台的勾选
+       悄悄带到下一台（默认值还没取回来时也以「关」为准）。 */
+    setManage(false);
+    manageDefaultRef.current = false;
     nodeTouchedRef.current = false;
     setPlaceOpen(true);
     setSpecAllOpen(false);
@@ -469,6 +491,15 @@ export function QuickDeployForm({
     setFullClone(Boolean(vmDefaultsQuery.data.full_clone));
   }, [open, vmDefaultsQuery.data]);
 
+  /* 按面板默认值预选「接入安全管控」。同样只填一次；用户在下单页改过之后
+     不再回填，默认值只是初值。入口被面板关掉时下面渲染里根本不显示这个开关，
+     这里填什么都不会提交上去（提交用的是 manageOn）。 */
+  useEffect(() => {
+    if (!open || manageDefaultRef.current || !vmDefaultsQuery.data) return;
+    manageDefaultRef.current = true;
+    setManage(Boolean(vmDefaultsQuery.data.manage));
+  }, [open, vmDefaultsQuery.data]);
+
   /* 目标主机列表只有管理员拿得到（/connections 需要 settings.manage）；
      普通用户用面板当前连接 —— 单台 PVE 的面板上本来就该是这样 */
   const connectionsQuery = useQuery({
@@ -504,6 +535,25 @@ export function QuickDeployForm({
     queryFn: () => templatesApi.list(targetConn, 'qemu'),
     enabled: open && isVm,
     staleTime: 30_000,
+  });
+
+  /* 管理员在系统模板页勾选的默认镜像。读不到 / 没配置就回退到全部模板，
+     这份配置只影响首屏显示哪些卡，不该让整个创建页因为一次读失败而空掉。 */
+  const featuredQuery = useQuery({
+    queryKey: ['templates', 'featured', 'qemu'],
+    queryFn: () => templatesApi.featured(),
+    enabled: open && isVm,
+    staleTime: 30_000,
+    retry: false,
+  });
+
+  /* 容器快速部署的默认镜像（vztmpl 文件）：与虚拟机模板分开一份配置。 */
+  const lxcFeaturedQuery = useQuery({
+    queryKey: ['templates', 'featured', 'lxc'],
+    queryFn: () => templatesApi.featured('lxc'),
+    enabled: open && !isVm,
+    staleTime: 30_000,
+    retry: false,
   });
 
   const osTemplatesQuery = useQuery({
@@ -745,6 +795,57 @@ export function QuickDeployForm({
 
   /** 某一台最终用的地址（未 trim，输入框要按用户敲的原样显示） */
   const batchIpRaw = (index: number) => batchIpEdits[index] ?? batchIps[index] ?? '';
+
+  /** 主网卡选中的网段（结果卡与地址校验都用这一份） */
+  const primaryPool = (poolsQuery.data?.pools ?? []).find(
+    (pool) => pool.id === primaryNic?.poolId,
+  );
+
+  /* 单台静态地址现在由用户在结果条里直接改：格式 / 撞网关 / 越界就地判定。
+     空地址不在这里报（池子预填与提交校验各管一段），只在填了东西但不对时
+     提示到地址卡上；批量走逐台地址表，由 batchIpRowError 统一管。 */
+  function singleIpProblem(rawValue: string): string | null {
+    const raw = rawValue.trim();
+    if (!raw) return null;
+    const ip = raw.split('/')[0].trim();
+    if (!isIpv4(ip)) return t('quickDeploy.errStaticIpInvalid');
+    if (primaryPool) {
+      if (primaryPool.gateway && ip === primaryPool.gateway.trim()) {
+        return t('quickDeploy.errStaticIpGateway');
+      }
+      /* 池子的网段写法不规范时判不了，跳过这一层，不误伤正常地址 */
+      if (ipv4InCidr(ip, primaryPool.subnet) === false) {
+        return t('quickDeploy.errStaticIpOutside');
+      }
+    }
+    return null;
+  }
+  const staticIpError =
+    !batchMode && primaryNic?.ipMode === 'static'
+      ? (singleIpProblem(primaryNic.ip) ?? undefined)
+      : undefined;
+
+  /** 单台静态：结果条里摆一张地址卡，与多台的「逐台地址」同一套样式 */
+  const singleStatic = !batchMode && primaryNic?.ipMode === 'static';
+  /* 空地址只有「确实该有地址却空着」时才算错：池子清单还没到、网段还没自动
+     选中（节点没定 / 刚换节点）、或池子里还有空号（预填马上就到）都算
+     「还在路上」，别在第一帧就闪一个红框 */
+  const singleIpPending =
+    !poolsQuery.data ||
+    bridges.isLoading ||
+    !primaryNic?.poolId ||
+    Boolean(primaryPool && primaryPool.free.length > 0);
+  const singleIpInvalid =
+    Boolean(staticIpError) ||
+    Boolean(singleStatic && !(primaryNic?.ip ?? '').trim() && !singleIpPending);
+  const singleIpMsg =
+    staticIpError ??
+    (singleIpInvalid ? t('quickDeploy.batchIpEmptyRow') : undefined);
+  /** 地址已不是池子预填的那一个：卡头给「重新按空闲地址填充」留个入口 */
+  const singleIpEdited =
+    Boolean(singleStatic) &&
+    Boolean((primaryNic?.ip ?? '').trim()) &&
+    (primaryNic?.ip ?? '').trim() !== (primaryPool?.free?.[0] ?? '');
 
   const quota = quotaQuery.data;
 
@@ -1029,13 +1130,65 @@ export function QuickDeployForm({
     return (isVm ? vmPickItems : ctPickItems).find((item) => item.value === value);
   }, [isVm, templateRef, osTemplate, vmPickItems, ctPickItems]);
 
-  /* 镜像快捷卡最多 5 张（窄屏按行宽更少）：同一张镜像只占一张（多节点副本
-     合成一行），且同发行版只出一张 —— CentOS10 和 CentOS7.9 不会同时占两格。
-     选中后这一行照旧保留、就地打勾。 */
-  const quickTemplateClusters = useMemo(
-    () => clusterTemplateItems(tplItems, node),
-    [tplItems, node],
-  );
+  /** 当前客户机类型对应的默认镜像配置：虚拟机模板与容器系统模板各存一份 */
+  const activeFeaturedQuery = isVm ? featuredQuery : lxcFeaturedQuery;
+
+  /* 同一张镜像的多个节点 / 连接副本聚成一行。排序**始终**按实时系统盘容量
+     升序：默认镜像配置只决定集合，不决定顺序。读不到容量的排最后，同容量按
+     名称稳定排序，避免同一批模板每次渲染换位置。 */
+  const allQuickClusters = useMemo(() => {
+    const clusters = clusterTemplateItems(tplItems, node);
+    return clusters.sort(clusterByDisk);
+  }, [tplItems, node]);
+
+  /* 配置态：按镜像键或副本身份命中。身份兜底很重要 —— 模板改名后 key 会变，
+     但「还是同一张镜像」这件事不能因此丢掉。
+     配置里的镜像在当前节点一份都不可用时回退显示全部可用模板，并给一条提示；
+     静默变成空白会让用户以为模板列表坏了。 */
+  const { quickTemplateClusters, featuredUnavailable } = useMemo(() => {
+    const featured = activeFeaturedQuery.data?.templates ?? [];
+    const selectedCluster = allQuickClusters.find((cluster) =>
+      cluster.variants.some((variant) => variant.value === templateValue),
+    );
+    /* 从「更多模板」里选了一张没有勾进默认集合的镜像：它必须留在这一行里，
+       否则用户选完看不到自己选的是哪张。插回去后仍按容量升序排。 */
+    const withSelected = (list: TemplateCluster[]) => {
+      if (!selectedCluster || list.includes(selectedCluster)) return list;
+      return [...list, selectedCluster].sort(clusterByDisk);
+    };
+
+    if (!featured.length || !allQuickClusters.length) {
+      return {
+        quickTemplateClusters: allQuickClusters,
+        featuredUnavailable: false,
+      };
+    }
+    const keys = new Set(featured.map((entry) => entry.key).filter(Boolean));
+    const copies = new Set(
+      featured.map(
+        (entry) => `${entry.connection_id ?? ''}|${entry.node}|${entry.vmid}`,
+      ),
+    );
+    const hit = allQuickClusters.filter(
+      (cluster) =>
+        keys.has(cluster.key) ||
+        cluster.variants.some((variant) => copies.has(variant.value)),
+    );
+    if (hit.length) {
+      return {
+        quickTemplateClusters: withSelected(hit),
+        featuredUnavailable: false,
+      };
+    }
+    return {
+      quickTemplateClusters: allQuickClusters,
+      featuredUnavailable: true,
+    };
+  }, [allQuickClusters, activeFeaturedQuery.data, templateValue]);
+
+  /** 是否处于「管理员配置的默认镜像」生效态：决定要不要按发行版去重 */
+  const featuredActive =
+    (activeFeaturedQuery.data?.templates.length ?? 0) > 0 && !featuredUnavailable;
   const [imageRowEl, setImageRowEl] = useState<HTMLDivElement | null>(null);
   const [imageRowWidth, setImageRowWidth] = useState(0);
   useLayoutEffect(() => {
@@ -1061,8 +1214,9 @@ export function QuickDeployForm({
 
   /* 快捷卡这一行是镜像区的常驻形态：每张卡的宽度由内容决定（名称、读数有多长
      就多宽），张数由行宽决定 —— 不再把每张卡拉成等宽，短镜像卡右侧不会空出
-     一大片。同一张镜像只占一张（多节点副本合成一行），同发行版只出一张；选中
-     哪张都只就地打勾，**不重排**。 */
+     一大片。同一张镜像只占一张（多节点副本合成一行）。配置态下同发行版可以
+     同时出现（管理员选了两版就都显示），未配置时仍按发行版去重；选中哪张都
+     只就地打勾，**不重排**。 */
   const quickImageOptions = useMemo(() => {
     return quickTemplateClusters.map((cluster) => {
       const item = cluster.representative;
@@ -1107,8 +1261,10 @@ export function QuickDeployForm({
     });
   }, [quickTemplateClusters, templateValue, isVm, t, uiFont]);
 
-  /* 按行宽挑出这一屏的卡：宽度=各自内容宽度之和，放不下就少一张。
-     行尾还要留「更多模板」那一格，放不下就让出最后一张卡。 */
+  /* 按行宽挑出这一屏的卡：宽度 = 各自内容宽度之和，放不下就少一张。
+     **只排一行**（容器是 nowrap），张数完全由容器实际宽度决定；不再有「最多
+     5 张」这种业务上限。行尾还要留「更多模板」那一格，放不下就让出最后一张。
+     配置态不做「同发行版只出一张」去重 —— 管理员明确选了两版就都该显示。 */
   const quickTemplateCards = useMemo(() => {
     /* 去掉容器左右各 2px 内边距，再留 2px 余量吸收文字测量的误差 */
     const budget =
@@ -1117,10 +1273,12 @@ export function QuickDeployForm({
       list.reduce((sum, opt, index) => sum + opt.width + (index ? IMAGE_GAP : 0), 0);
     const picked: typeof quickImageOptions = [];
     const seenFamilies = new Set<string>();
+    /* 回退态仍按发行版去重：没有管理员配置时，保持原来的「每类先给一张」，
+       否则宽屏会一次铺出同一发行版的全部版本。 */
+    const dedupeFamily = !featuredActive;
     for (const opt of quickImageOptions) {
       /* 认不出的系统都归在 other：它们之间没有「同系列」关系，不该互相挤掉 */
-      if (seenFamilies.has(opt.familyKey)) continue;
-      if (picked.length >= IMAGE_PREVIEW_MAX) break;
+      if (dedupeFamily && seenFamilies.has(opt.familyKey)) continue;
       if (widthOf([...picked, opt]) > budget) break;
       seenFamilies.add(opt.familyKey);
       picked.push(opt);
@@ -1143,7 +1301,14 @@ export function QuickDeployForm({
       picked.push(quickImageOptions[0]);
     }
     return picked;
-  }, [quickImageOptions, imageRowWidth, tplItems.length, t, uiFont]);
+  }, [
+    quickImageOptions,
+    imageRowWidth,
+    tplItems.length,
+    t,
+    uiFont,
+    featuredActive,
+  ]);
 
   /* 模板**不预选**：装哪套系统是要用户自己确认的决定，替他选第一张等于把
      「随机的默认值」当成答案 —— 选错了要到开机才发现。所以打开时模板为空，
@@ -1292,16 +1457,14 @@ export function QuickDeployForm({
     if (extraDiskInvalid(extraDisks, isVm ? 'qemu' : 'lxc')) {
       return t('quickDeploy.errDiskInvalid');
     }
-    /* 静态模式下没有可用地址（没有池 / 池已满）：让用户切回 DHCP，
-       而不是把空地址按 DHCP 悄悄提交。批量走的是逐台地址卡，上面已经
-       逐台校验过，这里不能再看主网卡那一个地址 —— 池子一个空闲都没有、
-       用户却手填了 N 个合法地址时，这条会误拦。 */
-    if (
-      !batchStatic &&
-      primaryNic?.ipMode === 'static' &&
-      !primaryNic.ip.trim()
-    ) {
-      return t('quickDeploy.errStaticIpUnavailable');
+    /* 静态：地址可以手改，空地址 / 格式不对 / 撞网关 / 越界都不放行 ——
+       不能把空地址按 DHCP 悄悄提交。批量走的是逐台地址卡，上面已经逐台
+       校验过，这里不能再看主网卡那一个地址 —— 池子一个空闲都没有、用户却
+       手填了 N 个合法地址时，这条会误拦。 */
+    if (!batchStatic && primaryNic?.ipMode === 'static') {
+      if (!primaryNic.ip.trim()) return t('quickDeploy.errStaticIpUnavailable');
+      const problem = singleIpProblem(primaryNic.ip);
+      if (problem) return problem;
     }
     if (quotaBlocked) {
       return quotaOver.length
@@ -1331,6 +1494,8 @@ export function QuickDeployForm({
     quota,
     /* 批量静态的最终名单参与校验：换网段、改数量、手改地址都要重算 */
     primaryNic,
+    /* 单台静态地址的网段 / 网关判定要用池子 */
+    primaryPool,
     batchPool,
     batchIps.length,
     batchIpEdits,
@@ -1614,9 +1779,6 @@ export function QuickDeployForm({
      DHCP 则直接说 DHCP。 */
   const bridgeLabel = primaryNic?.bridge || t('quickDeploy.bridgeMissing');
   const primaryIp = (primaryNic?.ip ?? '').trim();
-  const primaryPool = (poolsQuery.data?.pools ?? []).find(
-    (pool) => pool.id === primaryNic?.poolId,
-  );
   /* 摘要报当前模式下的实际地址；静态却挑不出地址时明说，不再假装是 DHCP */
   /* 静态且没有地址：只有「连可分配的池都没有」才警示；
      池里有空闲但预填还没跑完的那一帧不误报。批量时地址分散在逐台表里，
@@ -2541,18 +2703,22 @@ export function QuickDeployForm({
               isVm
                 ? templatesQuery.isError
                   ? errorMessage(templatesQuery.error)
-                  : vmPickItems.length
-                    ? t('templatePicker.vmHint')
-                    : /* 这台节点没有可用模板时，点名「哪台节点上有几个、为什么用不了」：
-                         用户刚在截图里见过 ubuntu24，不点名他会以为列表坏了；
-                         共享存储没挂到本节点与「模板盘在本地」是两种不同的修法。 */
-                      (elsewhereTemplatesHint(t, node, vmTemplatesElsewhere) ??
-                        t('templatePicker.vmEmptyHint'))
+                  : featuredUnavailable
+                    ? t('quickDeploy.featuredUnavailable')
+                    : vmPickItems.length
+                      ? t('templatePicker.vmHint')
+                      : /* 这台节点没有可用模板时，点名「哪台节点上有几个、为什么用不了」：
+                           用户刚在截图里见过 ubuntu24，不点名他会以为列表坏了；
+                           共享存储没挂到本节点与「模板盘在本地」是两种不同的修法。 */
+                        (elsewhereTemplatesHint(t, node, vmTemplatesElsewhere) ??
+                          t('templatePicker.vmEmptyHint'))
                 : osTemplatesQuery.isError
                   ? errorMessage(osTemplatesQuery.error)
-                  : ctPickItems.length || !node
-                    ? t('templatePicker.ctHint')
-                    : t('templatePicker.ctEmptyOnNode', { node })
+                  : featuredUnavailable
+                    ? t('quickDeploy.featuredUnavailable')
+                    : ctPickItems.length || !node
+                      ? t('templatePicker.ctHint')
+                      : t('templatePicker.ctEmptyOnNode', { node })
             }
           >
             {imageOpen || !tplItems.length ? (
@@ -2639,9 +2805,10 @@ export function QuickDeployForm({
         </section>
 
         {/* ---- 4. 网络 ----
-            快速部署不让用户手调网络：地址由系统从空闲地址池自动分配，没有
-            可用网段（或池已满）时退回 DHCP。界面只留下「怎么拿地址」两个
-            选项，结果由下面的结果条直说。 */}
+            快速部署默认 DHCP：地址由所选网段的 DHCP 服务器下发。需要固定地址
+            可切到静态，由系统从空闲地址池分配；没有可用网段（或池已满）时
+            静态自动退回 DHCP。界面只留下「怎么拿地址」两个选项，结果由下面
+            的结果条直说。 */}
         <section className="create-section" id={QUICK_SECTION_IDS[3]}>
           <CreateSectionHead
             index={4}
@@ -2659,7 +2826,18 @@ export function QuickDeployForm({
                   }
                 >
                   <Switch
-                    label={t('vmCreate.ciManage')}
+                    label={
+                      <>
+                        {t('vmCreate.ciManage')}
+                        {vmDefaultsQuery.data ? (
+                          <span className="create-default-tag">
+                            {vmDefaultsQuery.data.manage
+                              ? t('vmCreate.ciManageDefaultOn')
+                              : t('vmCreate.ciManageDefaultOff')}
+                          </span>
+                        ) : null}
+                      </>
+                    }
                     checked={manageOn}
                     onChange={setManage}
                   />
@@ -2667,12 +2845,15 @@ export function QuickDeployForm({
               ) : undefined
             }
           />
-          {/* 左边选「怎么拿地址」，右边直接摆出「最终拿到什么」：原来只有
-              一行摘要，宽屏右半边整片空着，用户还得把「vmbr0 · 172.16.149.22
-              · 业务网」拆开读。结果卡把网桥 / VLAN / 网关 / 空闲一次列清。 */}
+          {/* 网络块分两层：上面一行两列设置（左「获取方式」、右「网段」），
+              下面一张结果条 —— 单台时里面是「当前配置 + 一条地址卡」，多台时
+              是「本批网络配置 + 逐台地址卡」，两种台数看到的是同一张卡、
+              同一套地址卡样式，只是卡里的条数不同。 */}
           <div className="quick-net">
             <div className="quick-net-form">
               <NicSegmentFields
+                /* 地址框统一由下面的结果条渲染（与逐台地址同一套卡片）：
+                   预填仍由组件按池子做，只是不在这里出输入框 */
                 hideAddress
                 autoAssignAddress
                 allSegments
@@ -2707,7 +2888,9 @@ export function QuickDeployForm({
             {/* 结果条：单台时地址是主角；批量静态时换成两层 —— 上面是本批共享
                 的网络配置（模式 / 网段 / 网桥 / VLAN / 网关 / 空闲 / 台数），
                 下面是逐台地址卡。批量真会下发 N 个不同地址，把其中第一个放大
-                当「当前配置」会让人以为只有这一台有地址。 */}
+                当「当前配置」会让人以为只有这一台有地址。
+                单台的地址框也走同一套「地址卡」：一张卡、一条地址，读起来与
+                多台完全一致。 */}
             <div
               className={`quick-net-result${netMissing ? ' is-missing' : ''}`}
             >
@@ -2767,6 +2950,94 @@ export function QuickDeployForm({
                   ) : null}
                 </dl>
               </div>
+
+              {/* 单台静态：和多台的「逐台地址」同一套卡片 —— 一张地址卡、
+                  一条地址，卡头同样说明预填来源，地址框同样可以改 */}
+              {singleStatic ? (
+                <div className="quick-ip-table">
+                  <div className="quick-ip-table-head">
+                    <span className="quick-ip-table-title">
+                      {t('quickDeploy.singleIpTitle')}
+                    </span>
+                    <span className="quick-ip-table-side">
+                      <span
+                        className={`quick-ip-count${
+                          singleIpInvalid ? ' is-partial' : ''
+                        }`}
+                      >
+                        {t('quickDeploy.batchIpAssigned', {
+                          done: singleIpInvalid ? 0 : 1,
+                          total: 1,
+                        })}
+                      </span>
+                      {singleIpEdited && primaryPool?.free?.length ? (
+                        <Button
+                          variant="ghost"
+                          size="sm"
+                          className="quick-ip-refill"
+                          onClick={() =>
+                            updateNic(0, { ip: primaryPool.free?.[0] ?? '' })
+                          }
+                        >
+                          {t('quickDeploy.batchIpRefill')}
+                        </Button>
+                      ) : null}
+                    </span>
+                  </div>
+                  {primaryPool ? (
+                    <p className="quick-ip-table-hint">
+                      {t('quickDeploy.singleIpHint')}
+                    </p>
+                  ) : null}
+
+                  <ul className="quick-ip-rows is-single">
+                    <li
+                      className={`quick-ip-row${
+                        singleIpInvalid ? ' has-error' : ''
+                      }`}
+                    >
+                      <span className="quick-ip-index">1</span>
+                      <span
+                        className="quick-ip-name"
+                        title={name.trim() || undefined}
+                      >
+                        {name.trim() || t('quickDeploy.singleIpGuest')}
+                      </span>
+                      <Input
+                        mono
+                        block
+                        value={primaryNic?.ip ?? ''}
+                        onChange={(e) => updateNic(0, { ip: e.target.value })}
+                        placeholder={t('quickDeploy.ipPlaceholder')}
+                        aria-label={t('quickDeploy.labelIp')}
+                        className="quick-ip-input"
+                        autoComplete="off"
+                        spellCheck={false}
+                      />
+                      <span
+                        className={`quick-ip-state${
+                          singleIpInvalid
+                            ? ' is-error'
+                            : singleIpEdited
+                              ? ' is-manual'
+                              : ''
+                        }`}
+                      >
+                        {singleIpInvalid
+                          ? t('quickDeploy.batchIpStateError')
+                          : singleIpEdited
+                            ? t('quickDeploy.batchIpStateManual')
+                            : t('quickDeploy.batchIpStateAuto')}
+                      </span>
+                      {singleIpMsg ? (
+                        <span className="quick-ip-msg" role="alert">
+                          {singleIpMsg}
+                        </span>
+                      ) : null}
+                    </li>
+                  </ul>
+                </div>
+              ) : null}
 
               {batchStatic ? (
                 batchPool ? (

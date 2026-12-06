@@ -1,0 +1,1676 @@
+/* ==========================================================================
+   pvecenter — 安全基线（全平台总览 + 单机详情）
+   --------------------------------------------------------------------------
+   这一页回答两件事：「哪几台机器最该先处理」「这台机器具体差在哪、怎么改」。
+
+   原先是一个视图切换卡 + 一排 KPI 卡 + 趋势卡 + 服务器卡，进详情后又是一张
+   主机概览卡、一摞分类卡 —— 卡片彼此抢注意力，页面被切成一格一格，读下来
+   像在翻一叠卡片，而不是在看一份体检报告。
+
+   现在收成通栏面板：
+     · 总览：一条态势带（平均分 / 问题构成）+ 趋势，下面直接是服务器清单；
+     · 单机：一整张报告卡。抬头（评分环 / 结论 / 元信息 / 风险 / 通过率）铺浅色底，
+       下面只有「检查明细」一节：分类以手风琴展开，默认筛出待处理项，
+       实测值、期望值与加固入口在同一行；评分口径收在末尾。
+   表格去掉外框与斑马纹，检查项不再各自成盒 —— 数据本身成为版式。
+   ========================================================================== */
+
+.page.baseline-page {
+  --bl-pad-x: 20px;
+  --bl-pad-y: 18px;
+  gap: 14px;
+}
+
+/* ------------------------------------------------------------------ 视图切换 */
+/* 视图切换是页签条（.tabbar，见 layout.css）；主机选择与动作挂在它右侧。 */
+.bl-toolbar-nav,
+.bl-toolbar-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px 12px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.bl-toolbar-actions {
+  margin-left: auto;
+}
+
+.bl-toolbar-nav .select-wrap {
+  width: 250px;
+  max-width: 100%;
+}
+
+/* ------------------------------------------------------------------ 面板 */
+.bl-panel {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  background: var(--bg-surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  box-shadow: var(--shadow-sm);
+  overflow: hidden;
+}
+
+/* 单机详情：整页只有这一张「报告卡」。
+   抬头（结论 / 影响 / 通过率）铺一层极浅的抬升底色，下面明细回到白底，
+   靠发丝线而不是间距与阴影分区 —— 分节再少，读起来仍是一份完整报告。 */
+.bl-report {
+  position: relative;
+}
+
+/* 卡口一道品牌渐变细线：把「这一整块是一份报告」这件事在视觉上钉住 */
+.bl-report::before {
+  content: '';
+  position: absolute;
+  inset: 0 0 auto;
+  z-index: 1;
+  height: 2px;
+  background: var(--grad-hairline);
+  pointer-events: none;
+}
+
+.bl-report-head {
+  background: var(--bg-elevated);
+  background-image: var(--grad-panel);
+}
+
+/* 抬头里的提示条：与统计带共用左右留白，不额外包一层分节 */
+.bl-report-notice {
+  min-width: 0;
+  padding: 0 var(--bl-pad-x) 16px;
+}
+
+/* 加载骨架：沿用报告卡的版式，数据到位时页面不跳动 */
+.bl-skel {
+  display: block;
+  border-radius: var(--radius-sm);
+  background: var(--bg-hover);
+  animation: bl-pulse 1.4s ease-in-out infinite;
+}
+
+.bl-skel.is-ring {
+  grid-area: score;
+  width: 112px;
+  height: 112px;
+  border-radius: 50%;
+}
+
+.bl-skel-lines {
+  grid-area: main;
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+  min-width: 0;
+}
+
+.bl-skel-lines.is-side {
+  grid-area: side;
+  align-items: flex-end;
+  padding-left: 24px;
+  border-left: 1px solid var(--border-muted);
+}
+
+.bl-skel.is-title {
+  width: 38%;
+  height: 20px;
+}
+
+.bl-skel.is-text {
+  width: 64%;
+  height: 13px;
+}
+
+.bl-skel.is-meta {
+  width: 52%;
+  height: 11px;
+}
+
+.bl-skel-lines.is-side .bl-skel {
+  width: 92px;
+}
+
+.bl-skel-rows {
+  display: flex;
+  flex-direction: column;
+  padding: 10px var(--bl-pad-x);
+  border-top: 1px solid var(--border-muted);
+}
+
+.bl-skel.is-row {
+  position: relative;
+  height: 36px;
+  border-radius: 0;
+  border-bottom: 1px solid var(--border-muted);
+  background: transparent;
+  animation: none;
+}
+
+.bl-skel.is-row:last-child {
+  border-bottom: 0;
+}
+
+.bl-skel.is-row::after {
+  content: '';
+  position: absolute;
+  inset: 12px auto 12px 0;
+  width: 42%;
+  border-radius: var(--radius-sm);
+  background: var(--bg-hover);
+  animation: bl-pulse 1.4s ease-in-out infinite;
+}
+
+@keyframes bl-pulse {
+  0%,
+  100% {
+    opacity: 0.55;
+  }
+  50% {
+    opacity: 1;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .bl-skel,
+  .bl-skel.is-row::after,
+  .bl-acc-body {
+    animation: none;
+  }
+}
+
+/* 报告分节：统一留白 + 发丝线。所有分节同级，不与卡片嵌套。 */
+.bl-sec {
+  display: flex;
+  flex-direction: column;
+  gap: 11px;
+  min-width: 0;
+  padding: 20px var(--bl-pad-x) 22px;
+}
+
+/* 抬头与正文之间用实线，分节之间用发丝线：一眼看出「总—分」两层 */
+.bl-report-head + .bl-sec {
+  border-top: 1px solid var(--border);
+}
+
+.bl-report > .bl-sec + .bl-sec {
+  border-top: 1px solid var(--border-muted);
+}
+
+/* 分节头：标题 + 一句说明 + 右侧工具，各分节共用同一套基线 */
+.bl-sec-head {
+  display: flex;
+  align-items: baseline;
+  gap: 6px 12px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.bl-sec-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin: 0;
+  font-size: var(--font-size-md);
+  font-weight: 600;
+  line-height: 1.35;
+  letter-spacing: -0.01em;
+  color: var(--text-primary);
+}
+
+.bl-sec-note {
+  min-width: 0;
+  font-size: var(--font-size-xs);
+  line-height: 1.55;
+  color: var(--text-secondary);
+}
+
+/* 可折叠分节（策略）：整行标题即开关，箭头与其它分节右缘对齐 */
+.bl-sec-head.is-toggle {
+  width: 100%;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  background: none;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.bl-sec-head.is-toggle:hover .bl-sec-title {
+  color: var(--accent);
+}
+
+.bl-sec-head.is-toggle:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 3px;
+  border-radius: var(--radius-sm);
+}
+
+.bl-sec-chevron {
+  display: inline-flex;
+  flex: none;
+  margin-left: auto;
+  color: var(--text-muted);
+  transition: transform var(--transition);
+}
+
+.bl-sec-policy.is-open .bl-sec-chevron {
+  transform: rotate(180deg);
+}
+
+.bl-panel-head {
+  display: flex;
+  align-items: center;
+  gap: 8px 14px;
+  flex-wrap: wrap;
+  min-width: 0;
+  padding: 13px var(--bl-pad-x);
+  border-bottom: 1px solid var(--border-muted);
+}
+
+.bl-panel-title {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  margin: 0;
+  font-size: var(--font-size-md);
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.bl-panel-title .bl-count {
+  font-weight: 500;
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.bl-panel-note {
+  min-width: 0;
+  font-size: var(--font-size-xs);
+  line-height: 1.5;
+  color: var(--text-secondary);
+}
+
+/* 面板内的分节：只留一条上发丝线与统一留白 */
+.bl-band {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+  padding: var(--bl-pad-y) var(--bl-pad-x);
+}
+
+.bl-panel > .bl-band + .bl-band,
+.bl-panel > .bl-summary + .bl-band {
+  border-top: 1px solid var(--border-muted);
+}
+
+.bl-band-head {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.bl-band-title {
+  font-size: var(--font-size-base);
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.bl-band-note {
+  min-width: 0;
+  font-size: var(--font-size-xs);
+  line-height: 1.55;
+  color: var(--text-secondary);
+}
+
+/* ------------------------------------------------------------------ 态势带
+   平均分与问题构成放在同一行：左边一句「有多少台、平均多少分」，右边四个
+   读数。不放图标、不做渐变底色 —— 这一屏的重点是数字，不是装饰。 */
+.bl-summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px 28px;
+  flex-wrap: wrap;
+  padding: var(--bl-pad-y) var(--bl-pad-x);
+}
+
+.bl-summary-lead {
+  flex: 1 1 320px;
+  min-width: 0;
+}
+
+.bl-summary-title {
+  font-size: var(--font-size-lg);
+  font-weight: 600;
+  line-height: 1.35;
+  letter-spacing: -0.01em;
+  color: var(--text-primary);
+}
+
+.bl-summary-title .bl-score {
+  font-variant-numeric: tabular-nums;
+}
+
+.bl-summary-note {
+  display: flex;
+  align-items: center;
+  gap: 4px 14px;
+  flex-wrap: wrap;
+  margin-top: 5px;
+  font-size: var(--font-size-xs);
+  color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
+}
+
+.bl-summary-note > span {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.bl-metrics {
+  display: flex;
+  align-items: stretch;
+  flex-wrap: wrap;
+}
+
+.bl-metric {
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  gap: 3px;
+  min-width: 84px;
+  padding: 0 20px;
+  border-left: 1px solid var(--border-muted);
+}
+
+.bl-metric:first-child {
+  padding-left: 0;
+  border-left: 0;
+}
+
+.bl-metric:last-child {
+  padding-right: 0;
+}
+
+.bl-metric-value {
+  font-size: 22px;
+  font-weight: 600;
+  line-height: 1.1;
+  letter-spacing: -0.02em;
+  color: var(--text-primary);
+  font-variant-numeric: tabular-nums;
+}
+
+.bl-metric-label {
+  font-size: var(--font-size-xs);
+  color: var(--text-secondary);
+  white-space: nowrap;
+}
+
+.bl-metric.is-danger .bl-metric-value {
+  color: var(--danger);
+}
+
+.bl-metric.is-warning .bl-metric-value {
+  color: var(--warning);
+}
+
+.bl-metric.is-success .bl-metric-value {
+  color: var(--success);
+}
+
+/* ------------------------------------------------------------------ 趋势
+   趋势图直接铺在分节里，不再套一层卡片（标题由分节头承担）。 */
+.bl-trend {
+  min-width: 0;
+}
+
+.bl-legend {
+  display: flex;
+  align-items: center;
+  gap: 6px 14px;
+  flex-wrap: wrap;
+  margin-left: auto;
+  font-size: var(--font-size-xs);
+  color: var(--text-secondary);
+}
+
+.bl-legend-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  white-space: nowrap;
+}
+
+.bl-legend-item i {
+  display: inline-block;
+  flex: none;
+}
+
+.bl-legend-item i.is-area {
+  width: 9px;
+  height: 9px;
+  border-radius: 2px;
+  background: currentColor;
+  opacity: 0.55;
+}
+
+.bl-legend-item i.is-line {
+  width: 14px;
+  height: 2px;
+  border-radius: 2px;
+  background: currentColor;
+}
+
+/* ------------------------------------------------------------------ 服务器清单
+   表格不再是「卡片里的另一张卡片」：去掉外框、圆角、斑马纹与表头底色，
+   只留行间发丝线；首尾单元格与面板留白对齐。 */
+.bl-table .table-container {
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+}
+
+/* 固定布局 + 百分比列宽：六列按比例铺满整行，数字列居中。
+   不给固定布局的话，auto 布局会把剩余宽度整块喂给唯一没有宽度的「待处理」，
+   chip 只占左半截、右侧空出一大片空白。窄屏兜一条最小宽度，交给容器横向滚动。 */
+.bl-table .table {
+  table-layout: fixed;
+  min-width: 700px;
+}
+
+/* 通过 / 待改进 / 不合格：数字与占比条作为一个整体居中，条不再拉满整格 */
+.bl-table .baseline-list-counts-wrap {
+  align-items: center;
+  width: max-content;
+  margin: 0 auto;
+}
+
+/* 待处理 chip 在列内居中：一行只有一两条时，空白均分到两侧，而不是全堆在右侧 */
+.bl-table .baseline-chips {
+  justify-content: center;
+}
+
+.bl-table .table-container-empty {
+  border: 0;
+}
+
+.bl-table .table thead th {
+  position: static;
+  padding: 9px 12px;
+  border-bottom: 1px solid var(--border-muted);
+  background: transparent;
+  color: var(--text-muted);
+  font-size: var(--font-size-xs);
+  font-weight: 500;
+  letter-spacing: 0;
+  text-transform: none;
+}
+
+.bl-table .table tbody td {
+  padding: 12px;
+  border-bottom: 1px solid var(--border-muted);
+}
+
+.bl-table .table thead th:first-child,
+.bl-table .table tbody td:first-child {
+  padding-left: var(--bl-pad-x);
+}
+
+.bl-table .table thead th:last-child,
+.bl-table .table tbody td:last-child {
+  padding-right: var(--bl-pad-x);
+}
+
+.bl-table .table tbody tr:nth-child(even) {
+  background: transparent;
+}
+
+.bl-table .table tbody tr:hover {
+  background: color-mix(in srgb, var(--accent) 4%, transparent);
+  box-shadow: none;
+}
+
+.bl-table .table tbody tr:last-child td {
+  border-bottom: 0;
+}
+
+.bl-table .pagination {
+  margin: 0;
+  padding: 10px var(--bl-pad-x);
+  border: 0;
+  border-top: 1px solid var(--border-muted);
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+}
+
+/* 行内的「扫描」：在清单里只做一条安静的次要操作，不抢问题 chip 的注意力 */
+.bl-table .baseline-host-scan {
+  padding: 3px 8px;
+  white-space: nowrap;
+  border-color: transparent;
+  background: transparent;
+  color: var(--text-secondary);
+  font-weight: 500;
+}
+
+.bl-table .baseline-host-scan:hover {
+  border-color: transparent;
+  background: var(--accent-dim);
+  color: var(--accent);
+}
+
+/* ------------------------------------------------------------------ 报告抬头
+   抬头是整页的视觉锚点：评分环｜身份与结论｜风险构成，下面接一条通过率统计带。
+
+   抬头铺一层抬升底色，与下方白底分节形成「总—分」两层；评分环 124px，
+   是这一屏唯一的大图形，其余数字按基线排开。 */
+
+/* ---- 抬头：评分｜身份与结论｜风险构成 ----
+   三列共用一条基线，右侧风险与时间挂在一道发丝线上；抬头内部不再拆成
+   「概览卡 + 统计卡」两块，读起来是一次体检的同一段结论。 */
+.bl-masthead {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  grid-template-areas: 'score main side';
+  align-items: center;
+  gap: 14px 28px;
+  min-width: 0;
+  padding: 22px var(--bl-pad-x) 18px;
+}
+
+.bl-masthead-score {
+  grid-area: score;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+}
+
+.bl-masthead-label {
+  font-size: 11px;
+  font-weight: 500;
+  letter-spacing: 0.04em;
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+
+.bl-masthead-main {
+  grid-area: main;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+.bl-host-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: var(--font-size-lg);
+  font-weight: 600;
+  line-height: 1.3;
+  letter-spacing: -0.01em;
+  overflow-wrap: anywhere;
+}
+
+.bl-host-conclusion {
+  margin: 0;
+  font-size: var(--font-size-sm);
+  line-height: 1.5;
+  color: var(--text-secondary);
+  text-wrap: pretty;
+}
+
+/* 右侧：风险构成 + 体检时间。数字本身是重点，标签压到 11px */
+.bl-masthead-side {
+  grid-area: side;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 8px;
+  padding-left: 24px;
+  border-left: 1px solid var(--border-muted);
+}
+
+.bl-masthead-meta {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 2px;
+}
+
+.bl-risk-group {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.bl-masthead-cta {
+  align-self: stretch;
+  margin-top: 2px;
+}
+
+.bl-side-label {
+  font-size: 11px;
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+
+.bl-host-time {
+  font-size: 11px;
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.bl-risk {
+  display: flex;
+  align-items: stretch;
+}
+
+.bl-risk-item {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 54px;
+  padding: 0 14px;
+  border-left: 1px solid var(--border-muted);
+}
+
+.bl-risk-item:first-child {
+  padding-left: 0;
+  border-left: 0;
+}
+
+.bl-risk-item:last-child {
+  padding-right: 0;
+}
+
+.bl-risk-value {
+  font-size: 20px;
+  font-weight: 600;
+  line-height: 1.1;
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.bl-risk-item.has-value.is-high .bl-risk-value {
+  color: var(--danger);
+}
+
+.bl-risk-item.has-value.is-medium .bl-risk-value {
+  color: var(--warning);
+}
+
+.bl-risk-item.has-value.is-low .bl-risk-value {
+  color: var(--text-secondary);
+}
+
+.bl-risk-label {
+  font-size: 11px;
+  color: var(--text-secondary);
+  white-space: nowrap;
+}
+
+.bl-report-head .baseline-ring.is-lg .baseline-ring-unit {
+  font-size: 12px;
+  font-weight: 700;
+  color: currentColor;
+}
+
+/* ---- 通过率统计带：一条占比条 + 四个计数 ---- */
+.bl-stat {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+  padding: 4px var(--bl-pad-x) 16px;
+}
+
+.bl-stat-head {
+  display: flex;
+  align-items: baseline;
+  gap: 4px 14px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.bl-stat-title {
+  font-size: var(--font-size-sm);
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.bl-stat-rate {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 7px;
+  margin-left: auto;
+  font-size: var(--font-size-xs);
+  color: var(--text-secondary);
+}
+
+.bl-stat-rate i {
+  font-style: normal;
+}
+
+.bl-stat-rate b {
+  font-size: 21px;
+  font-weight: 700;
+  line-height: 1;
+  letter-spacing: -0.02em;
+  color: var(--text-primary);
+  font-variant-numeric: tabular-nums;
+}
+
+.bl-stat-track {
+  display: flex;
+  width: 100%;
+  height: 8px;
+  border-radius: var(--radius-pill);
+  overflow: hidden;
+  background: var(--bg-hover);
+}
+
+.bl-stat-track > span {
+  height: 100%;
+  transition: width 0.4s ease;
+}
+
+.bl-stat-cells {
+  display: flex;
+  min-width: 0;
+}
+
+.bl-stat-cell {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  flex: 1 1 0;
+  min-width: 0;
+  padding: 0 18px;
+  border-left: 1px solid var(--border);
+}
+
+.bl-stat-cell:first-child {
+  padding-left: 0;
+  border-left: 0;
+}
+
+.bl-stat-num {
+  font-size: 19px;
+  font-weight: 700;
+  line-height: 1.15;
+  letter-spacing: -0.02em;
+  color: var(--text-primary);
+  font-variant-numeric: tabular-nums;
+}
+
+.bl-stat-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  font-size: var(--font-size-xs);
+  color: var(--text-secondary);
+  white-space: nowrap;
+}
+
+.bl-dot {
+  flex: none;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: currentColor;
+}
+
+/* 数字只给异常项上色：整条统计带全染成绿/红就失去了强调的意义 */
+.bl-stat-cell.is-warn .bl-stat-num {
+  color: var(--warning);
+}
+
+.bl-stat-cell.is-fail .bl-stat-num {
+  color: var(--danger);
+}
+
+.bl-stat-cell.is-unknown .bl-stat-num {
+  color: var(--text-muted);
+}
+
+.bl-stat-cell.is-pass .bl-dot {
+  color: var(--success);
+}
+
+.bl-stat-cell.is-warn .bl-dot {
+  color: var(--warning);
+}
+
+.bl-stat-cell.is-fail .bl-dot {
+  color: var(--danger);
+}
+
+.bl-stat-cell.is-unknown .bl-dot {
+  color: var(--text-muted);
+}
+
+/* 占比条的分段色：与色点 / 图例共用同一套语义色 */
+.bl-stat-track .is-pass {
+  background: var(--success);
+}
+
+.bl-stat-track .is-warn {
+  background: var(--warning);
+}
+
+.bl-stat-track .is-fail {
+  background: var(--danger);
+}
+
+.bl-stat-track .is-unknown {
+  background: var(--text-muted);
+  opacity: 0.5;
+}
+
+/* 环境信息：一行规格。标签 11px 灰、值 12px，字段之间只隔一段留白。
+   四列铺满的网格会把这些短值摊进四块 300px 的格子，读起来是四片空白，
+   不是四组数据 —— 收成一行，头图也矮一截。 */
+.bl-env {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 2px 18px;
+  min-width: 0;
+  margin-top: 2px;
+}
+
+.bl-env-item {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 5px;
+  min-width: 0;
+}
+
+.bl-env-label {
+  flex: none;
+  font-size: 11px;
+  font-style: normal;
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+
+.bl-env-value {
+  font-size: var(--font-size-xs);
+  color: var(--text-secondary);
+  overflow-wrap: anywhere;
+}
+
+/* ---- 筛选行：结论切换 + 展开/收起 ---- */
+.bl-filter {
+  display: flex;
+  align-items: center;
+  gap: 8px 14px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.bl-filter .segmented {
+  flex-wrap: wrap;
+}
+
+/* 「展开全部 / 收起全部」与筛选同一条控制带，不再单独漂在分节标题右侧 */
+.bl-filter .bl-filter-tool {
+  margin-left: auto;
+}
+
+.bl-link-btn {
+  margin: 0;
+  padding: 2px 0;
+  border: 0;
+  background: none;
+  font: inherit;
+  font-size: var(--font-size-xs);
+  color: var(--accent);
+  cursor: pointer;
+}
+
+.bl-link-btn:hover {
+  text-decoration: underline;
+}
+
+.bl-link-btn:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+  border-radius: var(--radius-sm);
+}
+
+/* ------------------------------------------------------------------ 检查行
+   一份列表同时承担「看问题」与「对照参考」：检查项 / 实测 / 期望 / 结论与操作。
+   实测与期望收成窄列并右对齐，数值纵向可比；结论与加固合成一格，行尾不再
+   挂一排同等重量的按钮。说明默认只占一行摘要，截断时才出现「详情」。 */
+.bl-check-head,
+.bl-check {
+  display: grid;
+  grid-template-columns:
+    16px minmax(0, 1fr) minmax(112px, 200px) minmax(136px, 220px) 164px;
+  column-gap: 14px;
+  align-items: start;
+}
+
+.bl-check-head {
+  padding-bottom: 7px;
+  border-bottom: 1px solid var(--border-muted);
+  font-size: var(--font-size-xs);
+  color: var(--text-secondary);
+}
+
+/* 表头与数值同侧右对齐：扫一列数字时不用来回找起点 */
+.bl-check-head > span:nth-child(3),
+.bl-check-head > span:nth-child(4) {
+  text-align: right;
+}
+
+.bl-check {
+  padding: 9px 0;
+  border-bottom: 1px solid var(--border-muted);
+  transition: background var(--transition-fast);
+}
+
+/* 宽行容易串行，悬停给一条极浅的底色作为定位线 */
+.bl-check:hover {
+  background: var(--bg-hover);
+}
+
+.bl-check:last-child {
+  padding-bottom: 2px;
+  border-bottom: 0;
+}
+
+.bl-check-icon {
+  display: inline-flex;
+  margin-top: 1px;
+  color: var(--text-muted);
+}
+
+.bl-check.is-pass .bl-check-icon {
+  color: var(--success);
+}
+
+.bl-check.is-warn .bl-check-icon {
+  color: var(--warning);
+}
+
+.bl-check.is-fail .bl-check-icon {
+  color: var(--danger);
+}
+
+.bl-check-main {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.bl-check-title {
+  font-size: var(--font-size-sm);
+  font-weight: 600;
+  line-height: 1.5;
+  color: var(--text-primary);
+  overflow-wrap: anywhere;
+}
+
+/* 已通过项整体降一档：收起时几乎不占注意力，展开后也不与问题项争 */
+.bl-check.is-pass .bl-check-title {
+  font-weight: 400;
+  color: var(--text-secondary);
+}
+
+/* 摘要一行；展开后回到正常换行。按钮只在真的截断时渲染 */
+.bl-check-note {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  min-width: 0;
+}
+
+.bl-check-note-text {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 1;
+  min-width: 0;
+  overflow: hidden;
+  font-size: var(--font-size-xs);
+  line-height: 1.55;
+  color: var(--text-secondary);
+  overflow-wrap: anywhere;
+}
+
+.bl-check.is-open .bl-check-note-text {
+  display: block;
+  -webkit-line-clamp: none;
+  overflow: visible;
+}
+
+.bl-note-toggle {
+  flex: none;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  background: none;
+  font: inherit;
+  font-size: var(--font-size-xs);
+  color: var(--accent);
+  cursor: pointer;
+}
+
+.bl-note-toggle:hover {
+  text-decoration: underline;
+}
+
+.bl-note-toggle:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+  border-radius: var(--radius-sm);
+}
+
+/* 宽屏：实测与期望各占一列（表头已标明）；窄屏再合回一行 */
+.bl-check-values {
+  display: contents;
+}
+
+/* 实测 / 期望：等宽、右对齐，单位跟数字一起读 */
+.bl-check-value {
+  justify-self: end;
+  max-width: 100%;
+  font-family: var(--font-mono);
+  font-size: var(--font-size-xs);
+  line-height: 1.6;
+  text-align: right;
+  color: var(--text-secondary);
+  overflow-wrap: anywhere;
+}
+
+.bl-check-value.is-actual {
+  color: var(--text-primary);
+}
+
+.bl-check-value i {
+  display: none;
+  margin-right: 4px;
+  font-family: var(--font-sans);
+  font-style: normal;
+  color: var(--text-muted);
+}
+
+/* 结论 + 操作：同一格，结论靠左、操作靠右，视线不用再跳到行尾 */
+.bl-check-verdict {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+
+.bl-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 22px;
+  padding: 0 8px;
+  border-radius: var(--radius-pill);
+  font-size: 11px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+.bl-chip.is-fail {
+  color: var(--danger);
+  background: var(--danger-dim);
+}
+
+.bl-chip.is-warn {
+  color: var(--warning);
+  background: var(--warning-dim);
+}
+
+.bl-chip.is-unknown {
+  color: var(--text-secondary);
+  background: var(--bg-hover);
+}
+
+.bl-chip-sep {
+  opacity: 0.4;
+}
+
+.bl-check-status {
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--text-muted);
+}
+
+.bl-check-status.is-pass {
+  color: var(--success);
+}
+
+/* 行内加固：灰色小字按钮，悬停才浮出主色 —— 让「结论」而不是按钮占视觉重量 */
+.bl-check-verdict .btn {
+  height: 24px;
+  padding: 0 6px;
+  font-size: var(--font-size-xs);
+  color: var(--text-secondary);
+}
+
+.bl-check-verdict .btn:hover:not(:disabled) {
+  color: var(--accent);
+  background: var(--accent-dim);
+}
+
+/* 已通过项折叠入口：一条低调的线，不抢问题项的注意力 */
+.bl-pass-toggle {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  margin: 0;
+  padding: 8px 0 2px;
+  border: 0;
+  border-bottom: 1px solid var(--border-muted);
+  background: none;
+  font: inherit;
+  font-size: var(--font-size-xs);
+  color: var(--text-muted);
+  text-align: left;
+  cursor: pointer;
+}
+
+.bl-pass-toggle:hover {
+  color: var(--text-secondary);
+}
+
+.bl-pass-toggle > svg {
+  flex: none;
+  color: var(--success);
+}
+
+.bl-pass-chevron {
+  display: inline-flex;
+  margin-left: 2px;
+  transition: transform var(--transition);
+}
+
+.bl-pass-toggle.is-open .bl-pass-chevron {
+  transform: rotate(180deg);
+}
+
+/* ------------------------------------------------------------------ 分类手风琴
+   六个分类各占一行，展开后检查项在行下方续排；不再各开一张卡。 */
+.bl-acc {
+  min-width: 0;
+}
+
+.bl-acc + .bl-acc {
+  margin-top: 10px;
+}
+
+.bl-acc-head {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: calc(100% + 16px);
+  margin: 0 -8px;
+  padding: 9px 8px;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: var(--bg-elevated);
+  color: inherit;
+  text-align: left;
+  cursor: pointer;
+  transition:
+    color var(--transition-fast),
+    background var(--transition-fast);
+}
+
+/* 分组左侧的语义色条：扫一眼就知道这一组有没有事，比整条灰底更有信息 */
+.bl-acc-head::before {
+  content: '';
+  position: absolute;
+  left: 0;
+  top: 50%;
+  width: 3px;
+  height: 16px;
+  border-radius: 0 2px 2px 0;
+  transform: translateY(-50%);
+  background: var(--border);
+}
+
+.bl-acc.is-success .bl-acc-head::before {
+  background: var(--success);
+}
+
+.bl-acc.is-warning .bl-acc-head::before {
+  background: var(--warning);
+}
+
+.bl-acc.is-danger .bl-acc-head::before {
+  background: var(--danger);
+}
+
+.bl-acc-head:hover {
+  background: var(--bg-hover);
+}
+
+.bl-acc-head:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+  border-radius: var(--radius-sm);
+}
+
+.bl-acc-icon {
+  display: inline-flex;
+  flex: none;
+  color: var(--text-muted);
+}
+
+.bl-acc-icon.is-success {
+  color: var(--success);
+}
+
+.bl-acc-icon.is-warning {
+  color: var(--warning);
+}
+
+.bl-acc-icon.is-danger {
+  color: var(--danger);
+}
+
+.bl-acc-head:hover .bl-acc-title {
+  color: var(--accent);
+}
+
+.bl-acc-text {
+  display: flex;
+  align-items: baseline;
+  gap: 4px 8px;
+  flex-wrap: wrap;
+  flex: 1;
+  min-width: 0;
+}
+
+.bl-acc-title {
+  font-size: var(--font-size-sm);
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.bl-acc-sub {
+  font-size: var(--font-size-xs);
+  line-height: 1.5;
+  color: var(--text-secondary);
+}
+
+.bl-acc-score {
+  flex: none;
+  padding-left: 10px;
+  border-left: 1px solid var(--border-muted);
+  font-size: var(--font-size-xs);
+  font-weight: 600;
+  color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
+}
+
+.bl-acc-score.is-success {
+  color: var(--success);
+}
+
+.bl-acc-score.is-warning {
+  color: var(--warning);
+}
+
+.bl-acc-score.is-danger {
+  color: var(--danger);
+}
+
+.bl-acc-chevron {
+  display: inline-flex;
+  flex: none;
+  color: var(--text-muted);
+  transition: transform var(--transition);
+}
+
+.bl-acc.is-open .bl-acc-chevron {
+  transform: rotate(180deg);
+}
+
+.bl-acc-body {
+  padding: 0 0 12px;
+  animation: bl-expand 0.16s ease-out;
+}
+
+@keyframes bl-expand {
+  from {
+    opacity: 0;
+    transform: translateY(-2px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+/* ------------------------------------------------------------------ 策略说明 */
+.bl-policy {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  font-size: var(--font-size-sm);
+  line-height: 1.75;
+  color: var(--text-secondary);
+}
+
+.bl-policy strong {
+  margin-right: 2px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.bl-policy .mono {
+  color: var(--text-primary);
+}
+
+/* ------------------------------------------------------------------ 窄屏 */
+@media (max-width: 960px) {
+  .page.baseline-page {
+    --bl-pad-x: 14px;
+    --bl-pad-y: 14px;
+  }
+
+  .bl-summary {
+    align-items: flex-start;
+    gap: 12px;
+  }
+
+  .bl-metrics {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 12px 0;
+    width: 100%;
+    padding-top: 12px;
+    border-top: 1px solid var(--border-muted);
+  }
+
+  .bl-metric {
+    padding: 0 14px;
+  }
+
+  .bl-metric:nth-child(odd) {
+    padding-left: 0;
+    border-left: 0;
+  }
+
+  .bl-toolbar-nav {
+    flex: 1 1 100%;
+  }
+
+  .bl-toolbar .field {
+    flex: 1 1 100%;
+    width: 100%;
+  }
+
+  .bl-sec {
+    padding-top: 16px;
+    padding-bottom: 18px;
+  }
+}
+
+/* 手机竖屏：分节留白再收一档 */
+@media (max-width: 560px) {
+  .bl-sec {
+    padding-top: 14px;
+    padding-bottom: 16px;
+  }
+
+  .bl-sec-head {
+    gap: 4px 10px;
+  }
+}
+
+/* 检查行在窄屏折成三段：标题与结论 / 摘要 / 实测与期望。
+   标题与摘要各自占满整行，避免在窄列里把一句短建议拆成两截。 */
+@media (max-width: 900px) {
+  .bl-check-head {
+    display: none;
+  }
+
+  .bl-check {
+    grid-template-columns: 16px minmax(0, 1fr) auto;
+    grid-template-areas:
+      'icon title verdict'
+      'icon note note'
+      'icon values values';
+    row-gap: 4px;
+  }
+
+  .bl-check-icon {
+    grid-area: icon;
+  }
+
+  /* 主列在窄屏拆开，让标题与摘要各自参与网格 */
+  .bl-check-main {
+    display: contents;
+  }
+
+  .bl-check-title {
+    grid-area: title;
+  }
+
+  .bl-check-note {
+    grid-area: note;
+  }
+
+  .bl-check-values {
+    grid-area: values;
+    display: flex;
+    flex-wrap: wrap;
+    gap: 2px 14px;
+  }
+
+  .bl-check-value {
+    justify-self: start;
+    text-align: left;
+  }
+
+  .bl-check-value i {
+    display: inline;
+  }
+
+  .bl-check-verdict {
+    grid-area: verdict;
+    align-self: start;
+  }
+
+  /* 窄屏把「修复」收成图标：一行放不下三个词，标题需要那段宽度 */
+  .bl-check-verdict .btn {
+    width: 32px;
+    height: 32px;
+    padding: 0;
+  }
+
+  .bl-check-verdict .btn .btn-label {
+    display: none;
+  }
+
+  /* 窄屏一行放不下整句建议，摘要放宽到两行再截断 */
+  .bl-check-note-text {
+    -webkit-line-clamp: 2;
+  }
+}
+
+/* 再窄就放不下「环｜身份｜风险」三列了：风险构成落到抬头下方，一行铺开 */
+@media (max-width: 880px) {
+  .bl-masthead {
+    grid-template-columns: auto minmax(0, 1fr);
+    grid-template-areas:
+      'score main'
+      'side side';
+    align-items: start;
+  }
+
+  .bl-masthead-side {
+    flex-direction: row;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 4px 16px;
+    margin-top: 4px;
+    padding: 11px 0 0;
+    border-left: 0;
+    border-top: 1px solid var(--border-muted);
+  }
+
+  .bl-masthead-meta {
+    align-items: flex-end;
+  }
+
+  .bl-risk-group {
+    flex-direction: row;
+    align-items: baseline;
+    gap: 12px;
+  }
+
+  /* 统计项按可用宽度自动分列：三项时一行三格，出现「无法检测」也不会落单 */
+  .bl-stat-cells {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(78px, 1fr));
+    gap: 0;
+  }
+
+  .bl-stat-cell {
+    padding: 0 14px;
+  }
+
+  .bl-stat-cell:first-child {
+    padding-left: 0;
+    border-left: 0;
+  }
+}
+
+/* 窄屏：动作区单独一行，筛选片单行排布 */
+@media (max-width: 720px) {
+  .bl-toolbar-actions {
+    width: 100%;
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 8px;
+  }
+
+  .bl-toolbar-actions .btn {
+    width: 100%;
+    height: 34px;
+  }
+
+  .bl-toolbar-actions .btn-ghost {
+    border-color: var(--border);
+    background: var(--bg-surface);
+  }
+
+  /* 主操作占满一行，两个次级操作各占一半 */
+  .bl-toolbar-actions .btn-primary {
+    grid-column: 1 / -1;
+    order: -1;
+  }
+
+  .bl-toolbar-actions .btn:only-child {
+    grid-column: 1 / -1;
+  }
+
+  .bl-masthead-cta {
+    width: 100%;
+  }
+
+  /* 筛选片按 6 栏铺满：5 项时 3 + 2，6 项时 3 + 3，不会留下被截断的半个 */
+  .bl-filter .segmented {
+    display: grid;
+    grid-template-columns: repeat(6, minmax(0, 1fr));
+    width: 100%;
+  }
+
+  .bl-filter .segmented-item {
+    grid-column: span 2;
+    justify-content: center;
+    padding: 0 6px;
+  }
+
+  .bl-filter .segmented-item:nth-child(4):nth-last-child(2),
+  .bl-filter .segmented-item:nth-child(5):last-child {
+    grid-column: span 3;
+  }
+}
+
+/* 手机：评分环留在左侧与主机信息并排，风险与体检时间落到下一行 */
+@media (max-width: 460px) {
+  .bl-masthead {
+    gap: 12px 16px;
+  }
+
+  .bl-masthead-score {
+    align-items: flex-start;
+  }
+
+  .bl-masthead-side {
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 6px;
+  }
+
+  .bl-masthead-meta {
+    align-items: flex-start;
+  }
+
+  .bl-host-title {
+    font-size: var(--font-size-md);
+  }
+
+  .bl-risk-group {
+    width: 100%;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 6px;
+  }
+
+  .bl-risk {
+    width: 100%;
+  }
+
+  .bl-risk-item {
+    flex: 1 1 0;
+  }
+}
+
+@media (max-width: 767px) {
+  .bl-panel-head {
+    align-items: flex-start;
+  }
+
+  .bl-masthead {
+    align-items: flex-start;
+  }
+
+  .bl-table .table-cards tbody tr {
+    margin: 0 0 8px;
+  }
+
+  .bl-table .table-cards td:first-child,
+  .bl-table .table-cards td:last-child {
+    padding-left: var(--bl-pad-x);
+    padding-right: var(--bl-pad-x);
+  }
+}

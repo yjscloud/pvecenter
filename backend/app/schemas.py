@@ -300,14 +300,16 @@ class ConnectionTestIn(BaseModel):
 
 
 class VmDefaultsIn(BaseModel):
-    """面板级创建默认值：默认 DNS 与默认克隆方式。
+    """面板级创建默认值：默认 DNS、默认克隆方式与默认接入安全管控。
 
     dns 留空 = 不干预（保持继承 DHCP / RA）；full_clone = 各创建入口预选的克隆
-    方式（False 链接克隆 / True 完整克隆），只是初值，用户在各自页面上仍可改。
+    方式（False 链接克隆 / True 完整克隆）；manage = 各创建入口预选的「接入安全
+    管控」状态。三者都只是初值，用户在各自页面上仍可改。
     """
 
     dns: str = ""
     full_clone: bool = False
+    manage: bool = False
 
 
 class SiteLinkIn(BaseModel):
@@ -493,13 +495,28 @@ class QuotaTemplateApplyIn(BaseModel):
 
 
 class QuotaIn(BaseModel):
-    """设置用户级 / 角色默认额度。
+    """设置用户级 / 角色 / 租户 / 组额度。
 
-    ``quota`` 传 ``None``（或省略）= **清除**这份配置、回到继承上一层；
-    传一份（哪怕字段全是 null）= **显式覆盖**。两者的区别决定「继承」还能不能生效。
+    ``quota`` 传 ``None`` = **清除**这份配置、回到继承上一层；传一份（哪怕字段
+    全是 null）= **显式覆盖**。两者的区别决定「继承」还能不能生效。
+
+    ``quota`` 必须显式出现：省略曾被当成 ``None``，于是一个字段层级写错的
+    请求（例如 ``{"vm": {...}}`` 少了外层 ``quota``）会静默清空额度。现在缺
+    这个键直接 422，未知字段也一律拒绝，避免拼写错误变成破坏性操作。
     """
 
     quota: Optional[QuotaLimitsIn] = None
+
+    model_config = {"extra": "forbid"}
+
+    @model_validator(mode="before")
+    @classmethod
+    def _require_quota_key(cls, data: Any) -> Any:
+        if isinstance(data, dict) and "quota" not in data:
+            raise ValueError(
+                "缺少 quota 字段；清除额度请显式传 quota: null"
+            )
+        return data
 
 
 class TenantIn(BaseModel):
@@ -1029,6 +1046,10 @@ class CloneRequest(BaseModel):
     target_storage: Optional[str] = None
     target_node: Optional[str] = None
     description: Optional[str] = None
+    #: 克隆会真实创建一台新机器。空请求体曾被后端解释为「自动分配 VMID 并
+    #: 立即执行」，一次误发的 POST 就会多出一台机器并占用额度；这里要求调用方
+    #: 显式确认。UI 的克隆对话框始终会带 true。
+    confirm: bool = False
 
 
 class IpConfigRequest(BaseModel):
@@ -1231,6 +1252,8 @@ class LxcCloneRequest(BaseModel):
     target_storage: Optional[str] = None
     target_node: Optional[str] = None
     description: Optional[str] = None
+    #: 与虚拟机克隆一致：必须显式确认，避免空请求体误触发真实克隆。
+    confirm: bool = False
 
 
 # ---------------------------------------------------------------- snapshots
@@ -2225,6 +2248,29 @@ class TemplateFromImage(BaseModel):
     start_on_boot: bool = False
 
 
+class FeaturedTemplateIn(BaseModel):
+    """快速部署默认镜像的一条记录。
+
+    身份（connection_id + node + vmid）与镜像键（key）都收：前者用于失效判断，
+    后者用于把同一镜像在别的节点 / 连接上的副本归到同一张。字段上限只是输入
+    校验，不表达「最多几张」——显示张数由前端按屏幕宽度决定。
+    """
+
+    connection_id: str = Field(default="", max_length=256)
+    node: str = Field(default="", max_length=256)
+    # qemu 用 vmid；lxc（vztmpl 文件）没有 VMID，用 volid。
+    vmid: int = Field(default=0, ge=0)
+    volid: str = Field(default="", max_length=256)
+    name: str = Field(default="", max_length=255)
+    rootfs_gb: Optional[int] = Field(default=None, ge=0)
+    size: Optional[int] = Field(default=None, ge=0)
+    key: str = Field(default="", max_length=256)
+
+
+class FeaturedTemplatesIn(BaseModel):
+    templates: List[FeaturedTemplateIn] = Field(default_factory=list, max_length=200)
+
+
 class TemplateFromVm(BaseModel):
     node: str
     vmid: int
@@ -2485,6 +2531,11 @@ class _FrpRuleTarget(BaseModel):
         le=frpguard.PORT_LIMIT_MAX,
         description="公网端口（区间由管理员设定，写入前由 frpguard 判定）",
     )
+    server_id: Optional[str] = Field(
+        default=None,
+        max_length=40,
+        description="归属的 frps 服务端；不传时落到第一台（兼容旧调用方）",
+    )
 
     @field_validator("name")
     @classmethod
@@ -2531,6 +2582,17 @@ class FrpPanelSubnetIn(BaseModel):
     """开关「阻止把穿透目标指向面板后端所在网段」（见 /api/frp/policy）。"""
 
     enabled: bool
+
+
+class FrpAutoEnrollIn(BaseModel):
+    """零输入新增 frps 服务端时的可选项。
+
+    ``install_frps`` 打开后，面板给的那条命令会多带 ``--install-frps``：脚本先
+    去 GitHub 查 frps 最新版本，未安装就安装、已安装就升级，然后再装监控网关。
+    默认关闭 —— 只装网关、不动主机上已有的 frps。
+    """
+
+    install_frps: bool = False
 
 
 class FrpPortRangeIn(BaseModel):

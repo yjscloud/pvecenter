@@ -1,40 +1,42 @@
 /* ==========================================================================
-   pvecenter — 端口进程（异常检测）
+   pvecenter — 端口进程
 
-   两层信息架构，与「安全基线」保持一致：
+   这一页是一张「端口 / 进程控制台」，不是体检报告：
+     · 顶栏一条紧凑读数带，主机、监听、暴露、非预期、可疑、无防火墙一眼看完；
+     · 总览只保留服务器清单（列表 / 卡片），筛选、搜索、排序都在同一行；
+     · 单机把主机摘要压成一条，端口与可疑进程共用一张表，靠行内展开看证据；
+     · 端口行突出「端口号 / 归属进程 / 状态 / CPU 内存」，快捷操作不占正文。
 
-   * **全平台总览**：每台服务器一张卡片（非预期开放端口 + 可疑进程 + 防火墙状态），
-     最需要看的排最前；
-   * **单机详情**：可疑进程（带命中的规则）与完整监听端口表，附巡检策略编辑。
-
-   页面上反复强调一件事：**这是启发式**。每条可疑命中都会列出「命中了哪条规则」，
-   由人判断；面板不会据此杀进程。
+   巡检仍然是 SSH 现场采集（见后端 app/portguard.py）：资源数字是巡检时刻的
+   快照，不是实时监控；旧快照没有这一节时显示「—」，不编造。
    ========================================================================== */
 
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useState, type ReactNode } from 'react';
 import { useSearchParams } from 'react-router';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { portsApi } from '../api/endpoints';
 import { errorMessage } from '../api/client';
 import { AskAiButton } from '../components/AskAiButton';
-import { LocalHostNotice, useLocalHost } from '../components/LocalHostNotice';
+import { LocalHostNotice, ManagedSourcesHint, useLocalHost } from '../components/LocalHostNotice';
 import { PageShell } from '../components/Layout';
-import { Card, CardHeader, StatCell, StatStrip } from '../components/ui/Card';
-import { Badge } from '../components/ui/Badge';
 import { Button } from '../components/ui/Button';
 import { Input, SegmentedControl, Select, Switch, Textarea } from '../components/ui/Input';
 import { Table, sortRows, type Column, type SortState } from '../components/ui/Table';
-import { CollapsibleCard, EmptyState, ErrorState, Notice } from '../components/ui/EmptyState';
-import { Skeleton } from '../components/ui/Spinner';
+import { TabBar } from '../components/ui/TabBar';
+import { EmptyState, ErrorState, Notice } from '../components/ui/EmptyState';
 import {
   IconAlert,
   IconCheck,
+  IconChevronDown,
   IconChevronRight,
+  IconCopy,
+  IconGlobe,
   IconInfo,
-  IconLock,
   IconRefresh,
+  IconSearch,
   IconServer,
   IconShield,
+  IconTerminal,
 } from '../components/Icons';
 import { useAuth } from '../hooks/useAuth';
 import { useToast } from '../hooks/useToast';
@@ -42,6 +44,7 @@ import { PagerBar, usePaged } from '../hooks/usePaged';
 import { formatDateTime } from '../utils/format';
 import { TrendCard, PORTS_TREND_SERIES } from '../components/TrendCard';
 import { useT, type MessageKey, type TFunc } from '../i18n';
+import '../styles/ports.css';
 import type {
   BadgeVariant,
   PortDisposition,
@@ -51,8 +54,121 @@ import type {
   PortOverview,
   PortPolicy,
   PortSeverity,
+  PortSummary,
   SuspiciousProcess,
 } from '../api/types';
+
+/* ---------------------------------------------------------------------------
+   常量与小工具
+   --------------------------------------------------------------------------- */
+
+const SEVERITY_META: Record<
+  PortSeverity,
+  { label: MessageKey; variant: 'danger' | 'warning' | 'accent'; rank: number }
+> = {
+  high: { label: 'ports.sev.high', variant: 'danger', rank: 0 },
+  medium: { label: 'ports.sev.medium', variant: 'warning', rank: 1 },
+  low: { label: 'ports.sev.low', variant: 'accent', rank: 2 },
+};
+
+/**
+ * 三种人工处置的展示口径。
+ *
+ * 「忽略」与「加白」看着差不多，后果差很远：前者到期会重新冒出来，
+ * 后者是永久放行并写进策略 —— 后果写在菜单条目里，不靠 hover 才知道。
+ */
+const DISPOSITION_META: Record<
+  'ack' | 'ignore' | 'whitelist',
+  { label: MessageKey; variant: BadgeVariant; done: MessageKey }
+> = {
+  ack: {
+    label: 'ports.disp.ack',
+    variant: 'success',
+    done: 'ports.disp.ackDone',
+  },
+  ignore: {
+    label: 'ports.disp.ignore',
+    variant: 'neutral',
+    done: 'ports.disp.ignoreDone',
+  },
+  whitelist: {
+    label: 'ports.disp.whitelist',
+    variant: 'accent',
+    done: 'ports.disp.whitelistDone',
+  },
+};
+
+const SCOPE_LABEL: Record<string, MessageKey> = {
+  loopback: 'ports.scope.loopback',
+  all: 'ports.scope.all',
+  specific: 'ports.scope.specific',
+};
+
+/** 按钮顺序：确认 → 忽略 → 加白，后果由轻到重 */
+const DISPOSITION_ORDER = ['ack', 'ignore', 'whitelist'] as const;
+
+const DISPOSITION_LABEL: Record<(typeof DISPOSITION_ORDER)[number], MessageKey> = {
+  ack: 'ports.dispAction.ack',
+  ignore: 'ports.dispAction.ignore',
+  whitelist: 'ports.dispAction.whitelist',
+};
+
+/** 菜单里的短说明：三种处置的后果差别很大，不能只靠 title 提示 */
+const DISPOSITION_SHORT: Record<(typeof DISPOSITION_ORDER)[number], MessageKey> = {
+  ack: 'ports.dispAckShort',
+  ignore: 'ports.dispIgnoreShort',
+  whitelist: 'ports.dispWhitelistShort',
+};
+
+/* 总览筛选：只看需要动的那部分 */
+type FleetFilter = 'all' | 'pending' | 'firewall' | 'unreachable';
+
+/* 单机筛选：按暴露范围切开 */
+type PortFilter = 'all' | 'exposed' | 'loopback' | 'unexpected' | 'sensitive' | 'disposed';
+
+/* 可疑进程筛选：按级别 */
+type ProcFilter = 'all' | 'high' | 'medium' | 'low' | 'disposed';
+
+/* 单机主区：端口与进程分开看，默认落在端口上 */
+type HostTab = 'ports' | 'processes';
+
+/* 总览的两种视图 */
+type HostViewMode = 'card' | 'list';
+
+const HOST_VIEW_KEY = 'pvecenter.ports.host-view';
+
+/** 内存 KB → 可读单位；表里不展示，只在展开详情里给全 */
+function formatRss(kb?: number | null): string {
+  if (kb == null || !Number.isFinite(kb) || kb <= 0) return '—';
+  if (kb >= 1024 * 1024) return `${(kb / 1024 / 1024).toFixed(1)} GB`;
+  if (kb >= 1024) return `${(kb / 1024).toFixed(1)} MB`;
+  return `${Math.round(kb)} KB`;
+}
+
+function formatPercent(value?: number | null): string {
+  if (value == null || !Number.isFinite(value)) return '—';
+  return `${value.toFixed(1)}%`;
+}
+
+/** IPv6 要加方括号：`[::]:8080`，否则 `:::8080` 既难读也没法直接复制使用 */
+function endpoint(address: string, port: number): string {
+  return address.includes(':') ? `[${address}]:${port}` : `${address}:${port}`;
+}
+
+/** 处置徽章：把「什么时候、被谁、忽略到什么时候」说给看的人听 */
+function dispositionHint(item: PortDisposition, t: TFunc): string {
+  const parts: string[] = [];
+  if (item.actor) parts.push(item.actor);
+  parts.push(formatDateTime(new Date(item.ts * 1000)));
+  if (item.action === 'ignore' && item.expires_at) {
+    parts.push(
+      t('ports.ignoreUntil', {
+        time: formatDateTime(new Date(item.expires_at * 1000)),
+      }),
+    );
+  }
+  return parts.join(' · ');
+}
 
 /**
  * 流式巡检时把一台新到的结果并进总览缓存。
@@ -84,73 +200,32 @@ function upsertOverviewHost(
   };
 }
 
-const SEVERITY_META: Record<
-  PortSeverity,
-  { label: MessageKey; variant: 'danger' | 'warning' | 'accent' }
-> = {
-  high: { label: 'ports.sev.high', variant: 'danger' },
-  medium: { label: 'ports.sev.medium', variant: 'warning' },
-  low: { label: 'ports.sev.low', variant: 'accent' },
-};
+/** 表格在 700px 以下折成卡片；平板宽度仍适合横向比对 */
+function useNarrowTable(): boolean {
+  const [matches, setMatches] = useState(() =>
+    typeof window === 'undefined' || typeof window.matchMedia !== 'function'
+      ? false
+      : window.matchMedia('(max-width: 700px)').matches,
+  );
 
-/**
- * 三种人工处置的展示口径。
- *
- * 「忽略」与「加白」看着差不多，后果差很远：前者到期会重新冒出来，
- * 后者是永久放行并写进策略 —— 按钮提示里必须说清这一点。
- */
-const DISPOSITION_META: Record<
-  'ack' | 'ignore' | 'whitelist',
-  { label: MessageKey; variant: BadgeVariant; done: MessageKey; hint: MessageKey }
-> = {
-  ack: {
-    label: 'ports.disp.ack',
-    variant: 'success',
-    done: 'ports.disp.ackDone',
-    hint: 'ports.disp.ackHint',
-  },
-  ignore: {
-    label: 'ports.disp.ignore',
-    variant: 'neutral',
-    done: 'ports.disp.ignoreDone',
-    hint: 'ports.disp.ignoreHint',
-  },
-  whitelist: {
-    label: 'ports.disp.whitelist',
-    variant: 'accent',
-    done: 'ports.disp.whitelistDone',
-    hint: 'ports.disp.whitelistHint',
-  },
-};
+  useEffect(() => {
+    if (typeof window.matchMedia !== 'function') return;
+    const media = window.matchMedia('(max-width: 700px)');
+    const onChange = () => setMatches(media.matches);
+    onChange();
+    media.addEventListener?.('change', onChange);
+    return () => media.removeEventListener?.('change', onChange);
+  }, []);
 
-const SCOPE_LABEL: Record<string, MessageKey> = {
-  loopback: 'ports.scope.loopback',
-  all: 'ports.scope.all',
-  specific: 'ports.scope.specific',
-};
+  return matches;
+}
 
-/** 按钮顺序：确认 → 忽略 → 加白，后果由轻到重 */
-const DISPOSITION_ORDER = ['ack', 'ignore', 'whitelist'] as const;
-
-const DISPOSITION_LABEL: Record<(typeof DISPOSITION_ORDER)[number], MessageKey> = {
-  ack: 'ports.dispAction.ack',
-  ignore: 'ports.dispAction.ignore',
-  whitelist: 'ports.dispAction.whitelist',
-};
-
-/** 处置徽章：把「什么时候、被谁、忽略到什么时候」说给看的人听 */
-function dispositionHint(item: PortDisposition, t: TFunc): string {
-  const parts: string[] = [];
-  if (item.actor) parts.push(item.actor);
-  parts.push(formatDateTime(new Date(item.ts * 1000)));
-  if (item.action === 'ignore' && item.expires_at) {
-    parts.push(
-      t('ports.ignoreUntil', {
-        time: formatDateTime(new Date(item.expires_at * 1000)),
-      }),
-    );
+function readHostView(): HostViewMode {
+  try {
+    return localStorage.getItem(HOST_VIEW_KEY) === 'card' ? 'card' : 'list';
+  } catch {
+    return 'list';
   }
-  return parts.join(' · ');
 }
 
 const EMPTY_POLICY: PortPolicy = {
@@ -170,35 +245,13 @@ function linesToArray(text: string): string[] {
     .filter(Boolean);
 }
 
-/* 总览的两种视图：卡片看清一台机器的构成，列表横向比对多台。
-   偏好记在本地，下次进来还是同一种（与「安全基线」同一套做法）。 */
-type HostViewMode = 'card' | 'list';
-
-const HOST_VIEW_KEY = 'pvecenter.ports.host-view';
-
-function readHostView(): HostViewMode {
-  try {
-    return localStorage.getItem(HOST_VIEW_KEY) === 'list' ? 'list' : 'card';
-  } catch {
-    return 'card';
-  }
-}
-
 /*
-  巡检的缓存时长。
-  总览与单机都不是「读一份现成数据」，而是**现场巡检**：每台主机新建一条 SSH、
-  跑一条合并的探测命令（最坏 45 秒超时），一轮下来几秒到几十秒。所以缓存刻意
-  放长，别每次点进这一页都重跑一轮：
-
-    * 5 分钟内再进来直接吃缓存，一个请求都不发；
-    * 超过 5 分钟也是先把上次结果画出来、后台静默重扫，页面不再空等。
-
-  想立刻要新数据，用右上角「重新巡检 / 重新巡检全部」。
+  巡检的缓存时长：总览与单机都是现场 SSH 巡检（最坏 45 秒/台），
+  5 分钟内再进来直接吃缓存，超过则先画旧值、后台静默重扫。
 */
 const SCAN_STALE_TIME = 5 * 60_000;
-const SCAN_GC_TIME = 30 * 60_000;
 
-/** 一台机器的巡检结论（卡片与列表共用同一套口径） */
+/** 一台机器的巡检结论（列表、卡片共用同一套口径） */
 function hostStatusMeta(
   host: PortHostSummary,
   t: TFunc,
@@ -219,110 +272,277 @@ function hostStatusMeta(
   return { variant: 'success', label: t('ports.status.clean') };
 }
 
-/**
- * 一台机器的待处理项：可疑进程优先，其次是非预期开放端口。
- *
- * 条目走**横向 chip 流**而不是竖排列表：列表视图里这一列是唯一没有固定宽度的
- * 列，竖排时内容只占住左侧一小条，右边空出几百像素的空洞，行高还被条目数
- * 一路撑开（4 条 ≈ 90px）。横向 chip 让条目顺着列宽铺开，空洞消失、单行放得下。
- * 卡片视图复用同一套 chip，两种视图的观感也就统一了。
- */
-function HostFindings({ host, max = 4 }: { host: PortHostSummary; max?: number }) {
+function summaryTone(summary: PortSummary, ok: boolean): BadgeVariant {
+  if (!ok) return 'neutral';
+  if (summary.suspicious > 0) return 'danger';
+  if (summary.unexpected > 0) return 'warning';
+  return 'success';
+}
+
+/* ---------------------------------------------------------------------------
+   基础视觉件
+   --------------------------------------------------------------------------- */
+
+/** 端口构成条：预期 / 对外未确认 / 非预期 */
+function PortMeter({
+  listeners,
+  exposed,
+  unexpected,
+}: {
+  listeners: number;
+  exposed: number;
+  unexpected: number;
+}) {
+  if (listeners <= 0) return null;
+  const expected = Math.max(0, listeners - exposed);
+  const openNotUnexpected = Math.max(0, exposed - unexpected);
+  return (
+    <span className="ports-meter" aria-hidden="true">
+      <span className="is-expected" style={{ width: `${(expected / listeners) * 100}%` }} />
+      <span className="is-exposed" style={{ width: `${(openNotUnexpected / listeners) * 100}%` }} />
+      <span className="is-unexpected" style={{ width: `${(unexpected / listeners) * 100}%` }} />
+    </span>
+  );
+}
+
+/** 计数型分段筛选：比 segmented 更轻，计数直接跟在标签后 */
+function ChipTabs<T extends string>({
+  value,
+  onChange,
+  options,
+  ariaLabel,
+}: {
+  value: T;
+  onChange: (value: T) => void;
+  options: Array<{
+    value: T;
+    label: string;
+    count?: number;
+    tone?: 'danger' | 'warning' | 'success';
+  }>;
+  ariaLabel: string;
+}) {
+  return (
+    <div className="ports-chiptabs" role="tablist" aria-label={ariaLabel}>
+      {options.map((option) => {
+        const active = option.value === value;
+        return (
+          <button
+            key={option.value}
+            type="button"
+            role="tab"
+            aria-selected={active}
+            className={[
+              'ports-chiptab',
+              active ? 'is-active' : '',
+              option.tone ? `is-${option.tone}` : '',
+            ]
+              .filter(Boolean)
+              .join(' ')}
+            onClick={() => onChange(option.value)}
+          >
+            {option.label}
+            {option.count != null ? <em>{option.count}</em> : null}
+          </button>
+        );
+      })}
+    </div>
+  );
+}
+
+/** 页首读数带：只读数字，不做大卡片 */
+function StatBar({
+  items,
+  note,
+  ariaLabel,
+}: {
+  items: Array<{
+    key: string;
+    label: string;
+    value: ReactNode;
+    hint?: string;
+    tone?: 'danger' | 'warning' | 'success' | 'accent';
+  }>;
+  note?: ReactNode;
+  ariaLabel: string;
+}) {
+  return (
+    <section className="ports-statbar" aria-label={ariaLabel}>
+      {items.map((item) => (
+        <div
+          key={item.key}
+          className={`ports-stat ${item.tone ? `is-${item.tone}` : ''}`}
+          title={item.hint}
+        >
+          <span className="ports-stat-value">{item.value}</span>
+          <span className="ports-stat-label">{item.label}</span>
+        </div>
+      ))}
+      {note ? <div className="ports-statbar-note">{note}</div> : null}
+    </section>
+  );
+}
+
+/** CPU / 内存：一行两个读数，超阈值变色；没有采集就不显示假数字 */
+function ResourceCell({
+  cpu,
+  mem,
+  rss,
+}: {
+  cpu?: number | null;
+  mem?: number | null;
+  rss?: number | null;
+}) {
+  const t = useT();
+  if (cpu == null && mem == null && rss == null) {
+    return (
+      <span className="ports-res is-empty" title={t('ports.resource.none')}>
+        —
+      </span>
+    );
+  }
+  return (
+    <span className="ports-res" title={t('ports.resource.hint')}>
+      <span className="ports-res-item">
+        <em>{t('ports.resource.cpu')}</em>
+        <b className={cpu != null && cpu >= 50 ? 'is-warn' : ''}>{formatPercent(cpu)}</b>
+      </span>
+      <span className="ports-res-item">
+        <em>{t('ports.resource.mem')}</em>
+        <b className={mem != null && mem >= 50 ? 'is-warn' : ''}>{formatPercent(mem)}</b>
+      </span>
+    </span>
+  );
+}
+
+/** 展开后的字段：标签在上、值在下，等宽值单独给 mono 类 */
+function DetailItem({
+  label,
+  children,
+  mono,
+}: {
+  label: string;
+  children: ReactNode;
+  mono?: boolean;
+}) {
+  return (
+    <div className="ports-detail-item">
+      <span className="ports-detail-label">{label}</span>
+      <span className={`ports-detail-value ${mono ? 'mono' : ''}`}>{children}</span>
+    </div>
+  );
+}
+
+/** 一行发现：可疑进程优先，其次是非预期开放端口 */
+function HostFindings({ host, max = 3 }: { host: PortHostSummary; max?: number }) {
   const t = useT();
 
-  /* 连不上：整行只有一句说明，没有条目可摊 */
   if (!host.ok) {
     return (
-      <span className="baseline-note">
+      <span className="ports-note">
         <IconAlert size={12} aria-hidden="true" />
         {host.error || t('baseline.cannotConnectHost')}
       </span>
     );
   }
 
-  if (host.top_suspicious.length > 0) {
-    const shown = host.top_suspicious.slice(0, max);
-    const rest = host.top_suspicious.length - shown.length;
-    return (
-      <span className="baseline-chips">
-        {shown.map((item) => (
-          <span
-            key={item.pid}
-            className={`baseline-chip is-${item.severity}`}
-            title={`${item.name}（${item.user}）· ${item.labels.join('、')}`}
-          >
-            <span className={`baseline-dot is-${item.severity}`} aria-hidden="true" />
-            <span className="fw-500">{item.name}</span>
-            <span className="text-muted">{item.user}</span>
-          </span>
-        ))}
-        {rest > 0 ? (
-          <span
-            className="baseline-chip is-more"
-            title={host.top_suspicious
-              .slice(max)
-              .map((item) => `${item.name}（${item.user}）· ${item.labels.join('、')}`)
-              .join('\n')}
-          >
-            {t('ports.moreFindings', { n: rest })}
-          </span>
-        ) : null}
-      </span>
-    );
-  }
+  const findings = host.top_suspicious.length
+    ? host.top_suspicious.map((item) => ({
+        key: `pid-${item.pid}`,
+        severity: item.severity,
+        primary: item.name,
+        secondary: item.user,
+        mono: false,
+        title: `${item.name}（${item.user}）· ${item.labels.join('、')}`,
+      }))
+    : host.top_ports.map((item) => ({
+        key: `${item.proto}-${item.address}-${item.port}`,
+        severity: item.severity,
+        primary: endpoint(item.address, item.port),
+        secondary: item.process || t('ports.unknownProcess'),
+        mono: true,
+        title: `${endpoint(item.address, item.port)}/${item.proto} · ${
+          item.process || t('ports.unknownProcess')
+        }`,
+      }));
 
-  if (host.top_ports.length > 0) {
-    const shown = host.top_ports.slice(0, max);
-    const rest = host.top_ports.length - shown.length;
-    return (
-      <span className="baseline-chips">
-        {shown.map((item) => (
-          <span
-            key={`${item.proto}-${item.address}-${item.port}`}
-            className={`baseline-chip is-${item.severity}`}
-            title={`${item.address}:${item.port}/${item.proto} · ${
-              item.process || t('ports.unknownProcess')
-            }`}
-          >
-            <span className={`baseline-dot is-${item.severity}`} aria-hidden="true" />
-            <span className="mono">
-              {item.address}:{item.port}
-            </span>
-            <span className="text-muted">{item.process || t('ports.unknownProcess')}</span>
-          </span>
-        ))}
-        {rest > 0 ? (
-          <span
-            className="baseline-chip is-more"
-            title={host.top_ports
-              .slice(max)
-              .map(
-                (item) =>
-                  `${item.address}:${item.port}/${item.proto} · ${
-                    item.process || t('ports.unknownProcess')
-                  }`,
-              )
-              .join('\n')}
-          >
-            {t('ports.moreFindings', { n: rest })}
-          </span>
-        ) : null}
-      </span>
-    );
-  }
+  /* 结论是「未发现异常」时，端口列表只是背景信息，不该再染成告警色 */
+  const calm = host.summary.suspicious === 0 && host.summary.unexpected === 0;
+  if (!findings.length) return null;
+
+  const shown = findings.slice(0, max);
+  const rest = findings.slice(max);
 
   return (
-    <span className="fs-xs" style={{ color: 'var(--success)' }}>
-      {t('ports.noOpenPorts')}
+    <span className="ports-chips">
+      {shown.map((item) => (
+        <span
+          key={item.key}
+          className={`ports-chip ${calm ? 'is-calm' : `is-${item.severity}`}`}
+          title={item.title}
+        >
+          <span className="ports-dot" aria-hidden="true" />
+          <span className={item.mono ? 'mono' : 'ports-chip-name'}>{item.primary}</span>
+          <span className="ports-chip-meta">{item.secondary}</span>
+        </span>
+      ))}
+      {rest.length > 0 ? (
+        <span className="ports-chip is-more" title={rest.map((item) => item.title).join('\n')}>
+          {t('ports.moreFindings', { n: rest.length })}
+        </span>
+      ) : null}
+    </span>
+  );
+}
+
+/**
+ * 一条发现的处置入口：三种选择常驻行内，不再收进下拉菜单。
+ *
+ * 处置是这一页最常用的动作，藏进「处置」再展开等于每次多点一下；
+ * 三项都用短标签 + title 说明后果，行里直接看得见。
+ */
+function InlineDispositionActions({
+  label,
+  busy,
+  onPick,
+}: {
+  label: string;
+  busy?: boolean;
+  onPick: (action: (typeof DISPOSITION_ORDER)[number]) => void;
+}) {
+  const t = useT();
+  return (
+    <span
+      className="ports-inline-actions"
+      role="group"
+      aria-label={t('ports.dispMenuAria', { label })}
+      aria-busy={busy || undefined}
+    >
+      {DISPOSITION_ORDER.map((action) => {
+        const hint = `${t(DISPOSITION_LABEL[action])} · ${t(DISPOSITION_SHORT[action])}`;
+        return (
+          <button
+            key={action}
+            type="button"
+            className={`ports-inline-action is-${action}`}
+            title={hint}
+            aria-label={hint}
+            disabled={busy}
+            onClick={() => onPick(action)}
+          >
+            {t(DISPOSITION_LABEL[action])}
+          </button>
+        );
+      })}
     </span>
   );
 }
 
 /* ---------------------------------------------------------------------------
-   总览里的一台服务器
+   总览卡片视图
    --------------------------------------------------------------------------- */
 
-function HostCard({
+function HostTile({
   host,
   onOpen,
   onScan,
@@ -336,13 +556,13 @@ function HostCard({
   const t = useT();
   const { summary } = host;
   const status = hostStatusMeta(host, t);
+  const name = host.name || host.host_id;
   return (
-    /* div + role=button：卡片里还要放「巡检」按钮，原生按钮不能嵌套 */
     <div
-      className={`baseline-host-card ${host.ok ? '' : 'is-unreachable'}`}
+      className={`ports-tile is-${status.variant} ${host.ok ? '' : 'is-unreachable'}`}
       role="button"
       tabIndex={0}
-      aria-label={t('ports.viewHostAria', { name: host.name || host.host_id })}
+      aria-label={t('ports.viewHostAria', { name })}
       onClick={() => onOpen(host.host_id)}
       onKeyDown={(event) => {
         if (event.key === 'Enter' || event.key === ' ') {
@@ -351,71 +571,85 @@ function HostCard({
         }
       }}
     >
-      <span className="baseline-host-top">
-        <span className="baseline-host-ident">
-          <span className="baseline-host-name">{host.name || host.host_id}</span>
-          <span className="baseline-host-addr">
+      <div className="ports-tile-top">
+        <div className="ports-tile-ident">
+          <span className="ports-tile-name">
+            {host.local ? <IconServer size={12} aria-hidden="true" /> : null}
+            {name}
+          </span>
+          <span className="ports-tile-addr mono">
             {host.local ? t('baseline.localPanelHost') : host.host || host.host_id}
           </span>
-          <span className="form-row" style={{ gap: 6 }}>
-            <Badge variant={status.variant} size="sm">
-              {status.label}
-            </Badge>
-            {host.ok && !summary.firewall_active ? (
-              <Badge
-                variant="danger"
-                size="sm"
-                title={t('ports.noFirewallBadgeTitle')}
-              >
-                {t('ports.noFirewallBadge')}
-              </Badge>
-            ) : null}
-            {host.ok && !host.elevated ? (
-              <Badge variant="neutral" size="sm" title={t('ports.readonlyTitle')}>
-                {t('baseline.readonlyBadge')}
-              </Badge>
-            ) : null}
-          </span>
+        </div>
+        <span className={`ports-pill is-${status.variant}`}>
+          <span className="ports-dot" aria-hidden="true" />
+          {status.label}
         </span>
-      </span>
+      </div>
 
       {host.ok ? (
-        <span className="baseline-host-body">
-          <span className="fs-xs text-muted">
-            {t('ports.listenSummary', {
-              listeners: summary.listeners,
-              exposed: summary.exposed,
-              unexpected: summary.unexpected,
-            })}
-          </span>
-          <HostFindings host={host} />
-        </span>
+        <>
+          <div className="ports-tile-stats">
+            <span>
+              <b>{summary.listeners}</b>
+              <em>{t('ports.stats.listeners')}</em>
+            </span>
+            <span>
+              <b>{summary.exposed}</b>
+              <em>{t('ports.stats.exposed')}</em>
+            </span>
+            <span className={summary.unexpected ? 'is-warn' : ''}>
+              <b>{summary.unexpected}</b>
+              <em>{t('ports.stats.unexpected')}</em>
+            </span>
+            <span className="ports-tile-flags">
+              {!summary.firewall_active ? (
+                <span className="ports-pill is-danger" title={t('ports.noFirewallBadgeTitle')}>
+                  <span className="ports-dot" aria-hidden="true" />
+                  {t('ports.noFirewallBadge')}
+                </span>
+              ) : null}
+              {!host.elevated ? (
+                <span className="ports-pill is-neutral" title={t('ports.readonlyTitle')}>
+                  <span className="ports-dot" aria-hidden="true" />
+                  {t('baseline.readonlyBadge')}
+                </span>
+              ) : null}
+            </span>
+          </div>
+          <PortMeter
+            listeners={summary.listeners}
+            exposed={summary.exposed}
+            unexpected={summary.unexpected}
+          />
+          <HostFindings host={host} max={2} />
+        </>
       ) : (
-        <span className="baseline-host-body fs-xs text-muted">
+        <span className="ports-note">
+          <IconAlert size={12} aria-hidden="true" />
           {host.error || t('baseline.cannotConnectHost')}
         </span>
       )}
 
-      <span className="baseline-host-foot">
-        <span className="baseline-host-foot-main">
-          {t('baseline.viewDetails')} <IconChevronRight size={13} />
+      <div className="ports-tile-foot">
+        <span className="ports-tile-link">
+          {t('baseline.viewDetails')} <IconChevronRight size={12} />
         </span>
-        {/* 阻止冒泡：点「巡检」不该顺带打开详情 */}
         <span
           onClick={(event) => event.stopPropagation()}
           onKeyDown={(event) => event.stopPropagation()}
         >
           <button
             type="button"
-            className="baseline-host-scan"
+            className="ports-scan"
             disabled={scanning}
-            title={t('ports.scanOneTitle', { name: host.name || host.host_id })}
+            title={t('ports.scanOneTitle', { name })}
             onClick={() => onScan(host.host_id)}
           >
             {scanning ? t('ports.scanning') : t('ports.scan')}
           </button>
         </span>
-      </span>
+      </div>
     </div>
   );
 }
@@ -430,6 +664,7 @@ export function PortGuard() {
   const toast = useToast();
   const queryClient = useQueryClient();
   const canManage = hasPermission('ports.manage');
+  const narrowTable = useNarrowTable();
 
   /*
     列表 / 详情放进 URL（?host=<id>），与「安全基线」一致。
@@ -437,30 +672,49 @@ export function PortGuard() {
     组件 state 会原样保留 —— 从详情点菜单就回不到总览。URL 一变即可回到列表。
   */
   const [searchParams, setSearchParams] = useSearchParams();
-  /* 面板本机是否已导入 —— 本机默认不管控，未导入时选项里不出现、也不回落过去 */
   const localHostInfo = useLocalHost();
   const localUsable = isAdmin && localHostInfo.enabled;
   const hostParam = searchParams.get('host') ?? '';
-  /*
-    单机详情不预选任何主机（与「安全基线」同一口径）。以前没有 ?host= 就回落
-    'local'，普通用户一进详情就被替去查「面板本机」，拿回一条无权访问的报错。
-    现在「进了单机视图、还没选主机」用 ?view=host 表示，没选就什么都不查。
-  */
   const view: 'fleet' | 'host' =
     hostParam || searchParams.get('view') === 'host' ? 'host' : 'fleet';
   /** 空串 = 还没选主机；所有单机请求都要求它非空 */
   const hostId = hostParam;
   const [busy, setBusy] = useState(false);
-  /* 正在单机巡检的 host_id：按钮就地转圈，不阻塞其它主机 */
+  /** 正在单机巡检的 host_id：按钮就地转圈，不阻塞其它主机 */
   const [scanningId, setScanningId] = useState<string | null>(null);
   const [policyDraft, setPolicyDraft] = useState<PortPolicy>(EMPTY_POLICY);
   const [expectedText, setExpectedText] = useState('');
   const [whitelistText, setWhitelistText] = useState('');
   const [savingPolicy, setSavingPolicy] = useState(false);
-  /* 正在处置 / 撤销的指纹：按钮就地转圈 */
+  /** 正在处置 / 撤销的指纹：按钮就地转圈 */
   const [disposing, setDisposing] = useState<string | null>(null);
-  /* 总览：卡片 / 列表。偏好记在本地 —— 它只是口味，不该进分享出去的链接 */
+  /** 总览：列表 / 卡片。偏好记在本地 —— 它只是口味，不该进分享出去的链接 */
   const [hostView, setHostView] = useState<HostViewMode>(readHostView);
+  /** 巡检趋势默认展开：它是总览结论的一部分，不再要求用户多点一次 */
+  const [trendOpen, setTrendOpen] = useState(true);
+  /** 总览筛选与搜索 */
+  const [fleetFilter, setFleetFilter] = useState<FleetFilter>('all');
+  const [fleetSearch, setFleetSearch] = useState('');
+  /** 单机：页签、搜索、筛选、展开行 */
+  const [hostTab, setHostTab] = useState<HostTab>('ports');
+  const [hostSearch, setHostSearch] = useState('');
+  const [portFilter, setPortFilter] = useState<PortFilter>('all');
+  const [procFilter, setProcFilter] = useState<ProcFilter>('all');
+  const [expandedPort, setExpandedPort] = useState<string | null>(null);
+  const [expandedProc, setExpandedProc] = useState<number | null>(null);
+  /** 结束进程的二次确认：只对用户明确点过的那一条生效 */
+  const [killTarget, setKillTarget] = useState<SuspiciousProcess | null>(null);
+  const [killingPid, setKillingPid] = useState<number | null>(null);
+  const [hostSort, setHostSort] = useState<SortState | null>(null);
+  const [portSort, setPortSort] = useState<SortState | null>({
+    key: 'port',
+    direction: 'asc',
+  });
+  const [procSort, setProcSort] = useState<SortState | null>({
+    key: 'severity',
+    direction: 'asc',
+  });
+
   useEffect(() => {
     try {
       localStorage.setItem(HOST_VIEW_KEY, hostView);
@@ -468,6 +722,17 @@ export function PortGuard() {
       /* 隐私模式下写不进去，不影响本次使用 */
     }
   }, [hostView]);
+
+  /* 换一台主机：搜索、筛选、展开与确认都回到初始状态，别把上一台带过来 */
+  useEffect(() => {
+    setHostTab('ports');
+    setHostSearch('');
+    setPortFilter('all');
+    setProcFilter('all');
+    setExpandedPort(null);
+    setExpandedProc(null);
+    setKillTarget(null);
+  }, [hostId]);
 
   const hostsQuery = useQuery({
     queryKey: ['ports', 'hosts'],
@@ -479,14 +744,12 @@ export function PortGuard() {
     queryKey: ['ports', 'overview'],
     /*
     与安全基线同一条通路：有上次的结果就先显示、真扫丢给后台（顶部会显示采集
-    时间与「正在重新巡检」）。不带 stale 的话，每次进这一页都要等一整轮 SSH。
-    策略 / 处置变更会清掉后端缓存，那些路径下仍然真扫；「重新巡检」按钮走
-    overview(true)。
+    时间与「正在重新巡检」）。策略 / 处置变更会清掉后端缓存。
   */
     queryFn: () => portsApi.overview(false, true),
     enabled: view === 'fleet',
     staleTime: SCAN_STALE_TIME,
-    gcTime: SCAN_GC_TIME,
+    gcTime: 30 * 60_000,
     retry: false,
   });
   const reportQuery = useQuery({
@@ -495,7 +758,7 @@ export function PortGuard() {
     /* 没选主机就不发请求：空 id 会落到后端的「本机」兜底，等于又替用户选了一次 */
     enabled: view === 'host' && Boolean(hostId),
     staleTime: SCAN_STALE_TIME,
-    gcTime: SCAN_GC_TIME,
+    gcTime: 30 * 60_000,
     retry: false,
   });
 
@@ -510,7 +773,6 @@ export function PortGuard() {
   const policyQuery = useQuery({
     queryKey: ['ports', 'policy'],
     queryFn: portsApi.policy,
-    /* 策略是按主机配的：没选主机时不读，免得替用户落到某台机器上 */
     enabled: canManage && view === 'host' && Boolean(hostId),
     retry: false,
   });
@@ -518,6 +780,38 @@ export function PortGuard() {
   const hosts = hostsQuery.data?.hosts ?? [];
   const overview = overviewQuery.data;
   const report = reportQuery.data;
+
+  /* 总览的筛选口径：待处理 = 可疑进程或非预期开放端口；无防火墙与未响应分开看 */
+  const fleetCounts = useMemo(() => {
+    const list = overview?.hosts ?? [];
+    return {
+      all: list.length,
+      pending: list.filter(
+        (host) => host.ok && (host.summary.suspicious > 0 || host.summary.unexpected > 0),
+      ).length,
+      firewall: list.filter((host) => host.ok && !host.summary.firewall_active).length,
+      unreachable: list.filter((host) => !host.ok).length,
+    };
+  }, [overview]);
+
+  const fleetVisible = useMemo(() => {
+    const list = overview?.hosts ?? [];
+    const filtered =
+      fleetFilter === 'pending'
+        ? list.filter(
+            (host) => host.ok && (host.summary.suspicious > 0 || host.summary.unexpected > 0),
+          )
+        : fleetFilter === 'firewall'
+          ? list.filter((host) => host.ok && !host.summary.firewall_active)
+          : fleetFilter === 'unreachable'
+            ? list.filter((host) => !host.ok)
+            : list;
+    const keyword = fleetSearch.trim().toLowerCase();
+    if (!keyword) return filtered;
+    return filtered.filter((host) =>
+      [host.name, host.host, host.host_id].join(' ').toLowerCase().includes(keyword),
+    );
+  }, [overview, fleetFilter, fleetSearch]);
 
   useEffect(() => {
     if (!policyQuery.data) return;
@@ -532,7 +826,6 @@ export function PortGuard() {
         const base = host.local
           ? `${t('baseline.localOption')}（${host.name}）`
           : host.name || host.address;
-        /* 面板下发的受管主机对应一台虚拟机：带上 VMID，选择器就能按它搜索 */
         return {
           label: host.vmid != null ? `${base}（VMID ${host.vmid}）` : base,
           value: host.id,
@@ -542,20 +835,20 @@ export function PortGuard() {
   );
 
   /** 进单机详情；不带 id = 只切到单机视图，具体主机交给用户自己选 */
-  const openHost = (id?: string) =>
-    id ? setSearchParams({ host: id }) : setSearchParams({ view: 'host' });
+  const openHost = (id?: string) => {
+    if (id) setSearchParams({ host: id });
+    else setSearchParams({ view: 'host' });
+  };
   const showFleet = () => setSearchParams({});
 
-  /* 单机巡检：只巡检这一台，再把总览拉一遍。
-     总览的汇总口径（排序、KPI 合计）在服务端算，前端不重复实现一份。 */
+  /* 单机巡检：只巡检这一台，再把总览拉一遍。 */
   const scanHost = async (id: string) => {
     setScanningId(id);
     try {
       const fresh = await queryClient.fetchQuery({
         queryKey: ['ports', 'host', id],
-        /* 点了「巡检」就必须真跑一遍。两头都要让开：前端这层写 staleTime: 0，
-           后端那层传 refresh —— 单机详情后端也有短 TTL 缓存，只让开前端的话
-           按钮转一圈，拿回来的仍是后端缓存里那份。 */
+        /* 点了「巡检」就必须真跑一遍。两头都要让开：前端 staleTime: 0，
+           后端 refresh —— 单机详情后端也有短 TTL 缓存。 */
         queryFn: () => portsApi.host(id, true),
         staleTime: 0,
       });
@@ -589,8 +882,7 @@ export function PortGuard() {
           : t('ports.checkDone'),
         t('ports.cooldownNote'),
       );
-      /* 这一下后端已经跑完一轮全平台巡检了，再立刻把总览拉一遍等于同一轮扫两遍。
-         只标脏不重取：页面上显示的就是刚刚这轮的结果，下次进这一页自然拿新的。 */
+      /* 这一下后端已经跑完一轮全平台巡检了，只标脏不重取。 */
       await queryClient.invalidateQueries({
         queryKey: ['ports'],
         refetchType: 'none',
@@ -631,11 +923,6 @@ export function PortGuard() {
     retry: false,
   });
 
-  /*
-    确认 / 忽略 / 加白。
-    三种动作的区别写在按钮的 title 上：它们是「人工认定」而不是「删掉」，
-    所以每一次都会进审计日志，且在下方「已处置」里能撤销。
-  */
   const applyDisposition = async (
     fingerprint: string,
     action: 'ack' | 'ignore' | 'whitelist',
@@ -679,21 +966,16 @@ export function PortGuard() {
   };
 
   /*
-    「重新巡检全部」不能走 refetch()：后端的这份总览有一层 2 分钟报告缓存，
-    普通 GET 会直接吃缓存，点了等于没点。这里显式带 refresh=1 重扫一轮，
-    再把结果写回查询缓存（写回同时把本地缓存标成刚更新，不会紧接着又请求一次）。
-    单机详情没有那层缓存，照旧 refetch。
+    「重新巡检全部」不能走 refetch()：后端的这份总览有一层报告缓存，
+    普通 GET 会直接吃缓存。这里显式带 refresh=1 重扫一轮。
   */
   const [rescanningAll, setRescanningAll] = useState(false);
-  /* 流式巡检进度：{done, total}。total 为 0 表示还没收到 start 事件。 */
   const [scanProgress, setScanProgress] = useState({ done: 0, total: 0 });
 
   const rescanAll = async () => {
     setRescanningAll(true);
     setScanProgress({ done: 0, total: 0 });
     try {
-      /* 流式（SSE）：每台跑完就写进查询缓存，页面边到边渲染 —— 不必等整轮
-         跑完（一轮要 SSH 每台主机，主机多时几十秒）。 */
       await portsApi.overviewStream((event) => {
         if (event.type === 'start') {
           setScanProgress({ done: 0, total: event.total });
@@ -732,50 +1014,96 @@ export function PortGuard() {
 
   const refreshing = view === 'fleet' ? rescanningAll : reportQuery.isFetching;
 
-  /** 一条发现上的「确认 / 忽略 / 加白」：处置的是**指纹**，不是这一次的具体 PID */
+  const refreshData = () => {
+    if (view === 'fleet') void rescanAll();
+    else if (hostId) void reportQuery.refetch();
+  };
+
+  /* 结束进程只作用于用户明确选中的那一条 */
+  const askKill = (item: SuspiciousProcess) => {
+    setExpandedProc(item.pid);
+    setKillTarget(item);
+  };
+
+  const killSelectedProcess = async () => {
+    if (!hostId || !killTarget) return;
+    setKillingPid(killTarget.pid);
+    try {
+      await portsApi.killProcess(hostId, killTarget.pid, killTarget.name);
+      toast.success(
+        t('ports.killedToast'),
+        t('ports.killedDetail', {
+          name: killTarget.name,
+          pid: killTarget.pid,
+        }),
+      );
+      setKillTarget(null);
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: ['ports', 'host', hostId] }),
+        queryClient.invalidateQueries({ queryKey: ['ports', 'overview'] }),
+      ]);
+    } catch (err) {
+      toast.error(t('ports.killFailed'), errorMessage(err));
+    } finally {
+      setKillingPid(null);
+    }
+  };
+
+  const copyText = async (text: string) => {
+    try {
+      if (navigator.clipboard && window.isSecureContext) {
+        await navigator.clipboard.writeText(text);
+      } else {
+        /* 内网面板常用 http 访问，不是安全上下文，Clipboard API 不可用 */
+        const area = document.createElement('textarea');
+        area.value = text;
+        area.setAttribute('readonly', '');
+        area.style.position = 'fixed';
+        area.style.opacity = '0';
+        document.body.appendChild(area);
+        area.select();
+        const copied = document.execCommand('copy');
+        document.body.removeChild(area);
+        if (!copied) throw new Error('copy failed');
+      }
+      toast.success(t('ports.copy'), t('ports.copied', { addr: text }));
+    } catch {
+      toast.error(t('common.opFailed'), t('ports.copyFailed'));
+    }
+  };
+
+  /** 一条发现上的「确认 / 忽略 / 加白」 */
   const renderDispositionActions = (
     fingerprint: string,
     detail: Record<string, unknown>,
   ) =>
     canManage ? (
-      <div className="form-row" style={{ gap: 4 }}>
-        {DISPOSITION_ORDER.map((action) => (
-          <Button
-            key={action}
-            size="sm"
-            variant="ghost"
-            disabled={disposing === fingerprint}
-            title={t(DISPOSITION_META[action].hint)}
-            onClick={() => void applyDisposition(fingerprint, action, detail)}
-          >
-            {t(DISPOSITION_LABEL[action])}
-          </Button>
-        ))}
-      </div>
+      <InlineDispositionActions
+        label={String(detail.label ?? fingerprint)}
+        busy={disposing === fingerprint}
+        onPick={(action) => void applyDisposition(fingerprint, action, detail)}
+      />
     ) : null;
 
-  /*
-    列表视图的排序状态。hostColumns 里好几列标了 sortable，之前却没接排序状态 ——
-    点表头什么都不会发生。接上之后有个铁律：**先排整份、再切页**（见下面）。
-  */
-  const [hostSort, setHostSort] = useState<SortState | null>(null);
+  /* -------------------------------------------------------------------------
+     总览：服务器清单
+     ------------------------------------------------------------------------- */
 
-  /*
-    列表视图的列：与卡片同一份数据、同一套结论，只是摊成行 ——
-    服务器一多，横向比对「哪台有几条待处理」比翻卡片快得多。
-  */
   const hostColumns = useMemo<Array<Column<PortHostSummary>>>(
     () => [
       {
         key: 'name',
         header: t('baseline.colHost'),
-        width: 190,
+        width: '22%',
         sortable: true,
         sortValue: (host) => host.name || host.host_id,
         render: (host) => (
-          <div className="vm-name-cell">
-            <span className="fw-500">{host.name || host.host_id}</span>
-            <span className="fs-xs text-muted mono">
+          <div className="ports-hostcell">
+            <span className="ports-hostcell-name">
+              {host.local ? <IconServer size={12} aria-hidden="true" /> : null}
+              {host.name || host.host_id}
+            </span>
+            <span className="ports-hostcell-addr mono">
               {host.local ? t('baseline.localPanelHost') : host.host || host.host_id}
             </span>
           </div>
@@ -784,9 +1112,9 @@ export function PortGuard() {
       {
         key: 'status',
         header: t('ports.colVerdict'),
-        width: 118,
+        width: '14%',
+        align: 'center',
         sortable: true,
-        /* 可疑进程 → 待确认端口 → 干净 → 未巡检 */
         sortValue: (host) =>
           !host.ok
             ? 3
@@ -798,51 +1126,35 @@ export function PortGuard() {
         render: (host) => {
           const meta = hostStatusMeta(host, t);
           return (
-            <Badge variant={meta.variant} size="sm">
+            <span className={`ports-pill is-${meta.variant}`}>
+              <span className="ports-dot" aria-hidden="true" />
               {meta.label}
-            </Badge>
+            </span>
           );
         },
       },
       {
         key: 'ports',
-        header: t('ports.colPorts'),
-        width: 150,
+        header: <span title={t('ports.colPorts')}>{t('ports.colPortsShort')}</span>,
+        label: t('ports.colPortsShort'),
+        width: '14%',
+        align: 'center',
         sortable: true,
         title: t('ports.sortByUnexpected'),
         sortValue: (host) => (host.ok ? host.summary.unexpected : -1),
         render: (host) => {
-          if (!host.ok) return <span className="fs-xs text-muted">—</span>;
+          if (!host.ok) return <span className="ports-none">—</span>;
           const { listeners, exposed, unexpected } = host.summary;
-          /* 三段构成（expected ⊆ listeners、unexpected ⊆ exposed），条形按占比切，
-             0 监听时整条留空，别画一条看着像"有数据"的底线 */
-          const expected = Math.max(0, listeners - exposed);
-          const openNotUnexpected = Math.max(0, exposed - unexpected);
           return (
-            <span className="baseline-list-counts-wrap">
-              <span className="baseline-list-counts mono fs-sm">
+            <span className="ports-counts" title={t('ports.colPorts')}>
+              <span className="ports-counts-num mono">
                 <span>{listeners}</span>
-                <span className="is-sep"> / </span>
+                <span className="is-sep">/</span>
                 <span>{exposed}</span>
-                <span className="is-sep"> / </span>
+                <span className="is-sep">/</span>
                 <span className={unexpected ? 'is-warn' : 'is-pass'}>{unexpected}</span>
               </span>
-              {listeners > 0 ? (
-                <span className="baseline-list-bar" aria-hidden="true">
-                  <span
-                    className="is-expected"
-                    style={{ width: `${(expected / listeners) * 100}%` }}
-                  />
-                  <span
-                    className="is-exposed"
-                    style={{ width: `${(openNotUnexpected / listeners) * 100}%` }}
-                  />
-                  <span
-                    className="is-unexpected"
-                    style={{ width: `${(unexpected / listeners) * 100}%` }}
-                  />
-                </span>
-              ) : null}
+              <PortMeter listeners={listeners} exposed={exposed} unexpected={unexpected} />
             </span>
           );
         },
@@ -850,56 +1162,57 @@ export function PortGuard() {
       {
         key: 'findings',
         header: t('baseline.colPending'),
-        /* 不给宽度：留白全部由这一列吸收，chip 流正好把它填满 */
+        width: '28%',
         render: (host) => <HostFindings host={host} />,
       },
       {
         key: 'firewall',
         header: t('ports.colFirewall'),
-        width: 96,
+        width: '10%',
+        align: 'center',
         sortable: true,
         sortValue: (host) => (host.ok && host.summary.firewall_active ? 0 : 1),
         render: (host) =>
           !host.ok ? (
-            <span className="fs-xs text-muted">—</span>
+            <span className="ports-none">—</span>
           ) : host.summary.firewall_active ? (
-            <Badge variant="success" size="sm">
+            <span className="ports-pill is-success">
+              <span className="ports-dot" aria-hidden="true" />
               {t('ports.firewallEnabled')}
-            </Badge>
+            </span>
           ) : (
-            <Badge
-              variant="danger"
-              size="sm"
-              title={t('ports.noFirewallBadgeTitle')}
-            >
+            <span className="ports-pill is-danger" title={t('ports.noFirewallBadgeTitle')}>
+              <span className="ports-dot" aria-hidden="true" />
               {t('ports.noFirewallBadge')}
-            </Badge>
+            </span>
           ),
       },
       {
         key: 'actions',
         header: '',
-        width: 104,
+        width: '12%',
         align: 'right',
         locked: true,
         label: t('common.actions'),
         render: (host) => (
-          /* 整行可点进详情（见下面 Table 的 onRowClick），这两个按钮得把事件挡住 ——
-             点「巡检」不该顺带跳走；「详情」与整行同效，挡掉只是避免重复调用。
-             onKeyDown 同样要挡：行是 tabbable 的，焦点落在按钮上按 Enter 时
-             keydown 会冒泡到 <tr>，那就会「既巡检又跳转」。 */
+          /* 整行可点进详情，两个按钮得把事件挡住 —— 点「巡检」不该顺带跳走 */
           <span
-            className="form-row"
-            style={{ gap: 6, justifyContent: 'flex-end' }}
+            className="ports-rowactions"
             onClick={(event) => event.stopPropagation()}
             onKeyDown={(event) => event.stopPropagation()}
           >
-            <Button size="sm" variant="ghost" onClick={() => openHost(host.host_id)}>
-              {t('baseline.details')}
-            </Button>
             <button
               type="button"
-              className="baseline-host-scan"
+              className="ports-iconbtn"
+              title={t('baseline.details')}
+              aria-label={t('baseline.details')}
+              onClick={() => openHost(host.host_id)}
+            >
+              <IconChevronRight size={13} />
+            </button>
+            <button
+              type="button"
+              className="ports-scan"
               disabled={scanningId === host.host_id}
               title={t('ports.scanOneTitle', { name: host.name || host.host_id })}
               onClick={() => void scanHost(host.host_id)}
@@ -913,206 +1226,705 @@ export function PortGuard() {
     [openHost, scanHost, scanningId, t],
   );
 
-  /* 排序 + 分页：两步的**顺序不能反** —— 前端分页是切片，先切再排的话，排的只是
-     当前这一页（第 2 页里「待确认端口」最多的那台永远排不到前面来，翻页时排序
-     看着像坏了）。排序规则与表格内部共用同一个 sortRows。
-     卡片视图不分页：一屏放得下十几张卡，分页反而让人以为还有别的页。 */
+  /* 排序 + 分页：先排整份、再切页 */
   const sortedHosts = useMemo(
-    () => sortRows(overview?.hosts ?? [], hostColumns, hostSort),
-    [overview, hostColumns, hostSort],
+    () => sortRows(fleetVisible, hostColumns, hostSort),
+    [fleetVisible, hostColumns, hostSort],
   );
-  const hostPage = usePaged(sortedHosts, 'ports-fleet');
+  const hostPage = usePaged(sortedHosts, `ports-fleet:${fleetFilter}:${fleetSearch}`);
 
-  const listenerColumns: Array<Column<PortListener>> = [
-    {
-      key: 'proto',
-      header: t('ports.colProto'),
-      width: 70,
-      render: (row) => <span className="mono fs-xs">{row.proto}</span>,
-    },
-    {
-      key: 'address',
-      header: t('ports.colAddress'),
-      width: 190,
-      render: (row) => (
-        <span className="mono fs-xs">
-          {row.address}:{row.port}
-        </span>
-      ),
-    },
-    {
-      key: 'scope',
-      header: t('ports.colScope'),
-      width: 90,
-      render: (row) => (
-        <Badge variant={row.scope === 'loopback' ? 'neutral' : 'warning'} size="sm">
-          {SCOPE_LABEL[row.scope] ? t(SCOPE_LABEL[row.scope]) : row.scope}
-        </Badge>
-      ),
-    },
-    {
-      key: 'process',
-      header: t('ports.colProcess'),
-      render: (row) => (
-        <span className="fs-xs">
-          {row.process || (
-            <span className="text-muted">{t('ports.unknownNeedsRoot')}</span>
-          )}
-          {row.pid ? <span className="text-muted mono"> #{row.pid}</span> : null}
-        </span>
-      ),
-    },
-    {
-      key: 'tags',
-      header: t('ports.colTags'),
-      width: 190,
-      render: (row) => (
-        <span className="form-row" style={{ gap: 4 }}>
-          {row.sensitive ? (
-            <Badge variant="danger" size="sm">{t('ports.tagSensitive')}</Badge>
-          ) : null}
-          {row.exposed && !row.expected && !row.disposition ? (
-            <Badge variant="warning" size="sm">{t('ports.tagUnexpected')}</Badge>
-          ) : null}
-          {row.expected ? (
-            <Badge variant="success" size="sm">{t('ports.tagExpected')}</Badge>
-          ) : null}
-          {row.disposition ? (
-            <Badge
-              variant={DISPOSITION_META[row.disposition.action].variant}
-              size="sm"
-              title={dispositionHint(row.disposition, t)}
-            >
-              {t(DISPOSITION_META[row.disposition.action].label)}
-            </Badge>
-          ) : null}
-        </span>
-      ),
-    },
-    {
-      key: 'actions',
-      header: '',
-      width: 190,
-      align: 'right',
-      locked: true,
-      label: t('common.actions'),
-      render: (row) => {
-        /* 只有「对外暴露且不在预期清单里」的端口需要处置；其余行不给按钮，
-           否则每行挂三个按钮会把整张表撑爆 */
-        if (!canManage) return null;
-        if (!row.disposition && !(row.exposed && !row.expected)) return null;
-        const key = row.fingerprint || `port:${row.port}`;
-        return row.disposition ? (
-          <Button
-            size="sm"
-            variant="ghost"
-            loading={disposing === key}
-            title={dispositionHint(row.disposition, t)}
-            onClick={() => void undoDisposition(key)}
-          >
-            {t('ports.undoDisposition')}
-          </Button>
-        ) : (
-          renderDispositionActions(key, {
-            label: `${row.address}:${row.port}/${row.proto}`,
-            port: String(row.port),
-          })
-        );
+  /* -------------------------------------------------------------------------
+     单机：端口清单
+     ------------------------------------------------------------------------- */
+
+  const listenerRows = report?.listeners ?? [];
+  const listenerCounts = {
+    all: listenerRows.length,
+    exposed: listenerRows.filter((row) => row.exposed).length,
+    loopback: listenerRows.filter((row) => !row.exposed).length,
+    unexpected: listenerRows.filter(
+      (row) => row.exposed && !row.expected && !row.disposition,
+    ).length,
+    sensitive: listenerRows.filter((row) => row.sensitive).length,
+    disposed: listenerRows.filter((row) => Boolean(row.disposition)).length,
+  };
+
+  const portKeyword = hostSearch.trim().toLowerCase();
+  const visibleListeners = listenerRows.filter((row) => {
+    if (portFilter === 'exposed' && !row.exposed) return false;
+    if (portFilter === 'loopback' && row.exposed) return false;
+    if (portFilter === 'unexpected' && !(row.exposed && !row.expected && !row.disposition)) {
+      return false;
+    }
+    if (portFilter === 'sensitive' && !row.sensitive) return false;
+    if (portFilter === 'disposed' && !row.disposition) return false;
+    if (!portKeyword) return true;
+    return [
+      String(row.port),
+      row.address,
+      row.process,
+      row.proto,
+      row.pid != null ? `#${row.pid}` : '',
+    ]
+      .join(' ')
+      .toLowerCase()
+      .includes(portKeyword);
+  });
+
+  const listenerColumns = useMemo<Array<Column<PortListener>>>(
+    () => [
+      {
+        key: 'port',
+        header: t('ports.colPort'),
+        width: '11%',
+        sortable: true,
+        sortValue: (row) => row.port,
+        render: (row) => (
+          <span className="ports-portcell">
+            <span className="ports-port-num mono">{row.port}</span>
+            <span className="ports-proto">{row.proto}</span>
+            {row.exposed && !row.expected && !row.disposition ? (
+              <span className="ports-rowmark is-alert" aria-hidden="true" />
+            ) : null}
+          </span>
+        ),
       },
-    },
-  ];
-
-  const renderProcess = (item: SuspiciousProcess) => (
-    <div key={item.pid} className={`baseline-item is-${item.severity === 'high' ? 'fail' : 'warn'}`}>
-      <span className="baseline-item-icon" aria-hidden="true">
-        <IconAlert size={15} />
-      </span>
-      <div className="baseline-item-body">
-        <div className="baseline-item-head">
-          <span className="baseline-item-title">{item.name}</span>
-          <Badge variant={SEVERITY_META[item.severity].variant} size="sm">
-            {t(SEVERITY_META[item.severity].label)}
-          </Badge>
-          {item.disposition ? (
-            <Badge
-              variant={DISPOSITION_META[item.disposition.action].variant}
-              size="sm"
-              title={dispositionHint(item.disposition, t)}
+      {
+        key: 'address',
+        header: t('ports.colAddress'),
+        width: '15%',
+        sortable: true,
+        sortValue: (row) => row.address,
+        render: (row) => (
+          <span className="ports-addresscell">
+            <span className="mono ports-address">{row.address}</span>
+            <span className={`ports-scope is-${row.scope}`}>
+              <span className="ports-dot" aria-hidden="true" />
+              {SCOPE_LABEL[row.scope] ? t(SCOPE_LABEL[row.scope]) : row.scope}
+            </span>
+          </span>
+        ),
+      },
+      {
+        key: 'process',
+        header: t('ports.colOwner'),
+        width: '20%',
+        sortable: true,
+        sortValue: (row) => row.process || '',
+        render: (row) => (
+          <span className="ports-proccell">
+            <span className="ports-procname">
+              {row.process || (
+                <span className="text-muted">{t('ports.unknownNeedsRoot')}</span>
+              )}
+            </span>
+            {row.pid ? <span className="ports-procpid mono">#{row.pid}</span> : null}
+          </span>
+        ),
+      },
+      {
+        key: 'status',
+        header: t('ports.colStatus'),
+        width: '22%',
+        sortable: true,
+        sortValue: (row) =>
+          row.disposition
+            ? 3
+            : row.exposed && !row.expected
+              ? 0
+              : row.sensitive
+                ? 1
+                : row.expected
+                  ? 2
+                  : 4,
+        render: (row) => {
+          const unexpected = row.exposed && !row.expected && !row.disposition;
+          return (
+            <span className="ports-pills">
+              <span className={`ports-pill is-${row.exposed ? 'open' : 'neutral'}`}>
+                <span className="ports-dot" aria-hidden="true" />
+                {t(row.exposed ? 'ports.portExposed' : 'ports.portLoopback')}
+              </span>
+              {row.sensitive ? (
+                <span className="ports-pill is-warning">{t('ports.sensitiveShort')}</span>
+              ) : null}
+              {unexpected ? (
+                <span className="ports-pill is-danger">{t('ports.tagUnexpected')}</span>
+              ) : row.expected ? (
+                <span className="ports-pill is-success">{t('ports.tagExpected')}</span>
+              ) : null}
+              {row.disposition ? (
+                <span
+                  className="ports-pill is-accent"
+                  title={dispositionHint(row.disposition, t)}
+                >
+                  {t(DISPOSITION_META[row.disposition.action].label)}
+                </span>
+              ) : null}
+            </span>
+          );
+        },
+      },
+      {
+        key: 'resource',
+        header: t('ports.colResource'),
+        width: '14%',
+        sortable: true,
+        title: t('ports.resource.hint'),
+        sortValue: (row) => row.cpu ?? -1,
+        render: (row) => (
+          <ResourceCell cpu={row.cpu} mem={row.mem} rss={row.rss_kb} />
+        ),
+      },
+      {
+        key: 'actions',
+        header: '',
+        width: '18%',
+        align: 'right',
+        locked: true,
+        label: t('common.actions'),
+        render: (row) => {
+          const key = row.fingerprint || `port:${row.port}`;
+          const unexpected = row.exposed && !row.expected && !row.disposition;
+          /* 没有 ports.manage 时只给复制，不摆出点了会 403 的处置按钮 */
+          const showCopy = !unexpected || !canManage;
+          return (
+            <span
+              className="ports-rowactions"
+              onClick={(event) => event.stopPropagation()}
+              onKeyDown={(event) => event.stopPropagation()}
             >
-              {t(DISPOSITION_META[item.disposition.action].label)}
-            </Badge>
-          ) : null}
-          <span className="mono fs-xs text-muted">
-            {t('ports.pidLine', {
-              pid: item.pid,
-              user: item.user,
-              etime: item.etime,
-            })}
+              {showCopy ? (
+                <button
+                  type="button"
+                  className="ports-iconbtn"
+                  title={t('ports.copyAddress', { addr: endpoint(row.address, row.port) })}
+                  aria-label={t('ports.copyAddress', { addr: endpoint(row.address, row.port) })}
+                  onClick={() => void copyText(endpoint(row.address, row.port))}
+                >
+                  <IconCopy size={13} />
+                </button>
+              ) : null}
+              {row.disposition && canManage ? (
+                <button
+                  type="button"
+                  className="ports-iconbtn"
+                  title={dispositionHint(row.disposition, t)}
+                  disabled={disposing === key}
+                  onClick={() => void undoDisposition(key)}
+                >
+                  {t('ports.undo')}
+                </button>
+              ) : unexpected && canManage ? (
+                <InlineDispositionActions
+                  label={`${endpoint(row.address, row.port)}/${row.proto}`}
+                  busy={disposing === key}
+                  onPick={(action) =>
+                    void applyDisposition(key, action, {
+                      label: `${endpoint(row.address, row.port)}/${row.proto}`,
+                      port: String(row.port),
+                    })
+                  }
+                />
+              ) : null}
+            </span>
+          );
+        },
+      },
+    ],
+    [applyDisposition, canManage, disposing, t, undoDisposition],
+  );
+
+  const renderPortDetail = (row: PortListener) => {
+    const key = row.fingerprint || `port:${row.port}`;
+    const unexpected = row.exposed && !row.expected && !row.disposition;
+    return (
+      <div className="ports-detail">
+        <div className="ports-detail-grid">
+          <DetailItem label={t('ports.detail.listen')} mono>
+            {endpoint(row.address, row.port)}/{row.proto}
+          </DetailItem>
+          <DetailItem label={t('ports.detail.scope')}>
+            {SCOPE_LABEL[row.scope] ? t(SCOPE_LABEL[row.scope]) : row.scope}
+          </DetailItem>
+          <DetailItem label={t('ports.detail.owner')}>
+            {row.process || t('ports.unknownNeedsRoot')}
+            {row.pid ? <span className="ports-detail-muted"> · #{row.pid}</span> : null}
+          </DetailItem>
+          <DetailItem label={t('ports.colResource')}>
+            <ResourceCell cpu={row.cpu} mem={row.mem} rss={row.rss_kb} />
+          </DetailItem>
+          <DetailItem label="RSS">
+            <span className="mono">{formatRss(row.rss_kb)}</span>
+          </DetailItem>
+          <DetailItem label={t('ports.detail.fingerprint')} mono>
+            {row.fingerprint || '—'}
+          </DetailItem>
+        </div>
+        {row.disposition ? (
+          <p className="ports-detail-note">{dispositionHint(row.disposition, t)}</p>
+        ) : null}
+        {canManage && (unexpected || row.disposition) ? (
+          <div className="ports-detail-actions">
+            {row.disposition ? (
+              <Button
+                size="sm"
+                variant="ghost"
+                loading={disposing === key}
+                onClick={() => void undoDisposition(key)}
+              >
+                {t('ports.undoDisposition')}
+              </Button>
+            ) : (
+              <InlineDispositionActions
+                label={`${endpoint(row.address, row.port)}/${row.proto}`}
+                busy={disposing === key}
+                onPick={(action) =>
+                  void applyDisposition(key, action, {
+                    label: `${endpoint(row.address, row.port)}/${row.proto}`,
+                    port: String(row.port),
+                  })
+                }
+              />
+            )}
+          </div>
+        ) : null}
+      </div>
+    );
+  };
+
+  /* -------------------------------------------------------------------------
+     单机：可疑进程
+     ------------------------------------------------------------------------- */
+
+  const processRows = report?.suspicious ?? [];
+  const processCounts = {
+    all: processRows.length,
+    high: processRows.filter((item) => item.severity === 'high').length,
+    medium: processRows.filter((item) => item.severity === 'medium').length,
+    low: processRows.filter((item) => item.severity === 'low').length,
+    disposed: processRows.filter((item) => Boolean(item.disposition)).length,
+  };
+
+  const visibleProcesses = processRows.filter((item) => {
+    if (procFilter === 'high' && item.severity !== 'high') return false;
+    if (procFilter === 'medium' && item.severity !== 'medium') return false;
+    if (procFilter === 'low' && item.severity !== 'low') return false;
+    if (procFilter === 'disposed' && !item.disposition) return false;
+    if (!portKeyword) return true;
+    return [
+      item.name,
+      item.user,
+      String(item.pid),
+      item.args,
+      item.exe,
+      ...item.signals.map((signal) => signal.label),
+    ]
+      .join(' ')
+      .toLowerCase()
+      .includes(portKeyword);
+  });
+
+  const processColumns = useMemo<Array<Column<SuspiciousProcess>>>(
+    () => [
+      {
+        key: 'severity',
+        header: t('ports.colLevel'),
+        width: '8%',
+        sortable: true,
+        sortValue: (item) => SEVERITY_META[item.severity].rank,
+        render: (item) => (
+          <span className={`ports-sev is-${item.severity}`}>
+            <span className="ports-dot" aria-hidden="true" />
+            {t(SEVERITY_META[item.severity].label)}
+          </span>
+        ),
+      },
+      {
+        key: 'name',
+        header: t('ports.colProcess'),
+        width: '19%',
+        sortable: true,
+        sortValue: (item) => item.name,
+        render: (item) => (
+          <span className="ports-proccell">
+            <span className="ports-procname">{item.name}</span>
+            {item.exe ? (
+              <span className="ports-procpath mono" title={item.exe}>
+                {item.exe}
+              </span>
+            ) : null}
+          </span>
+        ),
+      },
+      {
+        key: 'user',
+        header: t('ports.colUser'),
+        width: '9%',
+        sortable: true,
+        sortValue: (item) => item.user,
+        render: (item) => <span className="ports-cell-text">{item.user || '—'}</span>,
+      },
+      {
+        key: 'pid',
+        header: t('ports.colPid'),
+        width: '8%',
+        sortable: true,
+        sortValue: (item) => item.pid,
+        render: (item) => <span className="mono ports-cell-muted">#{item.pid}</span>,
+      },
+      {
+        key: 'etime',
+        header: t('ports.colRuntime'),
+        width: '10%',
+        sortable: true,
+        sortValue: (item) => item.etime,
+        render: (item) => <span className="mono ports-cell-muted">{item.etime}</span>,
+      },
+      {
+        key: 'resource',
+        header: t('ports.colResource'),
+        width: '14%',
+        sortable: true,
+        title: t('ports.resource.hint'),
+        sortValue: (item) => item.cpu ?? -1,
+        render: (item) => (
+          <ResourceCell cpu={item.cpu} mem={item.mem} rss={item.rss_kb} />
+        ),
+      },
+      {
+        key: 'status',
+        header: t('ports.colStatus'),
+        width: '14%',
+        sortable: true,
+        sortValue: (item) =>
+          item.disposition ? 9 : SEVERITY_META[item.severity].rank,
+        render: (item) => (
+          <span className="ports-pills">
+            <span
+              className={`ports-pill is-${
+                item.severity === 'high'
+                  ? 'danger'
+                  : item.severity === 'medium'
+                    ? 'warning'
+                    : 'neutral'
+              }`}
+            >
+              {t('ports.signalCount', { n: item.signals.length })}
+            </span>
+            {item.connections.length ? (
+              <span className="ports-pill is-warning">
+                {t('ports.connCount', { n: item.connections.length })}
+              </span>
+            ) : null}
+            {item.disposition ? (
+              <span
+                className="ports-pill is-accent"
+                title={dispositionHint(item.disposition, t)}
+              >
+                {t(DISPOSITION_META[item.disposition.action].label)}
+              </span>
+            ) : null}
+          </span>
+        ),
+      },
+      {
+        key: 'actions',
+        header: '',
+        width: '18%',
+        align: 'right',
+        locked: true,
+        label: t('common.actions'),
+        render: (item) => (
+          <span
+            className="ports-rowactions"
+            onClick={(event) => event.stopPropagation()}
+            onKeyDown={(event) => event.stopPropagation()}
+          >
+            {item.disposition ? (
+              <Button
+                size="sm"
+                variant="ghost"
+                loading={disposing === item.fingerprint}
+                onClick={() => void undoDisposition(item.fingerprint)}
+              >
+                {t('ports.undo')}
+              </Button>
+            ) : (
+              renderDispositionActions(item.fingerprint, {
+                label: `${item.name}（PID ${item.pid}）`,
+                name: item.name,
+                exe: item.exe,
+              })
+            )}
+          </span>
+        ),
+      },
+    ],
+    [disposing, renderDispositionActions, t, undoDisposition],
+  );
+
+  const renderProcessDetail = (item: SuspiciousProcess) => (
+    <div className="ports-detail">
+      <div className="ports-cmd" title={item.args}>
+        <span className="ports-cmd-label">{t('ports.cmdline')}</span>
+        <code>{item.args}</code>
+      </div>
+      <div className="ports-detail-grid">
+        <DetailItem label={t('ports.exePath')} mono>
+          {item.exe || '—'}
+        </DetailItem>
+        <DetailItem label={t('ports.colRuntime')}>
+          <span className="mono">{item.etime}</span>
+          <span className="ports-detail-muted">
+            {' '}
+            · {t('ports.colPid')} {item.pid} · {item.user}
+          </span>
+        </DetailItem>
+        <DetailItem label={t('ports.colResource')}>
+          <ResourceCell cpu={item.cpu} mem={item.mem} rss={item.rss_kb} />
+        </DetailItem>
+        <DetailItem label="RSS">
+          <span className="mono">{formatRss(item.rss_kb)}</span>
+        </DetailItem>
+      </div>
+      <div className="ports-detail-item">
+        <span className="ports-detail-label">{t('ports.detail.signals')}</span>
+        <span className="ports-signals">
+          {item.signals.map((signal) => (
+            <span className="ports-signal" key={signal.code}>
+              {signal.label}
+              <span className="mono">{signal.code}</span>
+            </span>
+          ))}
+        </span>
+      </div>
+      {item.connections.length > 0 ? (
+        <div className="ports-detail-item">
+          <span className="ports-detail-label">{t('ports.detail.connections')}</span>
+          <span className="ports-conns mono">
+            {item.connections.map((conn) => `${conn.local} → ${conn.peer}`).join(
+              t('ports.connectionSeparator'),
+            )}
           </span>
         </div>
-        <div className="baseline-item-values">{t('ports.cmdline')}{item.args}</div>
-        {item.exe ? (
-          <div className="baseline-item-values">{t('ports.exePath')}{item.exe}</div>
-        ) : null}
-        {item.connections.length > 0 ? (
-          <div className="baseline-item-values">
-            {t('ports.connections')}
-            {item.connections
-              .map((conn) => `${conn.local} → ${conn.peer}`)
-              .join(t('ports.connectionSeparator'))}
-          </div>
-        ) : null}
-        <div className="fs-xs text-muted">
-          {t('ports.signals')}
-          {item.signals
-            .map((signal) => `${signal.label}（${signal.code}）`)
-            .join(t('ports.connectionSeparator'))}
+      ) : null}
+      {item.disposition ? (
+        <p className="ports-detail-note">{dispositionHint(item.disposition, t)}</p>
+      ) : null}
+      <p className="ports-detail-hint">
+        <IconInfo size={12} aria-hidden="true" />
+        {t('ports.processDetailHint')}
+      </p>
+      {canManage && !item.disposition && killTarget?.pid !== item.pid ? (
+        <div className="ports-detail-actions">
+          {/* 结束进程是不可逆动作：放到展开详情里，看完命令行与证据再执行 */}
+          <Button
+            size="sm"
+            variant="danger"
+            icon={<IconTerminal size={13} />}
+            onClick={() => askKill(item)}
+          >
+            {t('ports.action.kill')}
+          </Button>
         </div>
-        {item.disposition ? (
-          <div className="baseline-item-values">
-            {t(DISPOSITION_META[item.disposition.action].label)}
-            {item.disposition.note ? `：${item.disposition.note}` : ''}
-            <span className="text-muted"> · {dispositionHint(item.disposition, t)}</span>
-          </div>
-        ) : null}
-        <div className="baseline-item-actions">
-          {item.disposition ? (
+      ) : null}
+      {killTarget?.pid === item.pid && canManage ? (
+        <div className="ports-kill-confirm" role="alertdialog">
+          <strong>{t('ports.killConfirmTitle')}</strong>
+          <p>{t('ports.killConfirmBody', { name: item.name, pid: item.pid })}</p>
+          <div className="ports-kill-confirm-actions">
+            <Button size="sm" variant="ghost" onClick={() => setKillTarget(null)}>
+              {t('common.cancel')}
+            </Button>
             <Button
               size="sm"
-              variant="ghost"
-              loading={disposing === item.fingerprint}
-              onClick={() => void undoDisposition(item.fingerprint)}
+              variant="danger"
+              loading={killingPid === item.pid}
+              onClick={() => void killSelectedProcess()}
             >
-              {t('ports.undoDisposition')}
+              {t('ports.killConfirm')}
             </Button>
-          ) : (
-            renderDispositionActions(item.fingerprint, {
-              label: `${item.name}（PID ${item.pid}）`,
-              name: item.name,
-              exe: item.exe,
-            })
-          )}
+          </div>
         </div>
-      </div>
+      ) : null}
     </div>
   );
 
+  /* -------------------------------------------------------------------------
+     页首读数与主机摘要
+     ------------------------------------------------------------------------- */
+
+  const totals = overview?.totals;
+  const totalListeners = (overview?.hosts ?? []).reduce(
+    (sum, host) => sum + (host.ok ? host.summary.listeners : 0),
+    0,
+  );
+  const attentionHosts = (overview?.hosts ?? []).filter(
+    (host) => host.ok && (host.summary.suspicious > 0 || host.summary.unexpected > 0),
+  ).length;
+  const attentionCount = (totals?.suspicious ?? 0) + (totals?.unexpected ?? 0);
+  const checkedAt = view === 'fleet'
+    ? overview
+      ? formatDateTime(overview.generated_at)
+      : ''
+    : report
+      ? formatDateTime(report.checked_at)
+      : '';
+  const liveScanning =
+    view === 'fleet' ? overviewQuery.isFetching || rescanningAll : reportQuery.isFetching;
+
+  const fleetStats = [
+    {
+      key: 'hosts',
+      label: t('ports.metric.hosts'),
+      value: totals?.hosts ?? '—',
+      hint: totals
+        ? totals.unreachable
+          ? t('baseline.kpi.reachable', {
+              reachable: totals.reachable,
+              unreachable: totals.unreachable,
+            })
+          : t('baseline.kpi.allReachable')
+        : undefined,
+    },
+    {
+      key: 'listeners',
+      label: t('ports.metric.listeners'),
+      value: overview ? totalListeners : '—',
+      tone: 'accent' as const,
+    },
+    {
+      key: 'exposed',
+      label: t('ports.metric.exposed'),
+      value: totals?.exposed ?? '—',
+      hint: t('ports.fleetFacts', {
+        reachable: totals?.reachable ?? 0,
+        listen: totals?.exposed ?? 0,
+      }),
+    },
+    {
+      key: 'unexpected',
+      label: t('ports.metric.unexpected'),
+      value: totals?.unexpected ?? '—',
+      tone: totals?.unexpected ? ('warning' as const) : undefined,
+      hint: t('ports.kpi.unexpectedHint'),
+    },
+    {
+      key: 'suspicious',
+      label: t('ports.metric.suspicious'),
+      value: totals?.suspicious ?? '—',
+      tone: totals?.suspicious ? ('danger' as const) : undefined,
+      hint: t('ports.kpi.suspiciousHint'),
+    },
+    {
+      key: 'firewall',
+      label: t('ports.metric.noFirewall'),
+      value: totals?.no_firewall ?? '—',
+      tone: totals?.no_firewall ? ('warning' as const) : undefined,
+      hint: t('ports.kpi.noFirewallHint'),
+    },
+  ];
+
+  const verdict = report ? summaryTone(report.summary, report.ok) : 'neutral';
+  const hasSuspicious = (report?.summary.suspicious ?? 0) > 0;
   const showManagePanel = canManage && view === 'host' && Boolean(hostId);
+  const disposedItems = canManage ? (dispositionsQuery.data?.items ?? []) : [];
+
+  const fleetFilterOptions = [
+    { value: 'all' as const, label: t('ports.fleetFilter.all'), count: fleetCounts.all },
+    {
+      value: 'pending' as const,
+      label: t('ports.fleetFilter.pending'),
+      count: fleetCounts.pending,
+      tone: fleetCounts.pending ? ('danger' as const) : undefined,
+    },
+    {
+      value: 'firewall' as const,
+      label: t('ports.fleetFilter.noFirewall'),
+      count: fleetCounts.firewall,
+      tone: fleetCounts.firewall ? ('warning' as const) : undefined,
+    },
+    {
+      value: 'unreachable' as const,
+      label: t('ports.fleetFilter.unreachable'),
+      count: fleetCounts.unreachable,
+    },
+  ];
+
+  const portFilterOptions = [
+    { value: 'all' as const, label: t('ports.portFilter.all'), count: listenerCounts.all },
+    {
+      value: 'exposed' as const,
+      label: t('ports.portFilter.exposed'),
+      count: listenerCounts.exposed,
+    },
+    {
+      value: 'loopback' as const,
+      label: t('ports.portFilter.loopback'),
+      count: listenerCounts.loopback,
+    },
+    {
+      value: 'unexpected' as const,
+      label: t('ports.portFilter.unexpected'),
+      count: listenerCounts.unexpected,
+      tone: listenerCounts.unexpected ? ('danger' as const) : undefined,
+    },
+    {
+      value: 'sensitive' as const,
+      label: t('ports.sensitiveShort'),
+      count: listenerCounts.sensitive,
+      tone: listenerCounts.sensitive ? ('warning' as const) : undefined,
+    },
+    {
+      value: 'disposed' as const,
+      label: t('ports.portFilter.disposed'),
+      count: listenerCounts.disposed,
+    },
+  ];
+
+  const procFilterOptions = [
+    { value: 'all' as const, label: t('ports.processFilter.all'), count: processCounts.all },
+    {
+      value: 'high' as const,
+      label: t('ports.processFilter.high'),
+      count: processCounts.high,
+      tone: processCounts.high ? ('danger' as const) : undefined,
+    },
+    {
+      value: 'medium' as const,
+      label: t('ports.processFilter.medium'),
+      count: processCounts.medium,
+      tone: processCounts.medium ? ('warning' as const) : undefined,
+    },
+    {
+      value: 'low' as const,
+      label: t('ports.processFilter.low'),
+      count: processCounts.low,
+    },
+    {
+      value: 'disposed' as const,
+      label: t('ports.processFilter.disposed'),
+      count: processCounts.disposed,
+    },
+  ];
 
   return (
     <PageShell
       title={t('ports.title')}
       subtitle={t('ports.subtitle')}
+      className="ports-page"
+      /* 来源说明挂在副标题旁：总览与单机都渲染同一行，切换时页签不会上下跳 */
+      subtitleExtra={<ManagedSourcesHint />}
       actions={
         <div className="form-row">
-          {/* 看完暴露面，顺手让 AI 结合进程与告警一起判断哪些该收紧 */}
           {view === 'host' && hostId ? (
             <AskAiButton hostId={hostId} question={t('ai.askFromPorts')} />
           ) : null}
           {canManage ? (
             <Button
               size="sm"
-              variant="secondary"
+              variant="primary"
               icon={<IconShield size={14} />}
               loading={busy}
               onClick={() => void checkNow()}
@@ -1126,475 +1938,686 @@ export function PortGuard() {
             variant="ghost"
             icon={<IconRefresh size={14} />}
             loading={refreshing}
-            /* 没选主机就没什么可重巡的：refetch() 对 disabled 的查询也会真发请求，
-               那会带着空 id 去查本机 —— 与「等用户主动选」相违背 */
             disabled={view === 'host' && !hostId}
             title={view === 'host' && !hostId ? t('baseline.noHostAction') : undefined}
-            onClick={() =>
-              view === 'fleet'
-                ? void rescanAll()
-                : hostId
-                  ? void reportQuery.refetch()
-                  : undefined
-            }
+            onClick={refreshData}
           >
-            {view === 'fleet' ? t('ports.rescanAll') : t('ports.rescan')}
+            {view === 'fleet' ? t('baseline.rescanAll') : t('ports.action.refresh')}
           </Button>
         </div>
       }
     >
-      {/* 面板本机默认不管控；未导入时提示一次（已导入 / 非管理员不渲染） */}
+      {/* 面板本机未导入时提示一次（来源说明已挪到页头副标题旁） */}
       <LocalHostNotice />
 
-      <Notice tone="info" title={t('ports.heuristicTitle')}>
-        {t('ports.heuristicPre')}<b>{t('ports.heuristicBold')}</b>
-        {t('ports.heuristicPost')}
-      </Notice>
-
-      <Card collapsible={false}>
-        <div className="baseline-viewbar">
-          <div className="segmented" role="tablist" aria-label={t('ports.viewAria')}>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={view === 'fleet'}
-              className={`segmented-item ${view === 'fleet' ? 'is-active' : ''}`}
-              onClick={showFleet}
-            >
-              {t('baseline.fleetView')}
-            </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={view === 'host'}
-              className={`segmented-item ${view === 'host' ? 'is-active' : ''}`}
-              onClick={() => openHost(hostParam)}
-            >
-              {t('baseline.hostView')}
-            </button>
-          </div>
-
-          {view === 'host' ? (
+      {/* 视图切换是页签条：左侧总览 / 单机，右侧主机选择或态势一句话 */}
+      <TabBar
+        ariaLabel={t('ports.viewAria')}
+        active={view}
+        onChange={(next) => (next === 'fleet' ? showFleet() : openHost(hostParam))}
+        items={[
+          {
+            key: 'fleet',
+            label: t('baseline.fleetView'),
+            icon: <IconGlobe size={14} />,
+            /* 受管且启用的主机数：列表本来就随页面一起加载，切到单机视图时
+               也能立刻给出；总览的 totals 只在总览视图里才算 */
+            count: hosts.filter((host) => host.enabled).length,
+            hint: t('ports.metric.hosts'),
+          },
+          {
+            key: 'host',
+            label: t('baseline.hostView'),
+            icon: <IconServer size={14} />,
+            count:
+              report && report.host_id === hostId
+                ? report.summary.unexpected + report.summary.suspicious
+                : '—',
+            countTone:
+              report &&
+              report.host_id === hostId &&
+              report.summary.unexpected + report.summary.suspicious > 0
+                ? 'warning'
+                : undefined,
+            hint: t('ports.tabPendingHint'),
+          },
+        ]}
+        side={
+          view === 'host' ? (
             <Select
               aria-label={t('baseline.selectHostAria')}
               value={hostId}
-              /* 未选中时显示占位项，而不是让下拉框停在第一台上 */
               placeholder={t('baseline.selectHostPlaceholder')}
               onChange={(event) => openHost(event.target.value)}
               options={
                 hostOptions.length
                   ? hostOptions
-                  : /* 兜底只给「已导入本机」的管理员：本机默认不管控，未导入时点了必 409 */
-                    localUsable
+                  : localUsable
                     ? [{ label: t('baseline.localOption'), value: 'local' }]
                     : []
               }
-              style={{ maxWidth: 280 }}
+              style={{ maxWidth: 300 }}
               searchable
             />
-          ) : null}
+          ) : overview ? (
+            <span
+              className={`ports-topbar-status ${
+                attentionCount ? 'is-attention' : 'is-clear'
+              }`}
+            >
+              <span className="ports-dot" aria-hidden="true" />
+              {attentionCount
+                ? t('ports.posture.attention', {
+                    hosts: attentionHosts,
+                    n: attentionCount,
+                  })
+                : t('ports.posture.clear')}
+            </span>
+          ) : null
+        }
+      />
 
-          <span className="baseline-viewbar-meta">
-            {view === 'fleet' && overview ? (
-              <span>
-                {t('ports.checkedAt', { time: formatDateTime(overview.generated_at) })}
-                {/* 缓存过期后进页面会先显示这份结果再后台重扫，得让人知道
-                    屏幕上的数字正在被刷新，而不是以为它过时了 */}
-                {overviewQuery.isFetching ? t('ports.rescanning') : ''}
-              </span>
-            ) : null}
-            {view === 'host' && report ? (
-              <>
-                <span>
-                  {t('ports.checkedAt', { time: formatDateTime(report.checked_at) })}
-                </span>
-                <span>
-                  {report.local
-                    ? t('baseline.hostOfPanel')
-                    : t('baseline.managedHost', { address: report.address })}
-                </span>
-                {reportQuery.isFetching ? (
-                  <span>{t('ports.rescanningShort')}</span>
-                ) : null}
-              </>
-            ) : null}
-          </span>
-        </div>
-      </Card>
-
-      {/* ------------------------------------------------ 全平台总览 */}
       {view === 'fleet' ? (
         <>
-          {overviewQuery.isError ? (
-            <Card collapsible={false}>
-              <ErrorState
-                title={t('ports.checkFailed')}
-                message={errorMessage(overviewQuery.error)}
-                onRetry={() => void overviewQuery.refetch()}
-              />
-            </Card>
-          ) : null}
-
-          {/* 没有数据时也把 KPI 摆上（转骨架）：一轮巡检要几秒到几十秒，
-              这段时间页面不该只剩底下那一行「正在巡检」 */}
-          {!overviewQuery.isError ? (
-            <StatStrip columns={4}>
-              <StatCell
-                label={t('baseline.kpi.hosts')}
-                value={overview?.totals.hosts ?? '—'}
-                icon={<IconServer size={18} />}
-                tone="accent"
-                loading={overviewQuery.isLoading}
-                hint={
-                  overview
-                    ? overview.totals.unreachable
-                      ? t('baseline.kpi.reachable', {
-                          reachable: overview.totals.reachable,
-                          unreachable: overview.totals.unreachable,
-                        })
-                      : t('baseline.kpi.allReachable')
-                    : undefined
-                }
-              />
-              <StatCell
-                label={t('ports.kpi.suspicious')}
-                value={overview?.totals.suspicious ?? '—'}
-                icon={<IconAlert size={18} />}
-                tone={overview?.totals.suspicious ? 'danger' : 'success'}
-                loading={overviewQuery.isLoading}
-                hint={
-                  overview
-                    ? overview.totals.suspicious
-                      ? t('ports.kpi.suspiciousHint')
-                      : t('ports.kpi.noSuspicious')
-                    : undefined
-                }
-              />
-              <StatCell
-                label={t('ports.kpi.unexpected')}
-                value={overview?.totals.unexpected ?? '—'}
-                icon={<IconLock size={18} />}
-                tone={overview?.totals.unexpected ? 'warning' : 'success'}
-                loading={overviewQuery.isLoading}
-                hint={overview ? t('ports.kpi.unexpectedHint') : undefined}
-              />
-              <StatCell
-                label={t('ports.kpi.noFirewall')}
-                value={overview?.totals.no_firewall ?? '—'}
-                icon={<IconShield size={18} />}
-                tone={overview?.totals.no_firewall ? 'warning' : 'success'}
-                loading={overviewQuery.isLoading}
-                hint={overview ? t('ports.kpi.noFirewallHint') : undefined}
-              />
-            </StatStrip>
-          ) : null}
-
-          {/* 趋势：与总览分开的一张卡，看「这几周有没有在变好」 */}
-          <TrendCard
-            title={t('trend.portsTitle')}
-            subtitle={t('trend.portsSubtitle', { days: 30 })}
-            trend={historyQuery.data}
-            series={PORTS_TREND_SERIES}
-            loading={historyQuery.isLoading}
-            error={historyQuery.isError ? historyQuery.error : undefined}
-          />
-
-          <Card collapsible={false}>
-            <CardHeader
-              title={
-                overview
-                  ? t('ports.hostsTitle', { n: overview.hosts.length })
-                  : t('baseline.hostsTitlePlain')
-              }
-              subtitle={t('ports.hostsSubtitle')}
-              icon={<IconServer size={16} />}
-              actions={
-                <SegmentedControl<HostViewMode>
-                  value={hostView}
-                  onChange={setHostView}
-                  ariaLabel={t('baseline.hostViewAria')}
-                  options={[
-                    { label: t('common.viewCards'), value: 'card' },
-                    { label: t('common.viewList'), value: 'list' },
-                  ]}
+          <section className="ports-panel ports-overview" aria-busy={liveScanning || undefined}>
+            <StatBar items={fleetStats} ariaLabel={t('ports.title')} />
+            <details
+              className="ports-trend"
+              open={trendOpen}
+              onToggle={(event) => setTrendOpen(event.currentTarget.open)}
+            >
+              <summary>
+                <span className="ports-trend-title">{t('ports.trendToggle')}</span>
+                <span className="ports-trend-note">{t('ports.trendToggleHint')}</span>
+                <span className="ports-trend-meta">
+                  {overview
+                    ? t('ports.checkedAt', { time: checkedAt })
+                    : overviewQuery.isLoading
+                      ? t('ports.scanningAll')
+                      : null}
+                  {rescanningAll ? (
+                    <em className="is-live">
+                      {scanProgress.total
+                        ? t('trend.rescanning', {
+                            done: scanProgress.done,
+                            total: scanProgress.total,
+                          })
+                        : t('baseline.scanningAll')}
+                    </em>
+                  ) : liveScanning ? (
+                    <em className="is-live">{t('ports.rescanningShort')}</em>
+                  ) : null}
+                </span>
+                <IconChevronDown size={14} className="ports-trend-caret" />
+              </summary>
+              <div className="ports-trend-body">
+                <div className="ports-trend-legend">
+                  {PORTS_TREND_SERIES.map((series) => (
+                    <span key={series.key} className="ports-legend-item">
+                      <i
+                        className={series.type === 'area' ? 'is-area' : 'is-line'}
+                        style={{ color: series.color }}
+                        aria-hidden="true"
+                      />
+                      {t(series.labelKey)}
+                    </span>
+                  ))}
+                </div>
+                <TrendCard
+                  bare
+                  height={150}
+                  title={t('trend.portsTitle')}
+                  trend={historyQuery.data}
+                  series={PORTS_TREND_SERIES}
+                  loading={historyQuery.isLoading}
+                  error={historyQuery.isError ? historyQuery.error : undefined}
                 />
-              }
-            />
-            {overviewQuery.isLoading ? (
-              <>
-                <p className="fs-sm text-muted mb-16">
-                  {scanProgress.total
-                    ? t('trend.rescanning', {
-                        done: scanProgress.done,
-                        total: scanProgress.total,
-                      })
-                    : t('ports.scanningAll')}
-                </p>
-                {/* 骨架沿用真卡片的外形（.baseline-host-card），
-                    别在卡片里再套一排白卡 */}
-                <div className="baseline-host-grid" aria-hidden="true">
-                  {[0, 1, 2].map((i) => (
-                    <div className="baseline-host-card" key={i}>
-                      <Skeleton width="45%" height={15} />
-                      <Skeleton width="85%" height={11} />
-                      <Skeleton height={24} radius={6} />
-                    </div>
-                  ))}
-                </div>
-              </>
-            ) : overview && overview.hosts.length ? (
-              hostView === 'card' ? (
-                <div className="baseline-host-grid">
-                  {overview.hosts.map((host) => (
-                    <HostCard
-                      key={host.host_id}
-                      host={host}
-                      onOpen={openHost}
-                      onScan={(id) => void scanHost(id)}
-                      scanning={scanningId === host.host_id}
-                    />
-                  ))}
-                </div>
-              ) : (
-                /* 分页条紧跟表格下沿 —— 工具栏 / 表格 / 分页条读起来是一张卡
-                   （见 .pagination 的样式） */
-                <>
-                  <Table
-                    caption={t('ports.fleetCaption')}
-                    rows={hostPage.rows}
-                    columns={hostColumns}
-                    rowKey={(host) => host.host_id}
-                    dense
-                    sort={hostSort}
-                    onSortChange={setHostSort}
-                    /* 整行可点：横向比对时先认出"是哪台"，再点进去看细节，
-                       不必每行都去够最右边那颗「详情」。卡片视图本来就整张可点，
-                       这里补上，两种视图的手感才对齐。
-                       行内的「巡检 / 详情」按钮自己挡掉了冒泡（见 hostColumns）。*/
-                    onRowClick={(host) => openHost(host.host_id)}
-                    rowTitle={(host) =>
-                      t('ports.viewHostAria', { name: host.name || host.host_id })
-                    }
-                  />
-                  <PagerBar pager={hostPage} />
-                </>
-              )
-            ) : !overviewQuery.isError ? (
-              <EmptyState
-                title={t('ports.emptyFleetTitle')}
-                description={t('ports.emptyFleetDesc')}
-                icon={<IconServer size={26} />}
+              </div>
+            </details>
+          </section>
+
+          <section className="ports-panel ports-fleet" aria-busy={liveScanning || undefined}>
+            <div className="ports-panel-head">
+              <h2 className="ports-panel-title">
+                {t('ports.fleetPanelTitle')}
+                {overview ? <span className="ports-count">{overview.hosts.length}</span> : null}
+              </h2>
+              <ChipTabs<FleetFilter>
+                value={fleetFilter}
+                onChange={setFleetFilter}
+                ariaLabel={t('ports.fleetFilterAria')}
+                options={fleetFilterOptions}
               />
+              <div className="ports-tools">
+                <div className="ports-search">
+                  <Input
+                    block={false}
+                    value={fleetSearch}
+                    prefix={<IconSearch size={14} />}
+                    placeholder={t('ports.searchPlaceholder')}
+                    aria-label={t('ports.searchPlaceholder')}
+                    onChange={(event) => setFleetSearch(event.target.value)}
+                  />
+                </div>
+                {!narrowTable ? (
+                  <SegmentedControl<HostViewMode>
+                    value={hostView}
+                    onChange={setHostView}
+                    ariaLabel={t('baseline.hostViewAria')}
+                    options={[
+                      { label: t('common.viewList'), value: 'list' },
+                      { label: t('common.viewCards'), value: 'card' },
+                    ]}
+                  />
+                ) : null}
+              </div>
+            </div>
+
+            {overviewQuery.isError ? (
+              <div className="ports-panel-body">
+                <ErrorState
+                  title={t('ports.checkFailed')}
+                  message={errorMessage(overviewQuery.error)}
+                  onRetry={() => void overviewQuery.refetch()}
+                />
+              </div>
+            ) : overviewQuery.isLoading ||
+              (rescanningAll && !(overview?.hosts.length ?? 0)) ? (
+              <div className="ports-tablewrap">
+                <Table
+                  caption={t('ports.fleetCaption')}
+                  rows={[]}
+                  columns={hostColumns}
+                  rowKey={(host) => host.host_id}
+                  loading
+                  dense
+                  sort={hostSort}
+                  onSortChange={setHostSort}
+                />
+              </div>
+            ) : fleetVisible.length === 0 ? (
+              <div className="ports-panel-body">
+                {overview && overview.hosts.length ? (
+                  <p className="ports-filter-empty">
+                    {fleetSearch.trim()
+                      ? t('ports.fleetSearchEmpty')
+                      : t('ports.fleetFilterEmpty')}
+                    <button
+                      type="button"
+                      className="ports-linkbtn"
+                      onClick={() => {
+                        setFleetFilter('all');
+                        setFleetSearch('');
+                      }}
+                    >
+                      {t('ports.fleetFilterReset')}
+                    </button>
+                  </p>
+                ) : (
+                  <EmptyState
+                    title={t('ports.emptyFleetTitle')}
+                    description={t('ports.emptyFleetDesc')}
+                    icon={<IconServer size={26} />}
+                  />
+                )}
+              </div>
+            ) : hostView === 'card' || narrowTable ? (
+              <div className="ports-tiles">
+                {fleetVisible.map((host) => (
+                  <HostTile
+                    key={host.host_id}
+                    host={host}
+                    onOpen={openHost}
+                    onScan={(id) => void scanHost(id)}
+                    scanning={scanningId === host.host_id}
+                  />
+                ))}
+              </div>
+            ) : (
+              <div className="ports-tablewrap">
+                <Table
+                  caption={t('ports.fleetCaption')}
+                  className="ports-fleet-table"
+                  rows={hostPage.rows}
+                  columns={hostColumns}
+                  rowKey={(host) => host.host_id}
+                  dense
+                  mobileCards={narrowTable}
+                  sort={hostSort}
+                  onSortChange={setHostSort}
+                  onRowClick={(host) => openHost(host.host_id)}
+                  rowTitle={(host) =>
+                    t('ports.viewHostAria', { name: host.name || host.host_id })
+                  }
+                />
+              </div>
+            )}
+
+            {!narrowTable && hostView === 'list' && fleetVisible.length > 0 ? (
+              <PagerBar pager={hostPage} />
             ) : null}
-          </Card>
+          </section>
         </>
       ) : null}
 
-      {/* ------------------------------------------------ 单机详情 */}
       {view === 'host' ? (
         <>
-          {/* 还没选主机：说清楚现在什么都没查，别让人以为看的是某台机器 */}
           {!hostId ? (
-            <Card collapsible={false}>
-              <EmptyState
-                title={t('baseline.noHostTitle')}
-                description={
-                  hostOptions.length || hostsQuery.isLoading
-                    ? t('ports.noHostHint')
-                    : t('baseline.noHostOptions')
-                }
-                icon={<IconServer size={26} />}
-              />
-            </Card>
+            <section className="ports-panel">
+              <div className="ports-panel-body">
+                <EmptyState
+                  title={t('baseline.noHostTitle')}
+                  description={
+                    hostOptions.length || hostsQuery.isLoading
+                      ? t('ports.noHostHint')
+                      : t('baseline.noHostOptions')
+                  }
+                  icon={<IconServer size={26} />}
+                />
+              </div>
+            </section>
           ) : null}
 
           {reportQuery.isError ? (
-            <Card collapsible={false}>
-              <ErrorState
-                title={t('ports.checkFailed')}
-                message={errorMessage(reportQuery.error)}
-                onRetry={() => void reportQuery.refetch()}
-              />
-            </Card>
+            <section className="ports-panel">
+              <div className="ports-panel-body">
+                <ErrorState
+                  title={t('ports.checkFailed')}
+                  message={errorMessage(reportQuery.error)}
+                  onRetry={() => void reportQuery.refetch()}
+                />
+              </div>
+            </section>
           ) : null}
 
           {reportQuery.isLoading ? (
-            <Card collapsible={false}>
-              <div className="fs-sm text-muted">{t('ports.dataLoading')}</div>
-            </Card>
+            <section className="ports-panel">
+              <div className="ports-panel-body">
+                <p className="ports-loading">{t('baseline.dataLoading')}</p>
+              </div>
+            </section>
           ) : null}
 
           {report ? (
             <>
-              <Card collapsible={false}>
-                <CardHeader
-                  title={t('ports.reportTitle')}
-                  subtitle={
-                    report.local
-                      ? t('baseline.hostOfPanel')
-                      : t('baseline.managedHost', { address: report.address })
-                  }
-                  icon={<IconShield size={16} />}
-                />
-                <div className="baseline-head">
-                  <div className="baseline-head-main">
-                    <div className="baseline-head-title">
-                      {report.name || report.host_id}
-                      <Badge
-                        variant={report.summary.firewall_active ? 'success' : 'danger'}
-                        size="sm"
-                      >
-                        {report.summary.firewall_active
-                          ? t('ports.firewallWithManager', {
-                              manager: report.firewall.manager || t('ports.firewallEnabled'),
-                            })
-                          : t('ports.noActiveFirewall')}
-                      </Badge>
-                      {report.ok && !report.elevated ? (
-                        <Badge variant="neutral" size="sm">
-                          {t('baseline.readonlyScan')}
-                        </Badge>
-                      ) : null}
-                    </div>
-                    {report.ok ? (
-                      <div className="form-row" style={{ gap: 8 }}>
-                        <span className="baseline-count is-unknown">
-                          {t('ports.count.listeners', { n: report.summary.listeners })}
-                        </span>
-                        <span className="baseline-count is-unknown">
-                          {t('ports.count.exposed', { n: report.summary.exposed })}
-                        </span>
-                        <span
-                          className={`baseline-count ${
-                            report.summary.unexpected ? 'is-warn' : 'is-pass'
-                          }`}
-                        >
-                          {t('ports.count.unexpected', { n: report.summary.unexpected })}
-                        </span>
-                        <span
-                          className={`baseline-count ${
-                            report.summary.suspicious ? 'is-fail' : 'is-pass'
-                          }`}
-                        >
-                          {t('ports.count.suspicious', { n: report.summary.suspicious })}
+              {/* 一台机器一条摘要：身份、系统、读数、防火墙、操作都在同一行 */}
+              <section className="ports-panel ports-hostpanel">
+                <div className="ports-hostbar">
+                  <div className="ports-hostbar-id">
+                    <span className={`ports-hostdot is-${verdict}`} aria-hidden="true" />
+                    <div className="ports-hostbar-text">
+                      <div className="ports-hostbar-name">
+                        {report.name || report.host_id}
+                        <span className="ports-hostbar-addr mono">
+                          {report.local ? t('baseline.localPanelHost') : report.address}
                         </span>
                       </div>
-                    ) : null}
+                      <div className="ports-hostbar-meta">
+                        <span>{report.os.distribution || '—'}</span>
+                        <span className="mono">{report.os.kernel || '—'}</span>
+                        {checkedAt ? (
+                          <span>{t('ports.scanTime', { time: checkedAt })}</span>
+                        ) : null}
+                        {liveScanning ? (
+                          <span className="is-live">{t('ports.rescanningShort')}</span>
+                        ) : null}
+                        {!report.ok ? (
+                          <span className="is-negative">
+                            {report.error || t('baseline.cannotConnectShort')}
+                          </span>
+                        ) : !report.summary.firewall_active ? (
+                          <span className="is-negative">{t('ports.noActiveFirewall')}</span>
+                        ) : null}
+                      </div>
+                    </div>
                   </div>
-                  <div className="baseline-head-meta">
-                    <div className="baseline-meta-item">
-                      <span className="baseline-meta-label">{t('baseline.metaHostname')}</span>
-                      <span className="baseline-meta-value mono">
-                        {report.host || report.host_id}
-                      </span>
-                    </div>
-                    <div className="baseline-meta-item">
-                      <span className="baseline-meta-label">{t('baseline.metaOs')}</span>
-                      <span className="baseline-meta-value">
-                        {report.os.distribution || '—'}
-                      </span>
-                    </div>
-                    <div className="baseline-meta-item">
-                      <span className="baseline-meta-label">{t('baseline.metaKernel')}</span>
-                      <span className="baseline-meta-value mono">
-                        {report.os.kernel || '—'}
-                      </span>
-                    </div>
+
+                  <div className="ports-hostbar-stats">
+                    <span>
+                      <b>{report.summary.listeners}</b>
+                      <em>{t('ports.metric.listeners')}</em>
+                    </span>
+                    <span>
+                      <b>{report.summary.exposed}</b>
+                      <em>{t('ports.metric.exposed')}</em>
+                    </span>
+                    <span className={report.summary.unexpected ? 'is-warn' : ''}>
+                      <b>{report.summary.unexpected}</b>
+                      <em>{t('ports.metric.unexpected')}</em>
+                    </span>
+                    <span className={report.summary.suspicious ? 'is-danger' : ''}>
+                      <b>{report.summary.suspicious}</b>
+                      <em>{t('ports.metric.suspicious')}</em>
+                    </span>
+                    <span className="ports-hostbar-flags">
+                      {report.summary.firewall_active ? (
+                        <span className="ports-pill is-success">
+                          <span className="ports-dot" aria-hidden="true" />
+                          {t('ports.firewallWithManager', {
+                            manager: report.firewall?.manager || t('ports.firewallEnabled'),
+                          })}
+                        </span>
+                      ) : (
+                        <span className="ports-pill is-danger">
+                          <span className="ports-dot" aria-hidden="true" />
+                          {t('ports.noFirewallBadge')}
+                        </span>
+                      )}
+                      {!report.elevated ? (
+                        <span className="ports-pill is-neutral" title={t('ports.readonlyTitle')}>
+                          <span className="ports-dot" aria-hidden="true" />
+                          {t('baseline.readonlyBadge')}
+                        </span>
+                      ) : null}
+                    </span>
+                  </div>
+
+                  <div className="ports-hostbar-actions">
+                    <button
+                      type="button"
+                      className="ports-scan"
+                      disabled={scanningId === hostId}
+                      onClick={() => void scanHost(hostId)}
+                    >
+                      {scanningId === hostId ? t('ports.scanning') : t('ports.rescan')}
+                    </button>
                   </div>
                 </div>
-              </Card>
 
-              {!report.ok ? (
-                <Notice
-                  tone="danger"
-                  title={t('ports.unreachableTitle')}
-                  icon={<IconAlert size={16} />}
-                >
-                  {report.error || t('baseline.cannotConnectShort')}
-                  {t('ports.unreachableTail')}
-                </Notice>
-              ) : null}
-
-              <Card collapsible={false}>
-                <CardHeader
-                  title={t('ports.processTitle', { n: report.summary.suspicious })}
-                  subtitle={
-                    report.summary.disposed
-                      ? t('ports.processSubtitleDisposed', {
-                          n: report.summary.disposed,
-                        })
-                      : t('ports.processSubtitle')
-                  }
-                  icon={<IconAlert size={16} />}
-                />
-                {report.suspicious.length ? (
-                  <div className="baseline-todo">{report.suspicious.map(renderProcess)}</div>
+                {!report.ok ? (
+                  <div className="ports-panel-body">
+                    <Notice
+                      tone="danger"
+                      title={t('ports.unreachableTitle')}
+                      icon={<IconAlert size={16} />}
+                    >
+                      {report.error || t('baseline.cannotConnectShort')}
+                      {t('ports.unreachableTail')}
+                    </Notice>
+                  </div>
                 ) : (
-                  <EmptyState
-                    compact
-                    title={t('ports.noSuspiciousTitle')}
-                    description={t('ports.noSuspiciousDesc')}
-                    icon={<IconCheck size={22} />}
-                  />
-                )}
-              </Card>
-
-              <Card collapsible={false}>
-                <CardHeader
-                  title={t('ports.listenersTitle', { n: report.listeners.length })}
-                  subtitle={t('ports.listenersSubtitle')}
-                  icon={<IconLock size={16} />}
-                />
-                <Table
-                  columns={listenerColumns}
-                  rows={report.listeners}
-                  rowKey={(row) => `${row.proto}-${row.address}-${row.port}`}
-                  caption={t('ports.listenersCaption')}
-                  dense
-                  emptyTitle={t('ports.listenersEmpty')}
-                />
-              </Card>
-
-              {/* 已处置：处置不等于删掉，必须能看见、能撤销 —— 否则「忽略」就是
-                  一次不可逆的放弃，审计上也说不清是谁放的。 */}
-              {canManage && dispositionsQuery.data?.items.length ? (
-                <Card collapsible={false}>
-                  <CardHeader
-                    title={t('ports.disposedTitle', {
-                      n: dispositionsQuery.data.items.length,
-                    })}
-                    subtitle={t('ports.disposedSubtitle')}
-                    icon={<IconCheck size={16} />}
-                  />
-                  <div className="baseline-todo">
-                    {dispositionsQuery.data.items.map(
-                      (item: PortDispositionItem) => (
-                        <div className="baseline-item" key={item.fingerprint}>
-                          <div className="baseline-item-body">
-                            <div className="baseline-item-head">
-                              <span className="baseline-item-title">
-                                {item.label || item.fingerprint}
+                  <>
+                    <div className="ports-workbar">
+                      <SegmentedControl<HostTab>
+                        value={hostTab}
+                        onChange={setHostTab}
+                        ariaLabel={t('ports.detailTabsAria')}
+                        options={[
+                          {
+                            label: (
+                              <span className="ports-seg-label">
+                                {t('ports.tabPorts')}
+                                <em>{report.summary.listeners}</em>
                               </span>
-                              <Badge
-                                variant={DISPOSITION_META[item.action].variant}
-                                size="sm"
+                            ),
+                            value: 'ports',
+                          },
+                          {
+                            label: (
+                              <span
+                                className={[
+                                  'ports-seg-label',
+                                  hasSuspicious ? 'has-alert' : '',
+                                ].join(' ')}
                               >
-                                {t(DISPOSITION_META[item.action].label)}
-                              </Badge>
-                              <span className="fs-xs text-muted">
-                                {dispositionHint(item, t)}
+                                {t('ports.tabProcesses')}
+                                <em className={hasSuspicious ? 'is-danger' : ''}>
+                                  {report.summary.suspicious}
+                                </em>
                               </span>
-                            </div>
+                            ),
+                            value: 'processes',
+                          },
+                        ]}
+                      />
+                      <div className="ports-search">
+                        <Input
+                          block={false}
+                          value={hostSearch}
+                          prefix={<IconSearch size={14} />}
+                          placeholder={t('ports.hostSearch')}
+                          aria-label={t('ports.hostSearchAria')}
+                          onChange={(event) => setHostSearch(event.target.value)}
+                        />
+                      </div>
+                      {hostTab === 'ports' ? (
+                        <ChipTabs<PortFilter>
+                          value={portFilter}
+                          onChange={setPortFilter}
+                          ariaLabel={t('ports.portFilterAria')}
+                          options={portFilterOptions}
+                        />
+                      ) : (
+                        <ChipTabs<ProcFilter>
+                          value={procFilter}
+                          onChange={setProcFilter}
+                          ariaLabel={t('ports.processFilterAria')}
+                          options={procFilterOptions}
+                        />
+                      )}
+                    </div>
+
+                    {hostTab === 'ports' ? (
+                      <div className="ports-tablewrap">
+                        <Table<PortListener>
+                          columns={listenerColumns}
+                          rows={visibleListeners}
+                          rowKey={(row) => `${row.proto}-${row.address}-${row.port}`}
+                          caption={t('ports.listenersCaption')}
+                          dense
+                          mobileCards={narrowTable}
+                          sort={portSort}
+                          onSortChange={setPortSort}
+                          onRowClick={(row) => {
+                            const key = row.fingerprint || `port:${row.port}`;
+                            setExpandedPort(expandedPort === key ? null : key);
+                          }}
+                          isRowSelected={(row) =>
+                            expandedPort === (row.fingerprint || `port:${row.port}`)
+                          }
+                          isRowExpanded={(row) =>
+                            expandedPort === (row.fingerprint || `port:${row.port}`)
+                          }
+                          renderExpanded={renderPortDetail}
+                          rowTitle={(row) => {
+                            const key = row.fingerprint || `port:${row.port}`;
+                            return expandedPort === key
+                              ? t('ports.detail.collapse')
+                              : t('ports.detail.expand');
+                          }}
+                          emptyTitle={
+                            listenerRows.length === 0
+                              ? t('ports.listenersEmpty')
+                              : hostSearch.trim()
+                                ? t('ports.portSearchEmpty')
+                                : t('ports.filterEmpty')
+                          }
+                          emptyDescription={
+                            listenerRows.length > 0 ? t('ports.listEmptyHint') : undefined
+                          }
+                        />
+                      </div>
+                    ) : processRows.length === 0 ? (
+                      <div className="ports-panel-body">
+                        <p className="ports-clean">
+                          <IconCheck size={14} aria-hidden="true" />
+                          <span>{t('ports.noSuspiciousTitle')}</span>
+                          <span className="ports-clean-note">{t('ports.noSuspiciousDesc')}</span>
+                        </p>
+                      </div>
+                    ) : (
+                      <div className="ports-tablewrap">
+                        <Table<SuspiciousProcess>
+                          columns={processColumns}
+                          rows={visibleProcesses}
+                          rowKey={(item) => String(item.pid)}
+                          caption={t('ports.processTitle', { n: processRows.length })}
+                          dense
+                          mobileCards={narrowTable}
+                          sort={procSort}
+                          onSortChange={setProcSort}
+                          onRowClick={(item) =>
+                            setExpandedProc(expandedProc === item.pid ? null : item.pid)
+                          }
+                          isRowSelected={(item) => expandedProc === item.pid}
+                          isRowExpanded={(item) => expandedProc === item.pid}
+                          renderExpanded={renderProcessDetail}
+                          rowTitle={(item) =>
+                            expandedProc === item.pid
+                              ? t('ports.detail.collapse')
+                              : t('ports.detail.expand')
+                          }
+                          emptyTitle={
+                            hostSearch.trim()
+                              ? t('ports.processSearchEmpty')
+                              : t('ports.filterEmpty')
+                          }
+                          emptyDescription={t('ports.listEmptyHint')}
+                        />
+                      </div>
+                    )}
+                  </>
+                )}
+              </section>
+
+              {/* 策略 / 已处置 / 说明：都收在折叠区里，不抢正文 */}
+              {report.ok ? (
+                <section className="ports-panel ports-governance">
+                  {showManagePanel ? (
+                    <details className="ports-fold">
+                      <summary>
+                        <span className="ports-fold-title">{t('ports.policyTitle')}</span>
+                        <span className="ports-fold-note">
+                          {policyDraft.enabled
+                            ? t('ports.policySummaryOn', {
+                                ports: policyDraft.expected_ports.length,
+                                rules: policyDraft.process_whitelist.length,
+                              })
+                            : t('ports.policySummaryOff')}
+                        </span>
+                        <IconChevronDown size={14} className="ports-fold-caret" />
+                      </summary>
+                      <div className="ports-policy">
+                        <div className="ports-policy-switches">
+                          <Switch
+                            checked={policyDraft.enabled}
+                            onChange={(value) =>
+                              setPolicyDraft((prev) => ({ ...prev, enabled: value }))
+                            }
+                            label={t('ports.policyEnabled')}
+                            hint={t('ports.policyEnabledHint')}
+                          />
+                          <Switch
+                            checked={policyDraft.alert_open_ports}
+                            onChange={(value) =>
+                              setPolicyDraft((prev) => ({
+                                ...prev,
+                                alert_open_ports: value,
+                              }))
+                            }
+                            label={t('ports.alertOpenPorts')}
+                          />
+                          <Switch
+                            checked={policyDraft.alert_suspicious}
+                            onChange={(value) =>
+                              setPolicyDraft((prev) => ({
+                                ...prev,
+                                alert_suspicious: value,
+                              }))
+                            }
+                            label={t('ports.alertSuspicious')}
+                          />
+                        </div>
+
+                        <div className="ports-policy-grid">
+                          <Input
+                            label={t('ports.cooldown')}
+                            type="number"
+                            min={1}
+                            max={1440}
+                            value={policyDraft.cooldown_minutes}
+                            onChange={(event) =>
+                              setPolicyDraft((prev) => ({
+                                ...prev,
+                                cooldown_minutes: Number(event.target.value) || 60,
+                              }))
+                            }
+                          />
+                          <Input
+                            label={t('sshConfig.notifyUser')}
+                            value={policyDraft.notify_user}
+                            placeholder={t('sshConfig.notifyUserHint')}
+                            onChange={(event) =>
+                              setPolicyDraft((prev) => ({
+                                ...prev,
+                                notify_user: event.target.value,
+                              }))
+                            }
+                          />
+                        </div>
+
+                        <Textarea
+                          label={t('ports.expectedPorts')}
+                          hint={t('ports.expectedPortsHint')}
+                          mono
+                          rows={3}
+                          value={expectedText}
+                          onChange={(event) => setExpectedText(event.target.value)}
+                        />
+                        <Textarea
+                          label={t('ports.processWhitelist')}
+                          hint={t('ports.processWhitelistHint')}
+                          mono
+                          rows={3}
+                          value={whitelistText}
+                          onChange={(event) => setWhitelistText(event.target.value)}
+                        />
+
+                        <div className="ports-policy-foot">
+                          <span className="ports-policy-note">{t('ports.policySubtitle')}</span>
+                          <Button
+                            size="sm"
+                            variant="primary"
+                            loading={savingPolicy}
+                            onClick={() => void savePolicy()}
+                          >
+                            {t('ports.savePolicy')}
+                          </Button>
+                        </div>
+                      </div>
+                    </details>
+                  ) : null}
+
+                  {disposedItems.length ? (
+                    <div className="ports-fold-body">
+                      <div className="ports-fold-head">
+                        <span className="ports-fold-title">
+                          {t('ports.disposedTitle', { n: disposedItems.length })}
+                        </span>
+                        <span className="ports-fold-note">{t('ports.disposedSubtitle')}</span>
+                      </div>
+                      <ul className="ports-disposed">
+                        {disposedItems.map((item: PortDispositionItem) => (
+                          <li className="ports-disposed-item" key={item.fingerprint}>
+                            <span className="ports-disposed-title">
+                              {item.label || item.fingerprint}
+                            </span>
+                            <span
+                              className={`ports-pill is-${
+                                DISPOSITION_META[item.action].variant
+                              }`}
+                            >
+                              {t(DISPOSITION_META[item.action].label)}
+                            </span>
+                            <span className="ports-disposed-meta">
+                              {dispositionHint(item, t)}
+                            </span>
                             {item.note ? (
-                              <div className="baseline-item-values">
-                                {t('ports.noteLabel')}{item.note}
-                              </div>
+                              <span className="ports-disposed-note">
+                                {t('ports.noteLabel')}
+                                {item.note}
+                              </span>
                             ) : null}
-                            <div className="fs-xs text-muted mono">
-                              {item.fingerprint}
-                            </div>
-                          </div>
-                          <div className="baseline-item-actions">
                             <Button
                               size="sm"
                               variant="ghost"
@@ -1603,120 +2626,41 @@ export function PortGuard() {
                             >
                               {t('ports.undo')}
                             </Button>
-                          </div>
-                        </div>
-                      ),
-                    )}
-                  </div>
-                </Card>
-              ) : null}
+                          </li>
+                        ))}
+                      </ul>
+                    </div>
+                  ) : null}
 
-              {showManagePanel ? (
-                <Card collapsible={false}>
-                  <CardHeader
-                    title={t('ports.policyTitle')}
-                    subtitle={t('ports.policySubtitle')}
-                    icon={<IconShield size={16} />}
-                    actions={
-                      <Button
-                        size="sm"
-                        variant="primary"
-                        loading={savingPolicy}
-                        onClick={() => void savePolicy()}
-                      >
-                        {t('ports.savePolicy')}
-                      </Button>
-                    }
-                  />
-                  <div className="dyn-row">
-                    <Switch
-                      checked={policyDraft.enabled}
-                      onChange={(value) =>
-                        setPolicyDraft((prev) => ({ ...prev, enabled: value }))
-                      }
-                      label={t('ports.policyEnabled')}
-                      hint={t('ports.policyEnabledHint')}
-                    />
-                    <Switch
-                      checked={policyDraft.alert_open_ports}
-                      onChange={(value) =>
-                        setPolicyDraft((prev) => ({ ...prev, alert_open_ports: value }))
-                      }
-                      label={t('ports.alertOpenPorts')}
-                    />
-                    <Switch
-                      checked={policyDraft.alert_suspicious}
-                      onChange={(value) =>
-                        setPolicyDraft((prev) => ({ ...prev, alert_suspicious: value }))
-                      }
-                      label={t('ports.alertSuspicious')}
-                    />
+                  <div className="ports-foot">
+                    <p className="ports-footnote">
+                      <IconInfo size={13} aria-hidden="true" />
+                      <span>{t('ports.heuristicShort')}</span>
+                    </p>
+                    <details className="ports-details">
+                      <summary>{t('ports.heuristicsTitle')}</summary>
+                      <div className="ports-details-body">
+                        <p>
+                          <strong>{t('ports.heurShellLabel')}</strong>
+                          {t('ports.heurShell')}
+                        </p>
+                        <p>
+                          <strong>{t('ports.heurCtxLabel')}</strong>
+                          {t('ports.heurCtx')}
+                        </p>
+                        <p>
+                          <strong>{t('ports.heurKnownLabel')}</strong>
+                          {t('ports.heurKnown')}
+                        </p>
+                        <p>
+                          <strong>{t('ports.heurPermLabel')}</strong>
+                          {t('ports.heurPerm')}
+                        </p>
+                      </div>
+                    </details>
                   </div>
-                  <div className="dyn-row">
-                    <Input
-                      label={t('ports.cooldown')}
-                      type="number"
-                      min={1}
-                      max={1440}
-                      value={policyDraft.cooldown_minutes}
-                      onChange={(event) =>
-                        setPolicyDraft((prev) => ({
-                          ...prev,
-                          cooldown_minutes: Number(event.target.value) || 60,
-                        }))
-                      }
-                    />
-                    <Input
-                      label={t('sshConfig.notifyUser')}
-                      value={policyDraft.notify_user}
-                      placeholder={t('sshConfig.notifyUserHint')}
-                      onChange={(event) =>
-                        setPolicyDraft((prev) => ({ ...prev, notify_user: event.target.value }))
-                      }
-                    />
-                  </div>
-                  <Textarea
-                    label={t('ports.expectedPorts')}
-                    hint={t('ports.expectedPortsHint')}
-                    mono
-                    rows={4}
-                    value={expectedText}
-                    onChange={(event) => setExpectedText(event.target.value)}
-                  />
-                  <Textarea
-                    label={t('ports.processWhitelist')}
-                    hint={t('ports.processWhitelistHint')}
-                    mono
-                    rows={4}
-                    value={whitelistText}
-                    onChange={(event) => setWhitelistText(event.target.value)}
-                  />
-                </Card>
+                </section>
               ) : null}
-
-              <CollapsibleCard
-                title={t('ports.heuristicsTitle')}
-                icon={<IconInfo size={15} />}
-              >
-                <div className="fs-sm text-secondary" style={{ lineHeight: 1.9 }}>
-                  <div>
-                    <strong>{t('ports.heurShellLabel')}</strong>
-                    {t('ports.heurShell')}
-                  </div>
-                  <div>
-                    <strong>{t('ports.heurCtxLabel')}</strong>
-                    {t('ports.heurCtx')}
-                  </div>
-                  <div>
-                    <strong>{t('ports.heurKnownLabel')}</strong>
-                    {t('ports.heurKnown')}
-                  </div>
-                  <div>
-                    <strong>{t('ports.heurPermLabel')}</strong>
-                    {t('ports.heurPerm')}
-                  </div>
-                </div>
-              </CollapsibleCard>
             </>
           ) : null}
         </>

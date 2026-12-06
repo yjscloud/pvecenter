@@ -73,6 +73,13 @@ lrwxrwxrwx 1 root root 0 Sep 25 16:20 /proc/7000/exe -> /usr/bin/sh
 lrwxrwxrwx 1 root root 0 Sep 25 16:20 /proc/8888/exe -> /tmp/payload (deleted)
 """
 
+# ps -eo pid=,pcpu=,pmem=,rss=
+PS_RES = """
+  1096   0.3   1.2   45120
+   900   0.4   2.8  110233
+  4321  12.5   0.6    8012
+"""
+
 
 def _snapshot(**overrides: Any) -> Dict[str, Any]:
     base: Dict[str, Any] = {
@@ -160,6 +167,21 @@ class TestParsing:
         assert links[6001] == {"exe": "/tmp/.x/kdevtmpfsi", "deleted": False}
         assert links[8888]["deleted"] is True
         assert links[8888]["exe"] == "/tmp/payload"
+
+    def test_process_resources_attach_by_pid(self) -> None:
+        resources = portguard.parse_process_resources(PS_RES)
+        assert resources[4321] == {"cpu": 12.5, "mem": 0.6, "rss_kb": 8012}
+        result = portguard.assess(_snapshot(resources=resources))
+        listeners = {item["port"]: item for item in result["listeners"]}
+        assert listeners[22]["cpu"] == 0.3
+        assert listeners[22]["mem"] == 1.2
+        processes = {item["pid"]: item for item in result["suspicious"]}
+        assert processes[4321]["cpu"] == 12.5
+        assert processes[4321]["rss_kb"] == 8012
+
+        # 旧快照没有 resources：不报错，也不凭空补数字
+        legacy = portguard.assess(_snapshot())
+        assert "cpu" not in {item["port"]: item for item in legacy["listeners"]}[22]
 
 
 # --------------------------------------------------------------------- 策略

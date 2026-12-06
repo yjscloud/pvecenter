@@ -268,21 +268,44 @@
   margin-top: 0;
 }
 
-/* ---- 「默认克隆方式」：三栏之下的同级设置，横跨整行 ----
-   它排进同一个 .set-grid（而不是跟在网格外面）：网格外的元素与网格之间只有
+/* ---- 创建默认值里横跨整行的同级设置（默认克隆方式 / 默认接入安全管控） ----
+   它们排进同一个 .set-grid（而不是跟在网格外面）：网格外的元素与网格之间只有
    mt-16 那 16px 固定外距，比网格内部 22px 的行距还小，读起来就像挂在第三栏
    底下 —— 这正是「和上面挤在一起」的来源。进网格后走行距，再补一点上边距，
    这一行就和上面三栏分成两段；窄屏时栅格塌成单列，它跟着塌，不用另写媒体查询。 */
-.set-clone-default {
+.set-default-row {
   grid-column: 1 / -1;
   /* 22px（行距）+ 10px = 与这张卡「标题 → 栅格」的 32px 同档，也就是本页
      分组与分组之间的距离 —— 别用网格里的字段间距去量它，那是组内的尺度 */
   padding-top: 10px;
 }
 
-/* 上面三栏各占 1/3 宽，提示文字自然折行；这一行横跨整张卡，不设限的话那句
-   提示会被拉成一条横贯整屏的长行。限制到约 60 个汉字一行，读着才顺。 */
-.set-clone-default .switch-content {
+/* 这一行里的两个默认值并排：各自一块「标题 + 说明 + 开关」，宽度对半分。
+   它们是同一件事的两个默认值（怎么克隆、要不要纳管），摆在一行才好对照着设；
+   窄屏（与上面三栏同一档 860px）塌成一列。 */
+.set-default-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 22px;
+}
+
+.set-default-item {
+  /* 与 .set-col 同一档行距：标题（带分隔线）与下面的开关之间留一口气 */
+  display: flex;
+  flex-direction: column;
+  gap: 15px;
+  min-width: 0;
+}
+
+@media (max-width: 860px) {
+  .set-default-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+/* 横向铺满整张卡时，提示文字不设限会被拉成横贯整屏的一条长行。限制到约 60 个
+   汉字一行，读着才顺；两栏并排时实际宽度通常已经小于这个值，不起作用。 */
+.set-default-row .switch-content {
   max-width: 760px;
 }
 

@@ -49,9 +49,9 @@ async def get_ui_prefs(
 async def get_vm_defaults(
     user: Dict[str, Any] = Depends(security.get_current_user),
 ) -> Dict[str, Any]:
-    """创建向导的预填值：默认 DNS 与默认克隆方式。
+    """创建向导的预填值：默认 DNS、默认克隆方式与默认接入安全管控。
 
-    只读、无敏感信息（一个 DNS 地址 + 一个布尔），写入在
+    只读、无敏感信息（一个 DNS 地址 + 两个布尔），写入在
     ``PUT /api/config/vm-defaults``。
     """
     return await defaults.get_vm_defaults()

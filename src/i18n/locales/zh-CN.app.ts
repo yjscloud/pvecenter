@@ -456,7 +456,7 @@ export const zhApp = {
   'storages.contentBackup': '备份 (backup)',
   'storages.contentSnippets': '代码片段 (snippets)',
   'frp.grantValueHint':
-    '单个 IP 精确放行；网段用于整段服务器。对方刷新页面后即可在目标下拉里选到',
+    '支持单个 IP 或网段（如 10.0.0.50、10.0.0.0/24），空格、逗号或换行分隔可一次添加多个；对方刷新后在目标下拉里即可选到',
   'frp.grantActions': '操作',
   'frp.grantKind': '类型',
   'cert.act.apply': '申请证书',
