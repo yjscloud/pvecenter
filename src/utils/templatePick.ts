@@ -359,8 +359,9 @@ export function normalizedTemplateName(name: string): string {
 /**
  * 镜像聚合键：**一张镜像**在多个节点 / 多个连接上的副本共用一个键。
  *
- * 快速部署默认镜像配置按它匹配，而不是按 `node:vmid` —— 否则管理员在 A 节点
- * 勾了一张模板，换到 B 节点部署时就认不出来（B 节点上那份是另一个 VMID）。
+ * 只用于列表展示层的聚合与排序：同名模板在这里仍收成一行，用户展开后能挑
+ * 具体那份。⚠️ 它不是「快速部署默认镜像」的身份 —— 后者必须用
+ * `featuredTemplateIdentity`，否则两张同名但 VMID 不同的模板会互相串台。
  * 名称读不出来时退回副本身份，至少不会把无关镜像并成一张。
  */
 export function templateImageKey(item: {
@@ -376,6 +377,26 @@ export function templateImageKey(item: {
   const name = normalizedTemplateName(item.name ?? '');
   const fallback = `${item.connection_id ?? ''}|${item.node ?? ''}|${item.vmid ?? item.volid ?? ''}`;
   return `${family.key}|${name || fallback}`;
+}
+
+/**
+ * 快速部署默认镜像的**身份键**：连接 + 节点 + 具体模板（VMID / volid）。
+ *
+ * 名称故意不参与：两张模板即使同名，只要 VMID 不同就是两张不同的镜像，
+ * 勾一张不能把另一张也点亮。保存时把它写进条目的 `key`，读取时既认 `key`
+ * 也认身份（兼容旧配置里的名称型 key）。
+ */
+export function featuredTemplateIdentity(item: {
+  connection_id?: string | null;
+  node?: string | null;
+  vmid?: number | string | null;
+  volid?: string | null;
+}): string {
+  const marker =
+    item.vmid !== undefined && item.vmid !== null && item.vmid !== ''
+      ? String(item.vmid)
+      : item.volid ?? '';
+  return `${item.connection_id ?? ''}|${item.node ?? ''}|${marker}`;
 }
 
 /**

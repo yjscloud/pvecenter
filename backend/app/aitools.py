@@ -628,6 +628,7 @@ TOOL_PERMISSIONS: Dict[str, str] = {
     "vm_collect_diagnostics": "ai.vm.read",
     "vm_write_file": "ai.vm.write",
     "vm_restart_unit": "ai.vm.write",
+    "vm_enable_root_ssh": "ai.vm.write",
 }
 
 

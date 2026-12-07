@@ -141,6 +141,38 @@ _ZH: Dict[str, str] = {
         "4) 解析异常时进一步看路由与到上游的连通性。\n"
         "最后给出：解析是否正常、异常出在哪一层、建议怎么修。"
     ),
+    "rootssh": (
+        "用户的目标很明确：把当前云镜像虚拟机初始化成模板——开启 root 密码登录、"
+        "关闭自动升级。实际是在这台机器上改，改好后会转成模板。不要先提问，也不要"
+        "逐条手改 sshd，按下面执行：\n"
+        "1) 如果当前有生效的**运维授权（ops）**，立刻调用 vm_enable_root_ssh。"
+        "这个工具在服务端一次性完成：打快照、写 sshd 与 cloud-init 配置、生成并"
+        "设置 root 密码、解锁账号、重载 sshd、关闭开机自动升级（cloud-init 的"
+        "package_upgrade、apt-daily / unattended-upgrades、dnf-automatic、zypper "
+        "与 snapd 定时器等）、验证结果。生成的密码只通过「执行"
+        "过程」里的一次性提示显示给用户，不会写进聊天或审计——不要要求用户"
+        "提供密码。\n"
+        "2) 调用后，把工具输出的结论如实转述：sshd 策略、root 账号状态、"
+        "cloud-init 的原值与写入项、自动升级关闭了哪些文件与定时器、sshd 是否在运行、"
+        "改了哪些文件、验证是否通过、以及转模板前的清理清单。\n"
+        "3) 必须提醒两点：模板会继承这个 root 密码，克隆时应用 PVE 的 cipassword "
+        "为每台单独设置；安全体检会把 PermitRootLogin yes 与 "
+        "PasswordAuthentication yes 标为风险项。再提醒用户"
+        "从自己的客户端实际用 root + 新密码登录一次，服务端只能验证配置与账号状态；"
+        "以及自动升级已关闭，需要安全补丁时要手动升级。\n"
+        "4) 如果工具返回「需要运维授权」，不要改用普通命令硬试，也不要让用户手工"
+        "贴命令；告诉用户在虚拟机授权里签发一张运维授权，然后重新点这个预案。\n"
+        "5) 如果工具报告失败，按失败原因给出下一步；同一个失败动作不要重复执行。"
+        "只有在工具完全不可用（例如客户机没有 Guest Agent）时，才退回手工排查："
+        "sshd -T、passwd -S root、cloud.cfg 的 disable_root、root 的 authorized_keys "
+        "强制命令、22 端口与防火墙。\n"
+        "6) 如果错误提到 guest-exec / guest-file-* 被禁用（RHEL / Rocky 系的默认"
+        "策略），不要在客户机里换命令重试 —— 所有 QGA 工具都会同样失败。工具在"
+        "客户机同时是受管主机时会自动改用 root SSH 通道；若报告「执行通道」是 SSH，"
+        "照常转述结果即可，不要再要求用户修 qemu-ga。只有工具明确说没有 SSH 通道时，"
+        "才让用户在客户机的 /etc/sysconfig/qemu-ga 里放行 guest-exec、"
+        "guest-exec-status 与 guest-file-*，重启 qemu-guest-agent 后重新点预案。"
+    ),
 }
 
 _EN: Dict[str, str] = {
@@ -267,6 +299,45 @@ _EN: Dict[str, str] = {
         "4) if resolution fails, look at routing and reachability to the upstream.\n"
         "Then conclude: is resolution healthy, which layer is broken, and how to fix it."
     ),
+    "rootssh": (
+        "The user's goal is explicit: turn this cloud-image VM into a template — enable "
+        "root password login and disable automatic upgrades. The actual change happens "
+        "on this VM, which is converted into a template afterwards. Do not ask questions "
+        "first and do not edit sshd step by step. Instead:\n"
+        "1) if there is an active **ops grant**, call vm_enable_root_ssh immediately. "
+        "The server snapshots the VM, writes sshd and cloud-init config, generates and "
+        "sets the root password, unlocks the account, reloads sshd, turns off automatic "
+        "software upgrades (cloud-init package_upgrade, apt-daily / unattended-upgrades, "
+        "dnf-automatic and the zypper / snapd timers) and verifies everything. The "
+        "generated password is shown to the user once via a one-time prompt; it is not "
+        "written to the chat or audit log — do not ask the user to supply a password.\n"
+        "2) relay the tool's result faithfully: the sshd policy, root account state, "
+        "cloud-init previous values and written drop-in, which files and timers were "
+        "changed to stop auto-updates, whether sshd is running, which "
+        "files changed, whether verification passed, and the pre-template cleanup list.\n"
+        "3) always warn about two things: the template inherits this root password, so "
+        "set a per-VM password with PVE's cipassword when cloning; and the security "
+        "baseline will flag PermitRootLogin yes and PasswordAuthentication yes. Also "
+        "tell the user to log in once as root with the new password from their own "
+        "client — the server can only verify the config and account state — and that "
+        "security patches now have to be installed manually.\n"
+        "4) if the tool says an ops grant is required, do not fall back to ordinary "
+        "commands or ask the user to paste a script. Tell them to issue an ops grant in "
+        "the VM authorization panel and click this playbook again.\n"
+        "5) if the tool reports a failure, explain the failing step and the next action; "
+        "do not repeat the same failing action. Only when the tool is completely "
+        "unavailable (e.g. no Guest Agent) fall back to manual checks: sshd -T, "
+        "passwd -S root, disable_root in cloud.cfg, the forced command in root's "
+        "authorized_keys, port 22 and the firewall.\n"
+        "6) if the error says guest-exec / guest-file-* is disabled (the default policy "
+        "on RHEL/Rocky guests), do not retry with other QGA commands — they will all "
+        "fail the same way. When the guest is also a managed host the tool switches to "
+        "a root SSH channel automatically; if the result says the channel is SSH, "
+        "simply relay it and do not ask the user to fix qemu-ga. Only when the tool "
+        "says there is no SSH channel should the user allow guest-exec, "
+        "guest-exec-status and guest-file-* in /etc/sysconfig/qemu-ga inside the "
+        "guest, restart qemu-guest-agent and click the playbook again."
+    ),
 }
 
 # key -> (中文标题, 英文标题, 中文提示, 英文提示)
@@ -368,6 +439,13 @@ _TITLES: List[tuple] = [
         "Troubleshoot “DNS resolution”",
         "解析服务器、实测解析、hosts 篡改",
         "DNS servers, real lookups, /etc/hosts tampering",
+    ),
+    (
+        "rootssh",
+        "云模板初始化",
+        "Initialize cloud template",
+        "初始化当前 VM 再转模板：改 sshd/cloud-init、设 root 密码、关闭自动升级、验证",
+        "Initialize this VM, then template it: sshd, cloud-init, root password, no auto-updates, verify",
     ),
 ]
 

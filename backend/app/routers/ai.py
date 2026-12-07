@@ -1761,7 +1761,8 @@ async def conversation_stream(
                 )
                 # 租约只在这一轮对话期间生效（contextvar）。放 worker 内部而不是
                 # 端点函数体：worker 是独立 task，在它外面设置不会传进来。
-                with aivm.scope(lease):
+                # 预案 key 一并带进去：一键动作只允许从用户点选的预案触发。
+                with aivm.scope(lease), aivm.playbook_scope(preset):
                     result = await aichat.chat_turn(
                         conversation_id,
                         text,

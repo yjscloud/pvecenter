@@ -38,6 +38,7 @@ import logging
 import ntpath
 import posixpath
 import re
+import secrets
 import shlex
 import time
 import uuid
@@ -280,6 +281,75 @@ DEFAULT_POLICY: Dict[str, Any] = {
 #: 没装则退回「兼容模式」：由服务端白名单兜底，客户机内没有任何隔离。
 DIAGD_PATH = "/usr/local/sbin/pvecenter-diagd"
 
+#: 「云模板初始化」里 root 登录写死的两个 drop-in。文件名固定，审计 / 回滚时
+#: 一眼能认出是面板写的；内容里也带注释，用户手工排查时不会被吓到。
+ROOT_SSH_DROPIN = "/etc/ssh/sshd_config.d/99-pvecenter-root-login.conf"
+ROOT_CLOUDINIT_DROPIN = "/etc/cloud/cloud.cfg.d/99-pvecenter-root-login.cfg"
+ROOT_SSH_MAIN = "/etc/ssh/sshd_config"
+#: drop-in 的正文与「主配置兜底块」必须分开：drop-in 里再写 Include 会把自己
+#: 递归包含进去，sshd 会直接报错。
+ROOT_SSH_DROPIN_BODY = (
+    "# pvecenter: enable root password SSH login\n"
+    "PermitRootLogin yes\n"
+    "PasswordAuthentication yes\n"
+)
+ROOT_SSH_MAIN_BLOCK = (
+    "# pvecenter: enable root password SSH login\n"
+    "PermitRootLogin yes\n"
+    "PasswordAuthentication yes\n"
+    "Include /etc/ssh/sshd_config.d/*.conf\n"
+)
+#: 生成口令的字符集：去掉 I/l/1/O/0 这类肉眼容易混淆的字符，方便用户抄写。
+_ROOT_PASSWORD_ALPHABET = (
+    "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789"
+)
+
+#: 「配置云模板 关闭自动更新」写死的位置。apt / dnf 的 drop-in 尽量用面板
+#: 自己的文件名，避免覆盖发行版原有的配置。
+CLOUD_NO_UPDATE_DROPIN = "/etc/cloud/cloud.cfg.d/99-pvecenter-no-auto-update.cfg"
+APT_NO_UPDATE_DROPIN = "/etc/apt/apt.conf.d/99-pvecenter-no-auto-update"
+DNF_AUTOMATIC_CONF = "/etc/dnf/automatic.conf"
+CLOUD_NO_UPDATE_BODY = (
+    "# pvecenter: keep cloud-init from upgrading packages on boot\n"
+    "package_upgrade: false\n"
+    "package_reboot_if_required: false\n"
+)
+APT_NO_UPDATE_BODY = (
+    "// pvecenter: disable periodic apt / unattended-upgrades\n"
+    'APT::Periodic::Update-Package-Lists "0";\n'
+    'APT::Periodic::Unattended-Upgrade "0";\n'
+    'APT::Periodic::Download-Upgradeable-Packages "0";\n'
+    'APT::Periodic::AutocleanInterval "0";\n'
+)
+DNF_AUTOMATIC_BODY = (
+    "# pvecenter: do not apply or download updates automatically\n"
+    "[commands]\n"
+    "apply_updates = no\n"
+    "download_updates = no\n"
+    "\n"
+    "[emitters]\n"
+    "emit_via = stdio\n"
+    "\n"
+    "[main]\n"
+    "random_sleep = 0\n"
+)
+#: 各发行版里会「自己动软件」的 systemd 单元。存在就 disable --now，
+#: 不存在就忽略；配置文件是第二道闸，定时器被重新启用也不会直接装机。
+AUTO_UPDATE_UNITS = (
+    "apt-daily.timer",
+    "apt-daily-upgrade.timer",
+    "unattended-upgrades.service",
+    "dnf-automatic.timer",
+    "dnf-automatic-install.timer",
+    "dnf-automatic-download.timer",
+    "dnf-makecache.timer",
+    "zypper-download.timer",
+    "zypper-patch.timer",
+    "zypper-refresh.timer",
+    "packagekit-offline-update.service",
+    "snapd.refresh.timer",
+)
+
 #: 动作级审计里「策略拒绝」与「执行故障」必须分开记：前者是 AI 想越界，
 #: 后者是客户机不配合，两者的处置完全不同。
 UNIT_RE = re.compile(r"^[A-Za-z0-9@_.\\-]{1,64}$")
@@ -434,6 +504,23 @@ _LEASE: ContextVar[Optional[Dict[str, Any]]] = ContextVar("aivm_lease", default=
 _NOTIFY: ContextVar[Optional[Callable[[Dict[str, Any]], Awaitable[None]]]] = ContextVar(
     "aivm_notify", default=None
 )
+
+#: 本轮对话是从哪个预案进来的。只有用户**明确点选**了 rootssh 预案，
+#: 一键动作才放行 —— 否则一段提示词注入就可能在普通对话里重置 root 口令。
+_PLAYBOOK: ContextVar[str] = ContextVar("aivm_playbook", default="")
+
+
+@contextmanager
+def playbook_scope(key: str):
+    token = _PLAYBOOK.set(str(key or ""))
+    try:
+        yield
+    finally:
+        _PLAYBOOK.reset(token)
+
+
+def current_playbook() -> str:
+    return str(_PLAYBOOK.get() or "")
 
 
 def current_lease() -> Optional[Dict[str, Any]]:
@@ -1096,6 +1183,134 @@ async def _mirror_host(lease: Dict[str, Any]) -> str:
     return host_id
 
 
+#: qemu-guest-agent 的 RPC 在部分发行版里默认被策略挡住（RHEL / Rocky 系的
+#: ``/etc/sysconfig/qemu-ga``）。这时 agent 是**在运行**的，跟「没装 / 没启动」
+#: 完全不同：前者只需在客户机里放行 RPC，后者要装包或打开 agent=1。
+_RPC_DENIED_HINTS = ("has been disabled", "not allowed", "not permitted")
+_RPC_DENIED_NAMES = ("guest-exec", "guest-file")
+
+
+def _guest_rpc_denied(exc: Exception) -> str:
+    """识别「agent 在，但某个 RPC 被策略禁用」，返回原始错误文本；不是则返回空串。"""
+    text = str(getattr(exc, "message", "") or exc)
+    lowered = text.lower()
+    if not any(name in lowered for name in _RPC_DENIED_NAMES):
+        return ""
+    if not any(hint in lowered for hint in _RPC_DENIED_HINTS):
+        return ""
+    return text
+
+
+def _guest_rpc_denied_error(detail: str) -> "ToolDenied":
+    """把「RPC 被禁用」翻成用户能照着做的提示，而不是一句「agent 没响应」。"""
+    return ToolDenied(
+        i18n.pick(
+            "客户机的 qemu-guest-agent 在运行，但它的策略禁用了面板需要的 RPC"
+            "（guest-exec / guest-file-*）——RHEL / Rocky 等发行版默认如此。"
+            "请在客户机里编辑 /etc/sysconfig/qemu-ga：有 BLACKLIST_RPC 就从列表里"
+            "删掉 guest-exec、guest-exec-status 与 guest-file-*；有 FILTER_RPC_ARGS "
+            "就把它们追加到 --allow-rpcs 列表，然后 "
+            "systemctl restart qemu-guest-agent。原始错误：",
+            "The QEMU guest agent is running, but its policy blocks the RPCs this "
+            "panel needs (guest-exec / guest-file-*) — the default on RHEL/Rocky "
+            "guests. Edit /etc/sysconfig/qemu-ga inside the guest: remove guest-exec, "
+            "guest-exec-status and guest-file-* from BLACKLIST_RPC, or append them to "
+            "the --allow-rpcs list in FILTER_RPC_ARGS, then run "
+            "systemctl restart qemu-guest-agent. Original error: ",
+        )
+        + detail[:300]
+    )
+
+
+async def _managed_root_host_for_vm(
+    lease: Dict[str, Any]
+) -> Optional[Dict[str, Any]]:
+    """找到这台客户机对应的受管主机（node + vmid 同时匹配），且必须是 root 登录。
+
+    不能复用 :func:`_mirror_host` 的「只有一台终端」回落：那只适用于**显示**，
+    拿它执行命令会把命令发到别的机器上。
+    """
+    node = str(lease.get("node") or "")
+    vmid = int(lease.get("vmid") or 0)
+    if not node or not vmid:
+        return None
+    try:
+        from . import sshremote
+
+        for item in await sshremote.list_hosts(include_disabled=False):
+            if (
+                str(item.get("node") or "") == node
+                and int(item.get("vmid") or 0) == vmid
+            ):
+                row = await sshremote.get_host(str(item.get("id") or ""))
+                if row and str(row.get("username") or "") == "root":
+                    return row
+    except Exception:  # noqa: BLE001 - 查不到就是没有，不能影响正常错误上报
+        logger.debug("AI VM：查找对应的受管主机失败", exc_info=True)
+    return None
+
+
+async def _choose_guest_channel(lease: Dict[str, Any]) -> str:
+    """QGA 写不了 ``/etc`` 时，改用受管主机的 SSH 通道。
+
+    在 SELinux 强制模式下 qemu-guest-agent 跑在 ``virt_qemu_ga_t`` 域里：它能执行
+    命令，但写 ``/etc/ssh``、``/etc/cloud``、``/etc/dnf`` 这类系统配置会被拒绝
+    （连 ``getenforce`` 都读不了）。这时只有 SSH 的 root shell 能完成模板初始化。
+
+    探测方式是**真的在 /etc 下建一个临时文件**再删掉：``test -w`` 只看 DAC，
+    看不出 SELinux 的拦截。返回一行说明（走 QGA 时为空串）。
+    """
+    if str(lease.get("guest_type") or "qemu") != "qemu":
+        return ""
+    if str(lease.get("os_type")) == "windows":
+        return ""
+
+    blocked_detail = ""
+    try:
+        probe = await _guest_text(
+            lease,
+            "f=/etc/.pvecenter-probe-$$; "
+            "(echo x > $f) 2>/dev/null && { rm -f $f; echo ok; } || echo denied",
+        )
+    except ToolDenied as exc:  # guest-exec 本身被禁用
+        blocked_detail = str(exc)
+        probe = ""
+    if probe == "ok":
+        return ""
+
+    row = await _managed_root_host_for_vm(lease)
+    if row is None:
+        if blocked_detail:
+            raise _guest_rpc_denied_error(blocked_detail)
+        raise ToolDenied(
+            i18n.pick(
+                "客户机的 SELinux 策略不允许 qemu-guest-agent 写入 /etc，而面板又"
+                "没有这台 VM 的 root SSH 通道。请把该虚拟机登记为受管主机（node/"
+                "vmid 与 root SSH），或者先在控制台里完成配置。",
+                "The guest's SELinux policy blocks qemu-guest-agent from writing to "
+                "/etc, and the panel has no root SSH channel for this VM. Register it "
+                "as a managed host (matching node/vmid, root SSH), or finish the "
+                "configuration from the console.",
+            )
+        )
+    if not is_ops(lease):
+        raise ToolDenied(
+            i18n.pick(
+                "客户机的 QGA 写不了 /etc，需要改用 SSH 通道；这要求本次是"
+                "「运维授权」（整机 shell）。请重新签发运维授权。",
+                "QGA cannot write to /etc in this guest, so the SSH channel is "
+                "needed; that requires an ops grant (full shell). Issue an ops grant "
+                "and retry.",
+            )
+        )
+    lease["_ssh_host_row"] = row
+    return i18n.pick(
+        "QGA 写入被客户机的 SELinux 策略拦截，已改用受管主机的 root SSH 通道执行",
+        "Guest Agent writes are blocked by the guest's SELinux policy; using the "
+        "managed host's root SSH channel instead",
+    )
+
+
 async def _agent_exec(
     lease: Dict[str, Any], argv: List[str], *, timeout: float = EXEC_TIMEOUT
 ) -> Dict[str, Any]:
@@ -1125,8 +1340,12 @@ async def _agent_exec(
             username,
             host_id,
             i18n.pick(
-                "（以下命令在客户机内通过 QEMU Guest Agent 执行）",
-                "(running inside the guest via the QEMU Guest Agent)",
+                "（以下命令在客户机内通过 QEMU Guest Agent 执行）"
+                if not lease.get("_ssh_host_row")
+                else "（QGA 被 SELinux 限制，以下命令通过 root SSH 在客户机内执行）",
+                "(running inside the guest via the QEMU Guest Agent)"
+                if not lease.get("_ssh_host_row")
+                else "(QGA is blocked by SELinux; running inside the guest via root SSH)",
             ),
         )
     try:
@@ -1146,6 +1365,20 @@ async def _agent_exec(
     return result
 
 
+async def _ssh_agent_exec(
+    lease: Dict[str, Any], argv: List[str], *, timeout: float = EXEC_TIMEOUT
+) -> Dict[str, Any]:
+    """经受管主机的 root SSH 跑一条 argv（用于 QGA 被 SELinux 限制时）。"""
+    from . import sshremote
+
+    row = lease.get("_ssh_host_row") or {}
+    command = shlex.join([str(part) for part in argv])
+    ok, output = await sshremote.run_command(row, command, timeout=timeout)
+    if ok:
+        return {"exitcode": 0, "out": output, "err": ""}
+    return {"exitcode": 1, "out": "", "err": output}
+
+
 async def _agent_exec_inner(
     lease: Dict[str, Any], argv: List[str], *, timeout: float = EXEC_TIMEOUT
 ) -> Dict[str, Any]:
@@ -1162,6 +1395,8 @@ async def _agent_exec_inner(
                 "(it needs the node-side pct channel)",
             )
         )
+    if lease.get("_ssh_host_row"):
+        return await _ssh_agent_exec(lease, argv, timeout=timeout)
     # 标准模式：命令交给客户机内的受限执行器 —— 它把实际进程降到非 root 用户、
     # 套上 cgroup（CPU/内存上限）、并登记 pid 以便撤销时能 kill。
     # 兼容模式：直接跑，客户机里没有任何隔离，安全性全靠服务端白名单。
@@ -1194,6 +1429,9 @@ async def _agent_exec_inner(
     try:
         started = await client.qemu_agent_exec(node, vmid, argv)
     except ProxmoxError as exc:
+        denied = _guest_rpc_denied(exc)
+        if denied:
+            raise _guest_rpc_denied_error(denied) from exc
         raise ToolDenied(
             i18n.pick(
                 "客户机没有响应 QEMU Guest Agent（请确认虚拟机内已安装并运行 "
@@ -1220,6 +1458,9 @@ async def _agent_exec_inner(
         try:
             status = await client.qemu_agent_exec_status(node, vmid, pid)
         except ProxmoxError as exc:
+            denied = _guest_rpc_denied(exc)
+            if denied:
+                raise _guest_rpc_denied_error(denied) from exc
             raise ToolDenied(str(exc.message)[:300]) from exc
         if status.get("exited"):
             break
@@ -1915,13 +2156,99 @@ async def _tool_write_file(lease: Dict[str, Any], args: Dict[str, Any]) -> Dict[
     }
 
 
+async def _write_remote_via_exec(
+    lease: Dict[str, Any], path: str, content: str
+) -> None:
+    """经 ``guest-exec`` 写文件：base64 分块追加到临时文件，再解码覆盖目标。
+
+    PVE 的 REST API 并不提供 ``agent/file-*``（实测 PVE 9.2 直接回 ``not
+    implemented``），所以「用 QGA 文件接口写配置」这条路在 QEMU 客户机上是死的。
+    ``guest-exec`` 是面板唯一保证可用的通道；内容走 base64，引号 / ``$`` / 反引号
+    都不会被 shell 解释，分块是因为整段 base64 塞进 argv 会撞上长度上限。
+
+    写文件需要 root（/etc 下的配置、/root 下的备份），而标准模式的 diagd 是
+    非 root；这里临时 ``_direct``，与之前文件接口实际以 root 写入的权限一致。
+    """
+    payload = base64.b64encode(content.encode("utf-8")).decode("ascii")
+    target = shlex.quote(path)
+    tmp = f"/tmp/.pvecenter-write-{uuid.uuid4().hex[:12]}"
+    quoted_tmp = shlex.quote(tmp)
+    direct = lease.get("_direct")
+    lease["_direct"] = True
+    try:
+        await _agent_exec(lease, ["sh", "-c", f": > {quoted_tmp}"], timeout=EXEC_TIMEOUT_OPS)
+        step = 12 * 1024
+        for start in range(0, len(payload), step):
+            chunk = shlex.quote(payload[start : start + step])
+            result = await _agent_exec(
+                lease,
+                ["sh", "-c", f"printf %s {chunk} >> {quoted_tmp}"],
+                timeout=EXEC_TIMEOUT_OPS,
+            )
+            if result["exitcode"] != 0:
+                raise ToolDenied(
+                    i18n.pick(
+                        "写入客户机临时文件失败：",
+                        "Failed to write the temporary file in the guest: ",
+                    )
+                    + str(result.get("err") or result.get("out") or "")[:300]
+                )
+        result = await _agent_exec(
+            lease,
+            ["sh", "-c", f"base64 -d {quoted_tmp} > {target}"],
+            timeout=EXEC_TIMEOUT_OPS,
+        )
+        if result["exitcode"] != 0:
+            raise ToolDenied(
+                i18n.pick(
+                    "解码写入目标文件失败：",
+                    "Failed to decode into the target file: ",
+                )
+                + str(result.get("err") or result.get("out") or "")[:300]
+            )
+        after = await _read_remote_text(lease, path)
+        if after != content:
+            raise ToolDenied(
+                i18n.pick(
+                    "写入后回读内容不一致，已停止（目标文件可能被其他程序改动）",
+                    "The read-back differs from what was written; stopped (another "
+                    "program may have changed the file)",
+                )
+            )
+    finally:
+        try:
+            await _agent_exec(
+                lease, ["sh", "-c", f"rm -f {quoted_tmp}"], timeout=EXEC_TIMEOUT
+            )
+        except Exception:  # noqa: BLE001 - 临时文件清理失败不影响主流程
+            logger.debug("AI VM：清理写入临时文件失败", exc_info=True)
+        if direct is None:
+            lease.pop("_direct", None)
+        else:
+            lease["_direct"] = direct
+
+
 async def _write_remote(lease: Dict[str, Any], path: str, content: str) -> None:
-    """用 Guest Agent 的文件接口写（base64），不经 shell —— 内容里有引号、反引号、
-    ``$`` 都不会被解释，这是「写配置」最要紧的一条。"""
+    """把内容写到客户机文件。
+
+    Linux 客户机走 ``guest-exec`` + base64（见 :func:`_write_remote_via_exec`）；
+    Windows 保留 QGA 文件接口。PVE 9.2 实测没有实现 ``agent/file-*``，所以 Linux
+    上不能再依赖它 —— 否则固定动作会在写 sshd drop-in 时直接 ``not implemented``。
+    """
+    if str(lease.get("os_type")) != "windows":
+        await _write_remote_via_exec(lease, path, content)
+        return
+
     client = await _client_for(lease)
     node = str(lease.get("node") or "")
     vmid = int(lease.get("vmid") or 0)
-    handle = await client.qemu_agent_file_open(node, vmid, path, "wb")
+    try:
+        handle = await client.qemu_agent_file_open(node, vmid, path, "wb")
+    except ProxmoxError as exc:
+        denied = _guest_rpc_denied(exc)
+        if denied:
+            raise _guest_rpc_denied_error(denied) from exc
+        raise
     if not handle:
         raise ToolDenied(
             i18n.pick("客户机拒绝打开该文件（权限不足？）", "The guest refused to open the file")
@@ -1930,8 +2257,16 @@ async def _write_remote(lease: Dict[str, Any], path: str, content: str) -> None:
         payload = base64.b64encode(content.encode("utf-8")).decode("ascii")
         # 单次 buf 太大时 PVE 会回 400，按 96KB 分块
         step = 96 * 1024
-        for start in range(0, len(payload), step):
-            await client.qemu_agent_file_write(node, vmid, handle, payload[start : start + step])
+        try:
+            for start in range(0, len(payload), step):
+                await client.qemu_agent_file_write(
+                    node, vmid, handle, payload[start : start + step]
+                )
+        except ProxmoxError as exc:
+            denied = _guest_rpc_denied(exc)
+            if denied:
+                raise _guest_rpc_denied_error(denied) from exc
+            raise
     finally:
         try:
             await client.qemu_agent_file_close(node, vmid, handle)
@@ -1995,6 +2330,613 @@ async def _tool_restart_unit(lease: Dict[str, Any], args: Dict[str, Any]) -> Dic
         ),
         "command": f"systemctl restart {unit}",
         "exitcode": restarted["exitcode"],
+    }
+
+
+def _new_root_password() -> str:
+    """生成一个 20 位 root 口令。
+
+    只用于面板自动交付给用户一次；不落库、不进聊天记录。字符集去掉了
+    ``I/l/1/O/0``，用户从屏幕抄到终端时不容易看错。
+    """
+    return "".join(secrets.choice(_ROOT_PASSWORD_ALPHABET) for _ in range(20))
+
+
+def _root_ssh_values(text: str) -> tuple:
+    """从 ``sshd -T`` 的输出里取 permitrootlogin / passwordauthentication。"""
+    permit = ""
+    passauth = ""
+    for line in str(text or "").splitlines():
+        parts = line.split()
+        if len(parts) < 2:
+            continue
+        key = parts[0].strip().lower()
+        if key == "permitrootlogin":
+            permit = parts[1].strip().lower()
+        elif key == "passwordauthentication":
+            passauth = parts[1].strip().lower()
+    return permit, passauth
+
+
+def _root_ssh_ready(permit: str, passauth: str) -> bool:
+    """root **密码**登录必须同时满足两个条件；``prohibit-password`` 只允许密钥。"""
+    return permit == "yes" and passauth == "yes"
+
+
+def _root_account_locked(status: str) -> bool:
+    """``passwd -S`` 的第二列：L / LK 是锁定，NP 是没设口令。"""
+    parts = str(status or "").split()
+    return len(parts) < 2 or parts[1].upper() in ("L", "LK", "NP")
+
+
+async def _guest_text(
+    lease: Dict[str, Any], command: str, *, timeout: float = EXEC_TIMEOUT
+) -> str:
+    result = await _agent_exec(lease, ["sh", "-c", command], timeout=timeout)
+    return (result.get("out") or result.get("err") or "").strip()
+
+
+def _dnf_automatic_disabled(text: str) -> str:
+    """把 /etc/dnf/automatic.conf 改成「不下载、不安装」，其余自定义配置原样保留。
+
+    发行版的这个文件没有 drop-in 机制，只能原地改；用 ConfigParser 重写会把
+    注释和未知键一起丢掉，所以这里逐行处理：已有的键改值，缺的键补到
+    ``[commands]`` 段里。
+    """
+    keys = ("apply_updates", "download_updates")
+    seen = set()
+    out: List[str] = []
+    for line in text.splitlines():
+        stripped = line.strip()
+        name = ""
+        if "=" in stripped and not stripped.startswith(("#", ";")):
+            name = stripped.split("=", 1)[0].strip().lower()
+        if name in keys:
+            out.append(f"{name} = no")
+            seen.add(name)
+        else:
+            out.append(line)
+    missing = [key for key in keys if key not in seen]
+    if missing:
+        block = [f"{key} = no" for key in missing]
+        index = next(
+            (
+                i
+                for i, line in enumerate(out)
+                if line.strip().lower() == "[commands]"
+            ),
+            None,
+        )
+        if index is None:
+            out = ["[commands]", *block, *out]
+        else:
+            out[index + 1 : index + 1] = block
+    return "\n".join(out) + "\n"
+
+
+async def _disable_auto_updates(lease: Dict[str, Any]) -> Dict[str, Any]:
+    """关掉云镜像开机后的自动软件升级。
+
+    两道闸：cloud-init / apt 的配置写死「不升级」，再逐个 ``systemctl disable
+    --now`` 各发行版的升级定时器。前者防止定时器被重新启用后立刻装机，后者防止
+    当前这台还在后台跑；单元不存在就忽略（Debian 没有 dnf，openSUSE 没有 apt）。
+
+    只在 root 口令设置成功之后调用：这里失败不回滚口令与 sshd，由调用方把失败
+    如实写进结论。
+    """
+    cloud_path = _check_ops_path(lease, CLOUD_NO_UPDATE_DROPIN, write=True)
+    apt_path = _check_ops_path(lease, APT_NO_UPDATE_DROPIN, write=True)
+    dnf_path = _check_ops_path(lease, DNF_AUTOMATIC_CONF, write=True)
+
+    before_cloud = await _read_remote_text(lease, cloud_path)
+    before_apt = await _read_remote_text(lease, apt_path)
+    before_dnf = await _read_remote_text(lease, dnf_path)
+
+    await _agent_exec(
+        lease,
+        ["sh", "-c", "mkdir -p /etc/cloud/cloud.cfg.d /etc/apt/apt.conf.d"],
+    )
+    await _write_remote(lease, cloud_path, CLOUD_NO_UPDATE_BODY)
+    await _write_remote(lease, apt_path, APT_NO_UPDATE_BODY)
+
+    diff = ""
+    if before_cloud != CLOUD_NO_UPDATE_BODY:
+        diff += _make_diff(cloud_path, before_cloud, CLOUD_NO_UPDATE_BODY)
+    if before_apt != APT_NO_UPDATE_BODY:
+        diff += _make_diff(apt_path, before_apt, APT_NO_UPDATE_BODY)
+
+    has_dnf = await _guest_text(
+        lease, "command -v dnf >/dev/null 2>&1 && echo yes || echo no"
+    )
+    dnf_changed = False
+    if has_dnf == "yes" or bool(before_dnf):
+        after_dnf = (
+            _dnf_automatic_disabled(before_dnf) if before_dnf else DNF_AUTOMATIC_BODY
+        )
+        if after_dnf != before_dnf:
+            await _agent_exec(lease, ["sh", "-c", "mkdir -p /etc/dnf"])
+            await _write_remote(lease, dnf_path, after_dnf)
+            diff += _make_diff(dnf_path, before_dnf, after_dnf)
+            dnf_changed = True
+
+    has_systemd = (
+        await _guest_text(
+            lease, "command -v systemctl >/dev/null 2>&1 && echo yes || echo no"
+        )
+        == "yes"
+    )
+    disabled: List[str] = []
+    failed: List[str] = []
+    if has_systemd:
+        # 判据不是 disable 的退出码：static 单元（snapd.refresh.timer、
+        # unattended-upgrades.service 等）本来就没有 [Install]，disable 不生效也不该
+        # 算失败。真正要确认的是「停完之后它既没在跑、也没处于 enabled」。
+        script = (
+            f"for u in {' '.join(AUTO_UPDATE_UNITS)}; do "
+            'systemctl cat "$u" >/dev/null 2>&1 || continue; '
+            'systemctl disable --now "$u" >/dev/null 2>&1 || true; '
+            'state=$(systemctl is-enabled "$u" 2>/dev/null || true); '
+            'active=$(systemctl is-active "$u" 2>/dev/null || true); '
+            'if [ "$state" = enabled ] || [ "$state" = enabled-runtime ] '
+            '|| [ "$active" = active ]; then echo "failed $u"; '
+            'else echo "disabled $u"; fi; done'
+        )
+        raw = await _guest_text(lease, script, timeout=EXEC_TIMEOUT_OPS)
+        for line in raw.splitlines():
+            parts = line.strip().split(None, 1)
+            if len(parts) != 2:
+                continue
+            if parts[0] == "disabled":
+                disabled.append(parts[1])
+            elif parts[0] == "failed":
+                failed.append(parts[1])
+
+    return {
+        "cloud_path": cloud_path,
+        "apt_path": apt_path,
+        "dnf_path": dnf_path,
+        "dnf_changed": dnf_changed,
+        "has_systemd": has_systemd,
+        "disabled": disabled,
+        "failed": failed,
+        "diff": diff,
+    }
+
+
+async def _tool_enable_root_ssh(
+    lease: Dict[str, Any], args: Dict[str, Any]
+) -> Dict[str, Any]:
+    """一键开启 root 的 SSH 密码登录。
+
+    这是一条**固定动作**，不是模型拼出来的命令：路径、顺序、回滚点都写死在
+    这里。它与 ``vm_run_command`` 的分工很清楚 —— 普通运维命令仍然不许碰
+    认证材料，只有用户明确点这个动作时才走这条通道。
+
+    前置条件是 ops 租约：票面本身就是用户的授权，所以动作内部不再逐条弹审批；
+    快照、文件级回滚与 ``ai_vm_actions`` 审计仍然保留。生成的 root 口令只通过
+    ``secret`` 字段回给调用方，由事件流一次性展示，不写进 ``output``。
+
+    root 登录验证通过后，同一次动作里还会关掉云镜像的自动升级（见
+    :func:`_disable_auto_updates`）：用户在这台机器上配好模板，不希望克隆出来的
+    每台虚拟机开机就自己装软件。
+    """
+    del args
+    if current_playbook() != "rootssh":
+        raise ToolDenied(
+            i18n.pick(
+                "这个动作只能从「云模板初始化」预案触发；普通对话里"
+                "不执行 root 口令变更。",
+                "This action can only be triggered from the “Initialize cloud template” "
+                "playbook; ordinary chat cannot change the root password.",
+            )
+        )
+    if str(lease.get("os_type")) == "windows":
+        raise ToolDenied(
+            i18n.pick(
+                "这个动作只支持 Linux 客户机",
+                "This action supports Linux guests only",
+            )
+        )
+    if not is_ops(lease):
+        raise ToolDenied(
+            i18n.pick(
+                "云模板初始化需要「运维授权」（整机 shell）。"
+                "请让用户重新签发一张运维授权后再试。",
+                "Initializing a cloud template requires an ops grant (full shell). "
+                "Ask the user to issue an ops grant and retry.",
+            )
+        )
+    _risk_allowed(lease, RISK_CONFIG)
+
+    # SELinux 下的 qemu-guest-agent 能执行、但写不了 /etc；这台 VM 若同时是受管
+    # 主机，就把整条固定动作切到 root SSH 通道。探测本身只建一个临时文件再删。
+    channel_note = await _choose_guest_channel(lease)
+
+    sshd_path = _check_ops_path(lease, ROOT_SSH_DROPIN, write=True)
+    cloud_path = _check_ops_path(lease, ROOT_CLOUDINIT_DROPIN, write=True)
+    main_path = _check_ops_path(lease, ROOT_SSH_MAIN, write=True)
+
+    before_sshd = await _read_remote_text(lease, sshd_path)
+    before_cloud = await _read_remote_text(lease, cloud_path)
+    before_main = await _read_remote_text(lease, main_path)
+    cloud_before = await _guest_text(
+        lease,
+        "grep -RhsE '^(disable_root|ssh_pwauth):' "
+        "/etc/cloud/cloud.cfg /etc/cloud/cloud.cfg.d 2>/dev/null | tail -20",
+    )
+    snapshot = await _ensure_snapshot(lease)
+    password = _new_root_password()
+    password_set = False
+    main_changed = False
+    restored = False
+    pw_method = ""
+    permit = ""
+    passauth = ""
+    status = ""
+    active = ""
+    error = ""
+    updates: Dict[str, Any] = {}
+
+    cloud_body = (
+        "# pvecenter: keep cloud-init from locking root again\n"
+        "disable_root: false\n"
+        "ssh_pwauth: true\n"
+    )
+
+    async def _restore() -> None:
+        """密码还没设进去时，把配置恢复原样；密码设进去后不自动回滚。"""
+        nonlocal restored
+        if restored:
+            return
+        restored = True
+        try:
+            if main_changed:
+                if before_main:
+                    await _write_remote(lease, main_path, before_main)
+                else:
+                    await _agent_exec(
+                        lease, ["sh", "-c", f"rm -f {shlex.quote(main_path)}"]
+                    )
+            for path, before in (
+                (sshd_path, before_sshd),
+                (cloud_path, before_cloud),
+            ):
+                if before:
+                    await _write_remote(lease, path, before)
+                else:
+                    await _agent_exec(
+                        lease, ["sh", "-c", f"rm -f {shlex.quote(path)}"]
+                    )
+        except Exception:  # noqa: BLE001 - 回滚失败只能记日志，快照仍是兜底
+            logger.warning("AI VM：root SSH 变更回滚失败", exc_info=True)
+
+    # 这个动作要写 /etc、设置 root 口令、重载 sshd，必须绕开 diagd 的
+    # 非 root 沙箱（与 ops 变更命令同一处理，见 _agent_exec_inner）。
+    lease["_direct"] = True
+    try:
+        # 老镜像可能没有 sshd_config.d / cloud.cfg.d 目录；先建出来，否则
+        # Guest Agent 的 file-open 会直接失败。目录已存在时 mkdir -p 无副作用。
+        await _agent_exec(
+            lease,
+            ["sh", "-c", "mkdir -p /etc/ssh/sshd_config.d /etc/cloud/cloud.cfg.d"],
+        )
+        await _write_remote(lease, sshd_path, ROOT_SSH_DROPIN_BODY)
+        await _write_remote(lease, cloud_path, cloud_body)
+
+        check = await _agent_exec(
+            lease, ["sh", "-c", "sshd -t 2>&1 || /usr/sbin/sshd -t 2>&1"]
+        )
+        if check["exitcode"] != 0:
+            raise ToolDenied(
+                i18n.pick(
+                    "写入 drop-in 后 sshd 配置校验失败：",
+                    "sshd rejected the configuration after writing the drop-in: ",
+                )
+                + str(check.get("out") or check.get("err") or "")[:400]
+            )
+
+        effective = await _guest_text(
+            lease,
+            "sshd -T 2>/dev/null || /usr/sbin/sshd -T 2>/dev/null || true",
+        )
+        permit, passauth = _root_ssh_values(effective)
+
+        if not _root_ssh_ready(permit, passauth):
+            # drop-in 没被主配置 Include（老镜像常见），或者 Include 在末尾、
+            # 值被前面的行抢走。sshd 取第一个出现的值，所以把同样的设置放到
+            # 主配置最前面，而不是追加到末尾。
+            await _write_remote(lease, main_path, ROOT_SSH_MAIN_BLOCK + before_main)
+            main_changed = True
+            check = await _agent_exec(
+                lease, ["sh", "-c", "sshd -t 2>&1 || /usr/sbin/sshd -t 2>&1"]
+            )
+            if check["exitcode"] != 0:
+                raise ToolDenied(
+                    i18n.pick(
+                        "写入主 sshd_config 后校验失败：",
+                        "sshd rejected the main config after the fallback write: ",
+                    )
+                    + str(check.get("out") or check.get("err") or "")[:400]
+                )
+            effective = await _guest_text(
+                lease,
+                "sshd -T 2>/dev/null || /usr/sbin/sshd -T 2>/dev/null || true",
+            )
+            permit, passauth = _root_ssh_values(effective)
+            if not _root_ssh_ready(permit, passauth):
+                raise ToolDenied(
+                    i18n.pick(
+                        "配置写入后 sshd 仍未启用 root 密码登录，已停止。",
+                        "sshd still does not report root password login after the write; stopped.",
+                    )
+                )
+
+        client = await _client_for(lease)
+        node = str(lease.get("node") or "")
+        vmid = int(lease.get("vmid") or 0)
+        try:
+            await client.qemu_agent_set_password(node, vmid, "root", password)
+            pw_method = "guest-set-user-password"
+        except ProxmoxError:
+            # 老 agent 不认 guest-set-user-password：退回客户机内 chpasswd。
+            # 口令走 base64 stdin，不拼进命令行（引号 / 反引号都不会被解释）。
+            payload = base64.b64encode(
+                ("root:" + password + "\n").encode("utf-8")
+            ).decode("ascii")
+            fallback = await _agent_exec(
+                lease,
+                ["sh", "-c", f"printf %s {payload} | base64 -d | /usr/sbin/chpasswd"],
+                timeout=EXEC_TIMEOUT_OPS,
+            )
+            if fallback["exitcode"] != 0:
+                raise ToolDenied(
+                    i18n.pick(
+                        "设置 root 口令失败：",
+                        "Failed to set the root password: ",
+                    )
+                    + str(fallback.get("err") or fallback.get("out") or "")[:300]
+                )
+            pw_method = "chpasswd"
+        password_set = True
+
+        status = await _guest_text(lease, "passwd -S root 2>&1 || true")
+        if _root_account_locked(status):
+            await _agent_exec(
+                lease,
+                [
+                    "sh",
+                    "-c",
+                    "passwd -u root 2>&1 || usermod -U root 2>&1 || true; "
+                    "command -v faillock >/dev/null 2>&1 "
+                    "&& faillock --user root --reset >/dev/null 2>&1 || true",
+                ],
+                timeout=EXEC_TIMEOUT_OPS,
+            )
+            status = await _guest_text(lease, "passwd -S root 2>&1 || true")
+
+        reload_cmd = (
+            "systemctl reload sshd 2>/dev/null || systemctl reload ssh 2>/dev/null "
+            "|| systemctl restart sshd 2>/dev/null || systemctl restart ssh 2>/dev/null "
+            "|| service sshd reload 2>/dev/null || service ssh reload 2>/dev/null "
+            "|| service sshd restart 2>/dev/null || service ssh restart 2>/dev/null "
+            "|| true"
+        )
+        await _agent_exec(
+            lease, ["sh", "-c", reload_cmd], timeout=EXEC_TIMEOUT_OPS
+        )
+        active = await _guest_text(
+            lease,
+            "systemctl is-active sshd 2>/dev/null "
+            "|| systemctl is-active ssh 2>/dev/null "
+            "|| service sshd status 2>/dev/null | head -1 || true",
+        )
+        effective = await _guest_text(
+            lease,
+            "sshd -T 2>/dev/null || /usr/sbin/sshd -T 2>/dev/null || true",
+        )
+        permit, passauth = _root_ssh_values(effective)
+
+        # root 登录可用之后，再关掉云镜像的自动升级。这一步失败不影响登录本身，
+        # 但用户要的「模板不再自动装软件」没达成，仍要把失败如实带回（见 ok）。
+        try:
+            updates = await _disable_auto_updates(lease)
+        except Exception as exc:  # noqa: BLE001 - 口令已可用，这一步单独汇报
+            error = i18n.pick(
+                "关闭自动升级失败：", "Failed to disable auto-updates: "
+            ) + str(exc)[:400]
+    except Exception as exc:  # noqa: BLE001 - 失败也要给用户一份可读的结论
+        error = str(exc)[:600]
+        if not password_set:
+            await _restore()
+    finally:
+        lease.pop("_direct", None)
+
+    running = "active" in active.lower() or "running" in active.lower()
+    ok = (
+        not error
+        and password_set
+        and _root_ssh_ready(permit, passauth)
+        and not _root_account_locked(status)
+        and running
+        and not updates.get("failed")
+    )
+
+    # 把同一个口令写回 PVE 的 cloud-init 配置，并重新生成 config drive：
+    # * 重启后 cloud-init 会把口令再落一次，不会退回镜像里的 locked 状态；
+    # * 用户随后转模板时，克隆出来的机器也能拿到这个口令（仍建议克隆时覆盖）。
+    # PVE 侧失败不影响「当前这台已经能登录」，只在结论里如实标出来。
+    pve_note = ""
+    if password_set:
+        try:
+            client = await _client_for(lease)
+            await client.qemu_set_config(
+                str(lease.get("node") or ""),
+                int(lease.get("vmid") or 0),
+                {"ciuser": "root", "cipassword": password},
+            )
+            await client.qemu_cloudinit_regen(
+                str(lease.get("node") or ""), int(lease.get("vmid") or 0)
+            )
+            pve_note = i18n.pick(
+                "已写入 PVE cloud-init（ciuser=root）并重新生成 config drive",
+                "Wrote ciuser=root to PVE cloud-init and regenerated the config drive",
+            )
+        except Exception as exc:  # noqa: BLE001 - 当前登录已可用，PVE 侧失败只做提示
+            pve_note = i18n.pick(
+                f"PVE cloud-init 未更新：{str(exc)[:200]}",
+                f"PVE cloud-init was not updated: {str(exc)[:200]}",
+            )
+
+    if updates:
+        auto_line = i18n.pick(
+            f"- 自动升级：已关闭（{updates['cloud_path']} 写入 package_upgrade: false；"
+            f"{updates['apt_path']} 关闭 apt 周期任务"
+            + (
+                f"；{updates['dnf_path']} 改为 apply_updates / download_updates = no"
+                if updates.get("dnf_changed")
+                else ""
+            )
+            + "）",
+            f"- Auto-updates: off ({updates['cloud_path']} sets package_upgrade: false; "
+            f"{updates['apt_path']} disables periodic apt jobs"
+            + (
+                f"; {updates['dnf_path']} now has apply_updates / download_updates = no"
+                if updates.get("dnf_changed")
+                else ""
+            )
+            + ")",
+        )
+    else:
+        auto_line = i18n.pick(
+            "- 自动升级：未完成（处理过程中失败，可能已部分写入；见上方错误）",
+            "- Auto-updates: not completed (the step failed; changes may be partial — "
+            "see the error above)",
+        )
+    if updates.get("disabled"):
+        unit_line = i18n.pick(
+            "- 已停用的升级定时器：" + "、".join(updates["disabled"]),
+            "- Disabled update timers: " + ", ".join(updates["disabled"]),
+        )
+    elif updates.get("has_systemd"):
+        unit_line = i18n.pick(
+            "- 升级定时器：系统里没有可停用的单元（配置文件仍然生效）",
+            "- Update timers: none present (the config files still apply)",
+        )
+    else:
+        unit_line = i18n.pick(
+            "- 升级定时器：客户机没有 systemd，已只写配置文件",
+            "- Update timers: the guest has no systemd; only config files were written",
+        )
+    if updates.get("failed"):
+        unit_line += i18n.pick(
+            "；停用失败：" + "、".join(updates["failed"]),
+            "; failed to disable: " + ", ".join(updates["failed"]),
+        )
+
+    lines = [
+        i18n.pick(
+            "## 云模板初始化结果（root 登录 + 关闭自动升级）",
+            "## Cloud template initialization result (root login + auto-updates off)",
+        ),
+        i18n.pick(
+            f"- 快照：{snapshot or '无（存储不支持快照，已做文件级备份）'}",
+            f"- Snapshot: {snapshot or 'none (storage does not support snapshots; file-level backup used)'}",
+        ),
+        i18n.pick(
+            f"- 执行通道：{channel_note or 'QEMU Guest Agent'}",
+            f"- Channel: {channel_note or 'QEMU Guest Agent'}",
+        ),
+        i18n.pick(
+            f"- sshd：{sshd_path}（drop-in"
+            + ("，并已写入主配置" if main_changed else "")
+            + "）",
+            f"- sshd: {sshd_path} (drop-in"
+            + (", main config also updated" if main_changed else "")
+            + ")",
+        ),
+        i18n.pick(
+            f"- cloud-init：{cloud_path}（disable_root: false / ssh_pwauth: true）；"
+            f"原值：{cloud_before or '未读到（可能没有 cloud-init）'}",
+            f"- cloud-init: {cloud_path} (disable_root: false / ssh_pwauth: true); "
+            f"previous: {cloud_before or 'not found (cloud-init may be absent)'}",
+        ),
+        auto_line,
+        unit_line,
+        i18n.pick(
+            f"- PVE cloud-init：{pve_note or '未执行（口令未设置）'}",
+            f"- PVE cloud-init: {pve_note or 'not run (password was not set)'}",
+        ),
+        i18n.pick(
+            f"- 口令方式：{pw_method or '未设置'}",
+            f"- Password method: {pw_method or 'not set'}",
+        ),
+        i18n.pick(
+            f"- 验证：permitrootlogin={permit or '?'} / "
+            f"passwordauthentication={passauth or '?'} / "
+            f"root={status or '?'} / sshd={active or '?'}",
+            f"- Verification: permitrootlogin={permit or '?'} / "
+            f"passwordauthentication={passauth or '?'} / "
+            f"root={status or '?'} / sshd={active or '?'}",
+        ),
+        i18n.pick(
+            "- root 密码：已重置并通过一次性提示显示；旧口令不再有效。"
+            "不会写入审计或聊天记录，请立即保存。",
+            "- Root password: reset and shown via a one-time prompt; the old password "
+            "no longer works. It is not written to the audit log or chat history — "
+            "save it now.",
+        ),
+        i18n.pick(
+            "- 请在客户端实际用 root + 新密码登录一次；服务端只能验证 sshd 策略与"
+            "账号状态，无法代替你验证整条网络路径。",
+            "- Log in once as root with the new password from your client; the server "
+            "can only verify the sshd policy and account state, not the whole network path.",
+        ),
+        i18n.pick(
+            "- 转模板前：cloud-init clean --logs --seed；清空 /etc/machine-id；"
+            "删除 /etc/ssh/ssh_host_*；清理 /var/lib/cloud、DHCP 租约、"
+            "/root/.ssh/known_hosts 与 shell 历史；关机后再转模板。",
+            "- Before templating: cloud-init clean --logs --seed; empty "
+            "/etc/machine-id; remove /etc/ssh/ssh_host_*; clear /var/lib/cloud, "
+            "DHCP leases, /root/.ssh/known_hosts and shell history; shut down first.",
+        ),
+        i18n.pick(
+            "- 关闭自动升级不等于冻结软件包：需要安全补丁时请手动执行 "
+            "apt upgrade / dnf upgrade；这个设置在模板及其克隆里都会保留。",
+            "- Turning auto-updates off is not freezing packages: run apt upgrade / "
+            "dnf upgrade manually when you need security patches. The setting persists "
+            "in the template and its clones.",
+        ),
+        i18n.pick(
+            "- 注意：模板会继承这个 root 密码；密码也已写入 PVE 的 cipassword"
+            "（PVE 管理员可见），克隆时用 PVE 的 cipassword 为每台单独覆盖。"
+            "安全体检会把 PermitRootLogin yes / PasswordAuthentication yes 标为风险项。",
+            "- Note: the template inherits this root password; it is also stored in "
+            "PVE's cipassword (visible to PVE admins). Override it per clone with "
+            "PVE's cipassword. The security baseline flags PermitRootLogin yes and "
+            "PasswordAuthentication yes.",
+        ),
+    ]
+    if error:
+        lines.insert(
+            1,
+            i18n.pick(f"- 错误：{error}", f"- Error: {error}"),
+        )
+    diff = ""
+    if before_sshd != ROOT_SSH_DROPIN_BODY:
+        diff += _make_diff(sshd_path, before_sshd, ROOT_SSH_DROPIN_BODY)
+    if before_cloud != cloud_body:
+        diff += _make_diff(cloud_path, before_cloud, cloud_body)
+    if main_changed:
+        diff += _make_diff(main_path, before_main, ROOT_SSH_MAIN_BLOCK + before_main)
+    diff += str(updates.get("diff") or "")
+    return {
+        "ok": ok,
+        "output": "\n".join(lines),
+        "command": "enable-root-ssh",
+        "exitcode": 0 if ok else 1,
+        "diff": diff,
+        # 只回给事件流，不进 output / 审计 / 聊天记录（见 ai.py 的 notices）
+        "secret": password if password_set else "",
     }
 
 
@@ -2415,6 +3357,10 @@ async def run_tool(
             target = str(payload.get("unit") or "")
             risk = RISK_CONFIG
             outcome = await _tool_restart_unit(lease, payload)
+        elif name == "vm_enable_root_ssh":
+            target = "root-ssh"
+            risk = RISK_CONFIG
+            outcome = await _tool_enable_root_ssh(lease, payload)
         else:
             raise ToolDenied(i18n.pick("没有这个工具", "No such tool"))
     except ToolDenied as exc:
@@ -2529,6 +3475,22 @@ VM_TOOLS: List[Dict[str, Any]] = [
         ),
         "params": {"unit": {"required": True, "hint": "例如 nginx"}},
     },
+    {
+        "name": "vm_enable_root_ssh",
+        "description": (
+            "一键开启 root 用户的 SSH **密码**登录（需要生效中的运维授权）。"
+            "服务端会打快照、写 sshd 与 cloud-init 配置、生成并设置 root 密码、"
+            "解锁账号、重载 sshd 并验证；密码只通过一次性提示显示。用户明确要求"
+            "开启 root 密码登录时直接调用，不要逐条改 sshd",
+            "Enable root SSH **password** login in one step (requires an active ops "
+            "grant). The server snapshots the VM, writes sshd and cloud-init config, "
+            "generates and sets the root password, unlocks the account, reloads sshd "
+            "and verifies. The password is shown once via a one-time prompt. Call it "
+            "directly when the user asks for root password login; do not edit sshd "
+            "step by step",
+        ),
+        "params": {},
+    },
 ]
 
 VM_TOOL_MAP = {item["name"]: item for item in VM_TOOLS}
@@ -2573,23 +3535,31 @@ def prompt_hint(lease: Dict[str, Any]) -> str:
             "\n\n## 虚拟机内运维（用户已授予「运维授权」）\n"
             f"目标：{lease.get('vm_name') or '未命名'}（VMID {lease.get('vmid')}，"
             f"节点 {lease.get('node')}，{kind}，{os_label}）\n"
-            "可操作范围：整机（认证材料与不可回滚操作除外）\n"
+            "可操作范围：整机（不可回滚操作除外；root 登录策略只能通过 "
+            "vm_enable_root_ssh 这个固定动作修改）\n"
             f"剩余时间约 {remaining} 分钟，剩余动作 {max(0, quota)} 次；{ops_approval}\n"
             f"执行环境：{ops_mode}" + (f"；{ops_policy}" if ops_policy else "") + "\n"
             "规则：\n"
             "- 用户已经明确授权你动手：需要装软件、改配置、查服务时，直接用 "
             "vm_run_command / vm_write_file / vm_restart_unit 执行，不要只把步骤丢回给用户。\n"
+            "- 用户要求云模板初始化（root 密码登录 / 关闭自动升级）时，直接调用 "
+            "vm_enable_root_ssh；它是固定动作，不再逐条弹审批，密码只通过一次性事件显示。\n"
             "- 命令以 root 身份执行，不要加 sudo；变更类命令会先弹审批卡，等用户批准后再继续。\n"
             "- 保持服务可用：能用 reload 就不要 restart；一条命令只做一件事，便于定位失败。\n"
             "- 装完要验证：查版本、看服务状态、必要时看日志，再给结论。\n"
             "- 用户拒绝后不要原样重试，先说明为什么必须做、会影响什么。\n"
+            "- 如果客户机报 guest-exec / guest-file-* 被禁用，不要再换命令重试——"
+            "所有 VM 工具都会同样失败；告诉用户在客户机里放行这些 RPC 并重启 "
+            "qemu-guest-agent。\n"
             "- 永远不会被执行（服务端硬拦截）：删根、重分区/格式化、关机或重启整机、"
-            "修改 shadow / authorized_keys。这类事项请用户手动处理。\n"
+            "用普通命令修改 shadow / authorized_keys。root 口令只能通过 "
+            "vm_enable_root_ssh 设置。\n"
             "- 结论里引用实际看到的输出片段。",
             "\n\n## In-guest operations (the user granted “ops” access)\n"
             f"Target: {lease.get('vm_name') or 'unnamed'} (VMID {lease.get('vmid')}, "
             f"node {lease.get('node')}, {kind}, {os_label})\n"
-            "Scope: the whole guest (except credential material and irreversible actions)\n"
+            "Scope: the whole guest (except irreversible actions; root login policy can "
+            "only be changed through the fixed vm_enable_root_ssh action)\n"
             f"About {remaining} min left, {max(0, quota)} actions left; "
             + (
                 "installs, writes and restarts need two separate approvals\n"
@@ -2601,14 +3571,20 @@ def prompt_hint(lease: Dict[str, Any]) -> str:
             "- The user explicitly asked you to act: use vm_run_command / vm_write_file / "
             "vm_restart_unit to install packages, edit configs and check services. Do not "
             "hand the steps back to the user.\n"
+            "- When the user asks to initialize a cloud template (root password login / "
+            "no auto-updates), call vm_enable_root_ssh directly; it is a fixed action with "
+            "no per-step approval, and the password is shown only through a one-time event.\n"
             "- Commands run as root; do not prefix them with sudo. Mutating commands show an "
             "approval card first — wait for it.\n"
             "- Keep services available: prefer reload over restart, and do one thing per command.\n"
             "- Verify after installing (version, service state, logs when needed), then conclude.\n"
             "- If the user rejects an action, do not retry it verbatim; explain why it is needed.\n"
+            "- If the guest reports guest-exec / guest-file-* as disabled, do not retry with "
+            "other commands — every VM tool fails the same way; tell the user to allow those "
+            "RPCs in /etc/sysconfig/qemu-ga and restart qemu-guest-agent.\n"
             "- Never allowed (blocked server-side): removing the root filesystem, repartitioning "
-            "or formatting, rebooting/powering off the VM, editing shadow / authorized_keys. "
-            "Ask the user to do those manually.\n"
+            "or formatting, rebooting/powering off the VM, or changing shadow / authorized_keys "
+            "with ordinary commands. Root passwords can only be set by vm_enable_root_ssh.\n"
             "- Cite the output snippets you actually saw.",
         )
     # 沙箱模式与策略提示也写进去：模型知道「写操作要两个人点头」就不会催用户点快了

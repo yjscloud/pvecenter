@@ -3283,9 +3283,9 @@ export interface TemplateItem {
 /**
  * 系统模板页勾选的「快速部署默认镜像」。
  *
- * `key` 是镜像聚合键（见 utils/templatePick 的 templateImageKey）：同一张镜像在
- * 多个节点 / 连接上的副本共用它；`connection_id + node + vmid` 是其中一份副本的
- * 身份，用于模板改名后兜底匹配和「已失效」提示。
+ * `key` 是具体副本的身份键：`connection_id + node + vmid/volid`。名称不参与，
+ * 两张同名但 VMID 不同的模板互不串台；旧配置里的名称聚合键在后端读取 / 保存时
+ * 会迁移为身份键。名称与容量只是快照，用于模板页显示和「已失效」提示。
  */
 export interface FeaturedTemplate {
   connection_id?: string;
@@ -7330,6 +7330,18 @@ export type AiChatStreamEvent =
       ok: boolean;
       preview: string;
       elapsed_ms?: number | null;
+    }
+  /**
+   * 一次性敏感值（例如一键开启 root SSH 时生成的口令）。只走事件流，
+   * 不落库、不进聊天记录；前端只在本轮页面里展示。
+   */
+  | {
+      type: 'secret';
+      tool: string;
+      step: number;
+      label: string;
+      value: string;
+      note?: string;
     }
   /** 提议执行写命令：本轮挂在这里，等用户点批准 / 拒绝 */
   | {

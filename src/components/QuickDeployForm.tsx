@@ -88,6 +88,7 @@ import {
   clusterTemplateItems,
   ctTemplatePickItems,
   elsewhereTemplatesHint,
+  featuredTemplateIdentity,
   type TemplateCluster,
   vmTemplatePickItems,
 } from '../utils/templatePick';
@@ -1141,10 +1142,10 @@ export function QuickDeployForm({
     return clusters.sort(clusterByDisk);
   }, [tplItems, node]);
 
-  /* 配置态：按镜像键或副本身份命中。身份兜底很重要 —— 模板改名后 key 会变，
-     但「还是同一张镜像」这件事不能因此丢掉。
-     配置里的镜像在当前节点一份都不可用时回退显示全部可用模板，并给一条提示；
-     静默变成空白会让用户以为模板列表坏了。 */
+  /* 配置态：只按具体身份（连接 + 节点 + VMID / volid）命中。旧配置把
+     「家族|名称」写进 key，用 key 匹配会让两张同名模板一起被选中；身份匹配
+     同时兼容改名后的旧条目。配置里的镜像在当前节点一份都不可用时回退显示
+     全部可用模板，并给一条提示 —— 静默空白会让人以为模板列表坏了。 */
   const { quickTemplateClusters, featuredUnavailable } = useMemo(() => {
     const featured = activeFeaturedQuery.data?.templates ?? [];
     const selectedCluster = allQuickClusters.find((cluster) =>
@@ -1163,16 +1164,9 @@ export function QuickDeployForm({
         featuredUnavailable: false,
       };
     }
-    const keys = new Set(featured.map((entry) => entry.key).filter(Boolean));
-    const copies = new Set(
-      featured.map(
-        (entry) => `${entry.connection_id ?? ''}|${entry.node}|${entry.vmid}`,
-      ),
-    );
-    const hit = allQuickClusters.filter(
-      (cluster) =>
-        keys.has(cluster.key) ||
-        cluster.variants.some((variant) => copies.has(variant.value)),
+    const copies = new Set(featured.map(featuredTemplateIdentity));
+    const hit = allQuickClusters.filter((cluster) =>
+      cluster.variants.some((variant) => copies.has(variant.value)),
     );
     if (hit.length) {
       return {

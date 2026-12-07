@@ -1108,6 +1108,7 @@ export function AiAssistant() {
           event.type === 'thinking' ||
           event.type === 'tool_start' ||
           event.type === 'tool_done' ||
+          event.type === 'secret' ||
           event.type === 'error'
         ) {
           setEvents((list) => [...list, event]);
@@ -2621,6 +2622,16 @@ const TimelineRow = memo(function TimelineRow({
           mark: event.ok ? '✓' : '✕',
           ms: event.elapsed_ms ?? 0,
         })}
+      />
+    );
+  }
+  if (event.type === 'secret') {
+    // 一次性口令：只在本轮页面展示，刷新后不再出现（后端也不落库）。
+    return (
+      <TimelineLine
+        icon={<IconAlert size={13} />}
+        text={event.note ? `${event.label} · ${event.note}` : event.label}
+        detail={event.value}
       />
     );
   }

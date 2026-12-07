@@ -57,8 +57,11 @@ import {
 } from '../components/Icons';
 import { OsLogo } from '../components/OsLogo';
 import { formatBytes, formatUptime, formatUptimeShort, parseTags } from '../utils/format';
-import { templateImageKey, vmTemplateDiskText } from '../utils/templatePick';
-import { ctTemplateName, isTaskSuccess, ostypeLabel } from '../utils/status'
+import {
+  featuredTemplateIdentity,
+  vmTemplateDiskText,
+} from '../utils/templatePick';
+import { isTaskSuccess, ostypeLabel } from '../utils/status'
 import {
   groupTagged,
   osFamilyLabel,
@@ -88,23 +91,11 @@ const EMPTY_FEATURED: FeaturedTemplate[] = [];
 
 /** 默认镜像条目的身份：qemu 用 VMID，lxc 用 volid（vztmpl 文件没有 VMID） */
 function featuredIdentity(entry: FeaturedTemplate): string {
-  return entry.volid
-    ? `${entry.connection_id ?? ''}|${entry.node}|${entry.volid}`
-    : `${entry.connection_id ?? ''}|${entry.node}|${entry.vmid ?? ''}`;
-}
-
-/** vztmpl 的镜像键：名称先去掉扩展名 / 架构后缀，与快速部署的聚合键一致 */
-function ctImageKey(tpl: CtSystemTemplate): string {
-  return templateImageKey({
-    name: ctTemplateName(tpl.name),
-    connection_id: tpl.connection_id,
-    node: tpl.node,
-    volid: tpl.volid,
-  });
+  return featuredTemplateIdentity(entry);
 }
 
 function ctFeaturedIdentity(tpl: CtSystemTemplate): string {
-  return `${tpl.connection_id ?? ''}|${tpl.node}|${tpl.volid}`;
+  return featuredTemplateIdentity(tpl);
 }
 
 /** 模板类型标签页：虚拟机模板与容器模板分开看，混在一屏里不好区分 */
@@ -239,8 +230,8 @@ export function Templates() {
     () => templates.filter((t) => (t.guest_type ?? 'qemu') !== 'lxc'),
     [templates],
   );
-  /* 未受搜索 / 分类筛选影响的虚拟机模板：勾选一张镜像时要把它在**各节点、各
-     连接**上的副本一起记下来，否则换节点部署时那张卡就认不出来。 */
+  /* 未受搜索 / 分类筛选影响的虚拟机模板。默认镜像按具体模板（连接 + 节点 +
+     VMID）识别；同名但 VMID 不同的两张模板是两张镜像，不能互相点亮。 */
   const allVmTemplates = useMemo(
     () =>
       (templatesQuery.data ?? []).filter(
@@ -255,34 +246,23 @@ export function Templates() {
     [featuredEntries],
   );
   const featuredIdentities = useMemo(
-    () =>
-      new Set(
-        featuredEntries.map(
-          (entry) => `${entry.connection_id ?? ''}|${entry.node}|${entry.vmid}`,
-        ),
-      ),
+    () => new Set(featuredEntries.map(featuredIdentity)),
     [featuredEntries],
   );
   const liveFeaturedKeys = useMemo(
-    () => new Set(allVmTemplates.map((tpl) => templateImageKey(tpl))),
+    () => new Set(allVmTemplates.map(featuredTemplateIdentity)),
     [allVmTemplates],
   );
   const liveFeaturedIdentities = useMemo(
-    () =>
-      new Set(
-        allVmTemplates.map(
-          (tpl) => `${tpl.connection_id ?? ''}|${tpl.node}|${tpl.vmid}`,
-        ),
-      ),
+    () => new Set(allVmTemplates.map(featuredTemplateIdentity)),
     [allVmTemplates],
   );
 
   const isTemplateFeatured = useCallback(
-    (tpl: TemplateItem) =>
-      featuredKeys.has(templateImageKey(tpl)) ||
-      featuredIdentities.has(
-        `${tpl.connection_id ?? ''}|${tpl.node}|${tpl.vmid}`,
-      ),
+    (tpl: TemplateItem) => {
+      const identity = featuredTemplateIdentity(tpl);
+      return featuredKeys.has(identity) || featuredIdentities.has(identity);
+    },
     [featuredIdentities, featuredKeys],
   );
 
@@ -294,9 +274,7 @@ export function Templates() {
     return featuredEntries.filter(
       (entry) =>
         !liveFeaturedKeys.has(entry.key) &&
-        !liveFeaturedIdentities.has(
-          `${entry.connection_id ?? ''}|${entry.node}|${entry.vmid}`,
-        ),
+        !liveFeaturedIdentities.has(featuredIdentity(entry)),
     );
   }, [
     featuredEntries,
@@ -306,8 +284,7 @@ export function Templates() {
     templatesQuery.data,
   ]);
   /* ---- 容器系统模板的默认镜像 ----
-     vztmpl 是文件：身份用 volid，形状用 ctTemplateName 去掉扩展名后的归一化名。
-     共享存储的同一个卷后端只列一条，本地存储的同名文件按节点算不同副本。 */
+     vztmpl 是文件：身份用 volid + 节点 + 连接。名称只用于展示，同名模板互不串台。 */
   const allCtSystemRaw = vztmplQuery.data ?? [];
   const ctFeaturedEntries = lxcFeaturedQuery.data?.templates ?? EMPTY_FEATURED;
   const ctFeaturedKeys = useMemo(
@@ -319,7 +296,7 @@ export function Templates() {
     [ctFeaturedEntries],
   );
   const ctLiveKeys = useMemo(
-    () => new Set(allCtSystemRaw.map(ctImageKey)),
+    () => new Set(allCtSystemRaw.map(ctFeaturedIdentity)),
     [allCtSystemRaw],
   );
   const ctLiveIdentities = useMemo(
@@ -328,9 +305,10 @@ export function Templates() {
   );
 
   const isCtFeatured = useCallback(
-    (tpl: CtSystemTemplate) =>
-      ctFeaturedKeys.has(ctImageKey(tpl)) ||
-      ctFeaturedIdentities.has(ctFeaturedIdentity(tpl)),
+    (tpl: CtSystemTemplate) => {
+      const identity = ctFeaturedIdentity(tpl);
+      return ctFeaturedKeys.has(identity) || ctFeaturedIdentities.has(identity);
+    },
     [ctFeaturedIdentities, ctFeaturedKeys],
   );
 
@@ -498,49 +476,36 @@ export function Templates() {
   const toggleFeatured = useCallback(
     (tpl: TemplateItem) => {
       if (!canManage || featuredBusy) return;
-      const key = templateImageKey(tpl);
-      const identity = `${tpl.connection_id ?? ''}|${tpl.node}|${tpl.vmid}`;
-      const sameCopy = (entry: FeaturedTemplate) =>
-        `${entry.connection_id ?? ''}|${entry.node}|${entry.vmid}` === identity;
-      const on = featuredKeys.has(key) || featuredIdentities.has(identity);
+      const identity = featuredTemplateIdentity(tpl);
+      const on = featuredKeys.has(identity) || featuredIdentities.has(identity);
+      /* 只按具体身份增删：同名但 VMID 不同的另一张模板不能跟着切换。 */
+      const withoutThis = (entry: FeaturedTemplate) =>
+        featuredIdentity(entry) !== identity && entry.key !== identity;
 
       if (on) {
         void saveFeatured(
-          featuredEntries.filter(
-            (entry) => entry.key !== key && !sameCopy(entry),
-          ),
+          featuredEntries.filter(withoutThis),
           t('templates.featuredSaved'),
         );
         return;
       }
 
-      /* 同一张镜像的副本可能分布在不同节点上；勾一张等于勾这一整张镜像。
-         名称相同但 VMID 不同 = 不同副本，它们都要进配置。 */
-      const next = [...featuredEntries];
-      for (const variant of allVmTemplates) {
-        if (templateImageKey(variant) !== key) continue;
-        if (
-          next.some(
-            (entry) =>
-              `${entry.connection_id ?? ''}|${entry.node}|${entry.vmid}` ===
-              `${variant.connection_id ?? ''}|${variant.node}|${variant.vmid}`,
-          )
-        ) {
-          continue;
-        }
-        next.push({
-          connection_id: variant.connection_id ?? '',
-          node: variant.node,
-          vmid: variant.vmid,
-          name: variant.name,
-          rootfs_gb: variant.rootfs_gb ?? null,
-          key,
-        });
-      }
-      void saveFeatured(next, t('templates.featuredSaved'));
+      void saveFeatured(
+        [
+          ...featuredEntries.filter(withoutThis),
+          {
+            connection_id: tpl.connection_id ?? '',
+            node: tpl.node,
+            vmid: tpl.vmid,
+            name: tpl.name,
+            rootfs_gb: tpl.rootfs_gb ?? null,
+            key: identity,
+          },
+        ],
+        t('templates.featuredSaved'),
+      );
     },
     [
-      allVmTemplates,
       canManage,
       featuredBusy,
       featuredEntries,
@@ -562,9 +527,7 @@ export function Templates() {
       featuredEntries.filter(
         (entry) =>
           liveFeaturedKeys.has(entry.key) ||
-          liveFeaturedIdentities.has(
-            `${entry.connection_id ?? ''}|${entry.node}|${entry.vmid}`,
-          ),
+          liveFeaturedIdentities.has(featuredIdentity(entry)),
       ),
       t('templates.featuredPruned'),
     );
@@ -599,43 +562,37 @@ export function Templates() {
   const toggleCtFeatured = useCallback(
     (tpl: CtSystemTemplate) => {
       if (!canManage || featuredBusy) return;
-      const key = ctImageKey(tpl);
       const identity = ctFeaturedIdentity(tpl);
-      const on = ctFeaturedKeys.has(key) || ctFeaturedIdentities.has(identity);
+      const on =
+        ctFeaturedKeys.has(identity) || ctFeaturedIdentities.has(identity);
+      /* vztmpl 同名文件按 volid + 节点区分，切一张不影响另一张。 */
+      const withoutThis = (entry: FeaturedTemplate) =>
+        featuredIdentity(entry) !== identity && entry.key !== identity;
 
       if (on) {
         void saveCtFeatured(
-          ctFeaturedEntries.filter(
-            (entry) => entry.key !== key && featuredIdentity(entry) !== identity,
-          ),
+          ctFeaturedEntries.filter(withoutThis),
           t('templates.featuredSaved'),
         );
         return;
       }
 
-      const next = [...ctFeaturedEntries];
-      for (const variant of allCtSystemRaw) {
-        if (ctImageKey(variant) !== key) continue;
-        if (
-          next.some(
-            (entry) => featuredIdentity(entry) === ctFeaturedIdentity(variant),
-          )
-        ) {
-          continue;
-        }
-        next.push({
-          connection_id: variant.connection_id ?? '',
-          node: variant.node,
-          volid: variant.volid,
-          name: variant.name,
-          size: variant.size ?? null,
-          key,
-        });
-      }
-      void saveCtFeatured(next, t('templates.featuredSaved'));
+      void saveCtFeatured(
+        [
+          ...ctFeaturedEntries.filter(withoutThis),
+          {
+            connection_id: tpl.connection_id ?? '',
+            node: tpl.node,
+            volid: tpl.volid,
+            name: tpl.name,
+            size: tpl.size ?? null,
+            key: identity,
+          },
+        ],
+        t('templates.featuredSaved'),
+      );
     },
     [
-      allCtSystemRaw,
       canManage,
       ctFeaturedEntries,
       ctFeaturedIdentities,
@@ -1125,8 +1082,8 @@ export function Templates() {
                 <span
                   className={`tpl-featured-mark${
                     (activeTab === 'qemu'
-                      ? featuredKeys.size
-                      : ctFeaturedKeys.size)
+                      ? featuredEntries.length
+                      : ctFeaturedEntries.length)
                       ? ' is-on'
                       : ''
                   }`}
@@ -1136,12 +1093,14 @@ export function Templates() {
                 </span>
                 <span className="tpl-featured-title">
                   {activeTab === 'qemu'
-                    ? featuredKeys.size
-                      ? t('templates.featuredCount', { n: featuredKeys.size })
+                    ? featuredEntries.length
+                      ? t('templates.featuredCount', {
+                          n: featuredEntries.length,
+                        })
                       : t('templates.featuredEmpty')
-                    : ctFeaturedKeys.size
+                    : ctFeaturedEntries.length
                       ? t('templates.featuredCountLxc', {
-                          n: ctFeaturedKeys.size,
+                          n: ctFeaturedEntries.length,
                         })
                       : t('templates.featuredEmptyLxc')}
                 </span>
@@ -1165,8 +1124,8 @@ export function Templates() {
                   </Button>
                 ) : null}
                 {(activeTab === 'qemu'
-                  ? featuredKeys.size
-                  : ctFeaturedKeys.size) ? (
+                  ? featuredEntries.length
+                  : ctFeaturedEntries.length) ? (
                   <Button
                     size="sm"
                     variant="ghost"

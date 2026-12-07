@@ -5,6 +5,7 @@
 
 * 坏配置 / 坏条目不能把整个接口带崩；
 * 同一份副本（连接 + 节点 + VMID）不能重复保存；
+* 同名但 VMID 不同的模板必须是两个独立默认镜像（旧配置读取时迁移身份键）；
 * 模板暂时不可用时不能把所有条目丢掉 —— 那会让管理员一次保存就清空推荐。
 """
 from __future__ import annotations
@@ -72,7 +73,25 @@ class TestRead:
             {"templates": [_entry()]}
         )
         saved = asyncio.run(quick_templates.get_featured())
-        assert saved[0]["key"] == "ubuntu|ubuntu-24.04"
+        assert saved[0]["key"] == "conn-1|pve1|9000"
+
+    def test_legacy_name_keys_are_split_on_read(self, monkeypatch) -> None:
+        """旧配置里两张同名模板共用一个名称键；读取时必须各归各的身份。"""
+        state = _fake_store(monkeypatch)
+        state[quick_templates.QUICK_TEMPLATES_KEY] = json.dumps(
+            {
+                "templates": [
+                    _entry(vmid=9000, key="ubuntu|ubuntu-24.04"),
+                    _entry(vmid=9001, key="ubuntu|ubuntu-24.04"),
+                ]
+            }
+        )
+        saved = asyncio.run(quick_templates.get_featured())
+        assert [item["vmid"] for item in saved] == [9000, 9001]
+        assert [item["key"] for item in saved] == [
+            "conn-1|pve1|9000",
+            "conn-1|pve1|9001",
+        ]
 
 
 class TestNormalise:
@@ -95,6 +114,16 @@ class TestNormalise:
             quick_templates.save_featured([_entry(), _entry(name="改过名")])
         )
         assert len(saved) == 1
+
+    def test_same_name_different_vmid_is_kept(self, monkeypatch) -> None:
+        saved = asyncio.run(
+            quick_templates.save_featured([_entry(), _entry(vmid=9001)])
+        )
+        assert [item["vmid"] for item in saved] == [9000, 9001]
+        assert [item["key"] for item in saved] == [
+            "conn-1|pve1|9000",
+            "conn-1|pve1|9001",
+        ]
 
     def test_same_vmid_on_two_connections_is_kept(self, monkeypatch) -> None:
         saved = asyncio.run(

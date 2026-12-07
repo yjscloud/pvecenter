@@ -10,14 +10,12 @@
 两者分开存：同名模板在 PVE 里本来就是两种东西，混在一张表里会让勾选互串。
 值都是 ``{"templates": [条目, ...]}``。
 
-每个条目同时记两套定位信息：
+每个条目的 ``key`` 就是**具体副本的身份键**：``connection_id + node +
+vmid/volid``。旧配置把「家族 + 归一化名称」写进 key，会让两张同名但 VMID
+不同的模板互相点亮；读取与保存时统一迁移成身份键，名称不再参与匹配。
 
-* ``key``：镜像聚合键（系统家族 + 归一化名称）。同一张镜像在多个节点 / 多个
-  连接上的副本共用一个键 —— 新增副本、跨节点克隆都还能归到同一张镜像；
-* 身份字段：模板改名导致 key 对不上时仍能兜底匹配，也用于在模板页标「已失效」。
-
-``name`` / ``rootfs_gb`` / ``size`` 只是保存时的快照：用于模板页显示与
-「名称 / 容量已变化」提示；**排序永远用接口返回的实时容量**，不用这份快照。
+``name`` / ``rootfs_gb`` / ``size`` 只是保存时的快照，仍用于模板页显示与
+「名称 / 容量已变化」提示；**排序永远用接口返回的实时容量**，不用快照。
 
 配置只决定「显示哪些镜像」，不决定顺序 —— 顺序由快速部署按容量升序算，
 所以这里没有 order 字段。模板被删除、节点临时离线时条目不会被自动清掉：
@@ -50,7 +48,6 @@ QUICK_TEMPLATES_KEY = KEY_BY_KIND[KIND_QEMU]
 #: 80 条 × 截断后的字段仍留有余量；真正需要展示的张数由前端按屏幕宽度决定。
 MAX_ENTRIES = 80
 
-_MAX_KEY = 160
 _MAX_NAME = 64
 _MAX_TEXT = 256
 
@@ -113,7 +110,9 @@ def _normalise(items: Any, kind: str = KIND_QEMU) -> List[Dict[str, Any]]:
             "connection_id": connection_id,
             "node": node,
             "name": _text(raw.get("name"), _MAX_NAME),
-            "key": _text(raw.get("key"), _MAX_KEY),
+            # 不照搬提交/存量配置里的 key：旧名称键会让同名模板互相点亮。
+            # 统一由身份生成，读取旧配置时也顺手完成迁移。
+            "key": "|".join(identity),
         }
         if kind == KIND_QEMU:
             entry["vmid"] = vmid

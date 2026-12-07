@@ -2794,6 +2794,24 @@ async def run_tool_loop(
                         "elapsed_ms": outcome.get("elapsed_ms"),
                     }
                 )
+                # 一次性口令只走事件流：不进 output（上面已经落库 / 进上下文），
+                # 也不回给模型。前端收到后只在本次页面里展示，刷新即消失。
+                secret = str(outcome.get("secret") or "")
+                if secret:
+                    notices.append(
+                        {
+                            "type": "secret",
+                            "tool": item["name"],
+                            "step": step,
+                            "label": i18n.pick("root 密码", "root password"),
+                            "value": secret,
+                            "note": i18n.pick(
+                                "只显示这一次，请立即保存；不会写入审计或聊天记录",
+                                "Shown only once — save it now; it is not written to "
+                                "the audit log or chat history",
+                            ),
+                        }
+                    )
                 tool_msg = {
                     "role": "tool",
                     "tool_call_id": item["call_id"],
