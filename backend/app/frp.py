@@ -1411,19 +1411,51 @@ def process_uptime(server_id: str = DEFAULT_SERVER_ID) -> Optional[int]:
         return None
 
 
+#: 日志里「已经连上了」的标志：frpc 只在 TCP 握手 + 鉴权都通过之后才写这一行。
+_RECOVER_MARK = 'login to server success'
+#: 单条代理启动成功 / 失败的日志，捕获代理名。
+_PROXY_OK = re.compile(r'\[([^\]]+)\] start proxy success')
+_PROXY_FAIL = re.compile(r'start error: proxy \[([^\]]+)\]')
+#: 日志行开头的时间戳（``2026-12-07 03:00:49.955``）。
+_TS_RE = re.compile(r'^(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)')
+#: 「当前故障」的有效期（秒）。frpc 断了会每 2~30 秒重试一次并写一条 [W]，
+#: 真没恢复的话报错会被不断刷新；超过这个窗口还留在日志里的，只能是早就不再
+#: 重试的历史残影 —— 进程还在跑却半天没有新日志，说明连接是通的。
+_ERROR_ACTIVE_SECONDS = 600.0
+
+
+def _line_epoch(line: str) -> Optional[float]:
+    """日志行开头的时间戳转成 Unix 秒；没有时间戳（看护补写的行）返回 ``None``。"""
+    match = _TS_RE.match(line)
+    if not match:
+        return None
+    try:
+        return time.mktime(time.strptime(match.group(1), '%Y-%m-%d %H:%M:%S'))
+    except (ValueError, OverflowError):
+        return None
+
+
 def log_summary(server_id: str = DEFAULT_SERVER_ID) -> Dict[str, Any]:
-    """从 frpc 日志里提炼卡片要看的两个数：今日重启次数、本次启动后的失败原因。
+    """从 frpc 日志里提炼卡片要看的两个数：今日重启次数、当前还没恢复的失败原因。
 
     日志本来就要读（排障页在用），这里只多扫一遍文件，不做任何网络请求。
 
     * ``restarts_today`` 数「[看护] ... 已自动拉起」——**这是唯一能看出
       「进程活着但一直崩」的信号**：进程在跑、状态是绿的，但底下可能每两分钟
       被拉起来一次。全天累计，按本地时区的当天日期过滤，跨零点自动归零。
-    * ``last_error`` **只看本次启动之后**：日志是追加写的，几个月前那次配置
-      写错报的 ``no route to host`` 会一直躺在文件里 —— 抓「最后一条 [W]/[E]」
-      就会把一条早就解决的历史故障顶到卡片上，看着像当前还有问题。
-      所以从最后一个「=== 启动 ... ===」开始找，之前的一律不看；没有启动标记
-      （极老的日志）时才退回全文。
+    * ``last_error`` 是**当前故障**，不是「历史上出现过的最后一条报错」。
+      日志是追加写的，几个月前那次配置写错的 ``no route to host`` 会一直躺在
+      文件里；而一次十几秒的网络抖动，frpc 随后自己就连上了 —— 这两种都不该
+      让卡片一直红着。所以：
+
+      1. 只看最后一个「=== 启动 ... ===」之后的一段（之前的启动已作废）；
+      2. **被后续成功记录证明恢复了的错误直接丢掉**：连接级错误
+         （``connect to server error``）在出现新的 ``login to server success``
+         后清除；代理级错误（``start error: proxy [x]``）只在**同一个代理**
+         随后 ``start proxy success`` 时清除 —— 别的代理启动成功不能替它洗白；
+      3. 进程还在跑、而这条报错已经超过 ``_ERROR_ACTIVE_SECONDS`` 没有更新，
+         说明它早就不在重试了，同样不算当前故障。进程**没在跑**时不套用这条：
+         那时报错正是它停下来的原因，留着才有排查价值。
     """
     out: Dict[str, Any] = {'restarts_today': 0, 'last_error': ''}
     _, log_path, _ = _server_paths(server_id)
@@ -1444,18 +1476,50 @@ def log_summary(server_id: str = DEFAULT_SERVER_ID) -> Dict[str, Any]:
     marker = text.rfind(_START_MARKER)
     if marker >= 0:
         text = text[marker:]
-    last_error = ''
+
+    # 三类故障分开记：连接级 / 单代理级 / 其它（配置写错之类）。
+    # 存 (日志行, 时间戳)，最后挑时间最新的一条当作「当前故障」。
+    connect_fail: Optional[Tuple[str, Optional[float]]] = None
+    proxy_fail: Dict[str, Tuple[str, Optional[float]]] = {}
+    other_fail: Optional[Tuple[str, Optional[float]]] = None
+
     for raw in text.splitlines():
         line = raw.rstrip()
         if line.startswith('===') or '[看护]' in line:
             continue
+        # 只认带时间戳的正经日志行，跳过看护把整段旧报错粘进来的套娃行
+        stamp = _line_epoch(line)
+        if stamp is None:
+            continue
+        if _RECOVER_MARK in line:
+            connect_fail = None
+            continue
+        started = _PROXY_OK.search(line)
+        if started:
+            proxy_fail.pop(started.group(1), None)
+            continue
         if '[W]' not in line and '[E]' not in line:
             continue
-        # 只认带时间戳的正经日志行，跳过看护把整段旧报错粘进来的套娃行
-        if line.startswith(today) or line[:4].isdigit():
-            last_error = line
-    if last_error:
-        out['last_error'] = _log_message(last_error)[:160]
+        if 'connect to server error' in line:
+            connect_fail = (line, stamp)
+            continue
+        failed = _PROXY_FAIL.search(line)
+        if failed:
+            proxy_fail[failed.group(1)] = (line, stamp)
+            continue
+        other_fail = (line, stamp)
+
+    pending = [item for item in (connect_fail, other_fail, *proxy_fail.values()) if item]
+    if not pending:
+        return out
+    line, stamp = max(pending, key=lambda item: item[1] or 0.0)
+
+    # 进程还在跑却这么久没有新的报错：连接早恢复了，别拿旧账当现状。
+    if stamp is not None and is_running(server_id):
+        if time.time() - stamp > _ERROR_ACTIVE_SECONDS:
+            return out
+
+    out['last_error'] = _log_message(line)[:160]
     return out
 
 

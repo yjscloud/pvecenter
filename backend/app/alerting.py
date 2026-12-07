@@ -3311,8 +3311,14 @@ def build_recovery_card(
     row: Dict[str, Any],
     value: Optional[float] = None,
     at: Optional[float] = None,
+    threshold: Optional[float] = None,
 ) -> Dict[str, Any]:
-    """告警恢复卡片：指标回落或被监控对象恢复可用时发送。"""
+    """告警恢复卡片：指标回落或被监控对象恢复可用时发送。
+
+    ``value`` 是**恢复时**的实测值、``threshold`` 是当时生效的阈值，都由调用方
+    按本轮数据传入；缺省才回落到告警行里存的那份。拿告警快照顶替当前位置，
+    卡片就会出现「当前值 18.2（阈值 10.0）已恢复」这种自相矛盾的提示。
+    """
     metric_label = i18n.tr(
         METRIC_LABELS.get(row.get("metric"), str(row.get("metric") or "-"))
     )
@@ -3348,10 +3354,11 @@ def build_recovery_card(
         fields.append(
             (i18n.tr("当前值"), "**" + alertmetrics.format_value(metric, value) + "**")
         )
+        threshold_value = threshold if threshold is not None else row.get("threshold")
         fields.append(
             (
                 i18n.tr("触发阈值"),
-                alertmetrics.format_threshold(metric, float(row.get("threshold") or 0)),
+                alertmetrics.format_threshold(metric, float(threshold_value or 0)),
             )
         )
         reason = (
@@ -4613,7 +4620,8 @@ async def evaluate(owner: Optional[str] = None) -> List[Dict[str, Any]]:
         return []
     now = time.time()
     fired: List[Dict[str, Any]] = []
-    # 本轮各对象的实测值（key -> 百分比）与仍处于超阈值状态的对象
+    # 本轮各对象的实测值（key -> 百分比）。**包含回落的对象**：恢复通知要拿它
+    # 当「当前值」，只记超阈值的那批会让恢复时查不到数（见下面的写入口）。
     measured: Dict[str, float] = {}
     alarming: set = set()
     default_cid = _default_connection_id()
@@ -4804,6 +4812,11 @@ async def evaluate(owner: Optional[str] = None) -> List[Dict[str, Any]]:
                     )
                     # 容量预测是「剩余天数低于阈值」，方向与其余指标相反
                     if not alertmetrics.exceeds(str(metric), value, threshold):
+                        # 没超阈值也要把本轮实测值记下来：恢复通知要展示「现在是
+                        # 多少」。只记超阈值的那批，恢复时这里永远查不到它，只能
+                        # 回落到告警当时存下的值，于是卡片上会出现「当前值 18.2
+                        # MB/s（阈值 10.0 MB/s）已恢复」这种自相矛盾的提示。
+                        measured[alarm_key(recipient, rule.get("id"), subject)] = value
                         continue
 
                 # key 带上收件人：同一对象对不同人（同一台机器被多人关注过）各自
@@ -5115,18 +5128,29 @@ async def evaluate(owner: Optional[str] = None) -> List[Dict[str, Any]]:
             # 只是本轮掉回阈值下方，还没到「连续 N 轮正常」的确认门槛：
             # 不发恢复通知、也不清状态（清了等于连冷却一起丢掉，下一轮立刻又告警）
             continue
+        recovery_metric = str(row.get("metric") or "")
         value = measured.get(key)
-        card = build_recovery_card(row, value, at=now)
+        # 阈值用**这一轮生效的**那个，和上面的实测值配对。规则在告警期间被上调
+        # （10 → 20）后，18.2 会被正常判为已恢复，卡片却写「18.2（阈值 10.0）
+        # 已恢复」—— 又变回自相矛盾。规则已改到别的指标上时数字配不上，退回
+        # 告警行里存的那份。
+        recovery_rule = rule_by_id.get(str(row.get("rule_id"))) or {}
+        recovery_threshold = row.get("threshold")
+        if str(recovery_rule.get("metric") or "") == recovery_metric:
+            if recovery_rule.get("threshold") is not None:
+                recovery_threshold = recovery_rule.get("threshold")
+        card = build_recovery_card(
+            row, value, at=now, threshold=recovery_threshold
+        )
         recovery_text = (
             str(row.get("target") or "-")
             + i18n.pick(" 的 ", " · ")
             + i18n.tr(str(METRIC_LABELS.get(row.get("metric"), row.get("metric"))))
             + i18n.pick(" 已恢复正常", " recovered")
         )
-        # 模板变量从本轮资源快照里取实时值：本轮实测值优先，测不到（典型：
-        # 状态型指标恢复后不再计量）再回落告警时记下的值。全部拿不到才留空，
-        # 让 render_alert_template 把不适用的行整行省略。
-        recovery_metric = str(row.get("metric") or "")
+        # 模板变量尽量取本轮资源快照里的实时值（状态、内存 / 磁盘容量）。
+        # 状态型指标没有百分比，下面会把 value_text 置空，让
+        # render_alert_template 把「当前值」那一行整行省略。
         snapshot = _snapshot_for(row, vm_resources, node_resources)
         if snapshot:
             recovery_status = str(snapshot.get("status") or "")
@@ -5141,16 +5165,16 @@ async def evaluate(owner: Optional[str] = None) -> List[Dict[str, Any]]:
             # 状态型指标没有百分比，置空省掉「离线：0.0%」这种空心行
             value_text = ""
         elif value is None:
-            try:
-                value_text = format(float(row.get("value")), ".1f")
-            except (TypeError, ValueError):
-                value_text = ""
+            # 本轮压根没测到（典型：这条指标已经从规则里删掉）。不知道就写不知道，
+            # 不能拿告警时存下的 value 顶替 —— 「18.2（阈值 10.0）已恢复」会把
+            # 一条正常恢复印成「根本没解除」。
+            value_text = "—"
         else:
             value_text = format(float(value), ".1f")
         try:
             # 阈值只给数字，单位由 {unit} 提供：模板里写 {threshold}{unit}
             threshold_text = alertmetrics.threshold_number(
-                recovery_metric, float(row.get("threshold"))
+                recovery_metric, float(recovery_threshold)
             )
         except (TypeError, ValueError):
             threshold_text = ""
@@ -5160,7 +5184,6 @@ async def evaluate(owner: Optional[str] = None) -> List[Dict[str, Any]]:
         email_cfg = chans["email"]
         # 恢复通知沿用告警那条规则上的静默 / 维护 / 渠道 / 模板：否则「告警时静默、
         # 恢复时突然发一条」会让人以为系统只发了半条链路。静默期间恢复直接清状态。
-        recovery_rule = rule_by_id.get(str(row.get("rule_id"))) or {}
         # 恢复通知按**告警当初的指标**归域：活动行里存了 notify_source，
         # 但升级前的旧行可能还是父来源，统一从 metric 重新推导才能覆盖两种数据。
         recovery_source = resource_domain(row.get("metric"))
@@ -5247,7 +5270,7 @@ async def evaluate(owner: Optional[str] = None) -> List[Dict[str, Any]]:
             "target": row.get("target"),
             "metric": row.get("metric"),
             "value": round(value, 1) if isinstance(value, (int, float)) else 0,
-            "threshold": row.get("threshold"),
+            "threshold": recovery_threshold,
             "result": "sent" if ok else "failed",
             "detail": detail,
             "kind": "recovery",

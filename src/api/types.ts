@@ -4129,7 +4129,7 @@ export interface FrpServer {
   uptime_seconds?: number | null;
   /** /frp/servers 列表附带（仅管理员）：今天被看护自动拉起过几次 */
   restarts_today?: number;
-  /** /frp/servers 列表附带（仅管理员）：最近一次失败原因（已去掉日志前缀） */
+  /** /frp/servers 列表附带（仅管理员）：当前还没恢复的失败原因（已去掉日志前缀） */
   last_error?: string;
   /** /frp/servers 列表附带：frpc 二进制是否可用（全局，每台都带一份） */
   available?: boolean;

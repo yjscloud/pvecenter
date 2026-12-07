@@ -420,3 +420,92 @@ def test_agent_down_alert(db, monkeypatch) -> None:
 
     assert len(fired) == 1
     assert fired[0]["metric"] == "agent"
+
+
+def test_recovery_reports_current_value_not_the_alarm_snapshot(
+    db, monkeypatch
+) -> None:
+    """恢复通知的「当前值」必须是回落后的实测值，不能是告警当时那份。
+
+    历史缺陷：本轮实测值只在**超阈值**时才写进 ``measured``（评估循环里
+    ``if not exceeds(...): continue``），恢复时那里永远查不到该对象，于是回落成
+    ``alert_active.value`` —— 卡片上出现「当前值 18.2 MB/s（阈值 10.0 MB/s）
+    已恢复」，看起来像告警根本没解除。
+    """
+    contexts: List[Dict[str, Any]] = []
+
+    def _node(pct: float) -> Dict[str, Any]:
+        return {
+            "type": "node",
+            "node": "pve",
+            "status": "online",
+            "cpu": pct / 100.0,
+        }
+
+    client = _Client([_node(92)])
+    _wire(monkeypatch, client, [_rule(threshold=80)], [])
+    # _wire 的假 dispatch 只记标题，这里换成连 context 一起记的版本
+    async def fake_dispatch(owner, feishu, email_cfg, title, text, card,
+                            webhook=None, context=None, source=""):
+        contexts.append(dict(context or {}))
+        return True, "已发送"
+
+    monkeypatch.setattr(alerting, "dispatch", fake_dispatch)
+
+    fired = _run(alerting.evaluate())
+    assert fired and fired[0]["value"] == pytest.approx(92.0)
+
+    # 指标回落到 20%，连续三轮正常后发恢复
+    client._resources = [_node(20)]
+    for _ in range(alerting.RECOVERY_CONFIRM_CYCLES):
+        _run(alerting.evaluate())
+
+    recovery = [ctx for ctx in contexts if ctx.get("level") == "recovery"]
+    assert recovery, "连续确认正常后应发出恢复通知"
+    assert recovery[-1]["value"] == "20.0", "恢复通知要展示回落后的实测值"
+
+    # 历史记录里也不该再是 0（取不到值时写进去的那个占位）
+    rows = _run(alerting.history(limit=10))
+    recorded = [row for row in rows if row.get("kind") == "recovery"]
+    assert recorded and recorded[0]["value"] == pytest.approx(20.0)
+
+
+def test_recovery_uses_the_threshold_in_force_now(db, monkeypatch) -> None:
+    """告警期间把阈值调高后恢复，恢复卡片上的阈值也要跟着变。
+
+    否则 92% 的读数会和旧阈值 80% 一起印在「已恢复」卡片上，还是「当前值高于
+    阈值却没在告警」的自相矛盾 —— 与恢复值取到旧快照是同一类问题。
+    """
+    contexts: List[Dict[str, Any]] = []
+
+    def _node(pct: float) -> Dict[str, Any]:
+        return {
+            "type": "node",
+            "node": "pve",
+            "status": "online",
+            "cpu": pct / 100.0,
+        }
+
+    rule = _rule(threshold=80)
+    client = _Client([_node(92)])
+    _wire(monkeypatch, client, [rule], [])
+
+    async def fake_dispatch(owner, feishu, email_cfg, title, text, card,
+                            webhook=None, context=None, source=""):
+        contexts.append(dict(context or {}))
+        return True, "已发送"
+
+    monkeypatch.setattr(alerting, "dispatch", fake_dispatch)
+
+    assert _run(alerting.evaluate())
+
+    # 告警还挂着的时候把阈值上调到 95：92% 不再算超限，恢复通知里的阈值
+    # 必须是 95，不能是告警行里那会儿记下的 80。
+    rule["threshold"] = 95
+    for _ in range(alerting.RECOVERY_CONFIRM_CYCLES):
+        _run(alerting.evaluate())
+
+    recovery = [ctx for ctx in contexts if ctx.get("level") == "recovery"]
+    assert recovery, "阈值上调后应发出恢复通知"
+    assert recovery[-1]["value"] == "92.0"
+    assert recovery[-1]["threshold"] == "95", "阈值要是这一轮生效的那个"

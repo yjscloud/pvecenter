@@ -225,6 +225,123 @@ class TestLogSummary:
         summary = frp.log_summary("default")
         assert summary["restarts_today"] == 2, "只数今天，且跨启动累计"
 
+    def test_clears_connection_error_after_relogin(self, tmp_path, monkeypatch) -> None:
+        """一次网络抖动后 frpc 自己重连成功，就不该再顶着「当前故障」。
+
+        现场：凌晨运营商重拨，03:00:49 报 ``network is unreachable``，
+        03:00:54 ``login to server success`` —— 卡片却红了一整天。
+        """
+        today = frp.time.strftime("%Y-%m-%d")
+        self._write(
+            tmp_path,
+            monkeypatch,
+            "\n".join(
+                [
+                    "=== 启动 " + today + " 03:00:30 ===",
+                    today + " 03:00:49.955 [W] [client/service.go:380] "
+                    "connect to server error: dial tcp 42.194.184.49:7001: "
+                    "connect: network is unreachable",
+                    today + " 03:00:54.404 [I] [client/service.go:389] "
+                    "login to server success, get run id [4119375eda0a5694]",
+                ]
+            ),
+        )
+        assert frp.log_summary("default")["last_error"] == ""
+
+    def test_keeps_connection_error_that_never_recovered(
+        self, tmp_path, monkeypatch
+    ) -> None:
+        today = frp.time.strftime("%Y-%m-%d")
+        self._write(
+            tmp_path,
+            monkeypatch,
+            "\n".join(
+                [
+                    "=== 启动 " + today + " 03:00:30 ===",
+                    today + " 03:00:49.955 [W] [client/service.go:380] "
+                    "connect to server error: dial tcp 10.0.0.9:7000: connect: no route to host",
+                ]
+            ),
+        )
+        assert "no route to host" in frp.log_summary("default")["last_error"]
+
+    def test_other_proxy_success_does_not_clear_the_failed_one(
+        self, tmp_path, monkeypatch
+    ) -> None:
+        """一个代理起不来，不能靠另一个代理的成功日志洗白。"""
+        today = frp.time.strftime("%Y-%m-%d")
+        self._write(
+            tmp_path,
+            monkeypatch,
+            "\n".join(
+                [
+                    "=== 启动 " + today + " 03:00:30 ===",
+                    today + " 03:00:31.000 [W] [client/control.go:172] [abc] "
+                    "[tunnel-a] start error: proxy [tunnel-a] already exists",
+                    today + " 03:00:31.200 [I] [client/control.go:174] [abc] "
+                    "[tunnel-b] start proxy success",
+                ]
+            ),
+        )
+        assert frp.log_summary("default")["last_error"] == (
+            "start error: proxy [tunnel-a] already exists"
+        )
+
+    def test_same_proxy_success_clears_its_own_error(
+        self, tmp_path, monkeypatch
+    ) -> None:
+        today = frp.time.strftime("%Y-%m-%d")
+        self._write(
+            tmp_path,
+            monkeypatch,
+            "\n".join(
+                [
+                    "=== 启动 " + today + " 03:00:30 ===",
+                    today + " 03:00:31.000 [W] [client/control.go:172] [abc] "
+                    "[tunnel-a] start error: proxy [tunnel-a] already exists",
+                    today + " 03:00:33.000 [I] [client/control.go:174] [abc] "
+                    "[tunnel-a] start proxy success",
+                ]
+            ),
+        )
+        assert frp.log_summary("default")["last_error"] == ""
+
+    def test_stale_error_is_ignored_while_process_runs(
+        self, tmp_path, monkeypatch
+    ) -> None:
+        """进程在跑、报错却早就没人刷新：说明连接是通的，别拿旧账当现状。"""
+        monkeypatch.setattr(frp, "is_running", lambda *_a, **_k: True)
+        self._write(
+            tmp_path,
+            monkeypatch,
+            "\n".join(
+                [
+                    "=== 启动 2020-01-01 08:00:00 ===",
+                    "2020-01-01 08:00:01.000 [W] [client/service.go:380] "
+                    "connect to server error: dial tcp 10.0.0.9:7000: connect: no route to host",
+                ]
+            ),
+        )
+        assert frp.log_summary("default")["last_error"] == ""
+
+    def test_stale_error_is_kept_while_process_is_down(
+        self, tmp_path, monkeypatch
+    ) -> None:
+        """进程没在跑时不套用时间窗口：这条报错正是它停下来的原因。"""
+        monkeypatch.setattr(frp, "is_running", lambda *_a, **_k: False)
+        self._write(
+            tmp_path,
+            monkeypatch,
+            "\n".join(
+                [
+                    "=== 启动 2020-01-01 08:00:00 ===",
+                    "2020-01-01 08:00:01.000 [W] [client/service.go:380] "
+                    "connect to server error: dial tcp 10.0.0.9:7000: connect: no route to host",
+                ]
+            ),
+        )
+        assert "no route to host" in frp.log_summary("default")["last_error"]
+
 
 
 class TestSingleProcessPerServer:
