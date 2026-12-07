@@ -2291,7 +2291,9 @@
 /* ------------------------------------------------------------------ 用户授权 */
 .frp-grants-grid {
   display: grid;
-  grid-template-columns: minmax(0, 380px) minmax(0, 1fr);
+  /* 左栏最多 380px；容器窄于 826px 时改按 46% 收窄。两块始终并排 ——
+     堆叠后填目标时看不见已授权的对象；同时不用固定的 380px 把右栏挤没 */
+  grid-template-columns: minmax(0, min(380px, 46%)) minmax(0, 1fr);
   align-items: start;
   gap: 22px;
   min-width: 0;
@@ -3617,10 +3619,6 @@
 @container (max-width: 1100px) {
   .frp-kpis {
     grid-template-columns: repeat(3, minmax(0, 1fr));
-  }
-
-  .frp-grants-grid {
-    grid-template-columns: minmax(0, 1fr);
   }
 
   /* 窄屏两组各占整行：读数铺满整张卡片，竖线改横线 */
