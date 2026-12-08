@@ -154,14 +154,6 @@ const WIDGET_META: WidgetMeta[] = [
     permissions: ['vm.view', 'ct.view'],
   },
   {
-    id: 'capacity',
-    nameKey: 'dashboard.widget.capacity',
-    span: 'full',
-    permissions: ['node.view'],
-    /* 磁盘写满的预测窗口是几个月量级的事，属于「运维这个集群」的判断 */
-    adminOnly: true,
-  },
-  {
     id: 'top',
     nameKey: 'dashboard.widget.top',
     span: 'full',
@@ -171,6 +163,16 @@ const WIDGET_META: WidgetMeta[] = [
        普通用户也保留这张卡：接口那侧已按归属过滤（security.visible_owner），
        他只会看到自己名下机器的排名；副标题写明「我名下」，避免误以为是全集群。 */
     permissions: ['vm.view'],
+  },
+  {
+    id: 'capacity',
+    nameKey: 'dashboard.widget.capacity',
+    span: 'full',
+    permissions: ['node.view'],
+    /* 磁盘写满的预测窗口是几个月量级的事，属于「运维这个集群」的判断。
+       排在「资源占用排行」之后：先看「此刻谁在吃资源」，再看「照这个趋势
+       还能用多久」—— 前者是当班的判断，后者是提前几个月做规划。 */
+    adminOnly: true,
   },
   {
     id: 'tasks',
@@ -1529,20 +1531,6 @@ export function Dashboard() {
       </>
     ),
 
-    /* ---- 磁盘容量预测 ---- */
-    capacity: (
-      <Suspense fallback={<ChartSkeleton height={260} />}>
-        <CapacityCard
-          forecast={capacityQuery.data}
-          loading={capacityQuery.isLoading}
-          error={capacityQuery.isError}
-          timeframe={capacityTimeframe}
-          onTimeframeChange={setCapacityTimeframe}
-          onRetry={() => void capacityQuery.refetch()}
-        />
-      </Suspense>
-    ),
-
     /* ---- Top N 资源占用排行（CPU / 内存双 Tab）---- */
     top: (
       <Card>
@@ -1637,6 +1625,20 @@ export function Dashboard() {
           )}
         </div>
       </Card>
+    ),
+
+    /* ---- 磁盘容量预测 ---- */
+    capacity: (
+      <Suspense fallback={<ChartSkeleton height={260} />}>
+        <CapacityCard
+          forecast={capacityQuery.data}
+          loading={capacityQuery.isLoading}
+          error={capacityQuery.isError}
+          timeframe={capacityTimeframe}
+          onTimeframeChange={setCapacityTimeframe}
+          onRetry={() => void capacityQuery.refetch()}
+        />
+      </Suspense>
     ),
 
     /* ---- 最近任务 ---- */

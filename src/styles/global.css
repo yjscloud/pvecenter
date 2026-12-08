@@ -367,9 +367,21 @@ a:focus:not(:focus-visible) {
 
 /* 仪表盘「集群节点 + 资源分布」：左宽右窄。
    原本写成内联 style，导致下面 768px 的塌缩规则被内联样式压住 ——
-   手机上这两块仍并排，各自只剩一百多像素。放进样式表才受媒体查询管辖。 */
+   手机上这两块仍并排，各自只剩一百多像素。放进样式表才受媒体查询管辖。
+
+   右侧给 340px 下限：「资源分布」卡内部是「圆环 | 明细」左右并排
+   （见 components.css 的 .dist-body —— 明细固定在图右边，只有手机断点
+   才拆成上下两块），卡片再窄下去，明细里的「虚拟机 · 运行中」就会被挤成
+   一字一行。宽度不够时先压左边的节点卡，两边都撑不住（≤1099px）就直接
+   上下排列：宁可让「资源分布」独占一行，也不要把它压成一条 200px 的窄条。 */
 .dashboard-split {
-  grid-template-columns: 2fr 1fr;
+  grid-template-columns: minmax(0, 2fr) minmax(340px, 1fr);
+}
+
+@media (max-width: 1099px) {
+  .dashboard-split {
+    grid-template-columns: minmax(0, 1fr);
+  }
 }
 
 /* 半宽行里的两张卡必须等高。

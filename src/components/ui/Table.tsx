@@ -205,6 +205,10 @@ function TableBodyRowInner<T>({
         {columns.map((col) => (
           <td
             key={col.key}
+            /* 列的稳定标识：窄屏卡片视图要靠它定位（列可显隐 / 拖动排序，
+               按下标写 nth-child 会在用户调过列之后就错位），见 responsive.css
+               里虚拟机 / 容器列表的重排。 */
+            data-col={col.key}
             data-label={
               col.label ??
               (typeof col.header === 'string' ? col.header : '')

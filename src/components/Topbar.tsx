@@ -193,6 +193,23 @@ export function Topbar({ onOpenMobileNav, onOpenSearch, title }: TopbarProps) {
                 <span className="user-dropdown-name">{user?.username}</span>
               </div>
               <div className="user-dropdown-divider" />
+              {/* 手机上顶栏放不下「深浅色 + 语言」这两个偏好控件（见
+                 responsive.css —— 那一排会把状态点与集群选择顶到汉堡按钮
+                 底下），改从这里进。桌面顶栏本来就常驻它们，所以这一组只在
+                 ≤767px 出现（user-menu-mobile）。 */}
+              <button
+                type="button"
+                role="menuitem"
+                className="dropdown-item user-menu-mobile"
+                onClick={() => setThemeMode(isDark ? 'light' : 'dark')}
+              >
+                {isDark ? <IconSun size={15} /> : <IconMoon size={15} />}
+                <span>{isDark ? t('topbar.themeLight') : t('topbar.themeDark')}</span>
+              </button>
+              <div className="user-menu-mobile">
+                <LanguageSelect variant="menu" />
+              </div>
+              <div className="user-dropdown-divider user-menu-mobile" />
               {/* 所有用户可用：改邮箱与密码。入口被关闭时整项不出现 */}
               {isPathDisabled('/profile', disabledPaths) ? null : (
                 <button

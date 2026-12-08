@@ -2646,6 +2646,9 @@ export function GuestListPage({ kind }: { kind: GuestKind }) {
             storageKey={`${user?.username || 'anonymous'}:guest-list:${kind}`}
             loading={guestsQuery.isLoading}
             caption={t('guestList.caption', { noun: L.noun })}
+            /* 窄屏的卡片样式按这张表单独一套（见 responsive.css 第 18 节）：
+               十几列逐格铺开太长，虚拟机 / 容器列表要按「摘要卡」重排 */
+            className="guest-table"
             mobileCards
             sort={sort}
             onSortChange={setSort}

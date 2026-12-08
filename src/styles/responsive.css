@@ -187,6 +187,42 @@
     display: none;
   }
 
+  /* 深浅色与语言在手机上收进头像菜单（见 Topbar 的 user-menu-mobile）。
+     顶栏右侧这一排（状态点 / 集群选择 / 搜索 / 通知 / 主题 / 语言 / 头像）
+     在 360px 上合计 360px 出头，而 .topbar-right 只剩 280px 左右；它又是
+     flex-end，塞不下就从**左边**溢出 —— 溢出的正是最前面几项，压在汉堡
+     按钮上（状态点与「全部集群」盖住汉堡，点不到导航）。这两个都是本机
+     偏好、随时可改，放进头像菜单不丢入口，顶栏也能回到五项。 */
+  .topbar-theme,
+  .lang-select.is-topbar {
+    display: none;
+  }
+
+  /* 头像菜单里的那两项：桌面由 layout.css 的 .user-menu-mobile 默认收起，
+     这里按各自原本的盒子还原（菜单项是 flex，分割线是 1px 的块）。 */
+  .dropdown-item.user-menu-mobile {
+    display: flex;
+  }
+
+  .user-dropdown-divider.user-menu-mobile,
+  .user-menu-mobile {
+    display: block;
+  }
+
+  /* 顶栏只剩五项，间距可以再紧一档，给集群名留出「长名字也不顶到汉堡」的余量 */
+  .topbar-right {
+    gap: 4px;
+  }
+
+  /* 兜底：其余四项（状态点 / 搜索 / 通知 / 头像）宽度固定，只有集群选择肯让 ——
+     集群名很长时（上限 104px）由它缩，而不是整排从左边溢出压住汉堡。
+     缩到只剩几像素也不至于「看不见在哪个范围」：title 与 aria-label 都还在，
+     展开下拉仍能看到完整名字。 */
+  .scope-select.is-topbar {
+    flex: 0 1 auto;
+    min-width: 0;
+  }
+
   /* 控制台状态面板：桌面上是 `absolute; right: 0`，从按钮右缘往左长。
      手机上那个按钮已经被顶栏挤到最左边（汉堡之后第一个），往左长就直接
      长到视口外面，「1/1 条连接在线」这类较长的一行左半截被裁掉。
@@ -814,24 +850,20 @@
     font-size: var(--font-size-base);
   }
 
-  /* 顶栏再挤一档：语言控件去掉球图标、保住完整语言名，头像收起展开箭头。
-     原生 select 没法用省略号截断，硬压宽度会把「English」切成「Engl」，
-     看着像坏了；图标只是装饰（title / aria-label 都还在），
-     省下的宽度刚好够放下语言名。 */
-  .lang-select.is-topbar > svg {
-    display: none;
-  }
-
-  .lang-select.is-topbar {
-    padding: 6px 4px;
-  }
-
-  .lang-select.is-topbar select {
-    max-width: 74px;
-  }
-
+  /* 顶栏在极窄屏上再挤一档：头像收起展开箭头，左右内边距与集群选择的内衬
+     各让 2px —— 320px 屏上「状态点 + 集群名 + 搜索 + 通知 + 头像」本来就
+     贴着边界，长集群名最容易把这一排顶回汉堡按钮底下。
+     语言控件在 ≤767px 已整块收进头像菜单，这里不必再为它留宽度。 */
   .user-trigger > svg {
     display: none;
+  }
+
+  .topbar {
+    padding: 0 10px;
+  }
+
+  .scope-select.is-topbar {
+    padding: 6px;
   }
 
   /* 页脚三栏在 360px 一线会挤，收紧间距并降一档字号，
@@ -1476,5 +1508,206 @@
   }
   .table-cards td[data-label=''] {
     justify-content: flex-start;
+  }
+}
+
+/* ---------------------------------------------------------------------------
+   17. 概览「资源分布」卡：手机上明细落到圆环下面
+   ---------------------------------------------------------------------------
+   桌面与平板上这张卡是「圆环 | 明细」左右并排，明细固定在圆环右边
+   （见 components.css 的 .dist-body；卡片宽度由 .dashboard-split 的 340px
+   下限兜着，最窄也有 300px 内容宽）。手机上卡片只有三百多像素，
+   并排的话圆环得缩到一百出头、明细里的「虚拟机 · 运行中」还得折成两行，
+   两边都看不清 —— 这时改回上下两块：圆环占一整行居中，明细横跨下面。
+   只在这一个断点拆开，其余宽度一律保持「右边」。 */
+@media (max-width: 767px) {
+  .dist-body {
+    flex-wrap: wrap;
+  }
+
+  .dist-chart,
+  .dist-legend {
+    flex: 1 1 100%;
+  }
+}
+
+/* ---------------------------------------------------------------------------
+   18. 虚拟机 / 容器列表：手机上的摘要卡
+   ---------------------------------------------------------------------------
+   通用的 .table-cards 是「标签在左、值在右」逐格铺开。一台机器有十五列，
+   手机上就成了一张十五行、七百多像素高的长条：勾选框自己占一行、名称与状态
+   各占一行、CPU / 内存 / 磁盘各占一行 —— 扫一眼既看不出「这是哪台机器」，
+   也看不出「它现在好不好」，只剩一片标签。
+
+   这里只给虚拟机 / 容器列表（.guest-table）换一套排法：
+     ① 勾选框 + 名称 + 系统图标 + 状态：第一行就把「哪台、什么状态」说清；
+     ② VMID / 节点 / 网络：一行小字，标签缩小靠前，不再各占一行；
+     ③ IP 独占一行 —— 复制地址是列表页最高频的动作，别把它挤在角落；
+     ④ CPU / 内存 / 磁盘：标签等宽对齐，进度条吃满剩余宽度；
+     ⑤ 运行时长 / 创建时间 / 归属 / 代管：一行灰字收尾；
+     ⑥ 操作按钮整行靠右，触控尺寸不变（见第 3 节）。
+   卡片高度从七百多像素压到三百以内，一屏能看两三台。
+
+   全部按 data-col 定位而不是 nth-child：列可以显隐、可以拖动排序
+   （见 useColumnSettings），按下标写死的话用户调过列就会整体错位。
+   --------------------------------------------------------------------------- */
+@media (max-width: 767px) {
+  /* 卡片列表没有「右边还能滑」这回事，去掉表格容器的滑动提示阴影 */
+  .guest-table {
+    box-shadow: none;
+  }
+
+  .guest-table .table-cards tbody tr {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 3px 10px;
+    padding: 12px 12px 10px;
+    margin: 0 0 10px;
+  }
+
+  .guest-table .table-cards tbody td {
+    display: flex;
+    /* 顶部对齐：有的值不止一行（归属 + 代管人），居中会让标签落在两行中间，
+       看起来像没对齐 */
+    align-items: flex-start;
+    /* 标签紧贴数值，不学通用卡片那样左右拉满 —— 这里一行是「一台机器的一条
+       事实」，拉开后标签与值隔着半张卡，反而要来回找 */
+    justify-content: flex-start;
+    gap: 6px;
+    padding: 0;
+    border: 0;
+    text-align: left;
+    white-space: normal;
+    min-width: 0;
+  }
+
+  /* 标签默认「小一号、灰一点、紧贴数值」，与下面按列设的宽度配合 */
+  .guest-table .table-cards tbody td::before {
+    flex: 0 0 auto;
+    font-size: var(--font-size-xs);
+    color: var(--text-muted);
+  }
+
+  /* ---- ① 勾选 / 名称 / 系统图标 / 状态：同一行 ---- */
+  .guest-table td[data-col='select'] {
+    order: 1;
+  }
+
+  .guest-table td[data-col='select']::before,
+  .guest-table td[data-col='name']::before,
+  .guest-table td[data-col='status']::before,
+  .guest-table td[data-col='sourceTemplate']::before,
+  .guest-table td[data-col='actions']::before {
+    display: none;
+  }
+
+  .guest-table td[data-col='name'] {
+    order: 2;
+    /* basis 给 120px 而不是 auto：按内容算的话，名字里那两个图标按钮（星标 /
+       改名）会先把这一行占满，状态徽章被顶到第二行；basis 取 0 又会把名字
+       压成 0 宽。120px 是「够放几个字」与「还留得下状态」之间的取法。 */
+    flex: 1 1 120px;
+    min-width: 96px;
+  }
+
+  .guest-table td[data-col='name'] .vm-name-cell {
+    flex: 1 1 auto;
+    min-width: 0;
+  }
+
+  /* 名称后面的星标 / 改名按钮按 32px：44px 的两个触控块会把这一行撑到 44 高，
+     还挤掉状态徽章的位置（与上面第 3 节「单元格内小图标保持 32px」同一口径）。 */
+  .guest-table .vm-name-line > .btn-icon-only {
+    width: 32px;
+    height: 32px;
+  }
+
+  .guest-table td[data-col='name'] .vm-name-text {
+    font-size: var(--font-size-md);
+    font-weight: 600;
+    /* 名字不抢满整格：星标 / 改名紧跟在名字后面，别让它们飘到卡片中间 */
+    flex: 0 1 auto;
+  }
+
+  .guest-table td[data-col='sourceTemplate'] {
+    order: 3;
+    flex: 0 0 auto;
+    align-self: flex-start;
+  }
+
+  .guest-table td[data-col='status'] {
+    order: 4;
+    flex: 0 0 auto;
+    /* 名字折成两行（还有「已锁定」这类徽标）时，状态徽章跟名字的第一行对齐，
+       而不是吊在整块的正中间 */
+    align-self: flex-start;
+  }
+
+  /* ---- ② VMID / 节点 / 网络：一行小字 ---- */
+  .guest-table td[data-col='vmid'],
+  .guest-table td[data-col='node'],
+  .guest-table td[data-col='network'] {
+    order: 5;
+    gap: 4px;
+    font-size: var(--font-size-xs);
+    /* 名字折成两行时，它们跟状态徽章一样贴第一行，不在两行名字之间吊着 */
+    align-self: flex-start;
+  }
+
+  /* ---- ③ IP：独占一行（复制地址是这一页最高频的动作） ---- */
+  .guest-table td[data-col='ip'] {
+    order: 6;
+    flex: 1 1 100%;
+  }
+
+  /* 地址栏里那枚「改地址」铅笔：44px 会把这一行撑到 44 高，地址还因此被居中，
+     比标签低一截。与第 3 节「单元格内小图标 32px」同一口径。 */
+  .guest-table .ip-cell .btn-icon-only {
+    width: 32px;
+    height: 32px;
+  }
+
+  /* ---- ④ 资源读数：一行一项，标签等宽，进度条吃满 ---- */
+  .guest-table td[data-col='cpu'],
+  .guest-table td[data-col='mem'],
+  .guest-table td[data-col='disk'] {
+    order: 7;
+    flex: 1 1 100%;
+    padding: 1px 0;
+  }
+
+  .guest-table td[data-col='cpu']::before,
+  .guest-table td[data-col='mem']::before,
+  .guest-table td[data-col='disk']::before {
+    flex: 0 0 34px;
+  }
+
+  /* 进度条原本写死 106 / 130px（那是桌面按列宽算的），卡片里让它跟标签一起
+     吃满整行 —— 宽度是行内样式，只能 !important 覆盖 */
+  .guest-table td[data-col='cpu'] .inline-meter,
+  .guest-table td[data-col='mem'] .inline-meter {
+    flex: 1 1 auto;
+    width: auto !important;
+  }
+
+  /* ---- ⑤ 运行时长 / 创建时间 / 归属：一行灰字收尾 ---- */
+  .guest-table td[data-col='uptime'],
+  .guest-table td[data-col='created'],
+  .guest-table td[data-col='owner'] {
+    order: 8;
+    gap: 4px;
+    font-size: var(--font-size-xs);
+    color: var(--text-muted);
+  }
+
+  /* ---- ⑥ 操作：整行靠右 ----
+     选择器要带上 .table-cards tbody 才压得住上面那条通用 td 规则
+     （「标签左、值右」那条把 justify-content 写成了 flex-start）。 */
+  .guest-table .table-cards tbody td[data-col='actions'] {
+    order: 9;
+    flex: 1 1 100%;
+    justify-content: flex-end;
+    margin-top: 4px;
   }
 }
