@@ -38,6 +38,7 @@ from .. import (
     sshremote,
     spec_change,
     store,
+    template_visibility,
     vmconfig,
 )
 from ..config import settings
@@ -1568,6 +1569,14 @@ async def _create_vm_core(
     归属、审计、通知、创建时间、克隆覆盖全部留在这条路径上，避免批量版本成为
     第二套实现而慢慢长歪。
     """
+    # 已下线模板：普通用户直接调接口也不能克隆；管理员不受限制。
+    if payload.clone_from and not template_visibility.can_bypass(user):
+        if await template_visibility.is_hidden(
+            connection_id=_op_connection(),
+            node=payload.clone_from.node,
+            vmid=payload.clone_from.vmid,
+        ):
+            raise HTTPException(status_code=403, detail="该模板已下线，暂不可用")
     # 批量入口的额度是「总量预检」，逐台的容量冲突只有到这里才知道；单台入口
     # 在前面已查过一次，这里走 60 秒缓存，不会多打一次 PVE。
     await _ensure_spec_disk_fits(payload, client)

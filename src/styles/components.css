@@ -32,6 +32,13 @@
   cursor: not-allowed;
 }
 
+.btn-xs {
+  height: 24px;
+  padding: 0 8px;
+  gap: 4px;
+  font-size: var(--font-size-xs);
+}
+
 .btn-sm {
   height: 28px;
   padding: 0 10px;
@@ -136,6 +143,20 @@
   border-color: color-mix(in srgb, var(--danger) 88%, #000);
 }
 
+/* --- warning ---
+   介于「常规」与「删除」之间的动作（如模板下线）：有明确的警示色，
+   但不抢删除的红色。只在需要「看得见的风险」时才用。 */
+.btn-warning {
+  background: var(--warning-dim);
+  border-color: color-mix(in srgb, var(--warning) 42%, transparent);
+  color: var(--warning);
+  font-weight: 600;
+}
+.btn-warning:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--warning) 20%, transparent);
+  border-color: var(--warning);
+}
+
 /* --- ghost --- */
 .btn-ghost {
   background: transparent;
@@ -185,6 +206,16 @@
 .btn-icon-only.btn-danger:hover:not(:disabled) {
   background: var(--danger-dim);
   color: var(--danger);
+}
+
+.btn-icon-only.btn-warning {
+  color: var(--warning);
+  background: transparent;
+  border-color: transparent;
+}
+.btn-icon-only.btn-warning:hover:not(:disabled) {
+  background: var(--warning-dim);
+  color: var(--warning);
 }
 
 .btn-icon-only.btn-primary {
@@ -4281,6 +4312,20 @@ body.is-col-resizing * {
   align-items: center;
   gap: 2px;
   justify-content: flex-end;
+}
+
+/* 模板页的操作列：默认 2px 间距把「查看详情」和「下线」挤在一起，两个都是
+   小图标按钮时最容易点错。这里放宽到 6px，并给危险分组再多留一点呼吸。
+   允许换行：英文标签比中文长，宁可多占一行，也不能把「下线」裁掉。 */
+.tpl-actions {
+  gap: 6px;
+  flex-wrap: wrap;
+  row-gap: 4px;
+}
+
+.tpl-actions .row-actions-split {
+  margin-left: 4px;
+  padding-left: 10px;
 }
 
 /* 状态单元格：状态徽章 +（任务进行中时）操作锁徽章。
@@ -12915,6 +12960,22 @@ button.pbs-task-row:focus-visible {
   font-size: 13px;
   font-weight: 600;
   color: var(--text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* 名称 + 「已下线」徽标排在同一行：徽标贴着名字（与已选摘要卡一致），
+   不再落到行尾标签列。省略号交给内层文本 —— 名字再长也挤不掉徽标。 */
+.os-row-name-flex {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.os-row-name-flex .os-row-name-text {
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;

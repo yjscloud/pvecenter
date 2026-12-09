@@ -906,7 +906,8 @@ export function LxcDetail() {
               {t('specChange.action')}
             </Button>
           ) : null}
-          {running ? (
+          {/* 模板是克隆底图，PVE 不允许启动；详情页对模板不摆电源操作 */}
+          {running && !ct.template ? (
             <>
               <Button
                 variant="secondary"
@@ -950,7 +951,7 @@ export function LxcDetail() {
                 {t('lxcDetail.tabConsole')}
               </Button>
             </>
-          ) : (
+          ) : ct.template ? null : (
             <Button
               variant="primary"
               icon={<IconPlay size={15} />}

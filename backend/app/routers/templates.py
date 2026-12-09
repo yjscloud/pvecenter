@@ -36,6 +36,7 @@ from .. import (
     quota,
     security,
     store,
+    template_visibility,
     vmconfig,
 )
 from ..formatters import pve_flag
@@ -58,6 +59,7 @@ from ..schemas import (
     TemplateClone,
     TemplateFromImage,
     TemplateFromVm,
+    TemplateVisibilityUpdate,
 )
 
 router = APIRouter(prefix="/api", tags=["templates"])
@@ -91,6 +93,41 @@ def _raise(exc: ProxmoxError) -> None:
     raise HTTPException(
         status_code=exc.status_code if exc.status_code < 600 else 500,
         detail=exc.message,
+    )
+
+
+def _check_include_hidden(user: Dict[str, Any], include_hidden: bool) -> bool:
+    """``include_hidden`` 只有模板管理员能用；普通用户传了就 403。
+
+    单测会直接调用路由函数，这时默认值还是 FastAPI 的 ``Query`` 对象而不是
+    ``bool``；先收敛成布尔，避免把「默认参数」误当成「显式请求全量」。
+    """
+    include_hidden = include_hidden is True
+    if include_hidden and not template_visibility.can_bypass(user):
+        raise HTTPException(
+            status_code=403,
+            detail="只有模板管理员可以查看已下线模板",
+        )
+    return include_hidden
+
+
+async def _apply_visibility(
+    rows: List[Dict[str, Any]],
+    user: Dict[str, Any],
+    include_hidden: bool,
+    guest_type: Optional[str] = None,
+) -> List[Dict[str, Any]]:
+    """补 ``hidden`` 标记并按权限过滤。
+
+    默认请求（``include_hidden=False``）只过滤、不改变响应形状：已下线项被
+    移除，其余行不带 ``hidden`` 字段。管理员显式请求全量时才补 ``hidden``，
+    前端据此显示「已下线」提示。
+
+    调用方负责先复制缓存里的行（``dict(item)``）：这个函数会原地写 ``hidden``，
+    直接改缓存对象会把上一个请求的可见性结果带给下一个请求。
+    """
+    return await template_visibility.apply(
+        rows, include_hidden=include_hidden, guest_type=guest_type
     )
 
 
@@ -214,6 +251,10 @@ async def list_templates(
         default=None, pattern="^(qemu|lxc)$",
         description="只列某一类模板：qemu（虚拟机）或 lxc（容器）；不传则两类都返回",
     ),
+    include_hidden: bool = Query(
+        False,
+        description="包含已下线模板（仅 template.manage）；普通用户传了会 403",
+    ),
     user: Dict[str, Any] = Depends(security.require_permission("template.view")),
 ) -> List[Dict[str, Any]]:
     """Cluster-wide templates (VMs and containers), aggregated across every saved PVE host.
@@ -227,6 +268,7 @@ async def list_templates(
     ``guest_type`` 用来按类型收窄：**虚拟机克隆只该看到虚拟机模板**（容器模板
     克隆出来的是容器，放进虚拟机的克隆源里选了必然失败），模板页则两类都要。
     """
+    include_hidden = _check_include_hidden(user, include_hidden)
     requested = requested_connection()
     if requested:
         # 指定了连接：只查那一台，但仍要带上它的名称/ID，前端据此区分归属
@@ -337,7 +379,7 @@ async def list_templates(
         _raise(failure)
 
     output.sort(key=lambda t: (str(t.get("connection_name") or ""), t.get("vmid") or 0))
-    return output
+    return await _apply_visibility(output, user, include_hidden)
 
 
 # --------------------------------------------------- 快速部署默认镜像（面板侧）
@@ -348,6 +390,10 @@ async def list_featured_templates(
         pattern="^(qemu|lxc)$",
         description="qemu = 虚拟机模板；lxc = 容器系统模板（vztmpl 文件）",
     ),
+    include_hidden: bool = Query(
+        False,
+        description="包含已下线模板（仅 template.manage）；普通用户传了会 403",
+    ),
     user: Dict[str, Any] = Depends(security.require_permission("template.view")),
 ) -> Dict[str, Any]:
     """快速部署首屏要显示的镜像集合。
@@ -356,11 +402,18 @@ async def list_featured_templates(
     系统模板页勾选的子集。配置为空 = 没配过，前端按现有规则自动显示；
     不要把它理解成「一个都不显示」。
 
+    已下线模板不再出现在普通用户的推荐里；管理员传 ``include_hidden`` 后
+    仍能拿到，条目上带 ``hidden=true``，供前端显示「已下线」提示。
+
     返回条目里的 ``key`` 是镜像聚合键；身份是 ``connection_id + node + vmid``
     （qemu）或 ``connection_id + node + volid``（lxc）。读取只需要
     ``template.view``：普通用户本来就能看到模板。
     """
-    return {"templates": await quick_templates.get_featured(kind)}
+    include_hidden = _check_include_hidden(user, include_hidden)
+    entries = await quick_templates.get_featured(kind)
+    return {
+        "templates": await _apply_visibility(entries, user, include_hidden, kind)
+    }
 
 
 @router.put("/templates/featured")
@@ -399,6 +452,58 @@ async def put_featured_templates(
     return {"templates": saved}
 
 
+# ------------------------------------------------------ 模板上下架（可见性）
+@router.get("/templates/visibility")
+async def list_template_visibility(
+    guest_type: Optional[str] = Query(
+        default=None, pattern="^(qemu|lxc)$",
+        description="只看某一类；不传则两类都返回",
+    ),
+    user: Dict[str, Any] = Depends(security.require_permission("template.manage")),
+) -> Dict[str, Any]:
+    """已下线模板清单（含 PVE 里已删除的失效条目）。
+
+    模板页用它标记「已下线」并做失效清理；普通用户没有 ``template.manage``，
+    看不到这份清单。
+    """
+    entries = await template_visibility.list_entries(guest_type)
+    return {"templates": entries}
+
+
+@router.put("/templates/visibility")
+async def put_template_visibility(
+    payload: TemplateVisibilityUpdate,
+    request: Request,
+    user: Dict[str, Any] = Depends(security.require_permission("template.manage")),
+) -> Dict[str, Any]:
+    """批量上线 / 下线模板。
+
+    只改面板侧的可见性：不删除 PVE 模板、不改模板配置、不影响已创建的机器。
+    ``hidden=false`` 是「上线」，实现上是删除记录；表里只保留已下线条目。
+    """
+    saved = await template_visibility.set_entries(
+        payload.templates,
+        reason=payload.reason,
+        updated_by=str(user.get("username") or ""),
+    )
+    offline = [item for item in payload.templates if item.hidden]
+    online = [item for item in payload.templates if not item.hidden]
+    await security.audit(
+        request,
+        user,
+        "template.visibility",
+        target="template-visibility",
+        result="success",
+        detail={
+            "offline": len(offline),
+            "online": len(online),
+            "names": [item.name for item in offline[:8]],
+            "reason": payload.reason,
+        },
+    )
+    return {"templates": saved}
+
+
 #: 容器系统模板的缓存时长（秒）。模板文件是人工上传的低频对象，60 秒足够；
 #: 换来的是「重复打开新建容器向导」不再每次扫盘。
 VZTMPL_TTL = 60.0
@@ -411,6 +516,10 @@ IMAGES_TTL = 30.0
 @router.get("/templates/vztmpl")
 async def list_ct_system_templates(
     fresh: bool = Query(False, description="绕过 60 秒缓存，立刻重新扫描存储"),
+    include_hidden: bool = Query(
+        False,
+        description="包含已下线模板（仅 template.manage）；普通用户传了会 403",
+    ),
     user: Dict[str, Any] = Depends(security.require_permission("template.view")),
 ) -> List[Dict[str, Any]]:
     """所有节点上可用的**容器系统模板**（``vztmpl``），跨连接聚合。
@@ -435,6 +544,7 @@ async def list_ct_system_templates(
     **两份不同的文件**，必须都保留 —— 所以「卷的标识里要不要带节点」取决于这个
     存储是不是共享的，这也是这里必须读 ``shared`` 字段的原因。
     """
+    include_hidden = _check_include_hidden(user, include_hidden)
     targets: List[Any] = collection_targets()
     # 结果只按连接集合分档（这个接口不按用户 / 作用域过滤，口径是「全平台」），
     # 连接增删会直接改变 key，不会拿旧连接的模板糊弄人。
@@ -447,9 +557,13 @@ async def list_ct_system_templates(
         # 同步 DB 读（连接配置），而它本来就是这次请求已经算好的东西。
         return await _scan_vztmpl(targets)
 
-    return await pvecache.cached(
+    cached = await pvecache.cached(
         f"templates:vztmpl:{ids or '-'}", VZTMPL_TTL, _factory, fresh=fresh
     )
+    # 缓存对象被所有用户共享：必须逐条复制再写 hidden，否则管理员看到的
+    # 标记会留在缓存里，被下一个普通用户的请求读到。
+    rows = [dict(item) for item in cached]
+    return await _apply_visibility(rows, user, include_hidden, quick_templates.KIND_LXC)
 
 
 async def _scan_vztmpl(targets: List[Any]) -> List[Dict[str, Any]]:
@@ -941,6 +1055,13 @@ async def clone_template(
 ) -> Dict[str, Any]:
     """Deploy a new VM from a template with cloud-init personalisation."""
     await _bind_source_connection(user, payload.source_node, payload.source_vmid)
+    # 已下线模板：普通用户直接调接口也不能克隆；管理员不受限制。
+    if not template_visibility.can_bypass(user) and await template_visibility.is_hidden(
+        connection_id=_op_connection(),
+        node=payload.source_node,
+        vmid=payload.source_vmid,
+    ):
+        raise HTTPException(status_code=403, detail="该模板已下线，暂不可用")
     # 源标识来自请求体，路由级依赖帮不上忙。模板是共享资源（多数没有归属记录），
     # 所以只拦「明确属于别人的源」—— 否则普通用户部署公共模板会被打成 404。
     await guestguard.require_guest_object_if_owned(

@@ -269,6 +269,14 @@ export function SystemTemplatePicker({
                 {selected.name}
               </strong>
               {version ? <span className="os-current-ver">v{version}</span> : null}
+              {selected.hidden ? (
+                <span
+                  className="os-row-tag is-warn"
+                  title={t('templatePicker.offlineHint')}
+                >
+                  {t('templatePicker.offlineBadge')}
+                </span>
+              ) : null}
             </div>
             <div className="os-current-meta">
               {osFamilyLabel(family, t)}
@@ -344,12 +352,25 @@ export function SystemTemplatePicker({
         <span className="os-row-logo">
           <OsLogo family={family} size="table" />
         </span>
-        <span className="os-row-name" title={item.name}>
-          {item.name}
-          {/* 窄屏（≤840px）第三列会整列收起：副本行不能因此变成两行一模一样的
-              名字，节点跟在名称后面；宽屏由「适用场景」那一列显示，不再重复。 */}
-          {variant && item.node ? (
-            <span className="os-row-variant-node"> · {item.node}</span>
+        <span className="os-row-name os-row-name-flex" title={item.name}>
+          <span className="os-row-name-text">
+            {item.name}
+            {/* 窄屏（≤840px）第三列会整列收起：副本行不能因此变成两行一模一样的
+                名字，节点跟在名称后面；宽屏由「适用场景」那一列显示，不再重复。 */}
+            {variant && item.node ? (
+              <span className="os-row-variant-node"> · {item.node}</span>
+            ) : null}
+          </span>
+          {/* 已下线：管理员仍可选择，但必须一眼看出它不会出现在普通用户那边。
+              徽标贴着名称（与已选摘要卡一致），不放在行尾标签列 —— 那一列是
+              VMID / 标签，离名称隔了两列，扫读时对不上号。 */}
+          {item.hidden ? (
+            <span
+              className="os-row-tag is-warn"
+              title={t('templatePicker.offlineHint')}
+            >
+              {t('templatePicker.offlineBadge')}
+            </span>
           ) : null}
         </span>
         {/* 版本列已去掉：名字里本来就有 v11 / v24，再列一列只是把同一句话写两遍 */}

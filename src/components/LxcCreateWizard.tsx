@@ -208,6 +208,8 @@ export function LxcCreateWizard({
   const t = useT();
   const toast = useToast();
   const { isAdmin, hasPermission } = useAuth();
+  /* 管理员仍能看到已下线模板并选择；普通用户由后端过滤。 */
+  const canSeeHiddenTemplates = hasPermission('template.manage');
   const runner = useTaskRunner();
   const queryClient = useQueryClient();
 
@@ -436,8 +438,14 @@ export function LxcCreateWizard({
   }, [open, nodesQuery.data, form.node]);
 
   const templatesQuery = useQuery({
-    queryKey: ['lxc-templates', targetConn, form.node],
-    queryFn: () => lxcApi.templates(form.node, targetConn),
+    queryKey: [
+      'lxc-templates',
+      targetConn,
+      form.node,
+      canSeeHiddenTemplates ? 'withHidden' : 'visible',
+    ],
+    queryFn: () =>
+      lxcApi.templates(form.node, targetConn, canSeeHiddenTemplates),
     enabled: open && Boolean(targetConn) && Boolean(form.node),
     staleTime: 60_000,
   });

@@ -185,6 +185,7 @@ export const zhCompute = {
   'vmMore.resetPassword': '重置用户口令',
   'vmMore.assignOwner': '指派归属',
   'vmMore.deleteVm': '删除虚拟机',
+  'vmMore.deleteTemplate': '删除模板',
 
   /* ------------------------------------------------- 电源动作（通用） */
   'power.start': '启动',
@@ -741,6 +742,9 @@ export const zhCompute = {
   'templatePicker.vmLocalStorage': '磁盘在本地存储 {storages} 上，不随节点共享',
   'templatePicker.ctLabel': '系统模板',
   'templatePicker.ctHint': '来自节点上内容类型含 vztmpl 的存储',
+  'templatePicker.offlineBadge': '已下线',
+  'templatePicker.offlineHint':
+    '该模板已下线，普通用户不可见；管理员仍可使用。',
   'templatePicker.ctEmptyOnNode':
     '节点 {node} 上还没有系统模板。系统模板存在节点的存储里，不跨节点共享 —— 换一台节点，或先在该节点的存储里下载一份模板。',
   'templatePicker.templateName': '模板 {vmid}',
@@ -940,6 +944,7 @@ export const zhCompute = {
   'templates.colMem': '内存',
   'templates.colDisk': '磁盘',
   'templates.colTags': '标签',
+  'templates.colFeatured': '快速部署',
   'templates.colActions': '操作',
   /* ---- 快速部署默认镜像 ----
      星标只决定「快速部署首屏出现哪些卡」，不决定顺序；顺序永远按系统盘容量
@@ -956,6 +961,24 @@ export const zhCompute = {
   'templates.featuredCleared': '已清空快速部署默认镜像',
   'templates.featuredPrune': '清理失效项（{n}）',
   'templates.featuredPruned': '已清理失效的默认镜像',
+  /* ---- 模板上下线 ---- */
+  'templates.offlineBadge': '已下线',
+  'templates.offlineHint': '该模板已下线，普通用户不可见；你仍可查看和使用。',
+  'templates.offlineFilter': '只看已下线（{n}）',
+  'templates.offlineFilterHint': '已下线模板不会出现在普通用户的创建列表里；管理员仍可查看和使用。',
+  'templates.offlinePrune': '清理失效下线记录（{n}）',
+  'templates.offlinePruned': '已清理失效的下线记录',
+  'templates.offlineSaved': '已下线该模板',
+  'templates.onlineSaved': '已上线该模板',
+  'templates.offlineSaveFailed': '模板上下线保存失败',
+  'templates.offlineAction': '下线（对普通用户隐藏）',
+  'templates.onlineAction': '重新上线',
+  'templates.offlineActionShort': '下线',
+  'templates.onlineActionShort': '上线',
+  'templates.offlineConfirmTitle': '下线这个模板？',
+  'templates.offlineConfirmBody':
+    '下线后，普通用户在模板列表、快速部署和创建向导里都看不到「{name}」，也无法用它新建或克隆；管理员仍可查看和使用。模板本身不会被删除，已创建的机器不受影响，随时可以重新上线。',
+  'templates.offlineConfirmOk': '确认下线',
   'templates.featuredSaved': '快速部署默认镜像已更新',
   'templates.featuredSaveFailed': '保存快速部署默认镜像失败',
   'templates.coresValue': '{count} 核',

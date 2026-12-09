@@ -85,6 +85,9 @@ TABLES = (
     "panel_scoped_settings",
     "audit_log",
     "settings",
+    # 模板上下线：不清的话上一条用例下线的模板会跟到下一条用例，
+    # 「默认全部可见」这类断言就会误判。
+    "template_visibility",
     "resource_owner",
     # 运维代管（P2-7）：与归属同源，留着会让下一条用例里的账号「凭空代管」别人的机器
     "resource_steward",

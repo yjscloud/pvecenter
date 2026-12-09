@@ -594,6 +594,9 @@ export function VmDetail() {
   const frozen = vm.status === 'paused' || vm.status === 'suspended';
   const busy = isTransient(vm.status) || Boolean(vm.lock);
   const noWrite = !canPower || busy;
+  /* 模板是「用来克隆的底图」，不是可运行的机器：PVE 本身也拒绝启动模板。
+     详情页因此不摆电源操作 —— 摆一个点了必定失败的按钮只会让人以为面板坏了。 */
+  const isTemplate = Boolean(vm.template);
 
   /* Guest Agent 三态：区分「没开」「开了但没回话」「开着且正常」。
      以前只看 agent_available，配置开了却没回复时会显示成「不可用」，
@@ -687,7 +690,7 @@ export function VmDetail() {
         </div>
 
         <div className="detail-actions">
-          {stopped ? (
+          {stopped && !isTemplate ? (
             <Button
               variant="primary"
               icon={<IconPlay size={15} />}
@@ -697,7 +700,7 @@ export function VmDetail() {
               {t('power.start')}
             </Button>
           ) : null}
-          {running ? (
+          {running && !isTemplate ? (
             <>
               <Button
                 variant="secondary"
@@ -925,12 +928,17 @@ export function VmDetail() {
           setDeleting(true);
           try {
             await runner.run(vmsApi.delete(node, vmid, true), {
-              title: t('vmDetail.deleteTask', { name: vm.name || vmid }),
+              title: isTemplate
+                ? t('templates.deleteTask', { name: vm.name || vmid })
+                : t('vmDetail.deleteTask', { name: vm.name || vmid }),
               node,
               invalidate: [
                 ['vms'],
                 ['cluster'],
                 ['storages'],
+                /* 删的是模板时要让模板页 / 模板选择器的缓存一起失效，
+                   否则返回列表还看得到这张已经不存在的模板 */
+                ...(isTemplate ? [['templates']] : []),
                 /* 这台机器若登记成了受管主机，后端已清掉四套安全数据；页面
                    缓存不失效的话，切回安全页还会看到它。 */
                 ['ports'],
@@ -941,21 +949,30 @@ export function VmDetail() {
               destructive: true,
             });
             setDeleteOpen(false);
-            navigate('/vms');
+            navigate(isTemplate ? '/templates' : '/vms');
           } finally {
             setDeleting(false);
           }
         }}
-        title={t('vmDetail.deleteTitle')}
+        title={isTemplate ? t('templates.deleteTitle') : t('vmDetail.deleteTitle')}
         danger
         confirmText={t('common.delete')}
         loading={deleting}
         requireText={vm.name || String(vmid)}
         message={
-          <>
-            {t('vmDetail.deleteSoon')} <strong>{vm.name || `VM ${vmid}`}</strong>
-            {t('vmDetail.deleteTail', { vmid })}
-          </>
+          isTemplate ? (
+            <>
+              {t('templates.deleteBodyPre')}
+              <strong>{vm.name || `VM ${vmid}`}</strong>
+              {t('templates.deleteBodyTail', { vmid })}
+            </>
+          ) : (
+            <>
+              {t('vmDetail.deleteSoon')}{' '}
+              <strong>{vm.name || `VM ${vmid}`}</strong>
+              {t('vmDetail.deleteTail', { vmid })}
+            </>
+          )
         }
       />
     </div>

@@ -191,6 +191,7 @@ export const enCompute: Partial<Record<MessageKey, string>> = {
   'vmMore.resetPassword': 'Reset guest password',
   'vmMore.assignOwner': 'Assign owner',
   'vmMore.deleteVm': 'Delete virtual machine',
+  'vmMore.deleteTemplate': 'Delete template',
 
   /* ----------------------------------------------------------- Snapshots */
   'snapshots.title': 'Snapshots',
@@ -1099,6 +1100,9 @@ export const enCompute: Partial<Record<MessageKey, string>> = {
   'templatePicker.vmLocalStorage': 'disks are on local storage {storages}, which is not shared across nodes',
   'templatePicker.ctLabel': 'OS template',
   'templatePicker.ctHint': 'Comes from storage on the node whose content type includes vztmpl',
+  'templatePicker.offlineBadge': 'Offline',
+  'templatePicker.offlineHint':
+    'This template is offline and hidden from regular users; admins can still use it.',
   'templatePicker.ctEmptyOnNode':
     'Node {node} has no OS templates. They live on that node\u2019s storage and are not shared across nodes \u2014 pick another node, or download one onto this node first.',
   'templatePicker.templateName': 'Template {vmid}',
@@ -1298,6 +1302,7 @@ export const enCompute: Partial<Record<MessageKey, string>> = {
   'templates.colMem': 'Memory',
   'templates.colDisk': 'Disk',
   'templates.colTags': 'Tags',
+  'templates.colFeatured': 'Quick Deploy',
   'templates.colActions': 'Actions',
   /* ---- Featured images for Quick Deploy ---- */
   'templates.featuredAdd': 'Show in Quick Deploy',
@@ -1312,6 +1317,24 @@ export const enCompute: Partial<Record<MessageKey, string>> = {
   'templates.featuredCleared': 'Quick Deploy defaults cleared',
   'templates.featuredPrune': 'Remove stale ({n})',
   'templates.featuredPruned': 'Stale Quick Deploy defaults removed',
+  /* ---- Template visibility ---- */
+  'templates.offlineBadge': 'Offline',
+  'templates.offlineHint': 'This template is offline and hidden from regular users; you can still view and use it.',
+  'templates.offlineFilter': 'Offline only ({n})',
+  'templates.offlineFilterHint': 'Offline templates are hidden from regular users’ creation lists; admins can still view and use them.',
+  'templates.offlinePrune': 'Remove stale offline records ({n})',
+  'templates.offlinePruned': 'Stale offline records removed',
+  'templates.offlineSaved': 'Template taken offline',
+  'templates.onlineSaved': 'Template brought back online',
+  'templates.offlineSaveFailed': 'Failed to update template visibility',
+  'templates.offlineAction': 'Take offline (hide from regular users)',
+  'templates.onlineAction': 'Bring back online',
+  'templates.offlineActionShort': 'Take offline',
+  'templates.onlineActionShort': 'Bring online',
+  'templates.offlineConfirmTitle': 'Take this template offline?',
+  'templates.offlineConfirmBody':
+    'Once offline, “{name}” disappears from regular users’ template list, Quick Deploy and creation wizards, and cannot be used for new VMs or clones. Admins can still view and use it. The template itself is not deleted, existing machines are unaffected, and you can bring it back online at any time.',
+  'templates.offlineConfirmOk': 'Take offline',
   'templates.featuredSaved': 'Quick Deploy defaults updated',
   'templates.featuredSaveFailed': 'Failed to save Quick Deploy defaults',
   'templates.coresValue': '{count} cores',

@@ -3684,6 +3684,19 @@
   white-space: nowrap;
 }
 
+/* 已下线：管理员在快速部署首屏仍能看到并选择，但必须一眼看出普通用户不可见 */
+.quick-image-offline {
+  flex: none;
+  padding: 1px 5px;
+  border-radius: 3px;
+  background: var(--warning-dim);
+  color: var(--warning);
+  font-size: 10px;
+  font-weight: var(--font-weight-semibold);
+  line-height: 1.5;
+  white-space: nowrap;
+}
+
 /* 勾选圆点与规格卡共用，定义见上方 .quick-spec-card-check */
 
 /* 读数行与规格卡的「用途说明」同一套排版：12px、1.55 行高、两行封顶、

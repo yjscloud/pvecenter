@@ -3068,12 +3068,15 @@
   opacity: 0.7;
 }
 
-/* 卡片网格：min(100%, 300px) 让窗口比 300px 还窄时按 100% 走 ——
-   否则 auto-fill 会照着最小值把卡片撑开，整页跟着横向滚动。 */
+/* 卡片网格：min(100%, 270px) 让窗口比 270px 还窄时按 100% 走 ——
+   否则 auto-fill 会照着最小值把卡片撑开，整页跟着横向滚动。
+   270px 是「主操作 + 四个图标动作排一行」的最低舒适宽度：再窄这一排就会折行。 */
 .tpl-grid {
   display: grid;
   gap: 14px;
-  grid-template-columns: repeat(auto-fill, minmax(min(100%, 300px), 1fr));
+  /* 行内卡片等高（默认 stretch）：同一排的卡片底边对齐，但不强行拉成正方形 ——
+     内容少的卡片只补一点空隙，不会在中间留出一大块白。 */
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 270px), 1fr));
 }
 
 .tpl-card {
@@ -3123,25 +3126,6 @@
 /* 标题右侧的徽章不参与收缩：名字再长，也应该由名字去省略号 */
 .tpl-card-head > .badge {
   flex: none;
-}
-
-/* 快速部署默认镜像的星标：选中时星形填色，一眼能扫出哪些卡已勾选 */
-.tpl-card-head > .tpl-feature-toggle {
-  flex: none;
-}
-
-.tpl-feature-toggle {
-  color: var(--text-muted);
-}
-
-.tpl-feature-toggle:hover:not(:disabled),
-.tpl-feature-toggle.is-on {
-  color: var(--accent);
-  background: var(--accent-dim);
-}
-
-.tpl-feature-toggle.is-on svg {
-  fill: currentColor;
 }
 
 /* 工具栏里的默认镜像摘要：紧跟类型页签，做成一枚紧凑胶囊。
@@ -3199,6 +3183,82 @@
   white-space: nowrap;
 }
 
+/* 卡片 / 列表里的「快速部署」开关：一枚胶囊。
+   默认（列表）= 灰描边低调胶囊；卡片里加 .is-emphasis，升为实心强调色，
+   成为该卡唯一的主操作。已加入时两种都回落到浅底 + 实心星（状态色），
+   避免「已生效」还一直喊「点我」。 */
+.tpl-featured-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex: none;
+  height: 26px;
+  padding: 0 9px;
+  border: 1px solid var(--border-muted);
+  border-radius: var(--radius-pill);
+  background: transparent;
+  color: var(--text-muted);
+  font-family: inherit;
+  font-size: var(--font-size-xs);
+  font-weight: 500;
+  line-height: 1;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: color var(--transition), background var(--transition),
+    border-color var(--transition);
+}
+
+.tpl-featured-toggle:hover:not(:disabled),
+.tpl-featured-toggle.is-on {
+  color: var(--accent);
+  border-color: var(--accent-border);
+  background: var(--accent-dim);
+}
+
+.tpl-featured-toggle.is-on {
+  font-weight: 600;
+}
+
+.tpl-featured-toggle:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.tpl-featured-toggle:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+/* 卡片主操作：同一枚胶囊放大到 28px（与同排按钮等高）。
+   颜色表达的是「状态」而不是「可点击」：
+   未加入 = 强调色描边（空心），已加入 = 实心强调色 —— 一眼能看出有没有设。 */
+.tpl-featured-toggle.is-emphasis {
+  gap: 6px;
+  height: 28px;
+  padding: 0 10px;
+  font-size: var(--font-size-sm);
+  font-weight: 600;
+  background: transparent;
+  border-color: var(--accent-border);
+  color: var(--accent);
+}
+
+.tpl-featured-toggle.is-emphasis:hover:not(:disabled) {
+  background: var(--accent-dim);
+  border-color: var(--accent);
+}
+
+.tpl-featured-toggle.is-emphasis.is-on {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #fff;
+}
+
+.tpl-featured-toggle.is-emphasis.is-on:hover:not(:disabled) {
+  background: var(--accent-hover);
+  border-color: var(--accent-hover);
+}
+
 /* 卡片头像：38×38 的浅家族色方块，里面嵌 26×26 的官方 logo（见 .os-logo-card）。
    方块本身不画字母 —— 文字只在 logo 缺席时由 .os-logo-fallback 回退出来。 */
 .tpl-os-mark {
@@ -3239,11 +3299,12 @@
   white-space: nowrap;
 }
 
-/* 规格三格：用浅底小块把数值托起来，比「大号数字平铺」在小卡片里更抗挤 */
+/* 规格三格：用浅底小块把数值托起来，比「大号数字平铺」在小卡片里更抗挤。
+   64px 起：方形卡片收窄到 260px 时仍能排满三格，不会掉成两行。 */
 .tpl-card-specs {
   display: grid;
   gap: 8px;
-  grid-template-columns: repeat(auto-fit, minmax(72px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(64px, 1fr));
 }
 
 .tpl-spec {
@@ -3272,19 +3333,6 @@
   white-space: nowrap;
 }
 
-.tpl-card-meta-line {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  flex-wrap: wrap;
-  font-size: 11.5px;
-  color: var(--text-muted);
-}
-
-.tpl-dot {
-  opacity: 0.6;
-}
-
 /* 系统模板的卷 ID：一行等宽小字，超长省略（完整值在 title 里） */
 .tpl-card-path {
   font-family: var(--font-mono);
@@ -3295,21 +3343,82 @@
   white-space: nowrap;
 }
 
-/* margin-top:auto：同一行里内容少的卡片把按钮压到底，按钮永远对齐 */
+/* 卡片底部：单行动作区。主操作是唯一的文字胶囊（实心强调色），
+   其余四个动作是 28px 图标按钮 —— 图标不带文字，五个动作才排得进一行。
+   危险动作（下线 / 删除）用颜色区分并推到最右；图标按钮 flex:none，
+   卡片窄到放不下时整颗换行，不会被压扁。
+   margin-top:auto 让内容少的卡片也把动作区压到底，同排卡片按钮始终对齐。 */
 .tpl-card-foot {
   display: flex;
   align-items: center;
-  justify-content: space-between;
-  gap: 8px;
+  flex-wrap: wrap;
+  gap: 5px;
   margin-top: auto;
   padding-top: 12px;
   border-top: 1px solid var(--border-muted);
 }
 
-.tpl-card-foot-actions {
-  display: inline-flex;
+.tpl-card-foot > .btn,
+.tpl-card-foot > .btn-icon-only,
+.tpl-card-foot > .tpl-featured-toggle {
+  flex: none;
+}
+
+/* 图标动作与主操作同高（28px），一排看起来是同一套控件 */
+.tpl-card-foot > .btn-icon-only,
+.tpl-card-danger > .btn-icon-only {
+  width: 28px;
+  height: 28px;
+}
+
+/* 「快速部署」和「已下线」是这张卡上两个影响全体的设置：
+   前者实心强调色 + 文字，后者给一层警示底色 + 描边，其余动作保持无底色图标 */
+.tpl-card-danger > .btn-icon-only.btn-warning {
+  background: var(--warning-dim);
+  border-color: color-mix(in srgb, var(--warning) 45%, transparent);
+  color: var(--warning);
+}
+
+.tpl-card-danger > .btn-icon-only.btn-warning:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--warning) 22%, transparent);
+  border-color: var(--warning);
+}
+
+/* 未下线 = 中性灰片 + 描边：它是常规动作，不该跟「已下线」的琥珀抢眼。
+   灰（正常）与琥珀（已下线）两种色相，不必凑近看图标方向 */
+.tpl-card-danger > .btn-icon-only.btn-secondary {
+  background: var(--bg-hover);
+  border-color: var(--border);
+  color: var(--text-secondary);
+}
+
+.tpl-card-danger > .btn-icon-only.btn-secondary:hover:not(:disabled) {
+  background: var(--bg-hover);
+  border-color: var(--text-muted);
+  color: var(--text-primary);
+}
+
+/* 危险动作靠右：和左边的常规动作之间留出一段空档，
+   橙色 / 红色图标再补一层语义区分 */
+.tpl-card-danger {
+  display: flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 4px;
+  margin-left: auto;
+}
+
+/* 列表里的「已下线」仍是带文字的按钮，但用淡琥珀底表示状态：
+   和卡片同口径 —— 琥珀 = 已下线，灰 = 正常 */
+.tpl-actions .btn-warning {
+  background: var(--warning-dim);
+  color: var(--warning);
+  border-color: color-mix(in srgb, var(--warning) 36%, var(--border));
+}
+
+.tpl-actions .btn-warning:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--warning) 20%, transparent);
+  border-color: var(--warning);
 }
 
 /* 列表视图里的「系统」单元格：与卡片头像同色，切换视图时不必重新认一遍 */

@@ -48,6 +48,7 @@ from .. import (
     spec_change,
     storagecaps,
     store,
+    template_visibility,
     vmconfig,
 )
 from ..formatters import guest_summary_rows, paginate_rows, pve_flag
@@ -435,18 +436,30 @@ async def list_containers(
 @router.get("/lxc/templates")
 async def list_container_templates(
     node: str = Query(..., description="节点名"),
+    include_hidden: bool = Query(
+        False,
+        description="包含已下线模板（仅 template.manage）；普通用户传了会 403",
+    ),
     user: Dict[str, Any] = Depends(security.require_permission("ct.create")),
 ) -> List[Dict[str, Any]]:
     """节点上可用的容器模板（``vztmpl``），供创建向导选择。
 
     扫描该节点所有**内容类型含 vztmpl** 的存储；单个存储读失败只跳过它。
+    已下线模板对普通用户不返回；管理员传 ``include_hidden`` 后仍能看到，
+    条目带 ``hidden=true``。
     """
+    # 单测直接调用时默认值还是 FastAPI 的 Query 对象；先收敛成布尔
+    include_hidden = include_hidden is True
+    if include_hidden and not template_visibility.can_bypass(user):
+        raise HTTPException(status_code=403, detail="只有模板管理员可以查看已下线模板")
+
     client = get_client()
     try:
         storages = await client.storages(node)
     except ProxmoxError as exc:
         _raise(exc)
 
+    cid = requested_connection() or str(store.get_active_connection_id() or "")
     output: List[Dict[str, Any]] = []
     for storage in storages or []:
         name = storage.get("storage")
@@ -455,6 +468,7 @@ async def list_container_templates(
         contents = (storage.get("content") or "").split(",")
         if "vztmpl" not in contents:
             continue
+        shared = pve_flag(storage.get("shared", 0)) == 1
         try:
             items = await client.storage_content(node, name, content="vztmpl")
         except ProxmoxError:
@@ -468,11 +482,19 @@ async def list_container_templates(
                     "name": volid.split("/")[-1] if "/" in volid else volid,
                     "size": item.get("size"),
                     "ctime": item.get("ctime"),
+                    # 身份判定需要：共享存储按 volid 通配，本地存储按节点区分
+                    "node": node,
+                    "shared": shared,
+                    "connection_id": cid,
                 }
             )
 
     output.sort(key=lambda i: (i.get("name") or ""))
-    return output
+    return await template_visibility.apply(
+        output,
+        include_hidden=include_hidden,
+        guest_type=template_visibility.KIND_LXC,
+    )
 
 
 @router.get("/lxc/{node}/{vmid}")
@@ -700,6 +722,14 @@ async def _create_lxc_core(
     client: Any,
 ) -> Dict[str, Any]:
     """单台容器创建主体（不含范围 / 额度预检），供单台与批量入口共用。"""
+    # 已下线模板：普通用户直接调接口也不能用；管理员不受限制。
+    if payload.ostemplate and not template_visibility.can_bypass(user):
+        if await template_visibility.is_hidden(
+            connection_id=_op_connection(),
+            node=payload.node,
+            volid=payload.ostemplate,
+        ):
+            raise HTTPException(status_code=403, detail="该模板已下线，暂不可用")
     # 主 IP 地址数额度（每台新容器按一条主地址计）
     await quota.enforce_ip_create(user)
     # 根盘下限：解包系统模板本身就要 1~3G，给到 0 或 1G 时 pct 会在解包阶段

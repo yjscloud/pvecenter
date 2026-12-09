@@ -2727,6 +2727,8 @@ export interface LxcTemplateItem {
   shared?: boolean;
   connection_id?: string;
   connection_name?: string;
+  /** 是否已下线（仅管理员请求 include_hidden 时出现） */
+  hidden?: boolean;
 }
 
 /** 创建容器时的网卡配置 */
@@ -3278,6 +3280,11 @@ export interface TemplateItem {
    * 空数组表示没读到配置 —— 此时按「未知」处理，不据此拦候选。
    */
   storages?: string[];
+  /**
+   * 是否已下线。默认列表不返回已下线项；管理员传 `include_hidden` 后才会
+   * 看到，并据此显示「已下线」提示。普通用户永远拿不到 `hidden=true` 的项。
+   */
+  hidden?: boolean;
 }
 
 /**
@@ -3299,6 +3306,8 @@ export interface FeaturedTemplate {
   rootfs_gb?: number | null;
   size?: number | null;
   key: string;
+  /** 是否已下线（仅管理员请求 include_hidden 时出现） */
+  hidden?: boolean;
 }
 
 /** 模板类型：qemu = 虚拟机模板，lxc = 容器系统模板（vztmpl 文件） */
@@ -3340,6 +3349,35 @@ export interface CtSystemTemplate {
   shared?: boolean;
   connection_id?: string;
   connection_name?: string;
+  /** 是否已下线（仅管理员请求 include_hidden 时出现） */
+  hidden?: boolean;
+}
+
+/**
+ * 一条模板上下线记录（`GET/PUT /api/templates/visibility`）。
+ *
+ * 身份与 featured 同口径：模板机用 `vmid`，容器系统模板文件用 `volid`；
+ * `shared=true` 时后端把 `node` 存成空串，表示共享存储上的同一份文件。
+ */
+export interface TemplateVisibilityEntry {
+  id?: number;
+  guest_type: 'qemu' | 'lxc';
+  connection_id: string;
+  node: string;
+  vmid?: number;
+  volid?: string;
+  name?: string;
+  ostype?: string;
+  shared?: boolean;
+  hidden?: boolean;
+  reason?: string;
+  updated_by?: string;
+  updated_at?: number;
+}
+
+/** `GET/PUT /api/templates/visibility` 的返回体 */
+export interface TemplateVisibilityResponse {
+  templates: TemplateVisibilityEntry[];
 }
 
 /** 节点上的一个 cloud 镜像（.img / .qcow2 / .raw）*/

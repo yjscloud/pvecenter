@@ -275,6 +275,8 @@ import type {
   FeaturedTemplateKind,
   FeaturedTemplates,
   CtSystemTemplate,
+  TemplateVisibilityEntry,
+  TemplateVisibilityResponse,
   CloudImageItem,
   TemplateFromImageRequest,
   TemplateBuildResult,
@@ -1439,9 +1441,13 @@ export const lxcApi = {
   quota: () => get<VmQuotaInfo>('/lxc/quota'),
 
   /** 节点上可用的容器模板（vztmpl），供创建向导选择 */
-  templates: (node: string, connectionId?: string) =>
+  templates: (
+    node: string,
+    connectionId?: string,
+    includeHidden = false,
+  ) =>
     get<LxcTemplateItem[]>('/lxc/templates', {
-      params: { node },
+      params: { node, ...(includeHidden ? { include_hidden: true } : {}) },
       ...scoped(connectionId),
     }),
 
@@ -2213,9 +2219,16 @@ export const templatesApi = {
    * connectionId 可选：指定在另一台 PVE 主机上读取。
    * guestType 可选：只取某一类（虚拟机克隆源只要 qemu；模板页两类都要，不传）。
    */
-  list: (connectionId?: unknown, guestType?: 'qemu' | 'lxc') =>
+  list: (
+    connectionId?: unknown,
+    guestType?: 'qemu' | 'lxc',
+    includeHidden = false,
+  ) =>
     get<TemplateItem[]>('/templates', {
-      ...(guestType ? { params: { guest_type: guestType } } : {}),
+      params: {
+        ...(guestType ? { guest_type: guestType } : {}),
+        ...(includeHidden ? { include_hidden: true } : {}),
+      },
       ...scoped(connectionId),
     }),
   /**
@@ -2225,14 +2238,22 @@ export const templatesApi = {
    * 这个返回「存储里的模板**文件**」（没有 VMID，用来新建容器）。PVE 里两者都叫
    * 「模板」——模板页原先只统计前者，于是「我有 2 个容器模板」显示成 0。
    */
-  vztmpl: () => get<CtSystemTemplate[]>('/templates/vztmpl'),
+  vztmpl: (opts?: { includeHidden?: boolean; fresh?: boolean }) =>
+    get<CtSystemTemplate[]>('/templates/vztmpl', {
+      params: {
+        ...(opts?.includeHidden ? { include_hidden: true } : {}),
+        ...(opts?.fresh ? { fresh: true } : {}),
+      },
+    }),
   /**
    * 快速部署首屏要显示的镜像集合（管理员在系统模板页勾选）。
    *
    * 空数组 = 没配过，快速部署按现有规则自动显示；不是「一个都不显示」。
    */
-  featured: (kind: FeaturedTemplateKind = 'qemu') =>
-    get<FeaturedTemplates>('/templates/featured', { params: { kind } }),
+  featured: (kind: FeaturedTemplateKind = 'qemu', includeHidden = false) =>
+    get<FeaturedTemplates>('/templates/featured', {
+      params: { kind, ...(includeHidden ? { include_hidden: true } : {}) },
+    }),
   /** 整份替换快速部署默认镜像（需要 template.manage）；两类配置分开存 */
   setFeatured: (
     templates: FeaturedTemplate[],
@@ -2243,6 +2264,20 @@ export const templatesApi = {
       { templates },
       { params: { kind } },
     ),
+  /** 已下线模板清单（需要 template.manage） */
+  visibility: (guestType?: 'qemu' | 'lxc') =>
+    get<TemplateVisibilityResponse>('/templates/visibility', {
+      params: guestType ? { guest_type: guestType } : {},
+    }),
+  /** 批量上线 / 下线模板（需要 template.manage） */
+  setVisibility: (
+    templates: TemplateVisibilityEntry[],
+    reason = '',
+  ) =>
+    put<TemplateVisibilityResponse>('/templates/visibility', {
+      templates,
+      reason,
+    }),
   /** 某节点上可用的 cloud 镜像（.img/.qcow2）*/
   images: (node: string, connectionId?: unknown) =>
     get<CloudImageItem[]>('/templates/images', {

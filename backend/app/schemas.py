@@ -2271,6 +2271,30 @@ class FeaturedTemplatesIn(BaseModel):
     templates: List[FeaturedTemplateIn] = Field(default_factory=list, max_length=200)
 
 
+class TemplateVisibilityIn(BaseModel):
+    """一条模板上下线记录。
+
+    身份与 featured 同口径：模板机用 ``vmid``，容器系统模板文件用 ``volid``。
+    ``shared`` 为真时后端把 ``node`` 清空，让共享存储上的同一份文件只登记一次。
+    ``hidden=False`` 表示上线（删除记录），不是写一行 hidden=0。
+    """
+
+    guest_type: Literal["qemu", "lxc"] = "qemu"
+    connection_id: str = Field(default="", max_length=64)
+    node: str = Field(default="", max_length=64)
+    vmid: int = Field(default=0, ge=0)
+    volid: str = Field(default="", max_length=255)
+    name: str = Field(default="", max_length=255)
+    ostype: str = Field(default="", max_length=64)
+    shared: bool = False
+    hidden: bool = True
+
+
+class TemplateVisibilityUpdate(BaseModel):
+    templates: List[TemplateVisibilityIn] = Field(default_factory=list, max_length=500)
+    reason: str = Field(default="", max_length=255)
+
+
 class TemplateFromVm(BaseModel):
     node: str
     vmid: int

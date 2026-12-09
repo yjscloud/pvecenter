@@ -548,6 +548,8 @@ export function VmCreateWizard({
   const t = useT();
   const toast = useToast();
   const { isAdmin, hasPermission } = useAuth();
+  /* 管理员仍能看到已下线模板并选择；普通用户由后端过滤，前端不额外判。 */
+  const canSeeHiddenTemplates = hasPermission('template.manage');
   const queryClient = useQueryClient();
 
   /* 「SSH 安全」入口被面板级开关关掉时，Cloud-Init 那一步的「接入安全管控」整个
@@ -765,9 +767,17 @@ export function VmCreateWizard({
   /* 克隆源取模板专用接口：模板是共享资源，普通用户也要能用来部署。
      （/api/vms 对普通用户按归属过滤，模板都归属管理员，取不到） */
   const templatesQuery = useQuery({
-    queryKey: ['templates', 'all', targetConn],
+    // 管理员带 include_hidden：已下线模板仍可选择，界面上带提示。普通用户
+    // 永远拿不到已下线项，query key 也按口径分开，避免复用管理员的缓存。
+    queryKey: [
+      'templates',
+      'all',
+      targetConn,
+      canSeeHiddenTemplates ? 'withHidden' : 'visible',
+    ],
     /* 只要虚拟机模板：容器模板克隆出来的是容器，混进虚拟机的克隆源里必然失败 */
-    queryFn: () => templatesApi.list(targetConn, 'qemu'),
+    queryFn: () =>
+      templatesApi.list(targetConn, 'qemu', canSeeHiddenTemplates),
     enabled: open,
     staleTime: 30_000,
   });

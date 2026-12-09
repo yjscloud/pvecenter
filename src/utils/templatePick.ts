@@ -70,6 +70,11 @@ export interface TemplatePickItem {
   tags?: string[];
   /** 摘要卡第三行：节点等补充说明；缺省用家族的「适用场景」 */
   note?: string;
+  /**
+   * 已下线。管理员请求 `include_hidden` 时才会拿到这类候选；普通用户由
+   * 后端过滤，不会出现在列表里。仅用于展示提示，不改变提交值。
+   */
+  hidden?: boolean;
 }
 
 /** 虚拟机模板（`TemplateItem` 里选择器用得到的那部分） */
@@ -88,6 +93,8 @@ export interface VmTemplateLike {  node: string;
   rootfs_gb?: number | null;
   /** 模板磁盘所在的存储名；跨节点克隆的判定依据（见 clonePlacement） */
   storages?: string[];
+  /** 是否已下线（仅管理员请求 include_hidden 时出现） */
+  hidden?: boolean;
 }
 
 /**
@@ -118,6 +125,8 @@ export interface CtTemplateLike {
   node?: string;
   connection_id?: string;
   size?: number;
+  /** 是否已下线（仅管理员请求 include_hidden 时出现） */
+  hidden?: boolean;
 }
 
 /** 目标节点上的一块存储（只关心判定用得到的两个字段） */
@@ -217,6 +226,7 @@ export function vmTemplatePickItems(
           : (tpl.maxdisk ?? null),
       keywords: `${tpl.vmid} ${tpl.node} ${tpl.name}`,
       tags: [`VMID ${tpl.vmid}`],
+      hidden: Boolean(tpl.hidden),
       note: crossNode
         ? t('templatePicker.vmNoteCrossNode', {
             node: tpl.node,
@@ -313,6 +323,7 @@ export function ctTemplatePickItems(
     /* 容器没有「系统盘容量」这一说，按模板文件大小排（卡片上显示的也是它） */
     capacityBytes: tpl.size ?? null,
     keywords: `${tpl.volid} ${tpl.storage} ${tpl.node || ''}`,
+    hidden: Boolean(tpl.hidden),
   }));
 }
 

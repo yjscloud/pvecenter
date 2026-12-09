@@ -148,12 +148,15 @@ export function VmMoreMenu({ vm, onDelete, onChanged }: VmMoreMenuProps) {
   );
 
   const showExport = hasPermission('vm.backup');
+  /* 模板是「克隆底图」，不是一台可登录、可归属的机器：重装系统、重置口令、
+     指派归属对它都没有意义（PVE 本身也不允许启动模板）。这几项只在普通机器
+     上出现；删除的措辞也随之变成「删除模板」。 */
+  const isTemplate = Boolean(vm?.template);
   /* 指派归属按权限点判，不能按角色名：区域管理员有 vm.assign、不是 admin，
      用 isAdmin 会让他既看不到菜单项、也进不了改派弹窗 */
-  const showOwner = hasPermission('vm.assign');
-  const showReset = hasPermission('vm.config');
-  const showReinstall = hasPermission('vm.reinstall');
-  const isTemplate = Boolean(vm?.template);
+  const showOwner = !isTemplate && hasPermission('vm.assign');
+  const showReset = !isTemplate && hasPermission('vm.config');
+  const showReinstall = !isTemplate && hasPermission('vm.reinstall');
 
   return (
     <>
@@ -195,7 +198,12 @@ export function VmMoreMenu({ vm, onDelete, onChanged }: VmMoreMenuProps) {
             {canDelete ? (
               <>
                 <div className="user-dropdown-divider" />
-                {item(t('vmMore.deleteVm'), <IconTrash size={15} />, onDelete, true)}
+                {item(
+                  isTemplate ? t('vmMore.deleteTemplate') : t('vmMore.deleteVm'),
+                  <IconTrash size={15} />,
+                  onDelete,
+                  true,
+                )}
               </>
             ) : null}
           </div>

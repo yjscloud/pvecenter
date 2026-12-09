@@ -201,6 +201,32 @@ CREATE TABLE IF NOT EXISTS node_scope (
     PRIMARY KEY (connection_id, node, subject_type, subject),
     KEY idx_node_scope_subject (subject_type, subject)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- 模板上下架（面板侧黑名单）。
+--
+-- 只存「已下线」：没有记录 = 上线，保持升级前「所有模板都可用」的行为不变。
+-- 身份键与 quick_templates 一致：
+--   * 模板机（qemu / lxc 的 vmid）：connection_id + node + vmid；
+--   * 容器系统模板文件（vztmpl 的 volid）：connection_id + node + volid。
+-- ``node=''`` 表示共享存储：同一个 volid 在任意节点都算同一张，匹配时按通配。
+-- ``name`` / ``ostype`` 只是保存时快照，用于展示和 VMID 回收提示，不参与匹配。
+CREATE TABLE IF NOT EXISTS template_visibility (
+    id            BIGINT       NOT NULL AUTO_INCREMENT,
+    connection_id VARCHAR(64)  NOT NULL DEFAULT '',
+    guest_type    VARCHAR(8)   NOT NULL DEFAULT 'qemu',
+    node          VARCHAR(64)  NOT NULL DEFAULT '',
+    vmid          INT          NOT NULL DEFAULT 0,
+    volid         VARCHAR(255) NOT NULL DEFAULT '',
+    name          VARCHAR(255) NOT NULL DEFAULT '',
+    ostype        VARCHAR(64)  NOT NULL DEFAULT '',
+    hidden        TINYINT      NOT NULL DEFAULT 1,
+    reason        VARCHAR(255) NOT NULL DEFAULT '',
+    updated_by    VARCHAR(64)  NOT NULL DEFAULT '',
+    updated_at    DOUBLE       NOT NULL DEFAULT 0,
+    PRIMARY KEY (id),
+    UNIQUE KEY uniq_template_visibility (connection_id, node, vmid, volid),
+    KEY idx_template_visibility_hidden (guest_type, hidden)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 """
 
 

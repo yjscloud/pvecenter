@@ -52,11 +52,14 @@ import {
   IconDisk,
   IconDownload,
   IconChevronDown,
+  IconChevronRight,
   IconFilter,
   IconStar,
+  IconEyeOff,
+  IconExpand,
 } from '../components/Icons';
 import { OsLogo } from '../components/OsLogo';
-import { formatBytes, formatUptime, formatUptimeShort, parseTags } from '../utils/format';
+import { formatBytes, formatUptime, parseTags } from '../utils/format';
 import {
   featuredTemplateIdentity,
   vmTemplateDiskText,
@@ -83,6 +86,7 @@ import type {
   FeaturedTemplate,
   StorageDownloadResult,
   TemplateItem,
+  TemplateVisibilityEntry,
   VmSummary,
 } from '../api/types';
 
@@ -133,6 +137,14 @@ export function Templates() {
   const [wizardOpen, setWizardOpen] = useState(false);
   const [cloneTarget, setCloneTarget] = useState<TemplateItem | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<TemplateItem | null>(null);
+  /* 待确认下线的模板。下线会让普通用户在列表和创建入口都看不到它，属于
+     「影响面看得见、但可随时撤回」的动作：弹一次确认，别让它和「查看详情」
+     这种纯跳转混在一起被误点。 */
+  const [offlineTarget, setOfflineTarget] = useState<
+    | { kind: 'vm'; template: TemplateItem }
+    | { kind: 'ct'; template: CtSystemTemplate }
+    | null
+  >(null);
   const [convertOpen, setConvertOpen] = useState(false);
   /* 用系统模板新建容器：带着「模板 + 节点 + 连接」跳到容器创建页（/lxc/new）。
      模板是节点级资源，三个值必须一起给 —— 少了连接或节点，选中的 volid 不在
@@ -145,6 +157,10 @@ export function Templates() {
   const [busy, setBusy] = useState(false);
   /** 快速部署默认镜像保存中：勾选会整份替换，连续点不能各写各的 */
   const [featuredBusy, setFeaturedBusy] = useState(false);
+  /** 模板上下线保存中：同一时间只允许一个开关落库 */
+  const [visibilityBusy, setVisibilityBusy] = useState(false);
+  /** 只看已下线：管理员核对「哪些模板没放给用户」时的快捷筛选 */
+  const [offlineOnly, setOfflineOnly] = useState(false);
   const [tab, setTab] = useState<TemplateTab>('qemu');
   const [view, setView] = useState<ViewMode>('cards');
   /* 分类筛选：'all' 或某个操作系统家族。卡片与列表**共用这一份** ——
@@ -170,8 +186,10 @@ export function Templates() {
   const ctNavOff = isPathDisabled(LXC_NAV_PATH, useUiPrefs().nav_disabled);
 
   const templatesQuery = useQuery({
-    queryKey: ['templates', 'all'],
-    queryFn: () => templatesApi.list(),
+    // 管理员需要看到已下线模板并做上下线；普通用户只拿可见项。query key 带上
+    // 可见性口径，避免管理员的「全量」缓存被创建向导的「仅可见」请求复用。
+    queryKey: ['templates', 'all', canManage ? 'withHidden' : 'visible'],
+    queryFn: () => templatesApi.list(undefined, undefined, canManage),
     enabled: pveReady,
     refetchInterval: pveReady ? refresh : false,
   });
@@ -180,8 +198,8 @@ export function Templates() {
      列表可能几十张、还要逐台读 config；这份配置只有一个 settings 键，普通
      用户也要读（快速部署按它决定首屏显示哪些卡）。 */
   const featuredQuery = useQuery({
-    queryKey: ['templates', 'featured', 'qemu'],
-    queryFn: () => templatesApi.featured(),
+    queryKey: ['templates', 'featured', 'qemu', canManage ? 'withHidden' : 'visible'],
+    queryFn: () => templatesApi.featured('qemu', canManage),
     enabled: pveReady,
     staleTime: 30_000,
     retry: false,
@@ -190,8 +208,8 @@ export function Templates() {
   /* 容器系统模板（vztmpl）的默认镜像：与虚拟机模板分开一份配置。
      容器模板页签可能关掉，但配置仍要在快速部署里读，所以这里不按 ctNavOff 禁用。 */
   const lxcFeaturedQuery = useQuery({
-    queryKey: ['templates', 'featured', 'lxc'],
-    queryFn: () => templatesApi.featured('lxc'),
+    queryKey: ['templates', 'featured', 'lxc', canManage ? 'withHidden' : 'visible'],
+    queryFn: () => templatesApi.featured('lxc', canManage),
     enabled: pveReady,
     staleTime: 30_000,
     retry: false,
@@ -206,8 +224,8 @@ export function Templates() {
      容器关掉时**不去取**：这个接口要逐节点问「节点列表 → 存储列表 → 存储内容」
      三跳，是一个负载不轻的轮询，而结果一个字节都不会被渲染。 */
   const vztmplQuery = useQuery({
-    queryKey: ['templates', 'vztmpl'],
-    queryFn: () => templatesApi.vztmpl(),
+    queryKey: ['templates', 'vztmpl', canManage ? 'withHidden' : 'visible'],
+    queryFn: () => templatesApi.vztmpl({ includeHidden: canManage }),
     enabled: pveReady && !ctNavOff,
     refetchInterval: pveReady && !ctNavOff ? refresh : false,
   });
@@ -349,7 +367,20 @@ export function Templates() {
      容器视图，也不会让下面那几处 `=== 'lxc'` 各写一遍（见 ctSystemShown）。 */
   const activeTab: TemplateTab = ctNavOff ? 'qemu' : tab;
 
-  const shown = activeTab === 'lxc' ? ctTemplates : vmTemplates;
+  /* 已下线清单：管理员用它做「失效记录清理」。列表接口本身已经带 hidden
+     标记，这里单独取一份是为了拿到 PVE 里已经删掉、列表里不再出现的条目。 */
+  const visibilityQuery = useQuery({
+    queryKey: ['templates', 'visibility', activeTab],
+    queryFn: () => templatesApi.visibility(activeTab),
+    enabled: pveReady && canManage,
+    staleTime: 30_000,
+    retry: false,
+  });
+
+  const shownAll = activeTab === 'lxc' ? ctTemplates : vmTemplates;
+  const ctSystemAll = activeTab === 'lxc' ? ctSystem : [];
+  /* 管理员可以切到「只看已下线」；普通用户没有这个入口，也不会有 hidden 项。 */
+  const shown = offlineOnly ? shownAll.filter((tpl) => tpl.hidden) : shownAll;
   /* 标签页上的数字必须把两类都算上，否则又会回到「我有 2 个却显示 0」 */
   const ctCount = ctTemplates.length + ctSystem.length;
   /* 系统模板**只在「容器模板」标签页**露面。
@@ -359,7 +390,46 @@ export function Templates() {
 
      下面是**唯一**的 tab 出口，渲染和判断都只看这一份 —— 分散着各写一遍
      `tab === 'lxc'`，漏掉任何一处都会重演这个 bug。 */
-  const ctSystemShown = activeTab === 'lxc' ? ctSystem : [];
+  const ctSystemShown = offlineOnly
+    ? ctSystemAll.filter((tpl) => tpl.hidden)
+    : ctSystemAll;
+
+  /* 当前页签下已下线的模板数量：工具栏据此决定要不要摆「只看已下线」 */
+  const hiddenCount = useMemo(() => {
+    const list = activeTab === 'lxc' ? [...ctTemplates, ...ctSystem] : vmTemplates;
+    return list.filter((tpl) => tpl.hidden).length;
+  }, [activeTab, ctTemplates, ctSystem, vmTemplates]);
+
+  /* 已下线但 PVE 里已经找不到的记录（模板删除 / 连接删除）。模板页提供
+     清理入口；节点临时离线时列表可能变空，不能自动删 —— 一次抖动就清掉
+     管理员的配置是不可接受的。 */
+  const staleVisibility = useMemo(() => {
+    if (!canManage) return [];
+    const machines = new Set(
+      (templatesQuery.data ?? []).map(
+        (tpl) => `${tpl.connection_id ?? ''}|${tpl.node}|${tpl.vmid}`,
+      ),
+    );
+    const files = vztmplQuery.data ?? [];
+    return (visibilityQuery.data?.templates ?? []).filter((entry) => {
+      if (entry.vmid) {
+        return !machines.has(
+          `${entry.connection_id}|${entry.node}|${entry.vmid}`,
+        );
+      }
+      return !files.some(
+        (file) =>
+          (file.connection_id ?? '') === entry.connection_id &&
+          file.volid === entry.volid &&
+          (entry.node === '' || file.node === entry.node),
+      );
+    });
+  }, [
+    canManage,
+    templatesQuery.data,
+    vztmplQuery.data,
+    visibilityQuery.data,
+  ]);
 
   /* 分类：先打标（名称 → 家族）再筛选、分组。分组只收实际存在的系统，
      搜索过滤后空组自然消失；表格视图保持平铺（分组表头会打断列对齐），
@@ -628,6 +698,91 @@ export function Templates() {
     t,
   ]);
 
+  /* ---- 模板上下线 -------------------------------------------------------
+     只改面板侧可见性：不删除 PVE 模板、不影响已创建的机器。管理员仍能
+     看到并选择已下线模板，普通用户在列表与创建入口都看不到。 */
+  const saveVisibility = useCallback(
+    async (entries: TemplateVisibilityEntry[], message: string) => {
+      setVisibilityBusy(true);
+      try {
+        await templatesApi.setVisibility(entries);
+        /* 模板列表、容器模板、快速部署推荐都要跟着变；visibility 清单也
+           在 ['templates'] 前缀下，一并失效。 */
+        await queryClient.invalidateQueries({ queryKey: ['templates'] });
+        await queryClient.invalidateQueries({ queryKey: ['lxc-templates'] });
+        await queryClient.invalidateQueries({ queryKey: ['lxc', 'templates'] });
+        toast.success(message);
+      } catch (err) {
+        toast.error(t('templates.offlineSaveFailed'), errorMessage(err));
+      } finally {
+        setVisibilityBusy(false);
+      }
+    },
+    [queryClient, t, toast],
+  );
+
+  const toggleVmOffline = useCallback(
+    (tpl: TemplateItem, hidden: boolean) => {
+      if (!canManage || visibilityBusy) return;
+      const entry: TemplateVisibilityEntry = {
+        guest_type: (tpl.guest_type ?? 'qemu') as 'qemu' | 'lxc',
+        connection_id: tpl.connection_id ?? '',
+        node: tpl.node,
+        vmid: tpl.vmid,
+        volid: '',
+        name: tpl.name,
+        ostype: tpl.ostype ?? '',
+        hidden,
+      };
+      return saveVisibility(
+        [entry],
+        hidden ? t('templates.offlineSaved') : t('templates.onlineSaved'),
+      );
+    },
+    [canManage, saveVisibility, t, visibilityBusy],
+  );
+
+  const toggleCtOffline = useCallback(
+    (tpl: CtSystemTemplate, hidden: boolean) => {
+      if (!canManage || visibilityBusy) return;
+      const entry: TemplateVisibilityEntry = {
+        guest_type: 'lxc',
+        connection_id: tpl.connection_id ?? '',
+        // 共享存储后端会按通配存，这里把 shared 一起带上，节点只作展示
+        node: tpl.shared ? '' : tpl.node,
+        volid: tpl.volid,
+        name: tpl.name,
+        shared: Boolean(tpl.shared),
+        hidden,
+      };
+      return saveVisibility(
+        [entry],
+        hidden ? t('templates.offlineSaved') : t('templates.onlineSaved'),
+      );
+    },
+    [canManage, saveVisibility, t, visibilityBusy],
+  );
+
+  /* 下线要先过一道确认：它不删东西、也随时能撤回，但会让普通用户瞬间
+     失去这张模板（列表、快速部署、创建向导同时消失）。上线是恢复操作，
+     直接执行即可，不必再确认。 */
+  const confirmOffline = useCallback(async () => {
+    const target = offlineTarget;
+    if (!target) return;
+    if (target.kind === 'vm') await toggleVmOffline(target.template, true);
+    else await toggleCtOffline(target.template, true);
+    setOfflineTarget(null);
+  }, [offlineTarget, toggleCtOffline, toggleVmOffline]);
+
+  const pruneVisibility = useCallback(() => {
+    if (!canManage || visibilityBusy || !staleVisibility.length) return;
+    const entries: TemplateVisibilityEntry[] = staleVisibility.map((entry) => ({
+      ...entry,
+      hidden: false,
+    }));
+    void saveVisibility(entries, t('templates.offlinePruned'));
+  }, [canManage, saveVisibility, staleVisibility, t, visibilityBusy]);
+
   /* 把一台非模板机器转成模板。
      转换弹窗与创建向导里的那个页签共用这一份 —— 两条路径的行为、报错和刷新
      必须一致，各写一份迟早会分叉。
@@ -668,6 +823,15 @@ export function Templates() {
           <span className="flex items-center gap-8" title={tpl.volid}>
             <IconDisk size={15} aria-hidden="true" />
             <span className="truncate">{tpl.name}</span>
+            {tpl.hidden ? (
+              <Badge
+                variant="warning"
+                size="sm"
+                title={t('templates.offlineHint')}
+              >
+                {t('templates.offlineBadge')}
+              </Badge>
+            ) : null}
           </span>
         ),
       },
@@ -713,25 +877,33 @@ export function Templates() {
         width: 100,
         render: (tpl) => <span className="mono">{formatBytes(tpl.size, 0)}</span>,
       },
+      /* 单独成列：这是每行最重要的配置动作，混在操作列里会被「创建 / 下线」
+         挤成一个小图标。160px 足够放下胶囊（英文 Quick Deploy 也放得下） */
+      ...(canManage
+        ? [
+            {
+              key: 'featured',
+              header: t('templates.colFeatured'),
+              width: 160,
+              render: (tpl: CtSystemTemplate) => (
+                <FeaturedToggle
+                  on={isCtFeatured(tpl)}
+                  disabled={featuredBusy}
+                  onToggle={() => toggleCtFeatured(tpl)}
+                />
+              ),
+            } satisfies Column<CtSystemTemplate>,
+          ]
+        : []),
       {
         key: 'actions',
         header: '',
-        width: 160,
+        width: 190,
         align: 'right',
         locked: true,
         label: t('common.actions'),
         render: (tpl) => (
-          <span
-            className="form-row"
-            style={{ gap: 6, justifyContent: 'flex-end' }}
-          >
-            {canManage ? (
-              <FeaturedStar
-                on={isCtFeatured(tpl)}
-                disabled={featuredBusy}
-                onToggle={() => toggleCtFeatured(tpl)}
-              />
-            ) : null}
+          <span className="row-actions tpl-actions">
             <Button
               size="sm"
               variant="ghost"
@@ -740,11 +912,51 @@ export function Templates() {
             >
               {t('templates.ctCreate')}
             </Button>
+            {/* 下线是「影响所有普通用户」的动作，和常规操作隔开一段：文字 +
+                警示色 + 独立分组，扫读时不会和旁边的创建 / 星标混成一片 */}
+            {canManage ? (
+              <span className="row-actions-split">
+                <Button
+                  size="sm"
+                  variant={tpl.hidden ? 'warning' : 'secondary'}
+                  icon={tpl.hidden ? <IconEyeOff size={14} /> : <IconEye size={14} />}
+                  title={
+                    tpl.hidden
+                      ? t('templates.onlineAction')
+                      : t('templates.offlineAction')
+                  }
+                  aria-label={
+                    tpl.hidden
+                      ? t('templates.onlineAction')
+                      : t('templates.offlineAction')
+                  }
+                  disabled={visibilityBusy}
+                  onClick={() =>
+                    tpl.hidden
+                      ? toggleCtOffline(tpl, false)
+                      : setOfflineTarget({ kind: 'ct', template: tpl })
+                  }
+                >
+                  {tpl.hidden
+                    ? t('templates.onlineActionShort')
+                    : t('templates.offlineActionShort')}
+                </Button>
+              </span>
+            ) : null}
           </span>
         ),
       },
     ],
-    [canCreateCt, canManage, featuredBusy, isCtFeatured, t, toggleCtFeatured],
+    [
+      canCreateCt,
+      canManage,
+      featuredBusy,
+      isCtFeatured,
+      t,
+      toggleCtFeatured,
+      toggleCtOffline,
+      visibilityBusy,
+    ],
   );
 
   const templateColumns = useMemo<Array<Column<TemplateItem>>>(
@@ -754,8 +966,19 @@ export function Templates() {
         header: t('templates.colName'),
         width: 200,
         render: (tpl) => (
-          <span className="fw-600" title={tpl.name}>
-            {tpl.name || `${activeTab === 'lxc' ? 'CT' : 'VM'} ${tpl.vmid}`}
+          <span className="flex items-center gap-8" title={tpl.name}>
+            <span className="fw-600">
+              {tpl.name || `${activeTab === 'lxc' ? 'CT' : 'VM'} ${tpl.vmid}`}
+            </span>
+            {tpl.hidden ? (
+              <Badge
+                variant="warning"
+                size="sm"
+                title={t('templates.offlineHint')}
+              >
+                {t('templates.offlineBadge')}
+              </Badge>
+            ) : null}
           </span>
         ),
       },
@@ -818,28 +1041,43 @@ export function Templates() {
             <span className="text-muted">—</span>
           ),
       },
+      /* 「快速部署」独立成列：它决定普通用户首屏看到什么，是本页最重要的配置
+         动作。挤在操作列里会和「查看详情」等按钮抢宽度，也显不出主次。
+         容器模板页签没有这一项（快速部署只按 vztmpl 配） */
+      ...(activeTab === 'qemu' && canManage
+        ? [
+            {
+              key: 'featured',
+              header: t('templates.colFeatured'),
+              width: 160,
+              render: (tpl: TemplateItem) => (
+                <FeaturedToggle
+                  on={isTemplateFeatured(tpl)}
+                  disabled={featuredBusy}
+                  onToggle={() => toggleFeatured(tpl)}
+                />
+              ),
+            } satisfies Column<TemplateItem>,
+          ]
+        : []),
       {
         key: 'actions',
         header: t('templates.colActions'),
-        width: 200,
+        /* 320px：中文一行放得下，英文（View details / Take offline）也有余量，
+           不再靠换行硬塞 */
+        width: 320,
         align: 'right',
         locked: true,
         label: t('templates.colActions'),
         render: (tpl) => (
-          /* row-actions：与列表页一致的操作单元格（右对齐、紧凑间距） */
-          <span className="row-actions">
-            {/* 快速部署默认镜像只对虚拟机模板有意义：容器新建走 vztmpl 文件，
-                不是这里的模板机。 */}
-            {activeTab === 'qemu' && canManage ? (
-              <FeaturedStar
-                on={isTemplateFeatured(tpl)}
-                disabled={featuredBusy}
-                onToggle={() => toggleFeatured(tpl)}
-              />
-            ) : null}
+          /* row-actions：与列表页一致的操作单元格（右对齐）；tpl-actions 把
+             间距放宽到 6px —— 这几个按钮一个是跳转、一个是影响全员的下线，
+             挤在 2px 里最容易点错 */
+          <span className="row-actions tpl-actions">
+            {/* 克隆是常规动作：主按钮让给「快速部署」，这里降为次要按钮 */}
             <Button
               size="sm"
-              variant="primary"
+              variant="secondary"
               onClick={() => setCloneTarget(tpl)}
               disabled={!canClone}
             >
@@ -848,10 +1086,14 @@ export function Templates() {
             {/* 模板详情 = 那台模板虚拟机自己的页面（控制台 / 电源 / 配置）。
                 模板机通常归 root 或管理员，普通用户点进去只会被归属校验挡成
                 404（"该虚拟机接口暂不可用"）。模板对普通用户唯一有意义的动作是
-                克隆，所以这个入口只留给有 template.manage 的账号。 */}
+                克隆，所以这个入口只留给有 template.manage 的账号。
+                中性次要样式 + 与其它动作同高：纯跳转，不该和「下线」抢视觉权重。 */}
             {canManage ? (
-              <IconButton
-                label={t('templates.viewDetail')}
+              <Button
+                size="sm"
+                variant="secondary"
+                icon={<IconExpand size={14} />}
+                title={t('templates.viewDetail')}
                 onClick={() =>
                   navigate(
                     tpl.guest_type === 'lxc'
@@ -860,17 +1102,49 @@ export function Templates() {
                   )
                 }
               >
-                <IconEye size={15} />
+                {t('templates.viewDetail')}
+              </Button>
+            ) : null}
+            {/* 下线：影响所有普通用户的可见性，独立分组 + 警示色。
+                上线只是恢复，用中性按钮且不再二次确认。 */}
+            {canManage ? (
+              <span className="row-actions-split">
+                <Button
+                  size="sm"
+                  variant={tpl.hidden ? 'warning' : 'secondary'}
+                  icon={tpl.hidden ? <IconEyeOff size={14} /> : <IconEye size={14} />}
+                  title={
+                    tpl.hidden
+                      ? t('templates.onlineAction')
+                      : t('templates.offlineAction')
+                  }
+                  aria-label={
+                    tpl.hidden
+                      ? t('templates.onlineAction')
+                      : t('templates.offlineAction')
+                  }
+                  disabled={visibilityBusy}
+                  onClick={() =>
+                    tpl.hidden
+                      ? toggleVmOffline(tpl, false)
+                      : setOfflineTarget({ kind: 'vm', template: tpl })
+                  }
+                >
+                  {tpl.hidden
+                    ? t('templates.onlineActionShort')
+                    : t('templates.offlineActionShort')}
+                </Button>
+              </span>
+            ) : null}
+            {canManage ? (
+              <IconButton
+                label={t('templates.deleteAria', { name: tpl.name })}
+                variant="danger"
+                onClick={() => setDeleteTarget(tpl)}
+              >
+                <IconTrash size={15} />
               </IconButton>
             ) : null}
-            <IconButton
-              label={t('templates.deleteAria', { name: tpl.name })}
-              variant="danger"
-              onClick={() => setDeleteTarget(tpl)}
-              disabled={!canManage}
-            >
-              <IconTrash size={15} />
-            </IconButton>
           </span>
         ),
       },
@@ -884,6 +1158,8 @@ export function Templates() {
       featuredBusy,
       isTemplateFeatured,
       toggleFeatured,
+      toggleVmOffline,
+      visibilityBusy,
     ],
   );
 
@@ -1061,6 +1337,45 @@ export function Templates() {
                     <span className="os-chip-count">{chip.count}</span>
                   </button>
                 ))}
+              </div>
+            </>
+          ) : null}
+
+          {/* 已下线：管理员核对「哪些模板没放给用户」的入口。没有已下线模板
+              时整块不出现，避免工具栏多一个永远为 0 的筛选。 */}
+          {canManage && (hiddenCount > 0 || offlineOnly) ? (
+            <>
+              <span className="tpl-toolbar-sep" aria-hidden="true" />
+              <div
+                className="tpl-featured-inline"
+                title={t('templates.offlineFilterHint')}
+              >
+                <span
+                  className={`tpl-featured-mark${hiddenCount ? ' is-on' : ''}`}
+                  aria-hidden="true"
+                >
+                  <IconEyeOff size={14} />
+                </span>
+                <button
+                  type="button"
+                  className={`os-chip${offlineOnly ? ' is-on' : ''}`}
+                  aria-pressed={offlineOnly}
+                  onClick={() => setOfflineOnly((value) => !value)}
+                >
+                  {t('templates.offlineFilter', { n: hiddenCount })}
+                </button>
+                {staleVisibility.length ? (
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    disabled={visibilityBusy}
+                    onClick={pruneVisibility}
+                  >
+                    {t('templates.offlinePrune', {
+                      n: staleVisibility.length,
+                    })}
+                  </Button>
+                ) : null}
               </div>
             </>
           ) : null}
@@ -1267,6 +1582,19 @@ export function Templates() {
                                     ? () => toggleCtFeatured(tpl)
                                     : undefined
                                 }
+                                offline={Boolean(tpl.hidden)}
+                                offlineBusy={visibilityBusy}
+                                onToggleOffline={
+                                  canManage
+                                    ? () =>
+                                        tpl.hidden
+                                          ? toggleCtOffline(tpl, false)
+                                          : setOfflineTarget({
+                                              kind: 'ct',
+                                              template: tpl,
+                                            })
+                                    : undefined
+                                }
                               />
                             ))}
                           </div>
@@ -1335,6 +1663,19 @@ export function Templates() {
                                 onToggleFeatured={
                                   activeTab === 'qemu' && canManage
                                     ? () => toggleFeatured(tpl)
+                                    : undefined
+                                }
+                                offline={Boolean(tpl.hidden)}
+                                offlineBusy={visibilityBusy}
+                                onToggleOffline={
+                                  canManage
+                                    ? () =>
+                                        tpl.hidden
+                                          ? toggleVmOffline(tpl, false)
+                                          : setOfflineTarget({
+                                              kind: 'vm',
+                                              template: tpl,
+                                            })
                                     : undefined
                                 }
                               />
@@ -1408,6 +1749,31 @@ export function Templates() {
       {/* ---- 用系统模板新建容器 ----
           入口在卡片 / 表格行上（goCreateCt），跳去 /lxc/new 并预选节点与模板；
           模板页本身不再挂创建向导。 */}
+
+      {/* ---- 下线确认 ----
+          下线不删模板、随时可撤回，但会让普通用户在列表与创建入口同时失去它。
+          只做一次「看清影响」的确认：按钮用警示色而不是删除红，避免把可逆动作
+          和不可逆的删除混为一谈。 */}
+      <ConfirmDialog
+        open={Boolean(offlineTarget)}
+        onCancel={() => setOfflineTarget(null)}
+        onConfirm={confirmOffline}
+        title={t('templates.offlineConfirmTitle')}
+        confirmVariant="warning"
+        confirmText={t('templates.offlineConfirmOk')}
+        message={
+          <Notice tone="warning">
+            {t('templates.offlineConfirmBody', {
+              name: offlineTarget
+                ? offlineTarget.template.name ||
+                  ('vmid' in offlineTarget.template
+                    ? String(offlineTarget.template.vmid)
+                    : offlineTarget.template.volid)
+                : '',
+            })}
+          </Notice>
+        }
+      />
 
       {/* ---- 删除 ---- */}
       <ConfirmDialog
@@ -1538,6 +1904,9 @@ function CtSystemTemplateCard({
   featured = false,
   featuredBusy = false,
   onToggleFeatured,
+  offline = false,
+  offlineBusy = false,
+  onToggleOffline,
 }: {
   template: CtSystemTemplate;
   /** 分组时算好的家族：卡片头像、左侧色条都用它，不再自己判一遍 */
@@ -1549,6 +1918,11 @@ function CtSystemTemplateCard({
   featuredBusy?: boolean;
   /** 不传 = 不显示星标（普通用户） */
   onToggleFeatured?: () => void;
+  /** 是否已下线（管理员列表里才会出现） */
+  offline?: boolean;
+  offlineBusy?: boolean;
+  /** 不传 = 不显示上下线开关 */
+  onToggleOffline?: () => void;
 }) {
   const t = useT();
   return (
@@ -1563,18 +1937,21 @@ function CtSystemTemplateCard({
           </span>
           {/* 共享存储上的模板集群内任意节点都能用，写一个节点名会暗示「它属于
               那一台」（cephfs 上的模板因此看着像绑在 node02 上）。 */}
-          <span className="tpl-card-meta">
+          <span
+            className="tpl-card-meta"
+            title={`${template.storage} · ${
+              template.shared ? t('templates.ctShared') : template.node
+            }${template.connection_name ? ` · ${template.connection_name}` : ''}`}
+          >
             {template.storage} ·{' '}
             {template.shared ? t('templates.ctShared') : template.node}
             {template.connection_name ? ` · ${template.connection_name}` : ''}
           </span>
         </div>
-        {onToggleFeatured ? (
-          <FeaturedStar
-            on={featured}
-            disabled={featuredBusy}
-            onToggle={onToggleFeatured}
-          />
+        {offline ? (
+          <Badge variant="warning" size="sm" title={t('templates.offlineHint')}>
+            {t('templates.offlineBadge')}
+          </Badge>
         ) : null}
         <Badge variant="neutral" size="sm">
           {t('templates.ctSystemBadge')}
@@ -1592,45 +1969,102 @@ function CtSystemTemplateCard({
         {template.volid}
       </div>
 
+      {/* 单行动作区：主操作胶囊 + 图标动作（创建 / 下线），危险动作靠右。
+          普通用户没有上下线开关时，创建保留文字按钮，不至于只剩一个图标。 */}
       <div className="tpl-card-foot">
-        <Button
-          size="sm"
-          variant="primary"
-          icon={<IconPlus size={14} />}
-          disabled={!canCreate}
-          title={canCreate ? undefined : t('templates.ctCreateNeedsPermission')}
-          onClick={onCreate}
-        >
-          {t('templates.ctCreate')}
-        </Button>
+        {onToggleFeatured ? (
+          <FeaturedToggle
+            on={featured}
+            disabled={featuredBusy}
+            onToggle={onToggleFeatured}
+            emphasis
+          />
+        ) : null}
+        {onToggleFeatured || onToggleOffline ? (
+          <IconButton
+            label={
+              canCreate
+                ? t('templates.ctCreate')
+                : t('templates.ctCreateNeedsPermission')
+            }
+            onClick={onCreate}
+            disabled={!canCreate}
+          >
+            <IconPlus size={15} />
+          </IconButton>
+        ) : (
+          <Button
+            size="sm"
+            variant="secondary"
+            icon={<IconPlus size={14} />}
+            disabled={!canCreate}
+            title={canCreate ? undefined : t('templates.ctCreateNeedsPermission')}
+            onClick={onCreate}
+          >
+            {t('templates.ctCreate')}
+          </Button>
+        )}
+        {onToggleOffline ? (
+          <div className="tpl-card-danger">
+            {/* 未下线 = 中性灰片（常规动作），已下线 = 琥珀底实心片
+                （异常状态要抢眼，和名称旁的「已下线」徽标同色） */}
+            <IconButton
+              label={
+                offline
+                  ? t('templates.onlineAction')
+                  : t('templates.offlineAction')
+              }
+              variant={offline ? 'warning' : 'secondary'}
+              disabled={offlineBusy}
+              onClick={onToggleOffline}
+            >
+              {offline ? <IconEyeOff size={15} /> : <IconEye size={15} />}
+            </IconButton>
+          </div>
+        ) : null}
       </div>
     </article>
   );
 }
 
-/** 快速部署默认镜像的星标开关：卡片与列表共用，同一个动作只有一套说法 */
-function FeaturedStar({
+/**
+ * 快速部署默认镜像开关：卡片与列表共用。
+ *
+ * 它是「状态 + 切换」，不是卡片的主按钮：做成一枚小胶囊，未加入时是灰色
+ * 描边，加入后点亮为强调色（星标实心）。完整动作说明放在 title / aria-label，
+ * 可见文字只留「快速部署」，不跟克隆、下线这些动作抢注意力。
+ */
+function FeaturedToggle({
   on,
   disabled,
   onToggle,
+  emphasis = false,
 }: {
   on: boolean;
   disabled?: boolean;
   onToggle: () => void;
+  /** 卡片里作为主操作：实心强调色；列表里保持低调胶囊 */
+  emphasis?: boolean;
 }) {
   const t = useT();
+  const label = on ? t('templates.featuredRemove') : t('templates.featuredAdd');
   return (
-    <IconButton
-      label={
-        on ? t('templates.featuredRemove') : t('templates.featuredAdd')
-      }
-      className={`tpl-feature-toggle${on ? ' is-on' : ''}`}
+    <button
+      type="button"
+      className={`tpl-featured-toggle${emphasis ? ' is-emphasis' : ''}${
+        on ? ' is-on' : ''
+      }`}
       aria-pressed={on}
+      aria-label={label}
+      title={label}
       disabled={disabled}
       onClick={onToggle}
     >
-      <IconStar size={15} />
-    </IconButton>
+      {/* 卡片里不放星标：一行五个动作的宽度很紧（英文标签更长），
+          20px 的图标省下来给「查看详情」等动作；状态仍由实心 / 浅底区分 */}
+      {emphasis ? null : <IconStar size={12} filled={on} />}
+      <span>{t('templates.colFeatured')}</span>
+    </button>
   );
 }
 
@@ -1645,6 +2079,9 @@ function TemplateCard({
   featured = false,
   featuredBusy = false,
   onToggleFeatured,
+  offline = false,
+  offlineBusy = false,
+  onToggleOffline,
 }: {
   template: TemplateItem;
   /** 分组时算好的家族：卡片头像、家族色条都用它 */
@@ -1659,9 +2096,24 @@ function TemplateCard({
   featuredBusy?: boolean;
   /** 不传 = 不显示星标（普通用户 / 容器模板） */
   onToggleFeatured?: () => void;
+  /** 是否已下线（管理员列表里才会出现） */
+  offline?: boolean;
+  offlineBusy?: boolean;
+  /** 不传 = 不显示上下线开关 */
+  onToggleOffline?: () => void;
 }) {
   const t = useT();
   const tags = parseTags(template.tags);
+  /* 方形卡片里这行放不下时会省略，所以拼成一条完整的字符串同时喂给 title */
+  const metaText = [
+    `VMID ${template.vmid}`,
+    template.node,
+    template.connection_name ?? '',
+    /* 模板机常常没有 ostype（PVE 只给 l26 / win11 这类代号），有才追加 */
+    template.type ? ostypeLabel(template.type, t) : '',
+  ]
+    .filter(Boolean)
+    .join(' · ');
   return (
     <article className="tpl-card" data-os={family.key}>
       <div className="tpl-card-head">
@@ -1672,17 +2124,14 @@ function TemplateCard({
           <span className="tpl-card-name" title={template.name}>
             {template.name || `VM ${template.vmid}`}
           </span>
-          <span className="tpl-card-meta">
-            VMID {template.vmid} · {template.node}
-            {template.connection_name ? ` · ${template.connection_name}` : ''}
+          <span className="tpl-card-meta" title={metaText}>
+            {metaText}
           </span>
         </div>
-        {onToggleFeatured ? (
-          <FeaturedStar
-            on={featured}
-            disabled={featuredBusy}
-            onToggle={onToggleFeatured}
-          />
+        {offline ? (
+          <Badge variant="warning" size="sm" title={t('templates.offlineHint')}>
+            {t('templates.offlineBadge')}
+          </Badge>
         ) : null}
         {/* 类型由标签页区分，卡片上只标「模板」 */}
         <Badge variant="accent" size="sm">
@@ -1711,46 +2160,73 @@ function TemplateCard({
         </div>
       </div>
 
-      <div className="tpl-card-meta-line">
-        <span>{t('templates.osValue', { value: ostypeLabel(template.type, t) })}</span>
-        <span className="tpl-dot" aria-hidden="true">
-          ·
-        </span>
-        <span>
-          {t('templates.uptime', {
-            uptime: formatUptimeShort(template.uptime),
-          })}
-        </span>
-      </div>
-
       {tags.length > 0 ? <TagList tags={tags} max={4} /> : null}
 
+      {/* 单行动作区：主操作「快速部署」是唯一的文字胶囊（实心强调色），
+          其余四个动作收成图标按钮 —— 五个动作才能排进一行。
+          图标都带 title / aria-label；危险动作（下线 / 删除）用颜色 + 靠右区分。
+          普通用户只有克隆一个动作，此时保留文字按钮，免得只剩一个孤零零的图标。 */}
       <div className="tpl-card-foot">
-        <Button
-          variant="primary"
-          size="sm"
-          icon={<IconCopy size={14} />}
-          onClick={onClone}
-          disabled={!canClone}
-        >
-          {t('templates.clone')}
-        </Button>
-        <span className="tpl-card-foot-actions">
-          {/* 同上：模板详情是模板虚拟机自身页面，普通用户点开只会 404 */}
-          {canManage ? (
-            <IconButton label={t('templates.viewDetail')} onClick={onOpen}>
-              <IconEye size={15} />
-            </IconButton>
-          ) : null}
+        {onToggleFeatured ? (
+          <FeaturedToggle
+            on={featured}
+            disabled={featuredBusy}
+            onToggle={onToggleFeatured}
+            emphasis
+          />
+        ) : null}
+        {canManage || onToggleFeatured ? (
           <IconButton
-            label={t('templates.deleteAria', { name: template.name })}
-            variant="danger"
-            onClick={onDelete}
-            disabled={!canManage}
+            label={t('templates.clone')}
+            onClick={onClone}
+            disabled={!canClone}
           >
-            <IconTrash size={15} />
+            <IconCopy size={15} />
           </IconButton>
-        </span>
+        ) : (
+          <Button
+            size="sm"
+            variant="secondary"
+            icon={<IconCopy size={14} />}
+            onClick={onClone}
+            disabled={!canClone}
+          >
+            {t('templates.clone')}
+          </Button>
+        )}
+        {/* 模板详情是模板虚拟机自身页面，普通用户点开只会 404 */}
+        {canManage ? (
+          <IconButton label={t('templates.viewDetail')} onClick={onOpen}>
+            <IconChevronRight size={16} />
+          </IconButton>
+        ) : null}
+        {onToggleOffline || canManage ? (
+          <div className="tpl-card-danger">
+            {onToggleOffline ? (
+              <IconButton
+                label={
+                  offline
+                    ? t('templates.onlineAction')
+                    : t('templates.offlineAction')
+                }
+                variant={offline ? 'warning' : 'secondary'}
+                disabled={offlineBusy}
+                onClick={onToggleOffline}
+              >
+                {offline ? <IconEyeOff size={15} /> : <IconEye size={15} />}
+              </IconButton>
+            ) : null}
+            {canManage ? (
+              <IconButton
+                label={t('templates.deleteAria', { name: template.name })}
+                variant="danger"
+                onClick={onDelete}
+              >
+                <IconTrash size={15} />
+              </IconButton>
+            ) : null}
+          </div>
+        ) : null}
       </div>
     </article>
   );

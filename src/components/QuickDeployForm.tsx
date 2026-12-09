@@ -309,6 +309,8 @@ export function QuickDeployForm({
   const toast = useToast();
   const queryClient = useQueryClient();
   const { hasPermission, isAdmin } = useAuth();
+  /* 管理员仍能看到已下线模板并选择；普通用户由后端过滤。 */
+  const canSeeHiddenTemplates = hasPermission('template.manage');
   const asideSlots = useCreateAsideSlots();
   const isVm = kind === 'qemu';
   /* 建机权限随类型走：虚拟机 vm.create、容器 ct.create */
@@ -532,8 +534,14 @@ export function QuickDeployForm({
 
   /* 只列虚拟机模板：快速部署固定「从模板克隆」（容器走系统模板） */
   const templatesQuery = useQuery({
-    queryKey: ['templates', 'all', targetConn],
-    queryFn: () => templatesApi.list(targetConn, 'qemu'),
+    queryKey: [
+      'templates',
+      'all',
+      targetConn,
+      canSeeHiddenTemplates ? 'withHidden' : 'visible',
+    ],
+    queryFn: () =>
+      templatesApi.list(targetConn, 'qemu', canSeeHiddenTemplates),
     enabled: open && isVm,
     staleTime: 30_000,
   });
@@ -541,8 +549,13 @@ export function QuickDeployForm({
   /* 管理员在系统模板页勾选的默认镜像。读不到 / 没配置就回退到全部模板，
      这份配置只影响首屏显示哪些卡，不该让整个创建页因为一次读失败而空掉。 */
   const featuredQuery = useQuery({
-    queryKey: ['templates', 'featured', 'qemu'],
-    queryFn: () => templatesApi.featured(),
+    queryKey: [
+      'templates',
+      'featured',
+      'qemu',
+      canSeeHiddenTemplates ? 'withHidden' : 'visible',
+    ],
+    queryFn: () => templatesApi.featured('qemu', canSeeHiddenTemplates),
     enabled: open && isVm,
     staleTime: 30_000,
     retry: false,
@@ -550,16 +563,28 @@ export function QuickDeployForm({
 
   /* 容器快速部署的默认镜像（vztmpl 文件）：与虚拟机模板分开一份配置。 */
   const lxcFeaturedQuery = useQuery({
-    queryKey: ['templates', 'featured', 'lxc'],
-    queryFn: () => templatesApi.featured('lxc'),
+    queryKey: [
+      'templates',
+      'featured',
+      'lxc',
+      canSeeHiddenTemplates ? 'withHidden' : 'visible',
+    ],
+    queryFn: () => templatesApi.featured('lxc', canSeeHiddenTemplates),
     enabled: open && !isVm,
     staleTime: 30_000,
     retry: false,
   });
 
   const osTemplatesQuery = useQuery({
-    queryKey: ['lxc', 'templates', targetConn, node],
-    queryFn: () => lxcApi.templates(node, targetConn),
+    queryKey: [
+      'lxc',
+      'templates',
+      targetConn,
+      node,
+      canSeeHiddenTemplates ? 'withHidden' : 'visible',
+    ],
+    queryFn: () =>
+      lxcApi.templates(node, targetConn, canSeeHiddenTemplates),
     enabled: open && !isVm && Boolean(node),
     staleTime: 60_000,
     retry: false,
@@ -2756,6 +2781,14 @@ export function QuickDeployForm({
                       <span className="quick-image-text">
                         <span className="quick-image-head">
                           <span className="quick-image-name">{item.name}</span>
+                          {item.hidden ? (
+                            <span
+                              className="quick-image-offline"
+                              title={t('templatePicker.offlineHint')}
+                            >
+                              {t('templatePicker.offlineBadge')}
+                            </span>
+                          ) : null}
                           {selected ? (
                             <span className="quick-image-check" aria-hidden="true">
                               <IconCheck size={9} />

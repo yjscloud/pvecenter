@@ -4,7 +4,7 @@
 
 import { useEffect, useState, type ReactNode } from 'react';
 import { Modal } from './Modal';
-import { Button } from './Button';
+import { Button, type ButtonVariant } from './Button';
 import { Input } from './Input';
 import { Notice } from './EmptyState';
 import { useT } from '../../i18n';
@@ -22,6 +22,11 @@ export interface ConfirmDialogProps {
   cancelText?: string;
   /** 危险操作（红色按钮 + 图标）*/
   danger?: boolean;
+  /**
+   * 确认按钮样式。默认随 danger 取 danger / primary；「有风险但可逆」的
+   * 动作（如模板下线）传 warning，别让红色只属于删除。
+   */
+  confirmVariant?: ButtonVariant;
   /**
    * danger 时是否强调「不可撤销」。
    * 本地可反悔的删除（保存前能撤销）传 false，否则提示与事实相反。
@@ -45,6 +50,7 @@ export function ConfirmDialog({
   confirmText,
   cancelText,
   danger = false,
+  confirmVariant,
   irreversible = true,
   requireText,
   loading = false,
@@ -94,7 +100,7 @@ export function ConfirmDialog({
             {cancelText ?? t('common.cancel')}
           </Button>
           <Button
-            variant={danger ? 'danger' : 'primary'}
+            variant={confirmVariant ?? (danger ? 'danger' : 'primary')}
             onClick={handleConfirm}
             loading={isBusy}
             disabled={!textOk}
