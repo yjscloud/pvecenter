@@ -330,6 +330,16 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "en": "PVE returned an error; try again shortly. If it keeps failing, give an "
         "administrator the trace and the time it happened (trace: {trace})",
     },
+    # 名称不符合 DNS 格式：不要把 PVE 的 "value does not look like a valid DNS
+    # name" 透传出去，这里说清规则并给出可直接采用的示例（见 app/guestname.py）。
+    "guest.nameInvalid": {
+        "zh-CN": "「{value}」不能用作{label}。名称只能包含字母、数字、连字符（-）"
+        "和点号（.），每段不能以连字符开头或结尾，总长不超过 63 个字符。"
+        "可以改成「{suggestion}」。",
+        "en": "“{value}” cannot be used as the {label}. Use only letters, digits, "
+        "hyphens (-) and dots (.); a segment cannot start or end with a hyphen, "
+        "and the whole name must be 63 characters or fewer. Try “{suggestion}”.",
+    },
     # ---- SSH 安全：日志来源与 fail2ban 提示 ----
     "ssh.logUnreadable": {
         "zh-CN": "日志文件存在但当前用户读不到（需要 root）",

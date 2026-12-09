@@ -33,6 +33,7 @@ from .. import (
     guestquery,
     guestostype,
     guestip,
+    guestname,
     guestnotify,
     guest_osinfo,
     guestpasswd,
@@ -42,6 +43,7 @@ from .. import (
     migrateguard,
     ownership,
     pvecache,
+    pve_errors,
     prefs,
     quota,
     security,
@@ -1124,6 +1126,19 @@ async def update_container_config(
     if not data:
         raise HTTPException(status_code=400, detail="没有需要更新的配置项")
 
+    # 容器的主机名就是它的「名字」，PVE 按 DNS 名称校验。先本地挡住并给出可照着
+    # 改的提示，别让用户直面 "value does not look like a valid DNS name"。
+    raw_hostname = data.get("hostname")
+    if isinstance(raw_hostname, str) and raw_hostname.strip():
+        try:
+            data["hostname"] = guestname.validate(
+                raw_hostname,
+                label=i18n.pick("容器主机名", "container hostname"),
+                fallback=f"ct-{vmid}",
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
     # --- 改核数 / 内存 / 顺手加个挂载点：同样吃额度 -----------------------
     # 容器没有 sockets，读数里的 ``maxcpu`` 就是核数本身，所以请求里给的绝对值
     # 就是改完之后的值，不必再读一次配置。
@@ -1165,6 +1180,16 @@ async def update_container_config(
             request, user, "ct.config.update", target=f"{node}/{vmid}",
             result="failed", detail=exc.message,
         )
+        # 兜底：本地校验与 PVE 规则不一致时，同样换成能看懂、能照做的提示。
+        if pve_errors.is_invalid_name(exc.message, str(exc)):
+            raise HTTPException(
+                status_code=400,
+                detail=guestname.invalid_message(
+                    str(data.get("hostname") or ""),
+                    i18n.pick("容器主机名", "container hostname"),
+                    fallback=f"ct-{vmid}",
+                ),
+            ) from exc
         _raise(exc)
 
     task = result if isinstance(result, str) else (result or {}).get("task", "")

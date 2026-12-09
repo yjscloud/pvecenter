@@ -1267,6 +1267,27 @@ class TestWriteRoutes:
         )
         assert resp.status_code == 400
 
+    def test_config_update_rejects_invalid_vm_name(self, api) -> None:
+        """不合 DNS 格式的名称在本地就挡住，不透传 PVE 的技术性报错。"""
+        import test_pve_client as mock_mod
+
+        mock_mod.REQUESTS.clear()
+        resp = api.put(
+            "/api/vms/pve1/100/config",
+            json={"name": "codebuddy cli"},
+            headers=auth_headers(api),
+        )
+        assert resp.status_code == 400
+        detail = resp.json()["detail"]
+        # 提示里要说明规则，并给出可直接采用的名称
+        assert "codebuddy-cli" in detail
+        assert "DNS name" not in detail
+        assert not any(
+            method == "POST"
+            and path == "/api2/json/nodes/pve1/qemu/100/config"
+            for method, path, _body, _extra in mock_mod.REQUESTS
+        )
+
 
 # ------------------------------------------------- 规格变更（核 / 内存 / 系统盘）
 class TestGuestSpecChange:

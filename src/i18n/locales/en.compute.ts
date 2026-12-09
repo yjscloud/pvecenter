@@ -307,6 +307,11 @@ export const enCompute: Partial<Record<MessageKey, string>> = {
   'guestList.nameRequiredHint': 'Leaving it blank falls back to showing {code} {vmid}',
   'guestList.nameTooLong': 'Name is too long',
   'guestList.nameTooLongHint': 'Proxmox allows at most 63 characters',
+  'guestList.nameInvalid': 'Name format is not allowed',
+  'guestList.nameInvalidInline':
+    '“{name}” is not a valid name: use only letters, digits, hyphens (-) and dots (.); a segment cannot start or end with a hyphen, and the whole name must be 63 characters or fewer. Try “{suggestion}”.',
+  'guestList.nameInvalidHint':
+    '“{name}” cannot be used as a guest name: use only letters, digits, hyphens (-) and dots (.); a segment cannot start or end with a hyphen, and the whole name must be 63 characters or fewer. Changed to “{suggestion}” — save it as is or adjust it.',
   'guestList.ipInvalid': 'Invalid IP format',
   'guestList.ipInvalidHint': 'No spaces, and at most 64 characters',
   'guestList.selectAll': 'Select all {noun}',
@@ -473,8 +478,9 @@ export const enCompute: Partial<Record<MessageKey, string>> = {
   'guestList.name': 'Name',
   'guestList.hostname': 'Hostname',
   'guestList.unset': 'not set',
-  'guestList.renameVmHint': 'Current name: {name} · up to 63 characters',
-  'guestList.renameCtHint': 'A container’s name is its hostname — that is what the list and PVE show. Current: {name}',
+  'guestList.renameVmHint': 'Current name: {name} · up to 63 characters · letters, digits, hyphens (-) and dots (.) only',
+  'guestList.renameCtHint':
+    'A container’s name is its hostname — that is what the list and PVE show. Current: {name} · letters, digits, hyphens (-) and dots (.) only',
   'guestList.ipTitle': 'Set IP manually',
   'guestList.metaTitle': 'Notes: IP, OS badge and source template',
   'guestList.metaMenu': 'Notes (IP / OS badge / source template)',
@@ -581,10 +587,15 @@ export const enCompute: Partial<Record<MessageKey, string>> = {
   'vmDetail.renameRequiredHint': 'Leaving it blank makes the list fall back to the VMID',
   'vmDetail.nameTooLong': 'Name is too long',
   'vmDetail.nameTooLongHint': 'Proxmox allows at most 63 characters',
+  'vmDetail.nameInvalid': 'Name format is not allowed',
+  'vmDetail.nameInvalidInline':
+    '“{name}” is not a valid name: use only letters, digits, hyphens (-) and dots (.); a segment cannot start or end with a hyphen, and the whole name must be 63 characters or fewer. Try “{suggestion}”.',
+  'vmDetail.nameInvalidHint':
+    '“{name}” cannot be used as a VM name: use only letters, digits, hyphens (-) and dots (.); a segment cannot start or end with a hyphen, and the whole name must be 63 characters or fewer. Changed to “{suggestion}” — save it as is or adjust it.',
   'vmDetail.renameTask': 'Rename to “{name}”',
   'vmDetail.renameTitle': 'Rename virtual machine',
   'vmDetail.renameDesc': 'VMID {vmid} · node {node}',
-  'vmDetail.renameHint': 'Current name: {name} · up to 63 characters',
+  'vmDetail.renameHint': 'Current name: {name} · up to 63 characters · letters, digits, hyphens (-) and dots (.) only',
   'vmDetail.unset': 'not set',
   'vmDetail.renameAction': 'Rename',
   'vmDetail.badgeTemplate': 'Template',
@@ -1922,7 +1933,13 @@ export const enCompute: Partial<Record<MessageKey, string>> = {
   'lxcDetail.snapStorageCurrent': 'Snapshot location: {volumes}',
   'lxcDetail.configTitle': 'Edit container configuration',
   'lxcDetail.configDesc': 'Changes to CPU / memory take full effect after the container restarts',
-  'lxcDetail.hostnameHint': 'The container’s name: it is what the panel list and PVE display',
+  'lxcDetail.hostnameHint':
+    'The container’s name: it is what the panel list and PVE display · letters, digits, hyphens (-) and dots (.) only',
+  'lxcDetail.hostnameInvalid': 'Hostname format is not allowed',
+  'lxcDetail.hostnameInvalidInline':
+    '“{name}” is not a valid hostname: use only letters, digits, hyphens (-) and dots (.); a segment cannot start or end with a hyphen, and the whole name must be 63 characters or fewer. Try “{suggestion}”.',
+  'lxcDetail.hostnameInvalidHint':
+    '“{name}” cannot be used as a container hostname: use only letters, digits, hyphens (-) and dots (.); a segment cannot start or end with a hyphen, and the whole name must be 63 characters or fewer. Changed to “{suggestion}” — save it as is or adjust it.',
   'lxcDetail.memoryMb': 'Memory (MB)',
   'lxcDetail.swapMb': 'Swap (MB)',
   'lxcDetail.onboot': 'Start at boot',

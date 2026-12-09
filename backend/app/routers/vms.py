@@ -22,6 +22,7 @@ from .. import (
     guestostype,
     guestguard,
     guestip,
+    guestname,
     guestnotify,
     guestpasswd,
     guest_osinfo,
@@ -32,6 +33,7 @@ from .. import (
     panelkey,
     quarantine_store,
     pvecache,
+    pve_errors,
     prefs,
     quota,
     security,
@@ -2586,6 +2588,20 @@ async def update_vm_config(
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
+    # 名称（PVE 的 ``name``）按 DNS 名称校验。先在这里挡住并给出可照着改的提示，
+    # 别等 PVE 回一句 "invalid format - value does not look like a valid DNS name"。
+    # 空串是「清除名称」，保持原行为放行。
+    raw_name = data.get("name")
+    if isinstance(raw_name, str) and raw_name.strip():
+        try:
+            data["name"] = guestname.validate(
+                raw_name,
+                label=i18n.pick("虚拟机名称", "VM name"),
+                fallback=f"vm-{vmid}",
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
     # --- 改核数 / 内存 / 顺手挂块盘：同样吃额度 ---------------------------
     # 这几项能从 ``extra: allow`` 进来：只有「改配置」权限并不意味着可以把资源
     # 无限涨上去。要读一次当前配置，因为请求里往往只给了一半（只改 cores 时，
@@ -2634,6 +2650,16 @@ async def update_vm_config(
             request, user, "vm.config.update", target=f"{node}/{vmid}",
             result="failed", detail=exc.message,
         )
+        # 兜底：本地校验若与 PVE 有出入，也不能把技术性报错原样甩给用户。
+        if pve_errors.is_invalid_name(exc.message, str(exc)):
+            raise HTTPException(
+                status_code=400,
+                detail=guestname.invalid_message(
+                    str(data.get("name") or ""),
+                    i18n.pick("虚拟机名称", "VM name"),
+                    fallback=f"vm-{vmid}",
+                ),
+            ) from exc
         _raise(exc)
 
     task = result if isinstance(result, str) else (result or {}).get("task", "")

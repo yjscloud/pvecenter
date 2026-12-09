@@ -224,10 +224,15 @@ export const zhCompute = {
   'vmDetail.renameRequiredHint': '留空会让虚拟机在列表里退回显示 VMID',
   'vmDetail.nameTooLong': '名称过长',
   'vmDetail.nameTooLongHint': 'Proxmox 的名称上限是 63 个字符',
+  'vmDetail.nameInvalid': '名称格式不符合要求',
+  'vmDetail.nameInvalidInline':
+    '「{name}」格式不正确：只能包含字母、数字、连字符（-）和点号（.），每段不能以连字符开头或结尾，总长不超过 63 个字符。可改为「{suggestion}」。',
+  'vmDetail.nameInvalidHint':
+    '「{name}」不能作为虚拟机名称：只能包含字母、数字、连字符（-）和点号（.），每段不能以连字符开头或结尾，总长不超过 63 个字符。已改为「{suggestion}」，可直接保存或再调整。',
   'vmDetail.renameTask': '重命名为「{name}」',
   'vmDetail.renameTitle': '修改虚拟机名称',
   'vmDetail.renameDesc': 'VMID {vmid} · 节点 {node}',
-  'vmDetail.renameHint': '当前名称：{name} · 最多 63 个字符',
+  'vmDetail.renameHint': '当前名称：{name} · 最多 63 个字符 · 仅允许字母、数字、连字符（-）与点号（.）',
   'vmDetail.unset': '未设置',
   'vmDetail.renameAction': '修改名称',
   'vmDetail.badgeTemplate': '模板',
@@ -1561,7 +1566,13 @@ export const zhCompute = {
   'lxcDetail.snapStorageCurrent': '快照位置：{volumes}',
   'lxcDetail.configTitle': '编辑容器配置',
   'lxcDetail.configDesc': 'CPU / 内存等改动在容器重启后完全生效',
-  'lxcDetail.hostnameHint': '容器的名称：面板列表与 PVE 里显示的都是它',
+  'lxcDetail.hostnameHint':
+    '容器的名称：面板列表与 PVE 里显示的都是它 · 仅允许字母、数字、连字符（-）与点号（.）',
+  'lxcDetail.hostnameInvalid': '主机名格式不符合要求',
+  'lxcDetail.hostnameInvalidInline':
+    '「{name}」格式不正确：只能包含字母、数字、连字符（-）和点号（.），每段不能以连字符开头或结尾，总长不超过 63 个字符。可改为「{suggestion}」。',
+  'lxcDetail.hostnameInvalidHint':
+    '「{name}」不能作为容器主机名：只能包含字母、数字、连字符（-）和点号（.），每段不能以连字符开头或结尾，总长不超过 63 个字符。已改为「{suggestion}」，可直接保存或再调整。',
   'lxcDetail.memoryMb': '内存（MB）',
   'lxcDetail.swapMb': 'Swap（MB）',
   'lxcDetail.onboot': '开机自启',
@@ -2385,6 +2396,11 @@ export const zhCompute = {
   'guestList.nameRequiredHint': '留空会让它退回显示 {code} {vmid}',
   'guestList.nameTooLong': '名称过长',
   'guestList.nameTooLongHint': 'Proxmox 的名称上限是 63 个字符',
+  'guestList.nameInvalid': '名称格式不符合要求',
+  'guestList.nameInvalidInline':
+    '「{name}」格式不正确：只能包含字母、数字、连字符（-）和点号（.），每段不能以连字符开头或结尾，总长不超过 63 个字符。可改为「{suggestion}」。',
+  'guestList.nameInvalidHint':
+    '「{name}」不能作为客户机名称：只能包含字母、数字、连字符（-）和点号（.），每段不能以连字符开头或结尾，总长不超过 63 个字符。已改为「{suggestion}」，可直接保存或再调整。',
   'guestList.ipInvalid': 'IP 格式不正确',
   'guestList.ipInvalidHint': '不要包含空格，且不超过 64 个字符',
   'guestList.selectAll': '全选{noun}',
@@ -2548,8 +2564,9 @@ export const zhCompute = {
   'guestList.name': '名称',
   'guestList.hostname': '主机名',
   'guestList.unset': '未设置',
-  'guestList.renameVmHint': '当前名称：{name} · 最多 63 个字符',
-  'guestList.renameCtHint': '容器的名称即主机名，列表与 PVE 里显示的都是它。当前：{name}',
+  'guestList.renameVmHint': '当前名称：{name} · 最多 63 个字符 · 仅允许字母、数字、连字符（-）与点号（.）',
+  'guestList.renameCtHint':
+    '容器的名称即主机名，列表与 PVE 里显示的都是它。当前：{name} · 仅允许字母、数字、连字符（-）与点号（.）',
   'guestList.ipTitle': '手动填写 IP 地址',
   'guestList.metaTitle': '备注：IP / 系统标识 / 来源模板',
   'guestList.metaMenu': '备注（IP / 系统标识 / 来源模板）',

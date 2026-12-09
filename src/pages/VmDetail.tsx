@@ -109,6 +109,7 @@ import {
 } from '../utils/status'
 import { tStatic, useT, type MessageKey, type TFunc } from '../i18n';
 import { isDestructivePower, powerConfirmOptions } from '../utils/powerConfirm';
+import { isValidGuestName, suggestGuestName } from '../utils/guestName';
 import { useTaskRunner } from '../hooks/useTaskRunner';
 import { useToast } from '../hooks/useToast';
 import { useAuth } from '../hooks/useAuth';
@@ -440,8 +441,9 @@ export function VmDetail() {
   /* ---- 改名 ----
      只提交 `{ name }` 一个字段：PVE 的 qemu 配置接口是「改哪项传哪项」，
      不会因为少传字段就把内存/磁盘清掉。
-     名称没有内置校验 —— 真正说了算的是 PVE，这里只挡住明显不合法的输入，
-     让错误信息来自一处（后端把 PVE 的原话带回来）。 */
+     名称按 DNS 名称规则先在前端挡住：PVE 只会回一句技术性的
+     「value does not look like a valid DNS name」，这里直接说明规则并把
+     自动规范化后的示例回填到输入框，用户改一下就能提交。 */
   const saveRename = async () => {
     if (!vm) return;
     const name = renameValue.trim();
@@ -451,6 +453,15 @@ export function VmDetail() {
     }
     if (name.length > 63) {
       toast.warning(t('vmDetail.nameTooLong'), t('vmDetail.nameTooLongHint'));
+      return;
+    }
+    if (!isValidGuestName(name)) {
+      const suggestion = suggestGuestName(name, `vm-${vmid}`);
+      toast.warning(
+        t('vmDetail.nameInvalid'),
+        t('vmDetail.nameInvalidHint', { name, suggestion }),
+      );
+      setRenameValue(suggestion);
       return;
     }
     if (name === (vm.name ?? '')) {
@@ -479,6 +490,16 @@ export function VmDetail() {
     } finally {
       setRenaming(false);
     }
+  };
+
+  /* 输入时就把格式问题显示在输入框下面，不必等点了保存才看到。 */
+  const renameNameError = (value: string): string => {
+    const name = value.trim();
+    if (!name || isValidGuestName(name)) return '';
+    return t('vmDetail.nameInvalidInline', {
+      name,
+      suggestion: suggestGuestName(name, `vm-${vmid}`),
+    });
   };
 
   /* ---- 电源操作 ---- */
@@ -911,6 +932,7 @@ export function VmDetail() {
           placeholder={`VM ${vmid}`}
           maxLength={63}
           autoFocus
+          error={renameNameError(renameValue)}
           hint={t('vmDetail.renameHint', {
             name: vm.name || t('vmDetail.unset'),
           })}

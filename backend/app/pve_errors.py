@@ -33,6 +33,13 @@ UNRESOLVED_MARKERS = (
 #: ``hostname lookup 'node02' failed`` —— 把那个名字挖出来，文案里点名更有用
 _QUOTED_NODE = re.compile(r"hostname lookup '([^']+)' failed", re.IGNORECASE)
 
+#: PVE 拒绝名称格式时的原文（虚拟机的 name / 容器 hostname 都会走到这里）。
+#: 正常情况下 :mod:`app.guestname` 已经提前挡住了，这里只作兜底 —— 万一名单
+#: 校验与 PVE 的规则有出入，也不能把技术性报错直接甩给用户。
+_INVALID_NAME_MARKERS = (
+    "does not look like a valid dns name",
+)
+
 
 def is_unresolved(*texts: Any) -> bool:
     """这段 PVE 报错是不是「节点名解析失败」。
@@ -58,3 +65,16 @@ def unresolved_node(*texts: Any) -> str:
         if matched:
             return matched.group(1).strip()
     return ""
+
+
+def is_invalid_name(*texts: Any) -> bool:
+    """这段 PVE 报错是不是「名称不符合 DNS 格式」。
+
+    调用方手里有用户输入时，用 :func:`app.guestname.invalid_message` 换成带
+    规则的提示；没有输入时也别把原文透传出去。
+    """
+    for text in texts:
+        lowered = str(text or "").lower()
+        if any(marker in lowered for marker in _INVALID_NAME_MARKERS):
+            return True
+    return False

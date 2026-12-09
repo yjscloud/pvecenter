@@ -46,6 +46,7 @@ import {
   readCreateResult,
   type CreateResultPayload,
 } from '../utils/createResult';
+import { isValidGuestName, suggestGuestName } from '../utils/guestName';
 import { SpecChangeDialog } from '../components/SpecChangeDialog';
 import { SpecDiffPanel, BulkTile } from '../components/SpecDiff';
 import type { BulkChip, BulkTally } from '../components/SpecDiff';
@@ -1507,8 +1508,9 @@ export function GuestListPage({ kind }: { kind: GuestKind }) {
     const vm = renameTarget;
     if (!vm) return;
     const name = renameDraft.trim();
-    /* 名称合法与否最终由 PVE 说了算，这里只挡明显不合理的输入，
-       让报错口径集中在一处（后端把 PVE 的原话带回来） */
+    /* 名称按 DNS 名称规则先在前端挡住：PVE 只会回一句技术性的
+       「value does not look like a valid DNS name」。这里说明规则，并把
+       自动规范化后的示例回填，用户改一下就能提交。 */
     if (!name) {
       toast.warning(
         t('guestList.nameRequired'),
@@ -1518,6 +1520,18 @@ export function GuestListPage({ kind }: { kind: GuestKind }) {
     }
     if (name.length > 63) {
       toast.warning(t('guestList.nameTooLong'), t('guestList.nameTooLongHint'));
+      return;
+    }
+    if (!isValidGuestName(name)) {
+      const suggestion = suggestGuestName(
+        name,
+        `${isLxc ? 'ct' : 'vm'}-${vm.vmid}`,
+      );
+      toast.warning(
+        t('guestList.nameInvalid'),
+        t('guestList.nameInvalidHint', { name, suggestion }),
+      );
+      setRenameDraft(suggestion);
       return;
     }
     if (name === (vm.name ?? '')) {
@@ -1544,6 +1558,16 @@ export function GuestListPage({ kind }: { kind: GuestKind }) {
     } finally {
       setRenameBusy(false);
     }
+  };
+
+  /* 输入时就把格式问题显示在输入框下面，不必等点了保存才看到。 */
+  const renameNameError = (value: string): string => {
+    const name = value.trim();
+    if (!name || isValidGuestName(name)) return '';
+    return t('guestList.nameInvalidInline', {
+      name,
+      suggestion: suggestGuestName(name, `${isLxc ? 'ct' : 'vm'}-${renameTarget?.vmid ?? ''}`),
+    });
   };
 
   /* ---- 备注（手动 IP + 系统标识 + 来源模板） ---- */
@@ -2733,6 +2757,7 @@ export function GuestListPage({ kind }: { kind: GuestKind }) {
           placeholder={`${meta.codePrefix} ${renameTarget?.vmid ?? ''}`}
           maxLength={63}
           autoFocus
+          error={renameNameError(renameDraft)}
           hint={
             isLxc
               ? t('guestList.renameCtHint', {

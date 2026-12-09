@@ -86,6 +86,7 @@ import {
 } from '../utils/format';
 import { isRunning, isTransient, lockLabel, vmStatusMeta } from '../utils/status'
 import { isDestructivePower, powerConfirmOptions } from '../utils/powerConfirm';
+import { isValidGuestName, suggestGuestName } from '../utils/guestName';
 import { useT, type MessageKey } from '../i18n';
 import { useTaskRunner } from '../hooks/useTaskRunner';
 import { useToast } from '../hooks/useToast';
@@ -345,11 +346,23 @@ export function LxcDetail() {
   }, [configOpen, ct]);
 
   const submitConfig = async () => {
+    // 主机名是容器的「名字」，PVE 按 DNS 名称校验。前端先挡住并给出规则 +
+    // 自动规范化示例，避免用户只看到后端回传的技术性报错。
+    const hostname = cfgForm.hostname.trim();
+    if (hostname && !isValidGuestName(hostname)) {
+      const suggestion = suggestGuestName(hostname, `ct-${ctId}`);
+      toast.warning(
+        t('lxcDetail.hostnameInvalid'),
+        t('lxcDetail.hostnameInvalidHint', { name: hostname, suggestion }),
+      );
+      setCfgForm({ ...cfgForm, hostname: suggestion });
+      return;
+    }
     setPending(true);
     try {
       await runner.run(
         lxcApi.updateConfig(node, ctId, {
-          hostname: cfgForm.hostname || undefined,
+          hostname: hostname || undefined,
           memory: cfgForm.memory || undefined,
           swap: cfgForm.swap,
           cores: cfgForm.cores || undefined,
@@ -369,6 +382,16 @@ export function LxcDetail() {
     } finally {
       setPending(false);
     }
+  };
+
+  /* 输入时就把格式问题显示在输入框下面，不必等点了保存才看到。 */
+  const hostnameError = (value: string): string => {
+    const name = value.trim();
+    if (!name || isValidGuestName(name)) return '';
+    return t('lxcDetail.hostnameInvalidInline', {
+      name,
+      suggestion: suggestGuestName(name, `ct-${ctId}`),
+    });
   };
 
   /* ---- 新增网卡 ---- */
@@ -1445,6 +1468,7 @@ export function LxcDetail() {
             label={t('lxcDetail.fieldHostname')}
             value={cfgForm.hostname}
             onChange={(e) => setCfgForm({ ...cfgForm, hostname: e.target.value })}
+            error={hostnameError(cfgForm.hostname)}
             hint={t('lxcDetail.hostnameHint')}
           />
           <Input
