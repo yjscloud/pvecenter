@@ -451,10 +451,31 @@ export const enCompute: Partial<Record<MessageKey, string>> = {
   'guestList.bulkScopeGroupPage': 'On this page',
   'guestList.bulkScopeGroupAway': 'On other pages',
   'guestList.bulkScopeGroupCount': '{count} {unit}',
+  'guestList.bulkScopeGroupTitle': 'Group',
+  'guestList.bulkScopeGroupNone': 'Ungrouped',
+  'guestList.bulkScopeColName': 'Name',
+  'guestList.bulkScopeColType': 'Type',
+  'guestList.bulkScopeColStatus': 'Status',
+  'guestList.bulkScopeColGroup': 'Group',
+  'guestList.bulkScopeColLocation': 'Location',
   'guestList.bulkScopeListAria': 'Affected machines',
   'guestList.bulkScopeTail':
     'Machines on other pages are not visible here — make sure the scope is right.',
   'guestList.bulkScopeConfirm': 'Run on {count} {unit}',
+  'guestList.bulkScopeStatTotal': '{count} {unit} in total',
+  'guestList.bulkScopeStatRunning': '{count} running',
+  'guestList.bulkScopeStatStopped': '{count} stopped',
+  'guestList.bulkScopeStatOther': '{count} in other states',
+  'guestList.bulkScopeImpactStart':
+    'Start only applies to stopped machines; running ones are not started again.',
+  'guestList.bulkScopeImpactShutdown':
+    'Each machine receives a shutdown signal and is forced off if it has not stopped within 60 seconds; services on these machines are interrupted.',
+  'guestList.bulkScopeImpactReboot':
+    'These machines restart one after another; services are briefly interrupted and unreachable while rebooting.',
+  'guestList.bulkScopeImpactStop':
+    'Power is cut immediately without waiting for the OS to shut down; data the guests have not flushed to disk is lost and cannot be recovered.',
+  'guestList.bulkScopeImpactGeneric':
+    'After confirmation, “{action}” runs on each machine individually; failures are listed separately and do not affect the rest.',
   'guestList.bulkProgress': 'Running: {done} / {total} {unit} processed',
   'guestList.bulkForceStop': 'Force stop',
   'guestList.bulkMore': 'More bulk actions…',
@@ -582,6 +603,7 @@ export const enCompute: Partial<Record<MessageKey, string>> = {
   /* ------------------------------------------------------ Power actions */
   'power.start': 'Start',
   'power.stop': 'Stop',
+  'power.forceStop': 'Force stop',
   'power.shutdown': 'Shut down',
   'power.reboot': 'Reboot',
   'power.suspend': 'Suspend',
@@ -603,6 +625,8 @@ export const enCompute: Partial<Record<MessageKey, string>> = {
   'power.confirmBulkTitle': '{action} the {count} selected {unit}?',
   'power.confirmBulkMessage':
     'This is a {action} action across several machines; once submitted it cannot be cancelled per machine.',
+  'power.confirmBulkStopMessage':
+    'Power to each machine is cut immediately without waiting for the OS to shut down; data the guests have not flushed to disk is lost and cannot be recovered.',
   'vmDetail.tab.console': 'Console',
   'vmDetail.tab.snapshots': 'Snapshots',
   'vmDetail.tablistAria': 'Virtual machine detail sections',

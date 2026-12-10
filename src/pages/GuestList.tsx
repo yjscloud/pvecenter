@@ -1455,14 +1455,141 @@ export function GuestListPage({ kind }: { kind: GuestKind }) {
     [hasPermission, permPrefix, runner, toast, isLxc, t, confirmPower],
   );
 
+  /* ---- 确认批量操作范围 ----
+     执行前把「动哪些机器」逐台摆出来：名称、类型、当前状态、所属分组。
+     选择跨页保留之后，批量条上的台数只是数字，用户点「关机」时必须能核对
+     另外 30 台是谁 —— 所以本页可见 / 其他页要分开列，且电源类动作无论是否
+     跨页都走这一步（与批量启动一致）。 */
+  const confirmBulkScopeFor = useCallback(
+    async (action: BulkAction): Promise<boolean> => {
+      const targets = selectedGuests;
+      if (targets.length === 0) return false;
+
+      const pageKeys = new Set(filtered.map(rowKeyOf));
+      const byLocation = (a: VmSummary, b: VmSummary) =>
+        (a.connection_name || a.connection_id || '').localeCompare(
+          b.connection_name || b.connection_id || '',
+        ) ||
+        a.node.localeCompare(b.node) ||
+        a.vmid - b.vmid;
+      const here = targets
+        .filter((vm) => pageKeys.has(rowKeyOf(vm)))
+        .sort(byLocation);
+      const away = targets
+        .filter((vm) => !pageKeys.has(rowKeyOf(vm)))
+        .sort(byLocation);
+      /* 多连接合并展示时同名节点 / VMID 会撞车：只有真的跨连接才多显示一列 */
+      const showConn = new Set(targets.map((vm) => vm.connection_id ?? '')).size > 1;
+
+      /* 状态分布是「影响范围」里最该先看的一行：关机 / 重启只对运行中的机器
+         有实际影响，停止对已关机的机器也不会丢数据。 */
+      const running = targets.filter((vm) => isRunning(vm.status)).length;
+      const stopped = targets.filter((vm) => vm.status === 'stopped').length;
+      const other = targets.length - running - stopped;
+
+      const impact: { tone: 'info' | 'warning' | 'danger'; text: string } =
+        action === 'start'
+          ? { tone: 'info', text: t('guestList.bulkScopeImpactStart') }
+          : action === 'shutdown'
+            ? { tone: 'danger', text: t('guestList.bulkScopeImpactShutdown') }
+            : action === 'stop'
+              ? { tone: 'danger', text: t('guestList.bulkScopeImpactStop') }
+              : action === 'reboot'
+                ? { tone: 'warning', text: t('guestList.bulkScopeImpactReboot') }
+                : {
+                    tone: 'info',
+                    text: t('guestList.bulkScopeImpactGeneric', {
+                      action: t(bulkActionKey(action)),
+                    }),
+                  };
+
+      return confirmBulkScope({
+        title: t('guestList.bulkScopeTitle'),
+        /* 要放机器清单，sm（460px）太窄；md 能一行放下名称 + 类型/状态/分组 */
+        size: 'md',
+        /* 危险按钮只表示「这一步有代价」；影响面由下面的清单与提示说清，
+           不再套一层通用的「不可撤销」文案（见 ConfirmDialog 的 irreversible）。 */
+        danger: action === 'stop' || action === 'shutdown',
+        irreversible: false,
+        message: (
+          <div className="bulk-scope">
+            <p className="bulk-scope-lead">
+              {t('guestList.bulkScopeLead', {
+                count: targets.length,
+                unit: L.unit,
+                action: t(bulkActionKey(action)),
+              })}
+            </p>
+            <Notice tone={impact.tone}>{impact.text}</Notice>
+            <div className="bulk-scope-stats">
+              <span className="bulk-scope-stat">
+                {t('guestList.bulkScopeStatTotal', {
+                  count: targets.length,
+                  unit: L.unit,
+                })}
+              </span>
+              {running > 0 ? (
+                <span className="bulk-scope-stat">
+                  {t('guestList.bulkScopeStatRunning', { count: running })}
+                </span>
+              ) : null}
+              {stopped > 0 ? (
+                <span className="bulk-scope-stat">
+                  {t('guestList.bulkScopeStatStopped', { count: stopped })}
+                </span>
+              ) : null}
+              {other > 0 ? (
+                <span className="bulk-scope-stat">
+                  {t('guestList.bulkScopeStatOther', { count: other })}
+                </span>
+              ) : null}
+              {away.length > 0 ? (
+                <span className="bulk-scope-stat">
+                  {t('guestList.bulkScopePageLine', {
+                    page: here.length,
+                    unit: L.unit,
+                  })}
+                </span>
+              ) : null}
+              {away.length > 0 ? (
+                <span className="bulk-scope-stat is-away">
+                  {t('guestList.bulkScopeAwayLine', {
+                    other: away.length,
+                    unit: L.unit,
+                  })}
+                </span>
+              ) : null}
+            </div>
+            <BulkScopeMachineList
+              here={here}
+              away={away}
+              showConn={showConn}
+              prefix={meta.codePrefix}
+              unit={L.unit}
+            />
+            {away.length > 0 ? (
+              <p className="bulk-scope-note">{t('guestList.bulkScopeTail')}</p>
+            ) : null}
+          </div>
+        ),
+        confirmText: t('guestList.bulkScopeConfirm', {
+          count: targets.length,
+          unit: L.unit,
+        }),
+      });
+    },
+    [selectedGuests, filtered, rowKeyOf, confirmBulkScope, t, L.unit, meta.codePrefix],
+  );
+
   /* ---- 批量操作 ----
      交给后端逐台执行并逐台回报（目标多时分段顺序提交）：
      * 前端逐台循环会把 N 台变成 N 次往返 + N 个 toast，中途失败也说不清动了几台；
      * 归属校验、按目标解析 PVE 连接这些只能在服务端做（前端拿不到全部连接信息）；
      * 后端返回逐台清单，失败的留在选择里，可以「仅重试失败的」。
 
-     选择跨页保留之后，「点了多少台」和「看得见多少台」不再是一回事，所以：
-     * 目标里有本页之外的行时，执行前先确认范围（除非调用方已经确认过台数）；
+     执行前的范围确认：
+     * 所有批量动作（电源、打标签、改配、迁移、快照、指派…）都先确认范围，
+       与批量启动一致；只有「仅重试失败项」和删除走各自的既有确认；
      * 单批上限 200（见 schemas.BulkRequest），更大的范围分段顺序执行，
        逐段累计结果、显示进度，最后仍然是一张逐台清单。 */
   const runBulk = useCallback(
@@ -1474,67 +1601,8 @@ export function GuestListPage({ kind }: { kind: GuestKind }) {
       const targets = selectedGuests;
       if (targets.length === 0) return;
 
-      if (offPageSelected > 0 && !opts?.skipScopeConfirm) {
-        /* 选中项分成「本页看得见」与「其他页」两组：批量条上的台数只是数字，
-           确认框里必须能逐台核对 —— 用户点“开机”时得知道另外 30 台是谁。 */
-        const pageKeys = new Set(filtered.map(rowKeyOf));
-        const byLocation = (a: VmSummary, b: VmSummary) =>
-          (a.connection_name || a.connection_id || '').localeCompare(
-            b.connection_name || b.connection_id || '',
-          ) ||
-          a.node.localeCompare(b.node) ||
-          a.vmid - b.vmid;
-        const here = targets
-          .filter((vm) => pageKeys.has(rowKeyOf(vm)))
-          .sort(byLocation);
-        const away = targets
-          .filter((vm) => !pageKeys.has(rowKeyOf(vm)))
-          .sort(byLocation);
-        /* 多连接合并展示时同名节点 / VMID 会撞车：只有真的跨连接才多显示一列 */
-        const showConn =
-          new Set(targets.map((vm) => vm.connection_id ?? '')).size > 1;
-        const ok = await confirmBulkScope({
-          title: t('guestList.bulkScopeTitle'),
-          /* 要放机器清单，sm（460px）太窄；md 能一行放下名称 + 节点/VMID */
-          size: 'md',
-          message: (
-            <div className="bulk-scope">
-              <p className="bulk-scope-lead">
-                {t('guestList.bulkScopeLead', {
-                  count: targets.length,
-                  unit: L.unit,
-                  action: t(bulkActionKey(action)),
-                })}
-              </p>
-              <div className="bulk-scope-stats">
-                <span className="bulk-scope-stat">
-                  {t('guestList.bulkScopePageLine', {
-                    page: here.length,
-                    unit: L.unit,
-                  })}
-                </span>
-                <span className="bulk-scope-stat is-away">
-                  {t('guestList.bulkScopeAwayLine', {
-                    other: away.length,
-                    unit: L.unit,
-                  })}
-                </span>
-              </div>
-              <BulkScopeMachineList
-                here={here}
-                away={away}
-                showConn={showConn}
-                prefix={meta.codePrefix}
-                unit={L.unit}
-              />
-              <p className="bulk-scope-note">{t('guestList.bulkScopeTail')}</p>
-            </div>
-          ),
-          confirmText: t('guestList.bulkScopeConfirm', {
-            count: targets.length,
-            unit: L.unit,
-          }),
-        });
+      if (!opts?.skipScopeConfirm) {
+        const ok = await confirmBulkScopeFor(action);
         if (!ok) return;
       }
 
@@ -1634,9 +1702,7 @@ export function GuestListPage({ kind }: { kind: GuestKind }) {
     },
     [
       selectedGuests,
-      offPageSelected,
-      filtered,
-      confirmBulkScope,
+      confirmBulkScopeFor,
       rowKeyOf,
       invalidateGuests,
       invalidateSecurityViews,
@@ -1672,19 +1738,34 @@ export function GuestListPage({ kind }: { kind: GuestKind }) {
     }
   }, [selected, exportingSelected, kind, toast, t, L.unit]);
 
-  /* 批量电源操作前的确认：一次点击打的是勾选里的每一台，代价比单台大得多，
-     标题里必须写清台数（「停止选中的 5 台虚拟机？」）。这个确认已经说清了
-     影响面，runBulk 里就不再叠一层范围确认。 */
+  /* 批量电源操作：先核对范围（与批量启动同一步骤），强制停止再补一道最终确认。
+     一次点击打的是勾选里的每一台，代价比单台大得多，所以不能只靠批量条上的
+     台数判断影响面。 */
   const askBulkPower = useCallback(
     async (action: DestructivePower) => {
       const count = selectedGuests.length;
       if (count === 0) return;
-      const ok = await confirmPower(
-        bulkPowerConfirmOptions(t, action, count, L.unit, L.noun),
-      );
-      if (ok) await runBulk(action, undefined, { skipScopeConfirm: true });
+      /* 第一步：逐台列出会被操作的机器（名称 / 类型 / 状态 / 分组） */
+      if (!(await confirmBulkScopeFor(action))) return;
+      /* 第二步：强制停止 = 直接断电，未落盘的数据会丢 —— 范围确认之后再要
+         一次明确的「确认执行」，避免在清单里扫一眼就误点。 */
+      if (action === 'stop') {
+        const ok = await confirmPower(
+          bulkPowerConfirmOptions(t, action, count, L.unit, L.noun),
+        );
+        if (!ok) return;
+      }
+      await runBulk(action, undefined, { skipScopeConfirm: true });
     },
-    [selectedGuests.length, confirmPower, t, L.unit, L.noun, runBulk],
+    [
+      selectedGuests.length,
+      confirmBulkScopeFor,
+      confirmPower,
+      t,
+      L.unit,
+      L.noun,
+      runBulk,
+    ],
   );
 
   /* 只重跑上一次批量里失败的那几台：此时选择已被换成失败清单 */
@@ -4602,11 +4683,13 @@ function BulkParamsDialog({
 
    确认框里只写「将影响 N 台」是不够的 —— 跨页勾选时用户看不到其他页的机器，
    而「其他页有 30 台」正是最需要核对的部分。所以按「本页可见 / 其他页」分组
-   逐台列出名称与落点：
+   逐台列出：
 
+   · 名称、类型、当前状态、所属分组（PVE 资源池，未加入池的显示「未分组」）；
+   · 落点（节点 · VMID）与来源连接只用于区分同名机器，不占主要位置；
    · 少量（≤ 8 台）：两块直接铺开，不加滚动条，窗口高度跟着内容走；
-   · 较多：列表限高滚动、分组头吸顶，几十上百台也不会把弹窗撑出屏幕；
-   · 多连接合并时多一列来源连接；否则每行都挂一个相同的连接名只会添噪音。
+   · 较多：列表限高滚动、表头与分组头吸顶，几十上百台也不会把弹窗撑出屏幕；
+   · 多连接合并时把来源连接一并写进「位置」，否则每行都挂一个相同的连接名只会添噪音。
    --------------------------------------------------------------------------- */
 const SCOPE_SCROLL_THRESHOLD = 8;
 
@@ -4658,10 +4741,24 @@ const BulkScopeMachineList = memo(function BulkScopeMachineList({
       aria-label={t('guestList.bulkScopeListAria')}
       tabIndex={scroll ? 0 : undefined}
     >
+      <div className="bulk-scope-head" aria-hidden="true">
+        <span>{t('guestList.bulkScopeColName')}</span>
+        <span>{t('guestList.bulkScopeColType')}</span>
+        <span>{t('guestList.bulkScopeColStatus')}</span>
+        <span>{t('guestList.bulkScopeColGroup')}</span>
+        <span>{t('guestList.bulkScopeColLocation')}</span>
+      </div>
       {groups.map((group) => (
-        <section className="bulk-scope-group" key={group.key}>
+        <section className="bulk-scope-section" key={group.key}>
           <div className="bulk-scope-group-head">
-            <span>{group.title}</span>
+            <span className="bulk-scope-group-title">
+              <span
+                className="bulk-scope-group-dot"
+                data-group={group.key}
+                aria-hidden="true"
+              />
+              {group.title}
+            </span>
             <span className="bulk-scope-group-count">
               {t('guestList.bulkScopeGroupCount', {
                 count: group.rows.length,
@@ -4673,30 +4770,40 @@ const BulkScopeMachineList = memo(function BulkScopeMachineList({
             {group.rows.map((vm) => {
               const status = vmStatusMeta(vm.status, t);
               const name = vm.name || `${prefix} ${vm.vmid}`;
+              /* 分组 = PVE 的资源池。没加入任何池的机器也要显式说「未分组」，
+                 否则空着会被当成「信息还没加载出来」。 */
+              const groupName = vm.pool || t('guestList.bulkScopeGroupNone');
+              /* 多连接合并时把来源连接并进「位置」，少一列、窄屏也不挤 */
+              const location = showConn
+                ? `${vm.connection_name || vm.connection_id || '—'} · ${vm.node} · ${vm.vmid}`
+                : `${vm.node} · ${vm.vmid}`;
               return (
                 <div
                   className="bulk-scope-row"
                   key={`${vm.connection_id ?? ''}:${vm.node}/${vm.vmid}`}
                 >
-                  <span
-                    className="bulk-scope-dot"
-                    data-status={vm.status}
-                    title={status.label}
-                    aria-hidden="true"
-                  />
                   <span className="bulk-scope-name" title={name}>
                     {name}
                   </span>
-                  {showConn ? (
-                    <span
-                      className="bulk-scope-conn"
-                      title={vm.connection_name || vm.connection_id || ''}
-                    >
-                      {vm.connection_name || vm.connection_id || '—'}
-                    </span>
-                  ) : null}
-                  <span className="bulk-scope-loc">
-                    {vm.node} · {vm.vmid}
+                  <span className="bulk-scope-type">
+                    {t(
+                      guestTypeOf(vm) === 'lxc'
+                        ? 'guestList.ct.noun'
+                        : 'guestList.vm.noun',
+                    )}
+                  </span>
+                  <span className="bulk-scope-status" data-status={vm.status}>
+                    <span className="bulk-scope-dot" aria-hidden="true" />
+                    {status.label}
+                  </span>
+                  <span
+                    className="bulk-scope-pool"
+                    title={`${t('guestList.bulkScopeGroupTitle')}: ${groupName}`}
+                  >
+                    {groupName}
+                  </span>
+                  <span className="bulk-scope-loc" title={location}>
+                    {location}
                   </span>
                 </div>
               );

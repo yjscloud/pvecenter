@@ -2236,7 +2236,8 @@
 
 .bulk-scope-lead {
   margin: 0;
-  font-size: var(--font-size-base);
+  font-size: var(--font-size-md);
+  font-weight: 500;
   line-height: 1.5;
   color: var(--text-primary);
 }
@@ -2273,25 +2274,51 @@
 }
 
 .bulk-scope-list.is-scroll {
-  max-height: 248px;
+  max-height: 280px;
   overflow-y: auto;
   overscroll-behavior: contain;
   scrollbar-gutter: stable;
 }
 
-.bulk-scope-group + .bulk-scope-group {
+/* 表头与数据行共用同一套列宽：名称吃掉剩余空间，其余四列按内容定宽。
+   这样多行之间列是对齐的，扫一眼就能比较状态与分组。 */
+.bulk-scope-head,
+.bulk-scope-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 64px 72px minmax(0, 88px) 104px;
+  align-items: center;
+  gap: 10px;
+  padding: 0 12px;
+}
+
+.bulk-scope-head {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  height: 28px;
+  border-bottom: 1px solid var(--border-muted);
+  background: var(--bg-elevated);
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-muted);
+}
+
+.bulk-scope-section + .bulk-scope-section {
   border-top: 1px solid var(--border-muted);
 }
 
+/* 「本页可见 / 其他页」分组条：吸在表头下面，滚长清单时不会丢失上下文 */
 .bulk-scope-group-head {
   position: sticky;
-  top: 0;
+  top: 28px;
   z-index: 1;
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  padding: 5px 10px;
+  height: 26px;
+  padding: 0 12px;
+  border-bottom: 1px solid var(--border-muted);
   background: var(--bg-elevated);
   font-size: var(--font-size-xs);
   font-weight: 600;
@@ -2304,50 +2331,105 @@
   font-variant-numeric: tabular-nums;
 }
 
+.bulk-scope-group-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.bulk-scope-group-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--accent);
+}
+
+.bulk-scope-group-dot[data-group='away'] {
+  background: var(--warning);
+}
+
 .bulk-scope-rows {
   display: flex;
   flex-direction: column;
 }
 
 .bulk-scope-row {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  min-height: 30px;
-  padding: 3px 10px;
-  border-top: 1px solid var(--border-muted);
-  font-size: var(--font-size-sm);
+  min-height: 32px;
+  font-size: var(--font-size-base);
 }
 
-.bulk-scope-row:first-child {
-  border-top: 0;
+.bulk-scope-row + .bulk-scope-row {
+  border-top: 1px solid var(--border-muted);
+}
+
+.bulk-scope-row:hover {
+  background: var(--bg-hover);
 }
 
 .bulk-scope-name {
-  flex: 1 1 auto;
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+  font-weight: 500;
   color: var(--text-primary);
 }
 
-.bulk-scope-conn {
-  flex: 0 1 auto;
-  max-width: 120px;
+.bulk-scope-type {
   overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
   font-size: var(--font-size-xs);
   color: var(--text-muted);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.bulk-scope-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  font-size: var(--font-size-xs);
+  color: var(--status-color, var(--text-secondary));
+  white-space: nowrap;
+}
+
+.bulk-scope-status[data-status='running'] {
+  --status-color: var(--success);
+}
+
+.bulk-scope-status[data-status='paused'],
+.bulk-scope-status[data-status='suspended'] {
+  --status-color: var(--warning);
+}
+
+.bulk-scope-status[data-status='starting'],
+.bulk-scope-status[data-status='stopping'] {
+  --status-color: var(--info);
+}
+
+.bulk-scope-pool {
+  justify-self: start;
+  max-width: 100%;
+  overflow: hidden;
+  padding: 0 6px;
+  border: 1px solid var(--border-muted);
+  border-radius: 4px;
+  background: var(--bg-elevated);
+  font-size: 11px;
+  line-height: 17px;
+  color: var(--text-secondary);
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .bulk-scope-loc {
-  flex: 0 0 auto;
+  min-width: 0;
+  overflow: hidden;
   font-family: var(--font-mono);
-  font-size: var(--font-size-xs);
+  font-size: 11px;
   color: var(--text-muted);
-  font-variant-numeric: tabular-nums;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .bulk-scope-dot {
@@ -2355,21 +2437,7 @@
   width: 6px;
   height: 6px;
   border-radius: 50%;
-  background: var(--text-muted);
-}
-
-.bulk-scope-dot[data-status='running'] {
-  background: var(--success);
-}
-
-.bulk-scope-dot[data-status='paused'],
-.bulk-scope-dot[data-status='suspended'] {
-  background: var(--warning);
-}
-
-.bulk-scope-dot[data-status='starting'],
-.bulk-scope-dot[data-status='stopping'] {
-  background: var(--info);
+  background: currentColor;
 }
 
 .bulk-scope-note {
@@ -2379,11 +2447,26 @@
   color: var(--text-muted);
 }
 
-/* 窄屏下把「来源连接」让给名称：多连接只在合并展示时才出现，而同名节点/
-   VMID 的区分还可以靠下面的节点 · VMID 列。 */
-@media (max-width: 560px) {
-  .bulk-scope-conn {
+/* 窄屏：表格列改成两行卡片 —— 名称独占一行，类型 / 状态 / 分组 / 位置
+   依次折到第二行，避免每列都被挤成省略号。 */
+@media (max-width: 640px) {
+  .bulk-scope-head {
     display: none;
+  }
+
+  .bulk-scope-row {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px 10px;
+    padding: 6px 12px;
+  }
+
+  .bulk-scope-name {
+    flex: 1 1 100%;
+  }
+
+  .bulk-scope-group-head {
+    position: static;
   }
 }
 

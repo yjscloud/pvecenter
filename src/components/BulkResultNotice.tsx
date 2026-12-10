@@ -40,6 +40,7 @@ const ACTION_LABEL_KEYS: Record<string, MessageKey> = {
   delete: 'bulk.delete',
   tag: 'bulk.tag',
   migrate: 'bulk.migrate',
+  balloon: 'bulk.balloon',
   snapshot: 'bulk.snapshot',
   snapshot_restore: 'bulk.snapshot_restore',
   snapshot_delete: 'bulk.snapshot_delete',

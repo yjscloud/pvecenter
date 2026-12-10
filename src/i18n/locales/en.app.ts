@@ -261,6 +261,7 @@ export const enApp: Partial<Record<MessageKey, string>> = {
   'bulk.snapshot': 'Snapshot',
   'bulk.snapshot_restore': 'Restore snapshot',
   'bulk.snapshot_delete': 'Delete snapshot',
+  'bulk.balloon': 'Set memory balloon',
   'bulk.assign': 'Assign owner',
   'bulk.spec_change': 'Change specs',
   'bulk.title': 'Bulk {label} finished: {ok} succeeded, {failed} failed',

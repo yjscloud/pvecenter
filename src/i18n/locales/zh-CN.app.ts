@@ -245,6 +245,7 @@ export const zhApp = {
   'bulk.snapshot': '创建快照',
   'bulk.snapshot_restore': '还原快照',
   'bulk.snapshot_delete': '删除快照',
+  'bulk.balloon': '设置内存气球',
   'bulk.assign': '指派归属',
   'bulk.spec_change': '变更规格',
   'bulk.title': '批量{label}完成：成功 {ok} 台，失败 {failed} 台',

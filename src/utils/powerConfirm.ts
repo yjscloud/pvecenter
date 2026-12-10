@@ -84,7 +84,13 @@ export function powerConfirmOptions(
   };
 }
 
-/** 批量：标题里写清「对多少台做什么」—— 少写这一句，三台机器就只被当成一台看 */
+/**
+ * 批量：标题里写清「对多少台做什么」—— 少写这一句，三台机器就只被当成一台看。
+ *
+ * 这里**只用于高风险动作的最终确认**（当前是「强制停止」）：范围清单已经由
+ * 列表页的「确认批量操作范围」负责，这一步只把最不能反悔的那句话再说一遍 ——
+ * 直接断电、未落盘的数据会丢。
+ */
 export function bulkPowerConfirmOptions(
   t: TFunc,
   action: DestructivePower,
@@ -92,16 +98,16 @@ export function bulkPowerConfirmOptions(
   unit: string,
   noun: string,
 ): PowerConfirmOptions {
-  const label = t(
+  const label =
     action === 'stop'
-      ? 'power.stop'
-      : action === 'shutdown'
-        ? 'power.shutdown'
-        : 'power.reboot',
-  );
+      ? t('power.forceStop')
+      : t(action === 'shutdown' ? 'power.shutdown' : 'power.reboot');
   return {
     title: t('power.confirmBulkTitle', { action: label, count, unit, noun }),
-    message: t('power.confirmBulkMessage', { action: label }),
+    message: t(
+      action === 'stop' ? 'power.confirmBulkStopMessage' : 'power.confirmBulkMessage',
+      { action: label },
+    ),
     confirmText: label,
     danger: action !== 'reboot',
   };
