@@ -3,7 +3,7 @@
    ========================================================================== */
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { useNavigate } from 'react-router';
+import { useNavigate, useSearchParams } from 'react-router';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   clusterApi,
@@ -64,6 +64,7 @@ import {
   featuredTemplateIdentity,
   vmTemplateDiskText,
 } from '../utils/templatePick';
+import { isCreatePath, resumePath } from '../utils/createDraft';
 import { isTaskSuccess, ostypeLabel } from '../utils/status'
 import {
   groupTagged,
@@ -133,6 +134,20 @@ export function Templates() {
      是两把不同的钥匙，不能拿 canClone 顶替 */
   const canCreateCt = hasPermission('ct.create');
 
+  const [searchParams] = useSearchParams();
+  /* 从创建页的「去准备模板」过来时带了 from（创建页地址）与 tab（该看哪一类）：
+     顶上加一条返回条，回去时创建页会把那一趟的草稿落回表单。 */
+  const fromParam = searchParams.get('from');
+  const fromCreate = isCreatePath(fromParam) ? fromParam : null;
+  const returnToCreate = () => {
+    if (!fromCreate) return;
+    /* 刚做好的模板要让创建页立刻看到：两页共用同一份 react-query 缓存，
+       模板查询有 30s staleTime，不标脏的话回去读到的还是那一份空列表。 */
+    void queryClient.invalidateQueries({ queryKey: ['templates'] });
+    void queryClient.invalidateQueries({ queryKey: ['lxc', 'templates'] });
+    navigate(resumePath(fromCreate));
+  };
+
   const [search, setSearch] = useState('');
   const [wizardOpen, setWizardOpen] = useState(false);
   const [cloneTarget, setCloneTarget] = useState<TemplateItem | null>(null);
@@ -161,7 +176,11 @@ export function Templates() {
   const [visibilityBusy, setVisibilityBusy] = useState(false);
   /** 只看已下线：管理员核对「哪些模板没放给用户」时的快捷筛选 */
   const [offlineOnly, setOfflineOnly] = useState(false);
-  const [tab, setTab] = useState<TemplateTab>('qemu');
+  /* 从创建页过来时直接落在对应类型上：容器模板与虚拟机模板在不同的标签页，
+     让人落地后再自己切一次没有道理。 */
+  const [tab, setTab] = useState<TemplateTab>(
+    searchParams.get('tab') === 'lxc' ? 'lxc' : 'qemu',
+  );
   const [view, setView] = useState<ViewMode>('cards');
   /* 分类筛选：'all' 或某个操作系统家族。卡片与列表**共用这一份** ——
      两个视图各记一份状态，切一次视图筛选条件就丢，看着像自己跳回去了。 */
@@ -1213,6 +1232,22 @@ export function Templates() {
         </>
       }
     >
+      {/* 从创建页的「去准备模板」过来：把「回去接着填」摆在第一屏，
+          别让人准备好模板后又在侧边栏里找创建入口。 */}
+      {fromCreate ? (
+        <Notice
+          tone="info"
+          title={t('templates.fromCreateTitle')}
+          action={
+            <Button size="sm" variant="primary" onClick={returnToCreate}>
+              {t('templates.fromCreateAction')}
+            </Button>
+          }
+        >
+          {t('templates.fromCreateBody')}
+        </Notice>
+      ) : null}
+
       {/* ---- 最佳实践说明 ---- */}
       <CollapsibleCard
         title={t('templates.bestPractice')}

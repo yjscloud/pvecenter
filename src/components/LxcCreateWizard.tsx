@@ -15,6 +15,7 @@
 */
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useLocation, useNavigate } from 'react-router';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   configApi,
@@ -55,12 +56,19 @@ import {
 import { Notice } from './ui/EmptyState';
 import { Spinner } from './ui/Spinner';
 import { NodePicker } from './NodePicker';
-import { QuickDeployForm, QUICK_SECTION_IDS } from './QuickDeployForm';
+import { QuickDeployForm, QUICK_SECTION_IDS, type QuickDeploySnapshot } from './QuickDeployForm';
 import { QuotaAvailability } from './QuotaAvailability';
 import { SystemTemplatePicker } from './SystemTemplatePicker';
 import { NicSegmentFields, type IpMode, type SegmentValue } from './NicSegmentFields';
 import { ctTemplatePickItems } from '../utils/templatePick';
 import type { CreateResultPayload } from '../utils/createResult';
+import {
+  createReturnPath,
+  readCustomDraft,
+  saveCreateDraft,
+  templatesPath,
+  type CustomCreateDraft,
+} from '../utils/createDraft';
 import { useAuth } from '../hooks/useAuth';
 import { useToast } from '../hooks/useToast';
 import { useNodeStorages } from '../hooks/useNodeStorages';
@@ -142,6 +150,23 @@ const INITIAL: FormState = {
 
 type Errors = Partial<Record<string, string>>;
 
+/**
+ * 「去准备模板」带回来的草稿 → 表单（见 utils/createDraft）。
+ *
+ * 草稿是本页自己写的，JSON 往返类型不变，按字段合并即可；只确认数组字段仍是
+ * 数组（旧版本或被手改过的存储不该让整页崩掉），密码一律清空 —— 本来就不写它。
+ */
+function formFromDraft(payload: unknown): FormState {
+  if (!payload || typeof payload !== 'object') return INITIAL;
+  const patch = payload as Partial<FormState>;
+  return {
+    ...INITIAL,
+    ...patch,
+    password: '',
+    features: Array.isArray(patch.features) ? patch.features : INITIAL.features,
+  };
+}
+
 function validate(step: StepIndex, f: FormState, t: TFunc): Errors {
   const e: Errors = {};
   if (step === 0) {
@@ -192,6 +217,11 @@ export interface LxcCreateWizardProps {
   initialMode?: CreateMode;
   /** 切到虚拟机创建：把当前模式带过去，落地页少一次重新选择 */
   onSwitchKind?: (kind: 'qemu' | 'lxc', mode: CreateMode) => void;
+  /**
+   * 「去准备模板」回来时带上的草稿（见 utils/createDraft）。
+   * 只在页面首次挂载时读：mode 由页面决定，payload 在这里落回表单。
+   */
+  resume?: { mode: CreateMode; payload: unknown };
 }
 
 export function LxcCreateWizard({
@@ -204,6 +234,7 @@ export function LxcCreateWizard({
   initialConnection,
   initialMode,
   onSwitchKind,
+  resume,
 }: LxcCreateWizardProps) {
   const t = useT();
   const toast = useToast();
@@ -232,6 +263,23 @@ export function LxcCreateWizard({
   );
 
   const [form, setForm] = useState<FormState>(INITIAL);
+  /* 「去准备模板」带回来的草稿：只在打开那一刻读一次（见下面的初始化效果）。 */
+  const resumeRef = useRef(resume);
+  /* 快速部署的快照只服务 QuickDeployForm 的挂载那一刻：来回切模式时它会重新挂载，
+     不能把快照再盖回用户已经改过的表单，所以首帧之后就把 prop 撤掉。 */
+  const [resumeQuick, setResumeQuick] = useState<QuickDeploySnapshot | undefined>(
+    () =>
+      resume?.mode === 'quick'
+        ? (resume.payload as QuickDeploySnapshot)
+        : undefined,
+  );
+  useEffect(() => {
+    if (resumeQuick) setResumeQuick(undefined);
+  }, [resumeQuick]);
+  /* 草稿里的节点：换主机那条清理效果要认它，否则预选刚落就被抹掉（同 initialNode） */
+  const resumeNodeRef = useRef<{ conn: string; node: string } | null>(null);
+  const navigate = useNavigate();
+  const location = useLocation();
   const [errors, setErrors] = useState<Errors>({});
   const [submitting, setSubmitting] = useState(false);
   /**
@@ -288,19 +336,36 @@ export function LxcCreateWizard({
 
   /* 每次打开都从干净状态开始 */
   useEffect(() => {
-    if (!open) return;
+    if (!open) {
+      /* 关闭即作废：下次打开是一张新单子 */
+      resumeRef.current = undefined;
+      return;
+    }
+    /* 这里**不清** resumeRef：StrictMode 下同一个挂载点的效果会跑两遍，
+       第一遍清掉之后第二遍就会把表单重置成默认值 —— 两次必须算出同一个结果。 */
+    const draft = resumeRef.current;
+    const custom = draft?.mode === 'custom' ? readCustomDraft(draft.payload) : null;
+    const restored = custom ? formFromDraft(custom.form) : null;
     /* 从系统模板卡片进来时带上了目标节点与模板（见 props 注释）。
        三个值必须一起落：只给模板不给节点，选中的 volid 不在当前节点的模板
-       列表里，下拉会显示成空值 —— 看着像预选失败。 */
-    setForm({
-      ...INITIAL,
-      ...(initialNode ? { node: initialNode } : {}),
-      ...(initialTemplate ? { ostemplate: initialTemplate } : {}),
-    });
-    if (initialConnection) setTargetConn(initialConnection);
+       列表里，下拉会显示成空值 —— 看着像预选失败。
+       「去准备模板」回来的草稿优先：那一趟的目的就是接着填，不能被默认值抹掉。 */
+    setForm(
+      restored ?? {
+        ...INITIAL,
+        ...(initialNode ? { node: initialNode } : {}),
+        ...(initialTemplate ? { ostemplate: initialTemplate } : {}),
+      },
+    );
+    resumeNodeRef.current = restored
+      ? { conn: custom?.targetConn ?? '', node: restored.node }
+      : null;
+    if (custom?.targetConn) setTargetConn(custom.targetConn);
+    else if (initialConnection) setTargetConn(initialConnection);
+    if (custom?.region) setRegion(custom.region);
     setErrors({});
-    setMode('quick');
-    modeTouchedRef.current = false;
+    setMode(draft?.mode ?? 'quick');
+    modeTouchedRef.current = Boolean(draft);
     /* 上一次留下的草稿与切换提示不能跨次生效 */
     quickDraftRef.current = EMPTY_MODE_DRAFT;
     setQuickSeed(EMPTY_MODE_DRAFT);
@@ -417,8 +482,18 @@ export function LxcCreateWizard({
   /* 换了主机，节点名不通用（每台 PVE 各有自己的节点），清掉让用户重选。
      例外：从系统模板卡片带进来的预选节点要留住 —— 这个 effect 会在
      targetConn 从空变成实际连接时跑一次，正好是预选刚落下的那一刻，
-     无差别清空就等于把预选抹掉。 */
+     无差别清空就等于把预选抹掉。
+     「去准备模板」带回来的草稿同理：只在它对应的那套连接上有效，连接一定下来
+     这条 ref 就作废，之后用户自己换主机照常清空。 */
   useEffect(() => {
+    const keep = resumeNodeRef.current;
+    if (keep) {
+      if (!targetConn || targetConn === keep.conn) {
+        if (targetConn) resumeNodeRef.current = null;
+        return;
+      }
+      resumeNodeRef.current = null;
+    }
     setForm((f) => (f.node && f.node !== initialNode ? { ...f, node: '' } : f));
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [targetConn]);
@@ -588,6 +663,35 @@ export function LxcCreateWizard({
     () => ctTemplatePickItems(templatesQuery.data ?? []),
     [templatesQuery.data],
   );
+
+  /* 「去准备模板」：自定义配置的整张单子存成草稿，模板页顶上会挂返回条，
+     回来自动落回这些值（密码不存）。 */
+  const goPrepareTemplates = () => {
+    saveCreateDraft('lxc', 'custom', {
+      form: { ...form, password: '' },
+      targetConn,
+      region,
+    } satisfies CustomCreateDraft);
+    navigate(
+      templatesPath(createReturnPath(location.pathname, location.search), 'lxc'),
+    );
+  };
+
+  /* 这个节点上确实一张系统模板都没有：给一条去模板页准备的路（那边会说明
+     用 pveam 下载的命令）。还没选节点时不显示 —— 那种情况该先选节点。 */
+  const noTemplatesAnywhere =
+    Boolean(form.node) &&
+    !templatesQuery.isLoading &&
+    !templatesQuery.isError &&
+    templatePickItems.length === 0;
+
+  const templateEmptyState = noTemplatesAnywhere
+    ? {
+        title: t('templatePicker.noneTitleCt'),
+        actionLabel: t('templatePicker.prepareTemplates'),
+        onAction: goPrepareTemplates,
+      }
+    : undefined;
 
   /* 节点（或主机）一换，模板列表就是另一份：原来选中的模板若不在新列表里就清掉
      —— 否则界面上一个都没选中，提交时却带着上一台节点的模板路径。
@@ -965,6 +1069,7 @@ export function LxcCreateWizard({
           onSwitchToCustom={() => pickMode('custom')}
           draft={quickSeed}
           onDraftChange={onQuickDraft}
+          resume={resumeQuick}
         />
       ) : (
         <div className="create-surface">
@@ -1065,13 +1170,14 @@ export function LxcCreateWizard({
               label={t('templatePicker.ctLabel')}
               required
               error={errors.ostemplate}
-              hint={t('templatePicker.ctHint')}
+              hint={noTemplatesAnywhere ? undefined : t('templatePicker.ctHint')}
             >
               <SystemTemplatePicker
                 kind="ct"
                 items={templatePickItems}
                 value={form.ostemplate}
                 onChange={(next) => update('ostemplate', next)}
+                emptyState={templateEmptyState}
               />
             </Field>
           </div>

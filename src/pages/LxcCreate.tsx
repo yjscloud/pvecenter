@@ -13,17 +13,23 @@
    不直接跳详情。
    ========================================================================== */
 
-import { useCallback, useRef } from 'react';
+import { useCallback, useRef, useState } from 'react';
 import { useNavigate, useSearchParams } from 'react-router';
 import { LxcCreateWizard } from '../components/LxcCreateWizard';
 import {
   singleCreateResult,
   type CreateResultPayload,
 } from '../utils/createResult';
+import { takeCreateDraft } from '../utils/createDraft';
 
 export function LxcCreate() {
   const navigate = useNavigate();
   const [params] = useSearchParams();
+  /* 「去准备模板」回来时（?resume=1）取回那一趟留下的草稿：读完即删，
+     所以只在挂载时取一次。表单怎么落回由向导负责（见 LxcCreateWizard）。 */
+  const [resume] = useState(() =>
+    params.get('resume') === '1' ? takeCreateDraft('lxc') : null,
+  );
 
   /* 只在挂载时读一次：之后地址栏再怎么变（用户手动改 URL）也不该把表单冲掉 */
   const presetRef = useRef({
@@ -89,6 +95,7 @@ export function LxcCreate() {
       initialConnection={presetRef.current.connection}
       initialMode={initialModeRef.current}
       onSwitchKind={onSwitchKind}
+      resume={resume ?? undefined}
     />
   );
 }

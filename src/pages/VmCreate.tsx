@@ -12,7 +12,7 @@
    提示一致。
    ========================================================================== */
 
-import { useCallback, useRef } from 'react';
+import { useCallback, useRef, useState } from 'react';
 import { useNavigate, useSearchParams } from 'react-router';
 import { useQueryClient } from '@tanstack/react-query';
 import { VmCreateWizard } from '../components/VmCreateWizard';
@@ -20,11 +20,17 @@ import {
   singleCreateResult,
   type CreateResultPayload,
 } from '../utils/createResult';
+import { takeCreateDraft } from '../utils/createDraft';
 
 export function VmCreate() {
   const navigate = useNavigate();
   const queryClient = useQueryClient();
   const [params] = useSearchParams();
+  /* 「去准备模板」回来时（?resume=1）取回那一趟留下的草稿：读完即删，
+     所以只在挂载时取一次。表单怎么落回由向导负责（见 VmCreateWizard）。 */
+  const [resume] = useState(() =>
+    params.get('resume') === '1' ? takeCreateDraft('qemu') : null,
+  );
   /* 成功后 onCreated 先跳列表、向导随后还会调 onClose：用这个标记把后一次
      跳转挡掉，否则会被换成一次不带结果卡的列表跳转。 */
   const doneRef = useRef(false);
@@ -91,6 +97,7 @@ export function VmCreate() {
       onBatchFinished={onBatchFinished}
       initialMode={initialModeRef.current}
       onSwitchKind={onSwitchKind}
+      resume={resume ?? undefined}
     />
   );
 }

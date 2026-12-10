@@ -53,6 +53,7 @@
 
 import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
+import { useLocation, useNavigate } from 'react-router';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   configApi,
@@ -93,6 +94,11 @@ import {
   vmTemplatePickItems,
 } from '../utils/templatePick';
 import { isPathDisabled, SSH_SECURITY_NAV_PATH } from './Sidebar';
+import {
+  createReturnPath,
+  saveCreateDraft,
+  templatesPath,
+} from '../utils/createDraft';
 import {
   IconCheck,
   IconChevronDown,
@@ -293,6 +299,35 @@ export interface QuickDeployFormProps {
    * 切到自定义配置时据此回填 —— 所以这里不要求调用方做防抖。
    */
   onDraftChange?: (draft: CreateModeDraft) => void;
+  /**
+   * 上次「去准备模板」之前留下的整份表单（见 utils/createDraft）。
+   * 只在**打开那一刻**当初值用；密码不在快照里，所以也要重新填。
+   */
+  resume?: QuickDeploySnapshot;
+}
+
+/**
+ * 快速部署的整份表单快照。
+ *
+ * 没有模板时，用户唯一能走的一步是去模板页准备一张；那一趟回来不该把已经
+ * 填好的东西重打一遍。这里刻意**不含密码**：草稿进 sessionStorage，而密码是
+ * 用完就该消失的东西，为了省一次输入把它写进浏览器存储不值。
+ */
+export interface QuickDeploySnapshot {
+  name: string;
+  quantity: number;
+  namePattern: string;
+  tags: string;
+  specId: string;
+  targetConn: string;
+  region: string;
+  node: string;
+  storage: string;
+  fullClone: boolean;
+  ciUser: string;
+  manage: boolean;
+  nics: QuickNic[];
+  extraDisks: ExtraDisk[];
 }
 
 export function QuickDeployForm({
@@ -304,6 +339,7 @@ export function QuickDeployForm({
   onSwitchToCustom,
   draft,
   onDraftChange,
+  resume,
 }: QuickDeployFormProps) {
   const t = useT();
   const toast = useToast();
@@ -315,6 +351,8 @@ export function QuickDeployForm({
   const isVm = kind === 'qemu';
   /* 建机权限随类型走：虚拟机 vm.create、容器 ct.create */
   const canCreate = hasPermission(isVm ? 'vm.create' : 'ct.create');
+  const navigate = useNavigate();
+  const location = useLocation();
 
   /* ---- 选择项 ---- */
   const [name, setName] = useState('');
@@ -417,6 +455,41 @@ export function QuickDeployForm({
      这两个 ref 记录「还欠一个节点没落」，由下面那个效果在主机定下来后落。 */
   const seedNodeRef = useRef('');
   const seedConnRef = useRef('');
+  /* 「去准备模板」带回来的整份快照：只在打开那一刻读（见下面的重置效果），
+     由外层负责「只传一次」，切模式重新挂载时不会再把旧值盖回来。 */
+  const resumeSeedRef = useRef<QuickDeploySnapshot | undefined>(resume);
+  resumeSeedRef.current = resume;
+  /* 快照里的存储要等节点落定之后再放：换节点那条效果会把存储清空，
+     早一步放上去等于白放。 */
+  const resumeStorageRef = useRef<{ node: string; storage: string } | null>(null);
+
+  /* 「去准备模板」：把整张单子存成草稿再跳模板页。模板页顶上挂着一条返回条，
+     回来自动落回这些值（见 utils/createDraft 与 Templates 页）。 */
+  const goPrepareTemplates = () => {
+    const snapshot: QuickDeploySnapshot = {
+      name,
+      quantity,
+      namePattern,
+      tags,
+      specId,
+      targetConn,
+      region,
+      node,
+      storage,
+      fullClone,
+      ciUser,
+      manage: manageOn,
+      nics,
+      extraDisks,
+    };
+    saveCreateDraft(isVm ? 'qemu' : 'lxc', 'quick', snapshot);
+    navigate(
+      templatesPath(
+        createReturnPath(location.pathname, location.search),
+        isVm ? 'qemu' : 'lxc',
+      ),
+    );
+  };
 
   /* 每次打开都从干净状态开始：弹窗关闭时组件并没有卸载，残留的字段会带到下一台。
      名称 / 标签 / 主机与区域若换了模式带过来（draft），就落在初值上而不是空串：
@@ -424,32 +497,41 @@ export function QuickDeployForm({
   useEffect(() => {
     if (!open) return;
     const seed = draftSeedRef.current;
-    setName(seed?.name ?? '');
-    setQuantity(1);
-    setNamePattern('{name}-{i:02}');
+    /* 整份快照优先于「换模式带过来的那几个字段」：它才是用户上一次的完整意图。
+       这里**不清** ref：StrictMode 下同一个挂载点的效果会跑两遍，清掉之后第二遍
+       就会把表单重置成默认值；一次性由外层负责（首帧之后不再传 resume）。 */
+    const snapshot = resumeSeedRef.current;
+    setName(snapshot?.name ?? seed?.name ?? '');
+    setQuantity(snapshot?.quantity ?? 1);
+    setNamePattern(snapshot?.namePattern ?? '{name}-{i:02}');
     setBatchResult(null);
-    setTags(seed?.tags ?? '');
-    setSpecId('');
+    setTags(snapshot?.tags ?? seed?.tags ?? '');
+    setSpecId(snapshot?.specId ?? '');
     setNode('');
-    seedNodeRef.current = seed?.node ?? '';
-    seedConnRef.current = seed?.targetConn ?? '';
+    seedNodeRef.current = snapshot?.node ?? seed?.node ?? '';
+    seedConnRef.current = snapshot?.targetConn ?? seed?.targetConn ?? '';
     setTemplateRef('');
     setOsTemplate('');
-    setStorage('');
-    setExtraDisks([]);
-    setNics([blankNic()]);
-    setCiUser('root');
+    setStorage(snapshot?.storage ?? '');
+    resumeStorageRef.current =
+      snapshot?.node && snapshot.storage
+        ? { node: snapshot.node, storage: snapshot.storage }
+        : null;
+    setExtraDisks(snapshot?.extraDisks ?? []);
+    setNics(snapshot?.nics?.length ? snapshot.nics : [blankNic()]);
+    setCiUser(snapshot?.ciUser ?? 'root');
     setPassword('');
-    setManage(false);
+    setManage(snapshot?.manage ?? false);
     /* 克隆方式回到面板默认值（下面那个效果会按「设置 → 创建默认值」预选）；
        先落回链接克隆是为了「默认值还没取回来」时不残留上一次的选择 ——
        上一次开了完整克隆就悄悄沿用下去，等于替用户改了磁盘语义 */
-    setFullClone(false);
-    cloneDefaultRef.current = false;
+    setFullClone(snapshot?.fullClone ?? false);
+    /* 有快照时不再套面板默认值：恢复出来的是用户自己确认过的组合，
+       再让默认值盖一遍，等于把他挑的完整克隆 / 接入管控悄悄改回去。 */
+    cloneDefaultRef.current = Boolean(snapshot);
     /* 接入安全管控先落回关闭，再等默认值回来预选：理由同上，别把上一台的勾选
        悄悄带到下一台（默认值还没取回来时也以「关」为准）。 */
-    setManage(false);
-    manageDefaultRef.current = false;
+    manageDefaultRef.current = Boolean(snapshot);
     nodeTouchedRef.current = false;
     setPlaceOpen(true);
     setSpecAllOpen(false);
@@ -744,6 +826,15 @@ export function QuickDeployForm({
     setOsTemplate('');
     setTemplateRef('');
   }, [node]);
+
+  /* 恢复快照里的存储：上面那条「换节点清空」会在节点落定时把 storage 抹掉，
+     所以等节点与快照里的一致之后再放回去 —— 放早了就被它清掉。 */
+  useEffect(() => {
+    const want = resumeStorageRef.current;
+    if (!open || !want || node !== want.node) return;
+    resumeStorageRef.current = null;
+    setStorage(want.storage);
+  }, [open, node]);
 
   /* 网桥默认取节点上的第一个（通常是 vmbr0），所有还没选网桥的网卡一起填上。
      与地址模式无关：先选 DHCP 再切静态、或反过来，这个默认值都留在原地。 */
@@ -1208,6 +1299,50 @@ export function QuickDeployForm({
   /** 是否处于「管理员配置的默认镜像」生效态：决定要不要按发行版去重 */
   const featuredActive =
     (activeFeaturedQuery.data?.templates.length ?? 0) > 0 && !featuredUnavailable;
+
+  /* 镜像区提示语：错误 / 默认镜像不可用 / 本节点没有可用模板 / 有模板。
+     原先直接写在 Field 的 hint 里，现在还要决定空态说什么，抽出来共用一份判断。 */
+  const imageHint = isVm
+    ? templatesQuery.isError
+      ? errorMessage(templatesQuery.error)
+      : featuredUnavailable
+        ? t('quickDeploy.featuredUnavailable')
+        : vmPickItems.length
+          ? t('templatePicker.vmHint')
+          : /* 这台节点没有可用模板时，点名「哪台节点上有几个、为什么用不了」：
+               用户刚在截图里见过 ubuntu24，不点名他会以为列表坏了；
+               共享存储没挂到本节点与「模板盘在本地」是两种不同的修法。 */
+            (elsewhereTemplatesHint(t, node, vmTemplatesElsewhere) ??
+            t('templatePicker.vmEmptyHint'))
+    : osTemplatesQuery.isError
+      ? errorMessage(osTemplatesQuery.error)
+      : featuredUnavailable
+        ? t('quickDeploy.featuredUnavailable')
+        : ctPickItems.length || !node
+          ? t('templatePicker.ctHint')
+          : t('templatePicker.ctEmptyOnNode', { node });
+
+  /* 整个 PVE / 这个节点上确实一张模板都没有：这才是创建页走到头的死胡同，
+     给一条去模板页准备镜像的路。模板在别的节点上时不给 —— 那种修法叫换节点，
+     原来的 hint 已经点名了是哪台节点、为什么用不了。
+     （容器模板是节点级资源，只能看这个节点有没有。） */
+  const noTemplatesAnywhere = isVm
+    ? !templatesQuery.isLoading &&
+      !templatesQuery.isError &&
+      (templatesQuery.data ?? []).length === 0
+    : Boolean(node) &&
+      !osTemplatesQuery.isLoading &&
+      !osTemplatesQuery.isError &&
+      ctPickItems.length === 0;
+
+  const templateEmptyState = noTemplatesAnywhere
+    ? {
+        title: t(isVm ? 'templatePicker.noneTitleVm' : 'templatePicker.noneTitleCt'),
+        body: t(isVm ? 'templatePicker.noneBodyVm' : 'templatePicker.noneBodyCt'),
+        actionLabel: t('templatePicker.prepareTemplates'),
+        onAction: goPrepareTemplates,
+      }
+    : undefined;
   const [imageRowEl, setImageRowEl] = useState<HTMLDivElement | null>(null);
   const [imageRowWidth, setImageRowWidth] = useState(0);
   useLayoutEffect(() => {
@@ -2717,29 +2852,7 @@ export function QuickDeployForm({
               </button>
             ) : null}
           </div>
-          <Field
-            hint={
-              isVm
-                ? templatesQuery.isError
-                  ? errorMessage(templatesQuery.error)
-                  : featuredUnavailable
-                    ? t('quickDeploy.featuredUnavailable')
-                    : vmPickItems.length
-                      ? t('templatePicker.vmHint')
-                      : /* 这台节点没有可用模板时，点名「哪台节点上有几个、为什么用不了」：
-                           用户刚在截图里见过 ubuntu24，不点名他会以为列表坏了；
-                           共享存储没挂到本节点与「模板盘在本地」是两种不同的修法。 */
-                        (elsewhereTemplatesHint(t, node, vmTemplatesElsewhere) ??
-                          t('templatePicker.vmEmptyHint'))
-                : osTemplatesQuery.isError
-                  ? errorMessage(osTemplatesQuery.error)
-                  : featuredUnavailable
-                    ? t('quickDeploy.featuredUnavailable')
-                    : ctPickItems.length || !node
-                      ? t('templatePicker.ctHint')
-                      : t('templatePicker.ctEmptyOnNode', { node })
-            }
-          >
+          <Field hint={noTemplatesAnywhere ? undefined : imageHint}>
             {imageOpen || !tplItems.length ? (
               <SystemTemplatePicker
                 kind={isVm ? 'vm' : 'ct'}
@@ -2752,6 +2865,7 @@ export function QuickDeployForm({
                 /* 完整列表是「更多模板」展开的临时视图：选完就回到快捷卡这一行 */
                 collapseOnSelect
                 onChange={pickTemplate}
+                emptyState={templateEmptyState}
               />
             ) : (
               /* 快捷卡这一行是镜像区的常驻形态：没选时四张入口，选中后就地打勾

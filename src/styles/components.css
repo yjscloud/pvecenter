@@ -2225,6 +2225,168 @@
   color: var(--text-secondary);
 }
 
+/* --- 批量操作范围确认：受影响的机器清单 ---
+   确认框要能逐台核对，又不能被长清单撑爆：
+   少量直接铺开（窗口跟着内容走），较多时列表限高滚动、分组头吸顶。 */
+.bulk-scope {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.bulk-scope-lead {
+  margin: 0;
+  font-size: var(--font-size-base);
+  line-height: 1.5;
+  color: var(--text-primary);
+}
+
+.bulk-scope-stats {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.bulk-scope-stat {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 8px;
+  border: 1px solid var(--border-muted);
+  border-radius: 999px;
+  background: var(--bg-elevated);
+  font-size: var(--font-size-xs);
+  color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
+}
+
+.bulk-scope-stat.is-away {
+  border-color: color-mix(in srgb, var(--warning) 32%, var(--border-muted));
+  background: var(--warning-dim);
+  color: var(--warning);
+}
+
+.bulk-scope-list {
+  border: 1px solid var(--border-muted);
+  border-radius: var(--radius-sm);
+  background: var(--bg-surface);
+  overflow: hidden;
+}
+
+.bulk-scope-list.is-scroll {
+  max-height: 248px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-gutter: stable;
+}
+
+.bulk-scope-group + .bulk-scope-group {
+  border-top: 1px solid var(--border-muted);
+}
+
+.bulk-scope-group-head {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 5px 10px;
+  background: var(--bg-elevated);
+  font-size: var(--font-size-xs);
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+
+.bulk-scope-group-count {
+  font-weight: 500;
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.bulk-scope-rows {
+  display: flex;
+  flex-direction: column;
+}
+
+.bulk-scope-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 30px;
+  padding: 3px 10px;
+  border-top: 1px solid var(--border-muted);
+  font-size: var(--font-size-sm);
+}
+
+.bulk-scope-row:first-child {
+  border-top: 0;
+}
+
+.bulk-scope-name {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-primary);
+}
+
+.bulk-scope-conn {
+  flex: 0 1 auto;
+  max-width: 120px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: var(--font-size-xs);
+  color: var(--text-muted);
+}
+
+.bulk-scope-loc {
+  flex: 0 0 auto;
+  font-family: var(--font-mono);
+  font-size: var(--font-size-xs);
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.bulk-scope-dot {
+  flex: 0 0 auto;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--text-muted);
+}
+
+.bulk-scope-dot[data-status='running'] {
+  background: var(--success);
+}
+
+.bulk-scope-dot[data-status='paused'],
+.bulk-scope-dot[data-status='suspended'] {
+  background: var(--warning);
+}
+
+.bulk-scope-dot[data-status='starting'],
+.bulk-scope-dot[data-status='stopping'] {
+  background: var(--info);
+}
+
+.bulk-scope-note {
+  margin: 0;
+  font-size: var(--font-size-xs);
+  line-height: 1.5;
+  color: var(--text-muted);
+}
+
+/* 窄屏下把「来源连接」让给名称：多连接只在合并展示时才出现，而同名节点/
+   VMID 的区分还可以靠下面的节点 · VMID 列。 */
+@media (max-width: 560px) {
+  .bulk-scope-conn {
+    display: none;
+  }
+}
+
 /* ---------------------------------------------------------------------------
    Notice / Collapsible / EmptyState / ErrorState
    --------------------------------------------------------------------------- */

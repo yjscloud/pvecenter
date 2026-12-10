@@ -15,6 +15,7 @@ import {
   scoped,
   upload,
 } from './client';
+import type { AxiosResponse } from 'axios';
 import type {
   AiCapabilities,
   AiChatStreamEvent,
@@ -2365,6 +2366,50 @@ export function exportUrl(
   return `${http.defaults.baseURL}/export/${resource}${query ? `?${query}` : ''}`;
 }
 
+/**
+ * 把 blob 响应存成文件，文件名优先取 ``content-disposition`` 的 filename*。
+ *
+ * 按勾选导出改走 XHR 而不是 ``window.open``：选择可能有上千台，塞不进 URL；
+ * 而且后端对空选择 / 非法参数回 422，``window.open`` 只会开一个空白页，
+ * 拿不到错误状态。
+ */
+function saveBlobResponse(resp: AxiosResponse<Blob>, fallback: string): void {
+  const disposition = String(resp.headers['content-disposition'] || '');
+  const match = /filename\*=UTF-8''([^;]+)/i.exec(disposition);
+  const filename = match ? decodeURIComponent(match[1]) : fallback;
+  const url = URL.createObjectURL(resp.data);
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = filename;
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+  URL.revokeObjectURL(url);
+}
+
+/**
+ * 只导出勾选的虚拟机 / 容器清单（``refs`` 为列表行的 ``连接:节点/VMID``）。
+ *
+ * 与「导出筛选结果」是两条独立路径：全量导出的条件在 URL 上，勾选导出走
+ * POST 请求体 —— 跨页全选可能上千台，URL 会被代理 / 浏览器截断，而截断
+ * 意味着「少导了几台」却不报错。归属隔离由后端 collect_vms 保证。
+ */
+export async function exportSelectedVms(
+  refs: string[],
+  options: { type?: 'qemu' | 'lxc' | 'all'; withIp?: boolean } = {},
+): Promise<void> {
+  const resp = await http.post(
+    '/export/vms/selected',
+    {
+      refs,
+      type: options.type ?? 'all',
+      ...(options.withIp ? { with_ip: true } : {}),
+    },
+    { responseType: 'blob' },
+  );
+  saveBlobResponse(resp, 'vm-inventory.csv');
+}
+
 /** 任务进度 WebSocket 地址 */
 export function taskWsUrl(): string {
   return wsUrl('/ws/tasks');
@@ -2978,19 +3023,7 @@ export async function downloadCertificate(
     { format, ...(password ? { password } : {}) },
     { responseType: "blob" },
   );
-  const disposition = String(resp.headers["content-disposition"] || "");
-  const match = /filename\*=UTF-8''([^;]+)/i.exec(disposition);
-  const filename = match
-    ? decodeURIComponent(match[1])
-    : `certificate.${format === "pem" ? "zip" : format}`;
-  const url = URL.createObjectURL(resp.data as Blob);
-  const link = document.createElement("a");
-  link.href = url;
-  link.download = filename;
-  document.body.appendChild(link);
-  link.click();
-  link.remove();
-  URL.revokeObjectURL(url);
+  saveBlobResponse(resp, `certificate.${format === "pem" ? "zip" : format}`);
 }
 
 /* ---------------------------------------------------------------------------

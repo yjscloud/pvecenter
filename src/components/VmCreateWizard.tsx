@@ -14,6 +14,7 @@
    ========================================================================== */
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useLocation, useNavigate } from 'react-router';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   clusterApi,
@@ -58,7 +59,7 @@ import {
 import { Notice } from './ui/EmptyState';
 import { Badge } from './ui/Badge';
 import { NodePicker } from './NodePicker';
-import { QuickDeployForm, QUICK_SECTION_IDS } from './QuickDeployForm';
+import { QuickDeployForm, QUICK_SECTION_IDS, type QuickDeploySnapshot } from './QuickDeployForm';
 import { QuotaAvailability } from './QuotaAvailability';
 import { SystemTemplatePicker } from './SystemTemplatePicker';
 import {
@@ -68,6 +69,13 @@ import {
 } from '../utils/templatePick';
 import { NicSegmentFields, type IpMode, type SegmentValue } from './NicSegmentFields';
 import { isPathDisabled, SSH_SECURITY_NAV_PATH } from './Sidebar';
+import {
+  createReturnPath,
+  readCustomDraft,
+  saveCreateDraft,
+  templatesPath,
+  type CustomCreateDraft,
+} from '../utils/createDraft';
 import {
   IconPlus,
   IconTrash,
@@ -342,6 +350,27 @@ const initialState: FormState = {
 };
 
 /**
+ * 「去准备模板」带回来的草稿 → 表单。
+ *
+ * 草稿是本页自己写的（见 utils/createDraft），JSON 往返类型不变，所以按字段
+ * 合并即可；这里只做两件事：数组字段确认仍是数组（旧版本或被手改过的存储
+ * 不该让整页崩掉），密码一律清空 —— 快照里本来就不写它。
+ */
+function formFromDraft(payload: unknown): FormState {
+  if (!payload || typeof payload !== 'object') return initialState;
+  const patch = payload as Partial<FormState>;
+  return {
+    ...initialState,
+    ...patch,
+    ciPassword: '',
+    numaNodes: Array.isArray(patch.numaNodes) ? patch.numaNodes : initialState.numaNodes,
+    disks: Array.isArray(patch.disks) ? patch.disks : initialState.disks,
+    networks: Array.isArray(patch.networks) ? patch.networks : initialState.networks,
+    ciIps: Array.isArray(patch.ciIps) ? patch.ciIps : initialState.ciIps,
+  };
+}
+
+/**
  * 把 Windows 认不出的那两处 virtio 硬件换成「客户机自带驱动」的型号。
  *
  * Windows 安装介质只带通用驱动，两个 virtio 设备它都不认识：
@@ -535,6 +564,11 @@ export interface VmCreateWizardProps {
   initialMode?: CreateMode;
   /** 切到容器创建：把当前模式带过去，落地页少一次重新选择 */
   onSwitchKind?: (kind: 'qemu' | 'lxc', mode: CreateMode) => void;
+  /**
+   * 「去准备模板」回来时带上的草稿（见 utils/createDraft）。
+   * 只在页面首次挂载时读：mode 由页面决定，payload 在这里落回表单。
+   */
+  resume?: { mode: CreateMode; payload: unknown };
 }
 
 export function VmCreateWizard({
@@ -544,6 +578,7 @@ export function VmCreateWizard({
   onBatchFinished,
   initialMode,
   onSwitchKind,
+  resume,
 }: VmCreateWizardProps) {
   const t = useT();
   const toast = useToast();
@@ -560,6 +595,27 @@ export function VmCreateWizard({
   const sshNavOff = isPathDisabled(SSH_SECURITY_NAV_PATH, navDisabled);
 
   const [form, setForm] = useState<FormState>(initialState);
+  /* 「去准备模板」带回来的草稿：只在打开那一刻读一次（见下面初始化用的效果）。 */
+  const resumeRef = useRef(resume);
+  /* 快速部署的快照原样交给 QuickDeployForm：那边知道怎么把每个字段落回自己的
+     状态。它只服务挂载那一刻 —— 用户在快速 / 自定义之间来回切时 QuickDeployForm
+     会重新挂载，不能把快照再盖回他已经改过的表单，所以首帧之后就把 prop 撤掉。 */
+  const [resumeQuick, setResumeQuick] = useState<QuickDeploySnapshot | undefined>(
+    () =>
+      resume?.mode === 'quick'
+        ? (resume.payload as QuickDeploySnapshot)
+        : undefined,
+  );
+  useEffect(() => {
+    if (resumeQuick) setResumeQuick(undefined);
+  }, [resumeQuick]);
+  /* 草稿里的 VMID / 节点要等连接定下来再落：换主机那条清理效果会把它们抹掉，
+     早一步放回去等于没放。 */
+  const resumeNodeRef = useRef<{ conn: string; vmid: string; node: string } | null>(
+    null,
+  );
+  const navigate = useNavigate();
+  const location = useLocation();
   const [errors, setErrors] = useState<Errors>({});
   const [submitting, setSubmitting] = useState(false);
   /* 目标 PVE 主机：空串 = 面板当前连接；否则用指定连接创建（多台 PVE 场景） */
@@ -808,13 +864,30 @@ export function VmCreateWizard({
   });
 
   /* ---- 打开/关闭时初始化：始终回到默认值
-     （创建方式 = 从模板克隆，克隆方式 = 链接克隆）---- */
+     （创建方式 = 从模板克隆，克隆方式 = 链接克隆）----
+     唯一的例外是「去准备模板」回来时带的那份草稿：那一趟的目的就是让用户
+     回来接着填，把它按默认值抹掉等于白跑一趟。 */
   useEffect(() => {
-    setForm(initialState);
+    if (!open) {
+      /* 关闭即作废：下次打开是一张新单子 */
+      resumeRef.current = undefined;
+      return;
+    }
+    /* 这里**不清** resumeRef：StrictMode 下同一个挂载点的效果会跑两遍，
+       第一遍清掉之后第二遍就会把表单重置成默认值 —— 两次必须算出同一个结果。 */
+    const draft = resumeRef.current;
+    const custom = draft?.mode === 'custom' ? readCustomDraft(draft.payload) : null;
+    const restored = custom ? formFromDraft(custom.form) : initialState;
+    setForm(restored);
     setErrors({});
-    setTargetConn('');
-    setMode('quick');
-    modeTouchedRef.current = false;
+    setTargetConn(custom?.targetConn ?? '');
+    if (custom) setRegion(custom.region);
+    resumeNodeRef.current = custom
+      ? { conn: custom.targetConn, vmid: restored.vmid, node: restored.node }
+      : null;
+    setMode(draft?.mode ?? 'quick');
+    /* 草稿里的模式就是用户上次选的，别再让规格表的自动判断改回去 */
+    modeTouchedRef.current = Boolean(draft);
     /* 上一次留下的草稿与提示不能跨次生效：新开一张单子就是干净的一张 */
     quickDraftRef.current = EMPTY_MODE_DRAFT;
     setQuickSeed(EMPTY_MODE_DRAFT);
@@ -889,6 +962,24 @@ export function VmCreateWizard({
   useEffect(() => {
     setForm((f) => ({ ...f, vmid: '', node: '', cloneFrom: '' }));
   }, [targetConn]);
+
+  /* 草稿里的 VMID / 节点：等连接与节点清单都到位再落（原因见 resumeNodeRef）。
+     节点已经不在这一套主机上时以自动填充的为准 —— 那是「换了台 PVE」，
+     不是「恢复失败」。 */
+  useEffect(() => {
+    if (!open) return;
+    const want = resumeNodeRef.current;
+    if (!want) return;
+    if (want.conn && targetConn !== want.conn) return;
+    const nodes = nodesQuery.data;
+    if (!nodes) return;
+    resumeNodeRef.current = null;
+    setForm((f) => ({
+      ...f,
+      vmid: want.vmid || f.vmid,
+      node: nodes.some((n) => n.node === want.node) ? want.node : f.node,
+    }));
+  }, [open, targetConn, nodesQuery.data]);
 
   /* 自动填充 VMID 与默认节点 */
   useEffect(() => {
@@ -1071,6 +1162,36 @@ export function VmCreateWizard({
     () => vmTemplatePickItems(cloneSources, t, form.node),
     [cloneSources, t, form.node],
   );
+
+  /* 「去准备模板」：自定义配置的整张单子存成草稿，模板页顶上会挂返回条，
+     回来自动落回这些值（密码不存）。 */
+  const goPrepareTemplates = () => {
+    saveCreateDraft('qemu', 'custom', {
+      form: { ...form, ciPassword: '' },
+      targetConn,
+      region,
+    } satisfies CustomCreateDraft);
+    navigate(
+      templatesPath(createReturnPath(location.pathname, location.search), 'qemu'),
+    );
+  };
+
+  /* 整个 PVE 连接上一张虚拟机模板都没有 —— 这时「去准备模板」才是对的下一步；
+     只是当前节点没有（别的节点有）时不给按钮，那种修法是换节点，hint 已经点名了。 */
+  const noTemplatesAnywhere =
+    !templatesQuery.isLoading &&
+    !templatesQuery.isError &&
+    templatesOnConn.length === 0;
+
+  /* 盒子只说「一张都没有」并给出口；为什么、还能怎么办写在下面的 Notice 里
+     （它会点名集群，并提示可以切到「全新安装」），不在这里再说一遍。 */
+  const templateEmptyState = noTemplatesAnywhere
+    ? {
+        title: t('templatePicker.noneTitleVm'),
+        actionLabel: t('templatePicker.prepareTemplates'),
+        onAction: goPrepareTemplates,
+      }
+    : undefined;
 
   /* form.cloneFrom 存的是选择器的唯一值（连接|节点|VMID）：不同 PVE 上节点名与
      VMID 都可能重复，只按 `node:vmid` 找会命中另一台主机的同名模板 —— 摘要卡与
@@ -1879,6 +2000,7 @@ export function VmCreateWizard({
           onSwitchToCustom={() => pickMode('custom')}
           draft={quickSeed}
           onDraftChange={onQuickDraft}
+          resume={resumeQuick}
         />
       ) : (
         <div className="create-surface">
@@ -2049,13 +2171,20 @@ export function VmCreateWizard({
                   required
                   error={errors.cloneFrom}
                   hint={
-                    cloneSources.length === 0
-                      ? /* 这台节点没有可用模板时，点名「哪台节点上有几个、为什么用不了」：
-                           用户刚在模板页见过 ubuntu24，不点名他会以为列表坏了，反复刷新；
-                           共享存储没挂到本节点与「模板盘在本地」是两种不同的修法。 */
-                        elsewhereTemplatesHint(t, form.node, cloneTemplatesElsewhere) ??
-                        t('templatePicker.vmEmptyHint')
-                      : t('templatePicker.vmHint')
+                    noTemplatesAnywhere
+                      ? /* 一张都没有：由选择器的空态与下面的 Notice 交代，
+                           这里再说一遍只是同一句话写三遍 */
+                        undefined
+                      : clonePickItems.length === 0
+                        ? /* 这台节点没有可用模板时，点名「哪台节点上有几个、为什么用不了」：
+                             用户刚在模板页见过 ubuntu24，不点名他会以为列表坏了，反复刷新；
+                             共享存储没挂到本节点与「模板盘在本地」是两种不同的修法。 */
+                          (elsewhereTemplatesHint(
+                            t,
+                            form.node,
+                            cloneTemplatesElsewhere,
+                          ) ?? t('templatePicker.vmEmptyHint'))
+                        : t('templatePicker.vmHint')
                   }
                 >
                   <SystemTemplatePicker
@@ -2064,6 +2193,7 @@ export function VmCreateWizard({
                     value={form.cloneFrom}
                     preferredNode={form.node}
                     onChange={(next) => update('cloneFrom', next)}
+                    emptyState={templateEmptyState}
                   />
                 </Field>
 

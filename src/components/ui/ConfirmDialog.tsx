@@ -3,7 +3,7 @@
    ========================================================================== */
 
 import { useEffect, useState, type ReactNode } from 'react';
-import { Modal } from './Modal';
+import { Modal, type ModalSize } from './Modal';
 import { Button, type ButtonVariant } from './Button';
 import { Input } from './Input';
 import { Notice } from './EmptyState';
@@ -38,6 +38,11 @@ export interface ConfirmDialogProps {
   loading?: boolean;
   /** 挂载容器，默认 document.body（全屏控制台里需要挂到全屏元素内，见 Modal） */
   container?: HTMLElement | null;
+  /**
+   * 弹窗宽度。默认 sm（460px）—— 二次确认通常只有一两句话。
+   * 需要列清单 / 放表格的确认（例如批量操作范围）传 md，别把长列表塞进窄框。
+   */
+  size?: ModalSize;
 }
 
 export function ConfirmDialog({
@@ -55,6 +60,7 @@ export function ConfirmDialog({
   requireText,
   loading = false,
   container,
+  size = 'sm',
 }: ConfirmDialogProps) {
   const t = useT();
   const [typed, setTyped] = useState('');
@@ -91,7 +97,7 @@ export function ConfirmDialog({
       open={open}
       onClose={isBusy ? () => undefined : onCancel}
       title={title}
-      size="sm"
+      size={size}
       closeOnOverlay={!isBusy}
       hideClose={isBusy}
       footer={
@@ -156,6 +162,8 @@ export interface ConfirmOptions {
   irreversible?: boolean;
   /** 挂载容器：在会全屏的界面里（如控制台）传全屏元素，否则弹窗会被全屏挡住 */
   container?: HTMLElement | null;
+  /** 弹窗宽度，默认 sm；列清单的确认传 md */
+  size?: ModalSize;
 }
 
 /**
@@ -200,6 +208,7 @@ export function useConfirm(): [
       irreversible={state.options.irreversible}
       requireText={state.options.requireText}
       container={state.options.container}
+      size={state.options.size}
       onCancel={() => close(false)}
       onConfirm={() => close(true)}
     >

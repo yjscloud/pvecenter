@@ -21,13 +21,14 @@
    的排前面，安全体检这类「越早越省事」的排后面。
    ========================================================================== */
 
-import { useEffect, useMemo, type ReactNode } from 'react';
+import { useEffect, useMemo, useState, type ReactNode } from 'react';
 import { useNavigate } from 'react-router';
 import { useQuery } from '@tanstack/react-query';
 import {
   alertsApi,
   baselineApi,
   connectionsApi,
+  templatesApi,
   usersApi,
   vmsApi,
 } from '../api/endpoints';
@@ -47,6 +48,7 @@ import {
   IconShield,
   IconShieldCheck,
   IconTasks,
+  IconTemplate,
   IconUsers,
   IconVm,
 } from './Icons';
@@ -79,6 +81,34 @@ interface QuickAction {
   icon: ReactNode;
 }
 
+/** 上手清单的一步：读真实数据自动打勾，整条清单一做完就自己收起来 */
+interface SetupStep {
+  id: string;
+  label: string;
+  desc: string;
+  /** 点它去哪儿做这件事 */
+  to: string;
+  done: boolean;
+  icon: ReactNode;
+}
+
+/**
+ * 「不再显示上手清单」记到本地。
+ *
+ * 记的是**用户名**而不是一个 true：同一台浏览器上换一个管理员登录时，他也有
+ * 自己的上手过程，不该被上一个人的「不再显示」一并关掉。
+ */
+const SETUP_DISMISS_KEY = 'pve_setup_checklist_dismissed';
+
+function setupDismissedFor(username: string | undefined): boolean {
+  if (!username) return true;
+  try {
+    return localStorage.getItem(SETUP_DISMISS_KEY) === username;
+  } catch {
+    return false;
+  }
+}
+
 const TONE_ORDER: Record<TodoTone, number> = { danger: 0, warning: 1, info: 2 };
 
 /* 配额告急的判定：剩余台数不超过 2 台，或只剩不到 10% 的额度。
@@ -92,18 +122,21 @@ const LOW_QUOTA_RATIO = 0.1;
 
 export function Workbench() {
   const navigate = useNavigate();
-  const { isAdmin, hasPermission } = useAuth();
+  const { isAdmin, hasPermission, user } = useAuth();
 
   /* 能力开关：没这个权限就不去请求、也不显示对应条目（否则一点就 403）。
      连接探活 / 待审批这两路还额外受后端权限约束 —— 管理员带用户级权限覆盖时
      可能没有 settings.manage / users.view，只按 isAdmin 发请求会换回 403。 */
   const canVmCreate = hasPermission('vm.create');
+  const canCtCreate = hasPermission('ct.create');
   const canFrp = hasPermission('frp.view');
   const canAlert = hasPermission('alert.view');
   const canBaseline = hasPermission('baseline.view');
   const canNodes = hasPermission('node.view');
   const canManageSettings = hasPermission('settings.manage');
   const canViewUsers = hasPermission('users.view');
+  const canViewTemplates = hasPermission('template.view');
+  const canManageTemplates = hasPermission('template.manage');
   const canTasks = hasPermission('task.view');
   /* 额度审批的可见范围与后端列表一致：超管、租户管理员（tenant.quota.manage），
      以及持有 users.manage / settings.manage 的账号（后端允许他们审批）。 */
@@ -138,6 +171,23 @@ export function Workbench() {
     queryKey: ['users', 'pending'],
     queryFn: () => usersApi.list({ status: 'pending' }),
     staleTime: 60_000,
+    enabled: isAdmin && canViewUsers,
+  });
+
+  /* 上手清单的两项「有没有」：至少一张模板、至少第二个成员。
+     两个 key 都跟模板页 / 选人框一致，来回切页面不会重复打后端。 */
+  const templatesQuery = useQuery({
+    queryKey: ['templates', 'all', canManageTemplates ? 'withHidden' : 'visible'],
+    queryFn: () => templatesApi.list(undefined, undefined, canManageTemplates),
+    staleTime: 60_000,
+    enabled: canViewTemplates,
+  });
+
+  const membersQuery = useQuery({
+    queryKey: ['users', 'all'],
+    queryFn: () => usersApi.list(),
+    staleTime: 60_000,
+    retry: false,
     enabled: isAdmin && canViewUsers,
   });
 
@@ -311,6 +361,102 @@ export function Workbench() {
     t,
   ]);
 
+  /* ---- 上手清单 ----
+     只给「负责把面板配起来的人」看（settings.manage）：连 PVE、准备镜像、建第一
+     台机器、拉第二个成员 —— 这四件事有先后，散在四个页面里，新装完面板的人基本
+     要靠猜。每一步的勾都读真实数据，不靠「点过了」这种自说自话的标记。 */
+  const [setupDismissed, setSetupDismissed] = useState(() =>
+    setupDismissedFor(user?.username),
+  );
+
+  const setupSteps = useMemo<SetupStep[]>(() => {
+    const steps: SetupStep[] = [];
+    /* 全局口径的「现有台数」：settings.manage 拿到的 quota 就是全平台的读数，
+       所以这个数字能回答「这台面板上建过机器没有」，不只是「我建过没有」。 */
+    const guestCount = quotaQuery.data?.used ?? 0;
+
+    if (canManageSettings) {
+      steps.push({
+        id: 'conn',
+        label: t('wb.setup.conn'),
+        desc: t('wb.setup.connDesc'),
+        to: '/settings',
+        done: (connectionsQuery.data?.length ?? 0) > 0,
+        icon: <IconPlug size={14} />,
+      });
+    }
+    if (canViewTemplates) {
+      steps.push({
+        id: 'image',
+        label: t('wb.setup.image'),
+        desc: t('wb.setup.imageDesc'),
+        to: '/templates',
+        done: (templatesQuery.data?.length ?? 0) > 0,
+        icon: <IconTemplate size={14} />,
+      });
+    }
+    if (canVmCreate || canCtCreate) {
+      steps.push({
+        id: 'machine',
+        label: t('wb.setup.machine'),
+        desc: t('wb.setup.machineDesc'),
+        to: canVmCreate ? '/vms/new' : '/lxc/new',
+        done: guestCount > 0,
+        icon: <IconVm size={14} />,
+      });
+    }
+    if (canViewUsers) {
+      steps.push({
+        id: 'member',
+        label: t('wb.setup.member'),
+        desc: t('wb.setup.memberDesc'),
+        to: '/users',
+        /* 面板自带的那个管理员之外还有别人，才算「拉过人」。待审批的不算：
+           他们还没通过，登不进来。 */
+        done: (membersQuery.data?.length ?? 0) > 1,
+        icon: <IconUsers size={14} />,
+      });
+    }
+    return steps;
+  }, [
+    canManageSettings,
+    canViewTemplates,
+    canVmCreate,
+    canCtCreate,
+    canViewUsers,
+    connectionsQuery.data,
+    templatesQuery.data,
+    membersQuery.data,
+    quotaQuery.data,
+    t,
+  ]);
+
+  /* 数据还没回来时先不画：先显示「未完成」再翻成「已完成」，比晚半秒出现更像
+     出了故障。 */
+  const setupReady =
+    (!canManageSettings || !connectionsQuery.isPending) &&
+    (!canViewTemplates || !templatesQuery.isPending) &&
+    (!(canVmCreate || canCtCreate) || !quotaQuery.isPending) &&
+    (!(isAdmin && canViewUsers) || !membersQuery.isPending);
+
+  const setupDone = setupSteps.filter((step) => step.done).length;
+  const showSetup =
+    isAdmin &&
+    canManageSettings &&
+    !setupDismissed &&
+    setupReady &&
+    setupSteps.length > 0 &&
+    setupDone < setupSteps.length;
+
+  const dismissSetup = () => {
+    setSetupDismissed(true);
+    try {
+      if (user?.username) localStorage.setItem(SETUP_DISMISS_KEY, user.username);
+    } catch {
+      /* 存不下就只关这一次 */
+    }
+  };
+
   /* ---- 快捷操作：按权限裁剪，最多 6 个（两列三行正好铺满，再多就不「快」了） ---- */
   const actions = useMemo<QuickAction[]>(() => {
     const list: QuickAction[] = [];
@@ -416,11 +562,20 @@ export function Workbench() {
     todos.length === 0 &&
     ((canManageSettings && connectionsQuery.isPending) ||
       (canViewUsers && pendingQuery.isPending) ||
+      (isAdmin && canViewUsers && membersQuery.isPending) ||
+      (canViewTemplates && templatesQuery.isPending) ||
       quotaQuery.isPending ||
       (canApproveQuota && approvalsQuery.isPending) ||
       (canAlert && alertsQuery.isPending));
 
-  if (todos.length === 0 && actions.length === 0 && approvals.length === 0) return null;
+  if (
+    todos.length === 0 &&
+    actions.length === 0 &&
+    approvals.length === 0 &&
+    !showSetup
+  ) {
+    return null;
+  }
 
   return (
     <section className="wb" aria-label={t('wb.aria')}>
@@ -440,6 +595,57 @@ export function Workbench() {
         </div>
         <div className="wb-head-note">{t('wb.shortcutNote')}</div>
       </div>
+
+      {/* ---- 上手清单：新装面板的四步棋，全部做完自己收起来 ---- */}
+      {showSetup ? (
+        <div className="wb-setup">
+          <div className="wb-setup-head">
+            <span className="wb-setup-title">{t('wb.setup.title')}</span>
+            <span className="wb-setup-progress">
+              {t('wb.setup.progress', {
+                done: setupDone,
+                total: setupSteps.length,
+              })}
+            </span>
+            <span className="wb-setup-track" aria-hidden="true">
+              <span
+                className="wb-setup-fill"
+                style={{
+                  width: `${Math.round((setupDone / setupSteps.length) * 100)}%`,
+                }}
+              />
+            </span>
+            <button
+              type="button"
+              className="wb-setup-dismiss"
+              onClick={dismissSetup}
+            >
+              {t('wb.setup.dismiss')}
+            </button>
+          </div>
+          <ol className="wb-setup-steps">
+            {setupSteps.map((step) => (
+              <li key={step.id}>
+                <button
+                  type="button"
+                  className={`wb-setup-step${step.done ? ' is-done' : ''}`}
+                  onClick={() => navigate(step.to)}
+                  title={step.desc}
+                >
+                  <span className="wb-setup-mark" aria-hidden="true">
+                    {step.done ? <IconCheck size={11} /> : step.icon}
+                  </span>
+                  <span className="wb-setup-text">
+                    <span className="wb-setup-label">{step.label}</span>
+                    <span className="wb-setup-desc truncate">{step.desc}</span>
+                  </span>
+                  {step.done ? null : <IconChevronRight size={13} />}
+                </button>
+              </li>
+            ))}
+          </ol>
+        </div>
+      ) : null}
 
       <div className="wb-grid">
         {/* ---- 待办事项 ---- */}

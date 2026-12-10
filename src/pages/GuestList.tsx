@@ -15,6 +15,7 @@
 */
 
 import {
+  memo,
   useCallback,
   useEffect,
   useLayoutEffect,
@@ -29,6 +30,7 @@ import { useT, type MessageKey } from '../i18n';
 import {
   configApi,
   connectionsApi,
+  exportSelectedVms,
   exportUrl,
   lxcApi,
   nodesApi,
@@ -157,6 +159,7 @@ import type {
   BulkAction,
   BulkParams,
   BulkResponse,
+  GuestListQuery,
   VmSummary,
 } from '../api/types';
 import {
@@ -165,7 +168,19 @@ import {
 } from '../components/SourceTemplatePicker';
 import { Modal } from '../components/ui/Modal';
 
-type StatusFilter = 'all' | 'running' | 'stopped' | 'template';
+/* 列表的状态筛选：模板不再是「状态」——模板有独立的「模板」页，
+   列表这里只区分运行中 / 已关机。 */
+type StatusFilter = 'all' | 'running' | 'stopped';
+
+/* 「选择全部匹配」拉清单时的每页上限：与后端 MAX_PAGE_SIZE 一致，
+   取满一页能把往返次数压到最少。 */
+const MATCHING_PAGE_SIZE = 500;
+/* 后端 /vms/bulk 单批最多 200 个目标（见 schemas.BulkRequest），
+   更大的范围必须分段执行，否则整批会被 422 拒掉。 */
+const BULK_CHUNK_SIZE = 200;
+/* 后端 /export/vms/selected 单次最多 10000 个 ref（见 MAX_SELECTED_REFS）。
+   导出的 CSV 是一次性附件、没法分段下载，超限只能请用户缩小选择范围。 */
+const EXPORT_SELECTED_MAX = 10_000;
 
 /** 列表要有两种：虚拟机（qemu）/ 容器（lxc） */
 export type GuestKind = 'qemu' | 'lxc';
@@ -623,7 +638,18 @@ export function GuestListPage({ kind }: { kind: GuestKind }) {
     key: 'created',
     direction: 'asc',
   });
-  const [selected, setSelected] = useState<Set<string>>(new Set());
+  /* 选择存的是「键 → 整行」，不是只有一串键：
+     * 勾选要跨页保留 —— 翻到第 2 页时本页 rows 里已经没有第 1 页的行，
+       只存键就拼不出批量请求需要的 node/vmid/type/name；
+     * 「选择全部 N 台匹配」是分页拉回来的，那些行同样不在当前页。
+     键仍带连接（connection_id:node/vmid），多台 PVE 的同名节点/VMID 不会撞车。 */
+  const [selected, setSelected] = useState<Map<string, VmSummary>>(new Map());
+  /* 「选择全部匹配」正在按页拉取清单：按钮要能显示进度，期间不许重复点 */
+  const [selectingAll, setSelectingAll] = useState(false);
+  /* 超过后端单批上限（200）时分段执行，这里保存当前段数/总段数 */
+  const [bulkProgress, setBulkProgress] = useState<{ done: number; total: number } | null>(
+    null,
+  );
   /* 创建入口现在是独立页面（/vms/new、/lxc/new），列表只负责跳过去 */
   const goCreate = useCallback(() => {
     navigate(isLxc ? '/lxc/new' : '/vms/new');
@@ -631,6 +657,8 @@ export function GuestListPage({ kind }: { kind: GuestKind }) {
   /* 导入 / 导出都是虚拟机专有：容器没有 OVF、也没有「导出磁盘镜像」这回事 */
   const [importOpen, setImportOpen] = useState(false);
   const [exportTarget, setExportTarget] = useState<VmSummary | null>(null);
+  /* 正在导出勾选项：按钮转圈并挡住重复点击 */
+  const [exportingSelected, setExportingSelected] = useState(false);
 
   /* 快捷入口深链：早期仪表盘工作台的「创建虚拟机」跳到 ?new=1 直接拉开弹窗。
      创建改成独立页之后，这里改成「跳去创建页」——旧书签 / 收藏仍然有效，
@@ -647,17 +675,12 @@ export function GuestListPage({ kind }: { kind: GuestKind }) {
   }, [searchParams, setSearchParams, canCreate, navigate, isLxc]);
 
   /* 状态深链：仪表盘「资源分布」点某个状态跳过来（/vms?status=running）。
-     只认四个合法值；读完立刻把参数抹掉 —— 否则用户随后手动改筛选，地址栏
-     仍停在一个已经不成立的查询上，刷新后会「跳回」旧筛选。 */
+     只认三个合法值（模板不再是列表状态）；读完立刻把参数抹掉 —— 否则用户
+     随后手动改筛选，地址栏仍停在一个已经不成立的查询上，刷新后会「跳回」旧筛选。 */
   useEffect(() => {
     const status = searchParams.get('status');
     if (!status) return;
-    if (
-      status === 'all' ||
-      status === 'running' ||
-      status === 'stopped' ||
-      status === 'template'
-    ) {
+    if (status === 'all' || status === 'running' || status === 'stopped') {
       setStatusFilter(status);
     }
     const next = new URLSearchParams(searchParams);
@@ -687,6 +710,9 @@ export function GuestListPage({ kind }: { kind: GuestKind }) {
   /* 关机 / 停止 / 重启前弹一次确认（见 utils/powerConfirm）：这三件事都会让机器上
      的服务中断，而它们在列表里只是三个挨着的图标按钮 */
   const [powerConfirmEl, confirmPower] = useConfirm();
+  /* 跨页 / 全选匹配的执行范围确认：勾选已经不在「当前页看得见」的范围里，
+     执行前必须把真实影响面摆出来（见 runBulk）。 */
+  const [bulkScopeConfirmEl, confirmBulkScope] = useConfirm();
   /* 备注弹窗：平台识别不到 IP 时手工填；系统标识也能在这里纠正 */
   const [ipTarget, setIpTarget] = useState<VmSummary | null>(null);
   const [ipDraft, setIpDraft] = useState('');
@@ -810,7 +836,9 @@ export function GuestListPage({ kind }: { kind: GuestKind }) {
             page,
             pageSize,
             status: statusFilter === 'all' ? '' : statusFilter,
-            includeTemplates: statusFilter !== 'all',
+            /* 模板不再是列表里的状态：模板统一在「模板」页管理，列表只列
+               真正可操作的机器，避免「已关机」把模板机也带出来。 */
+            includeTemplates: false,
             owner: ownerFilter === 'unowned' ? 'unowned' : '',
             q: appliedSearch,
             refs: starredOnly
@@ -829,7 +857,9 @@ export function GuestListPage({ kind }: { kind: GuestKind }) {
             page,
             pageSize,
             status: statusFilter === 'all' ? '' : statusFilter,
-            includeTemplates: statusFilter !== 'all',
+            /* 模板不再是列表里的状态：模板统一在「模板」页管理，列表只列
+               真正可操作的机器，避免「已关机」把模板机也带出来。 */
+            includeTemplates: false,
             owner: ownerFilter === 'unowned' ? 'unowned' : '',
             q: appliedSearch,
             refs: starredOnly
@@ -1156,39 +1186,124 @@ export function GuestListPage({ kind }: { kind: GuestKind }) {
     serverSort.order,
   ]);
 
-  /* 跨页选择没有意义：批量操作只作用于「当前页看得见的行」，翻页时清空选择，
-     避免把上一页勾中的机器带进这一页的批量里。 */
+  /* 筛选条件变化 = 换了一个结果集：勾选只在当前筛选范围内成立，不清掉的话
+     下一页的批量会悄悄带上旧筛选里的机器。**翻页不清** —— 选择跨页保留，
+     这正是「选择全部匹配」和逐页勾选的共同前提。 */
   useEffect(() => {
-    setSelected(new Set());
-  }, [page, appliedSearch, statusFilter, ownerFilter, starredOnly, connFilter, nodeFilter]);
+    setSelected(new Map());
+  }, [appliedSearch, statusFilter, ownerFilter, starredOnly, connFilter, nodeFilter]);
 
-  /* ---- 选择 ---- */
+  /* ---- 选择 ----
+     表头全选框只勾 / 取消**本页**；跨页勾选保留在 selected 里，操作条会
+     单独说明「其中 N 台不在本页」，执行前再确认一次范围（见 runBulk）。 */
   const allSelected =
     filtered.length > 0 && filtered.every((vm) => selected.has(rowKeyOf(vm)));
   const someSelected = filtered.some((vm) => selected.has(rowKeyOf(vm)));
+  const pageSelectedCount = filtered.reduce(
+    (n, vm) => n + (selected.has(rowKeyOf(vm)) ? 1 : 0),
+    0,
+  );
+  /* 不在当前页的已选台数：操作条据此把「看得见的」和「看不见的」分开说 */
+  const offPageSelected = Math.max(0, selected.size - pageSelectedCount);
 
   const toggleAll = () => {
-    if (allSelected) {
-      setSelected(new Set());
-    } else {
-      setSelected(new Set(filtered.map(rowKeyOf)));
-    }
+    setSelected((prev) => {
+      const next = new Map(prev);
+      if (allSelected) for (const vm of filtered) next.delete(rowKeyOf(vm));
+      else for (const vm of filtered) next.set(rowKeyOf(vm), vm);
+      return next;
+    });
   };
 
   const toggleOne = (vm: VmSummary) => {
     const key = rowKeyOf(vm);
     setSelected((prev) => {
-      const next = new Set(prev);
+      const next = new Map(prev);
       if (next.has(key)) next.delete(key);
-      else next.add(key);
+      else next.set(key, vm);
       return next;
     });
   };
 
-  const selectedGuests = useMemo(
-    () => guestRows.filter((vm) => selected.has(rowKeyOf(vm))),
-    [guestRows, selected],
-  );
+  const clearSelection = useCallback(() => setSelected(new Map()), []);
+
+  /* 「选择全部 M 台匹配」：按当前筛选条件分页取全，而不是只勾本页再宣称全选。
+     后端单批最多 200 台，全选 3000 台若只动了看得见的那些，才是真正的事故。 */
+  const selectAllMatching = useCallback(async () => {
+    if (selectingAll) return;
+    setSelectingAll(true);
+    try {
+      const base: GuestListQuery = {
+        pageSize: MATCHING_PAGE_SIZE,
+        connectionId: connFilter || undefined,
+        status: statusFilter === 'all' ? '' : statusFilter,
+        includeTemplates: false,
+        owner: ownerFilter === 'unowned' ? 'unowned' : '',
+        q: appliedSearch,
+        refs: starredOnly
+          ? [...pins.starredSet].length
+            ? [...pins.starredSet]
+            : ['-:-/0']
+          : undefined,
+        sort: serverSort.sort,
+        order: serverSort.order,
+        pins: pins.pinned,
+        /* 这里只为拿到 node/vmid/name/type/状态等标识，不解析 IP：逐台问
+           Guest Agent 在大集群上会把「全选」拖成几十秒。 */
+        withIp: false,
+        ...(isLxc ? {} : { type: 'qemu' as const }),
+      };
+      const collected = new Map<string, VmSummary>();
+      let total = 0;
+      /* 上限 100 页（5 万台）：服务端若忽略 page 参数，循环必须能停下来 */
+      for (let p = 1; p <= 100; p += 1) {
+        const res = isLxc
+          ? await lxcApi.listPaged(nodeFilter || undefined, { ...base, page: p })
+          : await vmsApi.listPaged(nodeFilter || undefined, { ...base, page: p });
+        total = res.total ?? total;
+        for (const vm of res.data) collected.set(rowKeyOf(vm), vm);
+        /* 空页 / 取够总数 / 最后一页不满，三种情况都停。total 缺失（没有
+           X-Total-Count 时）靠「不满一页」判断，不能拿 0 当已取全。 */
+        if (res.data.length === 0) break;
+        if (total > 0 && collected.size >= total) break;
+        if (res.data.length < MATCHING_PAGE_SIZE) break;
+      }
+      setSelected(collected);
+      if (collected.size < total) {
+        toast.warning(
+          t('guestList.selectAllPartial', {
+            selected: collected.size,
+            total,
+            unit: L.unit,
+          }),
+        );
+      }
+    } catch (err) {
+      toast.error(t('guestList.selectAllFailed'), errorMessage(err));
+    } finally {
+      setSelectingAll(false);
+    }
+  }, [
+    selectingAll,
+    connFilter,
+    statusFilter,
+    ownerFilter,
+    appliedSearch,
+    starredOnly,
+    pins.starredSet,
+    pins.pinned,
+    serverSort,
+    isLxc,
+    nodeFilter,
+    rowKeyOf,
+    toast,
+    t,
+    L.unit,
+  ]);
+
+  /* 选择里存的就是整行，直接展开即可；不再从本页 rows 里反查 —— 那样跨页的
+     勾选会在翻页后凭空消失。 */
+  const selectedGuests = useMemo(() => [...selected.values()], [selected]);
 
   /* 批量迁移的目标节点：只保留「选中这些机器所在集群」的节点（取交集）。
      跨集群的批量迁移本身没有合法目标 —— PVE 的迁移只能在同一个集群里换节点，
@@ -1218,15 +1333,6 @@ export function GuestListPage({ kind }: { kind: GuestKind }) {
     }
     return [...(names ?? [])].sort();
   }, [nodesQuery.data, selectedGuests]);
-
-  /* 筛选变化时清理已不可见的选择 */
-  useEffect(() => {
-    const visible = new Set(filtered.map(rowKeyOf));
-    setSelected((prev) => {
-      const next = new Set([...prev].filter((k) => visible.has(k)));
-      return next.size === prev.size ? prev : next;
-    });
-  }, [filtered]);
 
   /* ---- 刷新 ----
      两个列表是独立缓存，这里始终把 ['vms'] 与 ['lxc'] 一起失效：
@@ -1350,55 +1456,170 @@ export function GuestListPage({ kind }: { kind: GuestKind }) {
   );
 
   /* ---- 批量操作 ----
-     交给后端一次跑完并逐台回报：
-     * 前端循环会把 N 台变成 N 次往返 + N 个 toast，中途失败也说不清动了几台；
+     交给后端逐台执行并逐台回报（目标多时分段顺序提交）：
+     * 前端逐台循环会把 N 台变成 N 次往返 + N 个 toast，中途失败也说不清动了几台；
      * 归属校验、按目标解析 PVE 连接这些只能在服务端做（前端拿不到全部连接信息）；
-     * 后端返回逐台清单，失败的留在选择里，可以「仅重试失败的」。 */
+     * 后端返回逐台清单，失败的留在选择里，可以「仅重试失败的」。
+
+     选择跨页保留之后，「点了多少台」和「看得见多少台」不再是一回事，所以：
+     * 目标里有本页之外的行时，执行前先确认范围（除非调用方已经确认过台数）；
+     * 单批上限 200（见 schemas.BulkRequest），更大的范围分段顺序执行，
+       逐段累计结果、显示进度，最后仍然是一张逐台清单。 */
   const runBulk = useCallback(
-    async (action: BulkAction, params?: BulkParams) => {
+    async (
+      action: BulkAction,
+      params?: BulkParams,
+      opts?: { skipScopeConfirm?: boolean },
+    ) => {
       const targets = selectedGuests;
       if (targets.length === 0) return;
 
+      if (offPageSelected > 0 && !opts?.skipScopeConfirm) {
+        /* 选中项分成「本页看得见」与「其他页」两组：批量条上的台数只是数字，
+           确认框里必须能逐台核对 —— 用户点“开机”时得知道另外 30 台是谁。 */
+        const pageKeys = new Set(filtered.map(rowKeyOf));
+        const byLocation = (a: VmSummary, b: VmSummary) =>
+          (a.connection_name || a.connection_id || '').localeCompare(
+            b.connection_name || b.connection_id || '',
+          ) ||
+          a.node.localeCompare(b.node) ||
+          a.vmid - b.vmid;
+        const here = targets
+          .filter((vm) => pageKeys.has(rowKeyOf(vm)))
+          .sort(byLocation);
+        const away = targets
+          .filter((vm) => !pageKeys.has(rowKeyOf(vm)))
+          .sort(byLocation);
+        /* 多连接合并展示时同名节点 / VMID 会撞车：只有真的跨连接才多显示一列 */
+        const showConn =
+          new Set(targets.map((vm) => vm.connection_id ?? '')).size > 1;
+        const ok = await confirmBulkScope({
+          title: t('guestList.bulkScopeTitle'),
+          /* 要放机器清单，sm（460px）太窄；md 能一行放下名称 + 节点/VMID */
+          size: 'md',
+          message: (
+            <div className="bulk-scope">
+              <p className="bulk-scope-lead">
+                {t('guestList.bulkScopeLead', {
+                  count: targets.length,
+                  unit: L.unit,
+                  action: t(bulkActionKey(action)),
+                })}
+              </p>
+              <div className="bulk-scope-stats">
+                <span className="bulk-scope-stat">
+                  {t('guestList.bulkScopePageLine', {
+                    page: here.length,
+                    unit: L.unit,
+                  })}
+                </span>
+                <span className="bulk-scope-stat is-away">
+                  {t('guestList.bulkScopeAwayLine', {
+                    other: away.length,
+                    unit: L.unit,
+                  })}
+                </span>
+              </div>
+              <BulkScopeMachineList
+                here={here}
+                away={away}
+                showConn={showConn}
+                prefix={meta.codePrefix}
+                unit={L.unit}
+              />
+              <p className="bulk-scope-note">{t('guestList.bulkScopeTail')}</p>
+            </div>
+          ),
+          confirmText: t('guestList.bulkScopeConfirm', {
+            count: targets.length,
+            unit: L.unit,
+          }),
+        });
+        if (!ok) return;
+      }
+
       setPendingAction(true);
       lastBulkParams.current = params;
+      const chunks = Math.ceil(targets.length / BULK_CHUNK_SIZE);
+      setBulkProgress(chunks > 1 ? { done: 0, total: targets.length } : null);
+      const merged: BulkResponse = {
+        action,
+        total: 0,
+        ok: 0,
+        failed: 0,
+        results: [],
+      };
       try {
-        const result = await vmsApi.bulk({
-          action,
-          // type 带上就省掉后端一轮探测
-          targets: targets.map((vm) => ({
-            node: vm.node,
-            vmid: vm.vmid,
-            type: guestTypeOf(vm),
-            name: vm.name,
-          })),
-          params,
-        });
-        setBulkResult(result);
+        for (let i = 0; i < targets.length; i += BULK_CHUNK_SIZE) {
+          const chunk = targets.slice(i, i + BULK_CHUNK_SIZE);
+          try {
+            const res = await vmsApi.bulk({
+              action,
+              // type 带上就省掉后端一轮探测
+              targets: chunk.map((vm) => ({
+                node: vm.node,
+                vmid: vm.vmid,
+                type: guestTypeOf(vm),
+                name: vm.name,
+              })),
+              params,
+            });
+            merged.total += res.total;
+            merged.ok += res.ok;
+            merged.failed += res.failed;
+            merged.results.push(...res.results);
+          } catch (err) {
+            /* 一段请求整体失败（网络 / 连接级错误）不该让后面几段跟着不算：
+               把这一段逐台记成失败，继续跑剩下的。 */
+            const message = errorMessage(err);
+            for (const vm of chunk) {
+              merged.results.push({
+                node: vm.node,
+                vmid: vm.vmid,
+                name: vm.name ?? '',
+                type: guestTypeOf(vm),
+                ok: false,
+                task: null,
+                error: message,
+              });
+            }
+            merged.total += chunk.length;
+            merged.failed += chunk.length;
+          }
+          setBulkProgress({
+            done: Math.min(i + chunk.length, targets.length),
+            total: targets.length,
+          });
+        }
+        setBulkResult(merged);
 
         // 失败的留在选择里，方便直接重试；全成功才清空
-        if (result.failed === 0) {
-          setSelected(new Set());
+        if (merged.failed === 0) {
+          setSelected(new Map());
           toast.success(
             t('guestList.bulkDone', { action: t(bulkActionKey(action)) }),
-            t('guestList.bulkProcessed', { count: result.ok, unit: L.unit }),
+            t('guestList.bulkProcessed', { count: merged.ok, unit: L.unit }),
           );
         } else {
-          setSelected(
-            new Set(
-              result.results
-                .filter((r) => !r.ok)
-                .map((r) => `${r.node}/${r.vmid}`)
-                .map((key) => {
-                  const vm = targets.find((t) => `${t.node}/${t.vmid}` === key);
-                  return vm ? rowKeyOf(vm) : key;
-                }),
-            ),
-          );
+          /* 逐台结果里没有 connection_id：按 node/vmid/type 找回原行，
+             多台 PVE 撞号时宁可多留一台（重试最多再失败一次），也不漏。 */
+          const failedRows = new Map<string, VmSummary>();
+          for (const r of merged.results) {
+            if (r.ok) continue;
+            const hit = targets.find(
+              (vm) =>
+                vm.node === r.node &&
+                vm.vmid === r.vmid &&
+                (!r.type || guestTypeOf(vm) === r.type),
+            );
+            if (hit) failedRows.set(rowKeyOf(hit), hit);
+          }
+          setSelected(failedRows);
         }
         invalidateGuests();
         /* 删除会连同这些机器的置顶 / 收藏一起清掉（见后端 prefs.forget_guest_refs）。
            本页内存里那份偏好还在，不重读的话，紧接着新建的同号机器会「自带星标」。 */
-        if (action === 'delete' && result.ok > 0) {
+        if (action === 'delete' && merged.ok > 0) {
           void pins.reload();
           /* 受管主机（SSH 安全 / 端口进程 / 安全基线 / 登录审计）里的那一行
              也随删除一起清掉了，让这四页立刻重取，而不是等下次 staleTime。 */
@@ -1406,17 +1627,17 @@ export function GuestListPage({ kind }: { kind: GuestKind }) {
         }
         /* 逐台任务是异步的：让列表在这几十秒里跟着进度动（见 startBurst） */
         startBurst();
-      } catch (err) {
-        toast.error(
-          t('guestList.bulkFailed', { action: t(bulkActionKey(action)) }),
-          errorMessage(err),
-        );
       } finally {
+        setBulkProgress(null);
         setPendingAction(false);
       }
     },
     [
       selectedGuests,
+      offPageSelected,
+      filtered,
+      confirmBulkScope,
+      rowKeyOf,
       invalidateGuests,
       invalidateSecurityViews,
       startBurst,
@@ -1427,8 +1648,33 @@ export function GuestListPage({ kind }: { kind: GuestKind }) {
     ],
   );
 
+  /* 只导出勾选的机器：refs 就是选中 Map 的键（连接:节点/VMID），后端按白名单
+     过滤后再走同一套归属隔离。走 blob 下载而不是 window.open —— 跨页全选可能
+     上千台，URL 会被截断，且参数不合法时后端回 422，需要提示而不是空白页。 */
+  const exportSelected = useCallback(async () => {
+    if (selected.size === 0 || exportingSelected) return;
+    if (selected.size > EXPORT_SELECTED_MAX) {
+      toast.error(
+        t('guestList.exportSelectedTooMany', { max: EXPORT_SELECTED_MAX }),
+      );
+      return;
+    }
+    setExportingSelected(true);
+    try {
+      await exportSelectedVms([...selected.keys()], { type: kind });
+      toast.success(
+        t('guestList.exportSelectedDone', { count: selected.size, unit: L.unit }),
+      );
+    } catch (err) {
+      toast.error(t('guestList.exportSelectedFailed'), errorMessage(err));
+    } finally {
+      setExportingSelected(false);
+    }
+  }, [selected, exportingSelected, kind, toast, t, L.unit]);
+
   /* 批量电源操作前的确认：一次点击打的是勾选里的每一台，代价比单台大得多，
-     标题里必须写清台数（「停止选中的 5 台虚拟机？」）。 */
+     标题里必须写清台数（「停止选中的 5 台虚拟机？」）。这个确认已经说清了
+     影响面，runBulk 里就不再叠一层范围确认。 */
   const askBulkPower = useCallback(
     async (action: DestructivePower) => {
       const count = selectedGuests.length;
@@ -1436,7 +1682,7 @@ export function GuestListPage({ kind }: { kind: GuestKind }) {
       const ok = await confirmPower(
         bulkPowerConfirmOptions(t, action, count, L.unit, L.noun),
       );
-      if (ok) await runBulk(action);
+      if (ok) await runBulk(action, undefined, { skipScopeConfirm: true });
     },
     [selectedGuests.length, confirmPower, t, L.unit, L.noun, runBulk],
   );
@@ -1444,7 +1690,9 @@ export function GuestListPage({ kind }: { kind: GuestKind }) {
   /* 只重跑上一次批量里失败的那几台：此时选择已被换成失败清单 */
   const retryFailed = useCallback(() => {
     if (!bulkResult) return;
-    void runBulk(bulkResult.action, lastBulkParams.current);
+    void runBulk(bulkResult.action, lastBulkParams.current, {
+      skipScopeConfirm: true,
+    });
   }, [bulkResult, runBulk]);
 
   /* ---- 单机删除 ---- */
@@ -1493,7 +1741,8 @@ export function GuestListPage({ kind }: { kind: GuestKind }) {
 
   const confirmBulkDelete = async () => {
     setBulkDelete(false);
-    await runBulk('delete', { purge: true });
+    /* 删除确认框里已经写了台数，不再叠一层范围确认 */
+    await runBulk('delete', { purge: true }, { skipScopeConfirm: true });
   };
 
   /* ---- 改名 ----
@@ -1655,7 +1904,17 @@ export function GuestListPage({ kind }: { kind: GuestKind }) {
           checked={allSelected}
           indeterminate={!allSelected && someSelected}
           onChange={toggleAll}
-          aria-label={t('guestList.selectAll', { noun: L.noun })}
+          /* 表头只负责本页：「全选」在这种分页列表里就是误导 —— 用户点了它、
+             看到 10 台被勾上，就以为 3000 台都选了。跨页 / 全选匹配的入口
+             在下方操作条，写清台数再执行。 */
+          aria-label={t('guestList.selectPage', {
+            count: filtered.length,
+            unit: L.unit,
+          })}
+          title={t('guestList.selectPageHint', {
+            count: filtered.length,
+            unit: L.unit,
+          })}
         />
       ),
       width: 44,
@@ -2312,21 +2571,57 @@ export function GuestListPage({ kind }: { kind: GuestKind }) {
       }
       actions={
         <>
-          {/* 导出走服务端流式 CSV：按「节点 + 类型」导出全量清单，并带上
-              PVE 里没有的「归属人」列（合规盘点最常被问的就是这台机器归谁）。
-              不受本页的搜索/状态筛选影响 —— 那些是前端在已加载数据上做的过滤。 */}
+          {/* 导出走服务端流式 CSV，两种范围共用一个入口：
+              * 有勾选 → 只导出勾选的那几台（refs 白名单，走 POST + blob，
+                跨页上千台也塞得下，参数不合法时还能拿到错误状态）；
+              * 无勾选 → 按「当前筛选」导出全量清单（搜索 / 状态 / 归属 /
+                节点 / PVE 集群都与列表一致），并带上 PVE 里没有的「归属人」列。
+              新标签页带不了 X-PVE-Connection 请求头，筛选导出因此把连接放进查询参数。 */}
           <Button
             variant="secondary"
             icon={<IconDownload size={15} />}
-            onClick={() =>
+            loading={exportingSelected}
+            onClick={() => {
+              if (selected.size > 0) {
+                void exportSelected();
+                return;
+              }
               window.open(
-                exportUrl('vms', { type: kind, node: nodeFilter || undefined }),
+                exportUrl('vms', {
+                  type: kind,
+                  node: nodeFilter || undefined,
+                  connection_id: connFilter || undefined,
+                  status: statusFilter === 'all' ? undefined : statusFilter,
+                  q: appliedSearch || undefined,
+                  owner: ownerFilter === 'unowned' ? 'unowned' : undefined,
+                  refs: starredOnly
+                    ? [...pins.starredSet].length
+                      ? [...pins.starredSet].join(',')
+                      : '-:-/0'
+                    : undefined,
+                  /* 与列表同一口径：模板统一在「模板」页管理，不混进清单 */
+                  include_templates: false,
+                }),
                 '_blank',
-              )
+              );
+            }}
+            title={
+              selected.size > 0
+                ? t('guestList.exportSelected', { noun: L.noun })
+                : t('guestList.exportFiltered', { noun: L.noun })
             }
-            title={t('guestList.exportAll', { noun: L.noun })}
           >
-            {t('guestList.export')}
+            {selected.size > 0
+              ? t('guestList.exportSelectedLabel', {
+                  count: selected.size,
+                  unit: L.unit,
+                })
+              : hasActiveFilters
+                ? t('guestList.exportFilteredLabel', {
+                    count: guestTotal,
+                    unit: L.unit,
+                  })
+                : t('guestList.export')}
           </Button>
           <Button
             variant="secondary"
@@ -2386,14 +2681,77 @@ export function GuestListPage({ kind }: { kind: GuestKind }) {
         />
       ) : null}
 
-      {/* ---- 批量操作条 ---- */}
+      {/* ---- 批量操作条 ----
+          选择跨页保留，所以操作条必须把「影响范围」说清楚：本页多少台、
+          其他页多少台、总匹配多少台。这里不能用「已选择 N 台」一句话带过 ——
+          用户看不见的机器才是批量操作最容易误伤的地方。 */}
       {selected.size > 0 && bulkAny ? (
         <div className="bulk-bar">
-          <span>
-            {t('guestList.bulkSelectedPre')}
-            <span className="bulk-bar-count">{selected.size}</span>{' '}
-            {t('guestList.bulkSelectedPost', { unit: L.unit, noun: L.noun })}
-          </span>
+          <div className="bulk-bar-scope">
+            <span>
+              {t('guestList.bulkSelectedPre')}
+              <span className="bulk-bar-count">{selected.size}</span>{' '}
+              {t('guestList.bulkSelectedPost', { unit: L.unit, noun: L.noun })}
+            </span>
+            {bulkProgress ? (
+              <span className="bulk-bar-progress" role="status">
+                {t('guestList.bulkProgress', {
+                  done: bulkProgress.done,
+                  total: bulkProgress.total,
+                  unit: L.unit,
+                })}
+                <span className="bulk-bar-track" aria-hidden="true">
+                  <span
+                    style={{
+                      width: `${
+                        bulkProgress.total > 0
+                          ? Math.round((bulkProgress.done / bulkProgress.total) * 100)
+                          : 0
+                      }%`,
+                    }}
+                  />
+                </span>
+              </span>
+            ) : (
+              <span className="bulk-bar-scope-line">
+                {offPageSelected > 0
+                  ? t('guestList.bulkScopeSummary', {
+                      page: pageSelectedCount,
+                      other: offPageSelected,
+                      unit: L.unit,
+                    })
+                  : t('guestList.bulkScopeSummaryPage', {
+                      page: pageSelectedCount,
+                      total: guestTotal,
+                      unit: L.unit,
+                    })}
+              </span>
+            )}
+            {!bulkProgress && allSelected && guestTotal > filtered.length ? (
+              selected.size >= guestTotal ? (
+                <span className="bulk-bar-scope-line is-all">
+                  {t('guestList.selectAllDone', {
+                    total: guestTotal,
+                    unit: L.unit,
+                  })}
+                </span>
+              ) : (
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  className="bulk-bar-select-all"
+                  loading={selectingAll}
+                  disabled={pendingAction || selectingAll}
+                  onClick={() => void selectAllMatching()}
+                >
+                  {t('guestList.selectAllMatching', {
+                    total: guestTotal,
+                    unit: L.unit,
+                  })}
+                </Button>
+              )
+            ) : null}
+          </div>
           <div className="flex items-center gap-8 flex-wrap">
             {/* 批量动作同样按权限给：后端会逐台按 permission_for 拒，但摆一排点不动的
                 按钮没有意义 —— 没权限就不显示这一类。 */}
@@ -2513,7 +2871,7 @@ export function GuestListPage({ kind }: { kind: GuestKind }) {
             <Button
               variant="ghost"
               size="sm"
-              onClick={() => setSelected(new Set())}
+              onClick={clearSelection}
               disabled={pendingAction}
             >
               {t('guestList.clearSelection')}
@@ -2566,7 +2924,6 @@ export function GuestListPage({ kind }: { kind: GuestKind }) {
                 { label: t('guestList.status.all'), value: 'all' },
                 { label: t('guestList.status.running'), value: 'running' },
                 { label: t('guestList.status.stopped'), value: 'stopped' },
-                { label: t('guestList.status.template'), value: 'template' },
               ]}
               aria-label={t('guestList.statusFilterAria')}
             />
@@ -2895,6 +3252,8 @@ export function GuestListPage({ kind }: { kind: GuestKind }) {
       {/* 电源操作确认（关机 / 停止 / 重启）：列表里这三个图标挨着，点哪个都
           先问一次；启动不经过这里（见 doPower） */}
       {powerConfirmEl}
+      {/* 跨页 / 全选匹配的执行范围确认（见 runBulk） */}
+      {bulkScopeConfirmEl}
 
       {/* ---- 删除确认 ----
           隔离中的机器不走删除流程：那台机器就是证据（取证快照 + 断网状态）。
@@ -3122,7 +3481,7 @@ export function GuestListPage({ kind }: { kind: GuestKind }) {
         onDone={(response) => {
           invalidateGuests();
           /* 全部成功的机器已被回滚，列表里的勾选没有意义；有失败的留着让人核对 */
-          if (response.failed === 0) setSelected(new Set());
+          if (response.failed === 0) clearSelection();
         }}
       />
     </PageShell>
@@ -4237,3 +4596,114 @@ function BulkParamsDialog({
     </Modal>
   );
 }
+
+/* ---------------------------------------------------------------------------
+   批量操作范围确认：受影响的机器清单
+
+   确认框里只写「将影响 N 台」是不够的 —— 跨页勾选时用户看不到其他页的机器，
+   而「其他页有 30 台」正是最需要核对的部分。所以按「本页可见 / 其他页」分组
+   逐台列出名称与落点：
+
+   · 少量（≤ 8 台）：两块直接铺开，不加滚动条，窗口高度跟着内容走；
+   · 较多：列表限高滚动、分组头吸顶，几十上百台也不会把弹窗撑出屏幕；
+   · 多连接合并时多一列来源连接；否则每行都挂一个相同的连接名只会添噪音。
+   --------------------------------------------------------------------------- */
+const SCOPE_SCROLL_THRESHOLD = 8;
+
+const BulkScopeMachineList = memo(function BulkScopeMachineList({
+  here,
+  away,
+  showConn,
+  prefix,
+  unit,
+}: {
+  /** 当前页可见的已选机器 */
+  here: VmSummary[];
+  /** 其他页的已选机器（当前页看不到） */
+  away: VmSummary[];
+  /** 多连接合并展示时是否额外显示来源连接 */
+  showConn: boolean;
+  /** 机器没有名字时的兜底前缀（VM / CT） */
+  prefix: string;
+  unit: string;
+}) {
+  const t = useT();
+  const groups = useMemo(() => {
+    const byLocation = (a: VmSummary, b: VmSummary) =>
+      (a.connection_name || a.connection_id || '').localeCompare(
+        b.connection_name || b.connection_id || '',
+      ) ||
+      a.node.localeCompare(b.node) ||
+      a.vmid - b.vmid;
+    return [
+      {
+        key: 'page',
+        title: t('guestList.bulkScopeGroupPage'),
+        rows: [...here].sort(byLocation),
+      },
+      {
+        key: 'away',
+        title: t('guestList.bulkScopeGroupAway'),
+        rows: [...away].sort(byLocation),
+      },
+    ].filter((group) => group.rows.length > 0);
+  }, [here, away, t]);
+
+  const scroll = here.length + away.length > SCOPE_SCROLL_THRESHOLD;
+
+  return (
+    <div
+      className={`bulk-scope-list${scroll ? ' is-scroll' : ''}`}
+      role="region"
+      aria-label={t('guestList.bulkScopeListAria')}
+      tabIndex={scroll ? 0 : undefined}
+    >
+      {groups.map((group) => (
+        <section className="bulk-scope-group" key={group.key}>
+          <div className="bulk-scope-group-head">
+            <span>{group.title}</span>
+            <span className="bulk-scope-group-count">
+              {t('guestList.bulkScopeGroupCount', {
+                count: group.rows.length,
+                unit,
+              })}
+            </span>
+          </div>
+          <div className="bulk-scope-rows">
+            {group.rows.map((vm) => {
+              const status = vmStatusMeta(vm.status, t);
+              const name = vm.name || `${prefix} ${vm.vmid}`;
+              return (
+                <div
+                  className="bulk-scope-row"
+                  key={`${vm.connection_id ?? ''}:${vm.node}/${vm.vmid}`}
+                >
+                  <span
+                    className="bulk-scope-dot"
+                    data-status={vm.status}
+                    title={status.label}
+                    aria-hidden="true"
+                  />
+                  <span className="bulk-scope-name" title={name}>
+                    {name}
+                  </span>
+                  {showConn ? (
+                    <span
+                      className="bulk-scope-conn"
+                      title={vm.connection_name || vm.connection_id || ''}
+                    >
+                      {vm.connection_name || vm.connection_id || '—'}
+                    </span>
+                  ) : null}
+                  <span className="bulk-scope-loc">
+                    {vm.node} · {vm.vmid}
+                  </span>
+                </div>
+              );
+            })}
+          </div>
+        </section>
+      ))}
+    </div>
+  );
+});

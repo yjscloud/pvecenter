@@ -18,15 +18,18 @@ import time
 from typing import Any, AsyncIterator, Dict, List, Optional, Sequence
 
 from fastapi import APIRouter, Depends, Query, Request
+from pydantic import BaseModel, field_validator
 
-from .. import aiaudit, alerting, exporting, i18n, ownership, security, store, task_scope
+from .. import aiaudit, alerting, exporting, guestquery, i18n, ownership, security, store, task_scope
 from ..formatters import normalize_task
 from ..pve import (
     ProxmoxError,
-    connection_label,
     collection_targets,
+    connection_label,
     get_client,
     requested_connection,
+    reset_request_connection,
+    set_request_connection,
 )
 from . import vms as vms_router
 
@@ -35,6 +38,10 @@ router = APIRouter(prefix="/api/export", tags=["export"])
 # 导出时每台 PVE 最多取多少条任务。PVE 自己的任务日志也会滚动清理，
 # 1000 条通常覆盖最近几天，够复盘；要更长历史得靠面板侧的审计日志。
 TASK_LIMIT = 1000
+
+#: 按勾选导出时一次最多带多少个 ref。选择是显式白名单，比筛选精确；但请求体
+#: 也不能无限大 —— 超限直接报错让用户缩小范围，而不是悄悄截断（截断就是少导）。
+MAX_SELECTED_REFS = 10_000
 
 GUEST_TYPE_LABELS = {"qemu": "虚拟机", "lxc": "容器"}
 ALERT_KIND_LABELS = {"alarm": "告警", "recovery": "恢复"}
@@ -253,36 +260,14 @@ async def export_tasks(
 
 
 # ------------------------------------------------------------------ 资产清单
-@router.get("/vms")
-async def export_vms(
-    request: Request,
-    node: Optional[str] = None,
-    guest_type: str = Query(default="all", alias="type", pattern="^(qemu|lxc|all)$"),
-    with_ip: bool = Query(default=False),
-    user: Dict[str, Any] = Depends(
-        security.require_any_permission("vm.view", "ct.view")
-    ),
-):
-    """导出虚拟机 / 容器清单。
+async def _guest_inventory_csv(
+    guests: Sequence[Dict[str, Any]], *, with_ip: bool
+) -> Any:
+    """把列表行渲染成资产清单 CSV（全量导出与按勾选导出共用）。
 
-    走 :func:`routers.vms.collect_vms`，与界面列表共用同一份过滤与归属隔离 ——
-    否则「列表里 3 台、导出里 30 台」就是一个现成的越权通道。
-
-    多一列「归属人」（面板侧的归属记录，PVE 里没有）：合规盘点时最常被问的
-    就是「这台机器归谁」。``with_ip=true`` 才解析 IP，因为每台机器要多发两次
-    PVE 请求，大集群上会明显变慢。
+    两份导出必须是同一张表：列顺序、归属人回填、``with_ip`` 开关都只在这里
+    维护一次，否则「全量导出的表」和「选中导出的表」迟早对不上。
     """
-    await security.audit_read(
-        request,
-        user,
-        "vm.export",
-        target=node or "all",
-        detail=f"type={guest_type} node={node or '-'} with_ip={with_ip}",
-    )
-
-    guests = await vms_router.collect_vms(
-        user=user, node=node, with_ip=with_ip, guest_type=guest_type
-    )
     # 归属是面板侧数据，PVE 里拿不到；一次取全表再按 ref 反查，避免逐台查库。
     # 虚拟机与容器是两套归属，按每台 type 取对应那张表。
     vm_owners = await ownership.owners_map(ownership.KIND_VM)
@@ -338,6 +323,140 @@ async def export_vms(
         header=header,
         rows=rows(),
     )
+
+
+@router.get("/vms")
+async def export_vms(
+    request: Request,
+    node: Optional[str] = None,
+    guest_type: str = Query(default="all", alias="type", pattern="^(qemu|lxc|all)$"),
+    with_ip: bool = Query(default=False),
+    # 导出链接在新标签页打开，带不了 X-PVE-Connection 请求头，所以连接只能
+    # 走查询参数；为空表示合并所有已保存的 PVE（与列表接口的默认一致）。
+    # 刻意用普通默认值而不是 Query(...)：这个接口也会被单测直接调用（不经过
+    # FastAPI 的依赖解析），Query 对象传进函数体会在下面 .strip() 处炸。
+    connection_id: str = "",
+    # 以下与 /vms、/lxc 的列表参数同名同义 —— 导出必须和界面筛出来的是同一批
+    # 机器（复用 guestquery 的过滤函数，见下）。
+    status: str = "",
+    tag: str = "",
+    q: str = "",
+    owner: str = "",
+    refs: str = "",
+    include_templates: bool = True,
+    user: Dict[str, Any] = Depends(
+        security.require_any_permission("vm.view", "ct.view")
+    ),
+):
+    """导出虚拟机 / 容器清单。
+
+    走 :func:`routers.vms.collect_vms`，与界面列表共用同一份过滤与归属隔离 ——
+    否则「列表里 3 台、导出里 30 台」就是一个现成的越权通道。
+
+    多一列「归属人」（面板侧的归属记录，PVE 里没有）：合规盘点时最常被问的
+    就是「这台机器归谁」。``with_ip=true`` 才解析 IP，因为每台机器要多发两次
+    PVE 请求，大集群上会明显变慢。
+    """
+    await security.audit_read(
+        request,
+        user,
+        "vm.export",
+        target=node or "all",
+        detail=(
+            f"type={guest_type} node={node or '-'} conn={connection_id or '-'} "
+            f"status={status or '-'} owner={owner or '-'} q={q or '-'} "
+            f"refs={'yes' if refs else '-'} with_ip={with_ip}"
+        ),
+    )
+
+    # 把查询参数里的连接硬绑定到本次请求：collect_vms / 归属 ref 都按
+    # requested_connection() 分流。抛异常时也要复位，避免污染同任务里的后续调用。
+    token = set_request_connection(connection_id)
+    try:
+        guests = await vms_router.collect_vms(
+            user=user, node=node, with_ip=with_ip, guest_type=guest_type
+        )
+    finally:
+        reset_request_connection(token)
+
+    # 与列表接口同一套筛选：搜索词 / 状态 / 归属 / 标签 / 收藏白名单 / 模板开关。
+    # 口径只在这里引用一次（guestquery.filter_rows），不接受「导出少筛一层」。
+    guests = guestquery.filter_rows(
+        guests,
+        status=status,
+        tag=tag,
+        q=q,
+        owner=owner,
+        refs=[item for item in refs.split(",") if item.strip()] if refs else None,
+        include_templates=include_templates,
+    )
+
+    return await _guest_inventory_csv(guests, with_ip=with_ip)
+
+
+class SelectedExportRequest(BaseModel):
+    """按勾选导出：``refs`` 是列表行的 ``连接:节点/VMID``（与前端 rowKey 同拼法）。"""
+
+    refs: List[str]
+    # qemu / lxc / all：只按勾选类型去取，少拉一半数据
+    type: str = "all"
+    with_ip: bool = False
+
+    @field_validator("type")
+    @classmethod
+    def _type_valid(cls, value: str) -> str:
+        cleaned = (value or "all").strip().lower()
+        if cleaned not in ("qemu", "lxc", "all"):
+            raise ValueError("类型只能是 qemu / lxc / all")
+        return cleaned
+
+    @field_validator("refs")
+    @classmethod
+    def _refs_valid(cls, value: List[str]) -> List[str]:
+        cleaned = [str(ref).strip() for ref in value if str(ref).strip()]
+        if not cleaned:
+            raise ValueError("请至少选择一台机器")
+        if len(cleaned) > MAX_SELECTED_REFS:
+            raise ValueError(f"单次最多导出 {MAX_SELECTED_REFS} 台，请缩小选择范围")
+        if len(set(cleaned)) != len(cleaned):
+            raise ValueError("导出目标重复")
+        return cleaned
+
+
+@router.post("/vms/selected")
+async def export_selected_vms(
+    request: Request,
+    payload: SelectedExportRequest,
+    user: Dict[str, Any] = Depends(
+        security.require_any_permission("vm.view", "ct.view")
+    ),
+):
+    """只导出勾选的虚拟机 / 容器清单。
+
+    用 POST 而不是给 ``/export/vms`` 加一长串 ``refs`` 查询参数：跨页全选可能
+    上千台，URL 会被代理 / 浏览器截断，而截断意味着「少导了几台」却不报错。
+
+    ``refs`` 是**白名单**，但先经 :func:`collect_vms` 做归属隔离再匹配 ——
+    勾选列表里看不到的机器也导不出来，与全量导出同一口径。
+    """
+    await security.audit_read(
+        request,
+        user,
+        "vm.export",
+        target="selection",
+        detail=(
+            f"type={payload.type} refs={len(payload.refs)} with_ip={payload.with_ip}"
+        ),
+    )
+
+    # 选中项可能横跨多台 PVE，因此不绑定单一连接：collect_vms 会合并所有
+    # 已保存连接（并按用户归属裁剪），随后再按 ref 白名单收窄。
+    guests = await vms_router.collect_vms(
+        user=user, node=None, with_ip=payload.with_ip, guest_type=payload.type
+    )
+    guests = guestquery.filter_rows(guests, refs=payload.refs)
+
+    return await _guest_inventory_csv(guests, with_ip=payload.with_ip)
 
 
 # ------------------------------------------------------------------ 告警历史

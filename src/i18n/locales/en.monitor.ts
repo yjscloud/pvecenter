@@ -169,6 +169,18 @@ export const enMonitor: Partial<Record<MessageKey, string>> = {
   'wb.action.nodesHint': 'Cluster node load and status',
   'wb.action.baseline': 'Security review',
   'wb.action.baselineHint': 'Baseline scores and one-click hardening',
+  /* Getting-started checklist for a fresh panel */
+  'wb.setup.title': 'Getting started',
+  'wb.setup.progress': '{done}/{total} done',
+  'wb.setup.dismiss': 'Don’t show again',
+  'wb.setup.conn': 'Connect a PVE cluster',
+  'wb.setup.connDesc': 'Add the address and API token so the panel can read the cluster',
+  'wb.setup.image': 'Prepare a system image',
+  'wb.setup.imageDesc': 'Build one template and clone it for every VM',
+  'wb.setup.machine': 'Create your first guest',
+  'wb.setup.machineDesc': 'Pick a spec and a location, name it, done',
+  'wb.setup.member': 'Invite teammates',
+  'wb.setup.memberDesc': 'Give each person their own account instead of sharing the admin one',
   /* ---------------------------------------------------------- Capacity forecast */
   'capacity.windowWeek': 'the last 7 days',
   'capacity.windowMonth': 'the last 30 days',

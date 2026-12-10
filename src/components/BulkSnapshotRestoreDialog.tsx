@@ -51,6 +51,10 @@ interface RestoreRow extends RestoreCandidate {
   snaps: Snapshot[];
 }
 
+/** 后端 /snapshots/bulk-restore 单批最多 200 台（见 schemas.SnapshotBulkRestore），
+    更大的勾选范围必须分段提交，否则整批会被 422 拒掉。 */
+const RESTORE_CHUNK_SIZE = 200;
+
 /** 键与「快照汇总」的归组口径一致：类型 + 节点 + vmid（容器与虚拟机各一套命名空间） */
 function restoreKey(guest: { type: GuestType; node: string; vmid: number }): string {
   return `${guest.type}|${guest.node}|${guest.vmid}`;
@@ -81,6 +85,8 @@ export function BulkSnapshotRestoreDialog({
   const [targets, setTargets] = useState<Record<string, string>>({});
   const [busy, setBusy] = useState(false);
   const [result, setResult] = useState<BulkResponse | null>(null);
+  /* 超过单批上限时分段提交，这里保存已处理台数（弹窗里给一行进度文字） */
+  const [progress, setProgress] = useState<{ done: number; total: number } | null>(null);
 
   /**
    * 下一次取快照是否绕服务端 60 秒缓存。
@@ -205,26 +211,66 @@ export function BulkSnapshotRestoreDialog({
   const runRestore = async (items: SnapshotBulkRestoreItem[]) => {
     if (items.length === 0) return;
     setBusy(true);
+    setProgress(items.length > RESTORE_CHUNK_SIZE ? { done: 0, total: items.length } : null);
     try {
-      const response = await vmsApi.bulkRestoreSnapshots(items);
-      setResult(response);
+      /* 分段顺序提交：每段 200 台，逐段累计结果。一段请求整体失败（网络 /
+         连接级错误）只把这一段记成失败，后面几段继续跑 —— 否则用户看不到
+         到底动了几台。 */
+      const merged: BulkResponse = {
+        action: 'snapshot_restore',
+        total: 0,
+        ok: 0,
+        failed: 0,
+        results: [],
+      };
+      for (let i = 0; i < items.length; i += RESTORE_CHUNK_SIZE) {
+        const chunk = items.slice(i, i + RESTORE_CHUNK_SIZE);
+        try {
+          const response = await vmsApi.bulkRestoreSnapshots(chunk);
+          merged.total += response.total;
+          merged.ok += response.ok;
+          merged.failed += response.failed;
+          merged.results.push(...response.results);
+        } catch (err) {
+          const message = errorMessage(err);
+          for (const item of chunk) {
+            merged.results.push({
+              node: item.node,
+              vmid: item.vmid,
+              name: '',
+              type: item.type,
+              ok: false,
+              task: null,
+              error: message,
+            });
+          }
+          merged.total += chunk.length;
+          merged.failed += chunk.length;
+        }
+        setProgress({
+          done: Math.min(i + chunk.length, items.length),
+          total: items.length,
+        });
+      }
+
+      setResult(merged);
       /* 还原会删掉目标之后的快照：快照额度与清单都必须跟着重算 */
       invalidateQuota(queryClient);
 
-      if (response.failed === 0) {
+      if (merged.failed === 0) {
         toast.success(
           t('snapRestore.done'),
-          t('snapRestore.processed', { ok: response.ok, failed: response.failed }),
+          t('snapRestore.processed', { ok: merged.ok, failed: merged.failed }),
         );
-      } else if (response.ok > 0) {
+      } else if (merged.ok > 0) {
         toast.warning(
           t('snapRestore.partial'),
-          t('snapRestore.processed', { ok: response.ok, failed: response.failed }),
+          t('snapRestore.processed', { ok: merged.ok, failed: merged.failed }),
         );
       } else {
         toast.error(
           t('snapRestore.failed'),
-          t('snapRestore.processed', { ok: response.ok, failed: response.failed }),
+          t('snapRestore.processed', { ok: merged.ok, failed: merged.failed }),
         );
       }
 
@@ -234,10 +280,9 @@ export function BulkSnapshotRestoreDialog({
         queryClient.invalidateQueries({ queryKey: ['vms'] }),
         queryClient.invalidateQueries({ queryKey: ['lxc'] }),
       ]);
-      onDone?.(response);
-    } catch (err) {
-      toast.error(t('snapRestore.failed'), errorMessage(err));
+      onDone?.(merged);
     } finally {
+      setProgress(null);
       setBusy(false);
     }
   };
@@ -332,6 +377,15 @@ export function BulkSnapshotRestoreDialog({
         >
           {t('snapRestore.runningBody')}
         </Notice>
+      ) : null}
+
+      {progress ? (
+        <div className="fs-sm text-secondary" role="status">
+          {t('snapRestore.progress', {
+            done: progress.done,
+            total: progress.total,
+          })}
+        </div>
       ) : null}
 
       {result ? (

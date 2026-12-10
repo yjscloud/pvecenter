@@ -583,7 +583,7 @@ export const zhCore = {
   /* --------------------------------------------- 状态 / 角色 / 类型标签 */
   'status.unknown': '未知',
   'status.vm.running': '运行中',
-  'status.vm.stopped': '已停止',
+  'status.vm.stopped': '已关机',
   'status.vm.paused': '已暂停',
   'status.vm.suspended': '已挂起',
   'status.vm.stopping': '正在停止',

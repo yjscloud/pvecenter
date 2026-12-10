@@ -88,6 +88,24 @@ export interface SystemTemplatePickerProps {
    * 不传则按接口原序取第一份。
    */
   preferredNode?: string;
+  /**
+   * **一张候选都没有**时的空态与出路。
+   *
+   * 不传则整块不渲染（旧行为：由调用方的 hint 交代原因）。传了就把话说全：
+   * 「这里确实一张都没得选」与「筛选后为空」是两件完全不同的事 —— 后者清一下
+   * 筛选就回来了，前者再清也还是空的，得去「模板」页准备一张。
+   *
+   * 调用方知道得比本组件多（模板可能在别的节点、可能还没选节点），所以标题 /
+   * 说明都由调用方给，组件不猜。
+   */
+  emptyState?: {
+    title: string;
+    /** 一句为什么 / 怎么办；不传就只有标题 */
+    body?: string;
+    /** 主按钮文案与动作；不传则只有说明（例如修法是换节点，不是新建模板） */
+    actionLabel?: string;
+    onAction?: () => void;
+  };
 }
 
 /** 每个分组默认铺几行（聚合后「一行 = 一张镜像」，5 行已能覆盖一个家族的常见版本） */
@@ -109,6 +127,7 @@ export function SystemTemplatePicker({
   collapseOnSelect = false,
   initialListOpen = false,
   preferredNode,
+  emptyState,
 }: SystemTemplatePickerProps) {
   const t = useT();
   const sizeLabel =
@@ -247,7 +266,26 @@ export function SystemTemplatePicker({
     });
   };
 
-  if (!items.length) return null;
+  /* ---- 一张候选都没有：说清「这里没有」，并给出唯一能往下走的一步 ----
+     注意与下面的「筛选后为空」分开：那边清一下筛选就回来了，这边再清也还是空的。 */
+  if (!items.length) {
+    if (!emptyState) return null;
+    return (
+      <div className="os-pick-empty">
+        <div>
+          <div className="os-pick-empty-title">{emptyState.title}</div>
+          {emptyState.body ? (
+            <div className="os-pick-empty-body">{emptyState.body}</div>
+          ) : null}
+        </div>
+        {emptyState.actionLabel && emptyState.onAction ? (
+          <Button size="sm" variant="primary" onClick={emptyState.onAction}>
+            {emptyState.actionLabel}
+          </Button>
+        ) : null}
+      </div>
+    );
+  }
 
   /* ---- 已选态：一张「将使用此模板」摘要卡（选中并收起列表之后才出现） ---- */
   if (!showList && selected) {

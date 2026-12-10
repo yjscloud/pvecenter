@@ -9,7 +9,7 @@ from __future__ import annotations
 import os
 import sys
 from pathlib import Path
-from typing import Any, List, Optional
+from typing import Any, Dict, List, Optional
 
 import pytest
 
@@ -20,7 +20,7 @@ os.environ.setdefault("SECRET_KEY", "test-secret-key-for-unit-tests-only")
 from app import exporting  # noqa: E402
 from app.config import settings  # noqa: E402
 from conftest import connect  # noqa: E402
-from test_api_routes import api, auth_headers  # noqa: E402,F401
+from test_api_routes import api, auth_headers, user_with_permissions  # noqa: E402,F401
 
 TS = 1_700_000_040.0
 
@@ -86,6 +86,20 @@ def _insert_alert(
 
 def _audit_actions() -> List[str]:
     return [row[0] for row in _exec("SELECT action FROM audit_log")]
+
+
+def _guest_ref(row: Dict[str, Any]) -> str:
+    """与前端 rowKeyOf / 后端 guestquery.row_key 同一拼法。"""
+    return f"{row.get('connection_id') or ''}:{row.get('node') or ''}/{row.get('vmid')}"
+
+
+def _csv_rows(text: str) -> List[str]:
+    """去掉 BOM 与表头后的数据行。"""
+    return [
+        line
+        for line in text.lstrip("\ufeff").split("\r\n")
+        if line and not line.startswith("连接,")
+    ]
 
 
 # -------------------------------------------------------------------- 编码
@@ -286,6 +300,118 @@ class TestExportApi:
             ]
         ) > 1
 
+    def test_vms_export_honours_list_filters(self, api) -> None:
+        """导出必须和列表筛出同一批：搜索词 / 状态 / 模板开关都要透传。
+
+        回归：早先按钮只传 ``type`` 与 ``node``，界面筛出 1 台、导出却是整张
+        清单 —— 导出因此成了绕过筛选（以及核对范围）的后门。
+        """
+        admin = auth_headers(api)
+
+        by_search = api.get("/api/export/vms?type=all&q=web-01", headers=admin)
+        assert by_search.status_code == 200, by_search.text
+        assert "web-01" in by_search.text
+        assert "ubuntu-template" not in by_search.text
+
+        running = api.get("/api/export/vms?type=all&status=running", headers=admin)
+        assert "web-01" in running.text
+        assert "ubuntu-template" not in running.text
+
+        templates = api.get("/api/export/vms?type=all&status=template", headers=admin)
+        assert "ubuntu-template" in templates.text
+        assert "web-01" not in templates.text
+
+        # 列表在「状态 = 全部」时隐藏模板（include_templates=false），导出同样不能带
+        no_templates = api.get(
+            "/api/export/vms?type=all&include_templates=false", headers=admin
+        )
+        assert "web-01" in no_templates.text
+        assert "ubuntu-template" not in no_templates.text
+
+    def test_vms_export_honours_owner_filter(self, api) -> None:
+        """``owner`` 与列表同义：按归属人导出，而不是导出后再让用户自己删。"""
+        admin = auth_headers(api)
+        assert (
+            api.put(
+                "/api/vms/pve1/100/owner",
+                json={"username": "admin"},
+                headers=admin,
+            ).status_code
+            == 200
+        )
+
+        owned = api.get("/api/export/vms?type=all&owner=admin", headers=admin)
+        assert "web-01" in owned.text
+        assert "ubuntu-template" not in owned.text
+
+        unowned = api.get("/api/export/vms?type=all&owner=unowned", headers=admin)
+        assert "web-01" not in unowned.text
+        assert "ubuntu-template" in unowned.text
+
     def test_vms_export_rejects_unknown_type(self, api) -> None:
         resp = api.get("/api/export/vms?type=storage", headers=auth_headers(api))
         assert resp.status_code == 422
+
+    def test_selected_vms_export_returns_only_checked_rows(self, api) -> None:
+        """勾选导出是白名单：只有勾上的那几台，不是整张清单。
+
+        选择可能跨页上千台，所以走 POST 请求体；这里同时钉死「选 1 台就只出
+        1 台」，避免它退化成又一个全量导出入口。
+        """
+        admin = auth_headers(api)
+        listed = api.get("/api/vms?type=all", headers=admin).json()
+        target = next(row for row in listed if row["vmid"] == 100)
+
+        resp = api.post(
+            "/api/export/vms/selected",
+            json={"refs": [_guest_ref(target)], "type": "all"},
+            headers=admin,
+        )
+        assert resp.status_code == 200, resp.text
+        rows = _csv_rows(resp.text)
+        assert len(rows) == 1
+        assert "web-01" in rows[0]
+        assert "ubuntu-template" not in resp.text
+
+    def test_selected_vms_export_isolates_other_users(self, api) -> None:
+        """勾选也不能越过归属隔离：列表里看不到的 ref，导出结果里不能出现。"""
+        admin = auth_headers(api)
+        listed = api.get("/api/vms?type=all", headers=admin).json()
+        target = next(row for row in listed if row["vmid"] == 100)
+
+        # 只给读权限；pve1/100 没有指派给他，归属过滤后应为空表（只剩表头）
+        viewer = user_with_permissions(api, ["vm.view"], "vexp")
+        resp = api.post(
+            "/api/export/vms/selected",
+            json={"refs": [_guest_ref(target)], "type": "all"},
+            headers=viewer,
+        )
+        assert resp.status_code == 200, resp.text
+        assert _csv_rows(resp.text) == []
+
+    def test_selected_vms_export_validates_payload(self, api) -> None:
+        """空的 / 重复的 / 类型非法的选择在入口就拒绝，别生成一张空表。"""
+        admin = auth_headers(api)
+        assert (
+            api.post(
+                "/api/export/vms/selected", json={"refs": []}, headers=admin
+            ).status_code
+            == 422
+        )
+        assert (
+            api.post(
+                "/api/export/vms/selected",
+                json={"refs": [":pve1/100", ":pve1/100"]},
+                headers=admin,
+            ).status_code
+            == 422
+        )
+        assert (
+            api.post(
+                "/api/export/vms/selected",
+                json={"refs": [":pve1/100"], "type": "storage"},
+                headers=admin,
+            ).status_code
+            == 422
+        )
+

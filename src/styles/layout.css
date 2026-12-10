@@ -1091,6 +1091,59 @@
   font-weight: 600;
 }
 
+/* 影响范围：本页 / 其他页 / 全部匹配。与右侧按钮分成两组，
+   范围说明不与动作按钮抢位置；窄屏下自然折行。 */
+.bulk-bar-scope {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.bulk-bar-scope-line {
+  font-size: var(--font-size-sm);
+  color: var(--text-secondary);
+}
+
+.bulk-bar-scope-line.is-all {
+  color: var(--accent);
+}
+
+/* 「选择全部匹配」是本页全选之后才出现的补充动作，用轻量按钮，
+   不和右侧的电源 / 删除按钮抢注意力 */
+.bulk-bar-select-all {
+  height: 24px;
+  padding: 0 6px;
+  font-size: var(--font-size-sm);
+}
+
+/* 超过单批上限时分段执行：进度条跟着段数走，用户能看出「还在跑」 */
+.bulk-bar-progress {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: var(--font-size-sm);
+  color: var(--accent);
+}
+
+.bulk-bar-track {
+  display: inline-block;
+  width: 96px;
+  height: 4px;
+  border-radius: 999px;
+  background: var(--accent-border);
+  overflow: hidden;
+}
+
+.bulk-bar-track > span {
+  display: block;
+  height: 100%;
+  background: var(--accent);
+  border-radius: inherit;
+  transition: width 0.3s ease;
+}
+
 /* ---------------------------------------------------------------------------
    详情页头部
    --------------------------------------------------------------------------- */
@@ -7705,6 +7758,153 @@
 .wb-action:hover .wb-kbd {
   color: var(--accent);
   border-color: var(--accent-border);
+}
+
+/* ---- 上手清单 ----
+   四步一排（窄屏两列），摆在待办上方：它回答的是「第一次用该做什么」，
+   比日常待办更靠前。已完成的步骤整条淡化，未完成的才是可点的入口。 */
+.wb-setup {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px 14px;
+  border: 1px solid var(--border-muted);
+  border-radius: var(--radius);
+  background: var(--bg-elevated);
+}
+
+.wb-setup-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.wb-setup-title {
+  font-size: var(--font-size-sm);
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.wb-setup-progress {
+  font-size: var(--font-size-xs);
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.wb-setup-track {
+  flex: 1;
+  min-width: 60px;
+  height: 3px;
+  border-radius: var(--radius-pill);
+  background: var(--bg-hover);
+  overflow: hidden;
+}
+
+.wb-setup-fill {
+  display: block;
+  height: 100%;
+  border-radius: inherit;
+  background: var(--accent);
+  transition: width var(--transition);
+}
+
+.wb-setup-dismiss {
+  margin-left: auto;
+  padding: 2px 6px;
+  font-size: var(--font-size-xs);
+  color: var(--text-muted);
+  background: none;
+  border: none;
+  border-radius: var(--radius-sm);
+  cursor: pointer;
+}
+
+.wb-setup-dismiss:hover {
+  color: var(--text-primary);
+  background: var(--bg-hover);
+}
+
+.wb-setup-steps {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 8px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.wb-setup-step {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 8px 10px;
+  text-align: left;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-muted);
+  border-radius: var(--radius-sm);
+  color: inherit;
+  cursor: pointer;
+  transition:
+    border-color var(--transition-fast),
+    background var(--transition-fast);
+}
+
+.wb-setup-step:hover {
+  border-color: var(--accent-border);
+  background: var(--bg-hover);
+}
+
+.wb-setup-step.is-done {
+  opacity: 0.62;
+}
+
+.wb-setup-step.is-done:hover {
+  border-color: var(--border-muted);
+  background: var(--bg-surface);
+}
+
+.wb-setup-mark {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  width: 22px;
+  height: 22px;
+  border-radius: 50%;
+  background: var(--bg-hover);
+  color: var(--text-secondary);
+}
+
+.wb-setup-step.is-done .wb-setup-mark {
+  background: var(--success-dim);
+  color: var(--success);
+}
+
+.wb-setup-text {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  flex: 1;
+  min-width: 0;
+}
+
+.wb-setup-label {
+  font-size: var(--font-size-sm);
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.wb-setup-desc {
+  font-size: var(--font-size-xs);
+  color: var(--text-muted);
+}
+
+@media (max-width: 768px) {
+  .wb-setup-steps {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
 }
 
 /* ---- 入场：整块淡入 + 条目依次错开 ----

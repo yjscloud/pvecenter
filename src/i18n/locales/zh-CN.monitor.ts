@@ -42,7 +42,7 @@ export const zhMonitor = {
   'dashboard.widget.nodes': '集群节点',
   'dashboard.kpi.vms': '虚拟机总数',
   'dashboard.kpi.running': '{n} 运行中',
-  'dashboard.kpi.stopped': '{n} 已停止',
+  'dashboard.kpi.stopped': '{n} 已关机',
   'dashboard.kpi.posture': '集群态势',
   'dashboard.kpi.quorate': '正常',
   'dashboard.kpi.lostQuorum': '失去仲裁',
@@ -115,7 +115,7 @@ export const zhMonitor = {
      否则和管理员那张「共 N 台」长得一样，看不出这是谁的范围 */
   'dashboard.dist.subtitleMine': '我名下虚拟机 + 容器运行状态 · 共 {n} 台',
   'dashboard.dist.running': '运行中',
-  'dashboard.dist.stopped': '已停止',
+  'dashboard.dist.stopped': '已关机',
   'dashboard.dist.other': '其他',
   'dashboard.dist.center': '全部机器',
   /* 明细行名：类型 · 状态（虚拟机 / 容器的运行中分开统计） */
@@ -184,6 +184,18 @@ export const zhMonitor = {
   'wb.action.nodesHint': '集群节点负载与状态',
   'wb.action.baseline': '安全体检',
   'wb.action.baselineHint': '基线评分与一键加固',
+  /* 上手清单：新装面板按这个顺序走一遍 */
+  'wb.setup.title': '上手清单',
+  'wb.setup.progress': '{done}/{total} 步完成',
+  'wb.setup.dismiss': '不再显示',
+  'wb.setup.conn': '连接 PVE 集群',
+  'wb.setup.connDesc': '填好地址与 API 令牌，面板才能读到集群数据',
+  'wb.setup.image': '准备系统镜像',
+  'wb.setup.imageDesc': '做一张模板，创建虚拟机时直接克隆',
+  'wb.setup.machine': '创建第一台机器',
+  'wb.setup.machineDesc': '选规格与位置，起个名字就能下发',
+  'wb.setup.member': '邀请成员',
+  'wb.setup.memberDesc': '给同事单独开账号，不必共用管理员',
   /* ------------------------------------------------------------ 容量预测 */
   'capacity.windowWeek': '近 7 天',
   'capacity.windowMonth': '近 30 天',
