@@ -636,8 +636,11 @@ async def _reclone(
 
     # ---- 1. 删除旧机器：旧系统盘与数据盘一并清除 ----------------------
     try:
+        # 查询参数走 params，不能拼进路径：pve.request 的出口校验会把 `?`
+        # 当成非法片段（pve_bad_path）拒掉，删除根本发不出去。
         await client.delete(
-            f"/nodes/{node}/qemu/{vmid}?purge=1&destroy-unreferenced-disks=1"
+            f"/nodes/{node}/qemu/{vmid}",
+            params={"purge": 1, "destroy-unreferenced-disks": 1},
         )
     except ProxmoxError as exc:
         raise ReinstallError(
@@ -881,7 +884,8 @@ async def _linked_clone_disk(
         # （删完再挂，得到的就是 `volume '...' does not exist`）。留下一条悬空
         # 引用只是让 destroy 少删一块盘，两害相权取其轻。
         await client.delete(
-            f"/nodes/{target_node}/qemu/{tmp_vmid}?purge=1&destroy-unreferenced-disks=0"
+            f"/nodes/{target_node}/qemu/{tmp_vmid}",
+            params={"purge": 1, "destroy-unreferenced-disks": 0},
         )
         tmp_vmid = 0  # 已经删掉了，finally 里不必再删一次
 
@@ -926,8 +930,8 @@ async def _linked_clone_disk(
             # 不能让 PVE 顺手把目标机器马上要用的盘删了
             try:
                 await client.delete(
-                    f"/nodes/{target_node}/qemu/{tmp_vmid}"
-                    "?purge=1&destroy-unreferenced-disks=0"
+                    f"/nodes/{target_node}/qemu/{tmp_vmid}",
+                    params={"purge": 1, "destroy-unreferenced-disks": 0},
                 )
             except ProxmoxError:
                 logger.warning(

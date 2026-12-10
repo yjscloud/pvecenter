@@ -18,6 +18,8 @@ import os
 import sys
 from pathlib import Path
 
+import pytest
+
 BACKEND_DIR = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(BACKEND_DIR))
 os.environ.setdefault("SECRET_KEY", "test-secret-key-for-unit-tests-only")
@@ -184,3 +186,67 @@ def test_submit_accepts_every_option(monkeypatch):
     # 关键：开关真的传到了流水线，而不是被入口吞掉
     assert steps[0]["wipe_data_disks"] is False, steps[0]
     assert steps[0]["template_vmid"] == 9000
+
+
+def test_reclone_delete_sends_query_as_params(monkeypatch):
+    """删除旧机器时，purge / destroy-unreferenced-disks 必须走 params。
+
+    回归：曾经把它们拼进路径（``/nodes/pve/qemu/110?purge=1...``），
+    ``pve.request`` 的出口校验把 ``?`` 判成非法片段，删除请求根本发不出去 ——
+    用户在重装向导里看到的是「删除旧机器失败：PVE API 路径包含非法片段」，
+    而机器其实一根手指都没被碰过。这类错误 py_compile / tsc 都看不见，
+    只有真的走到删除那一步才会暴露，所以在这里钉死调用形状。
+    """
+    calls: list = []
+
+    class Client:
+        """模拟 pve 客户端：路径里出现查询片段就当作被出口校验拒绝。"""
+
+        async def delete(self, path: str, **kw):
+            assert "?" not in path, path
+            calls.append((path, kw.get("params")))
+
+        async def get(self, path: str, **kw):
+            raise reinstall.ProxmoxError("gone", status_code=404)
+
+        async def qemu_clone(self, *args, **kwargs):
+            raise reinstall.ProxmoxError("模板不可用", status_code=500)
+
+    async def noop(*args, **kwargs):
+        return None
+
+    # 删除之后才轮到 IP 缓存清理：单测里不连库
+    monkeypatch.setattr(reinstall.guestip, "forget", noop)
+
+    with pytest.raises(reinstall.ReinstallError):
+        asyncio.run(
+            reinstall._reclone(
+                Client(),
+                node="pve",
+                vmid=110,
+                connection="conn-1",
+                old_config={"scsi0": "local-lvm:vm-110-disk-0,size=100G"},
+                old_name="demo",
+                template_node="pve",
+                template_vmid=9000,
+                target_storage="local-lvm",
+                disk_gb=100,
+                hostname=None,
+                ci_user=None,
+                ci_password=None,
+                ssh_keys=None,
+                ip_mode="dhcp",
+                ip=None,
+                gateway=None,
+                dns=None,
+                start=False,
+                record=lambda *args: None,
+            )
+        )
+
+    assert calls == [
+        (
+            "/nodes/pve/qemu/110",
+            {"purge": 1, "destroy-unreferenced-disks": 1},
+        )
+    ]
