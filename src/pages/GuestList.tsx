@@ -1304,6 +1304,9 @@ export function GuestListPage({ kind }: { kind: GuestKind }) {
   /* 选择里存的就是整行，直接展开即可；不再从本页 rows 里反查 —— 那样跨页的
      勾选会在翻页后凭空消失。 */
   const selectedGuests = useMemo(() => [...selected.values()], [selected]);
+  /* 只勾一台 = 单机操作：批量条上的文案 / 弹窗标题不能再说「批量」，否则
+     用户只是选了一台机器，看到的却全是批量流程的措辞。 */
+  const singleSelected = selectedGuests.length === 1;
 
   /* 批量迁移的目标节点：只保留「选中这些机器所在集群」的节点（取交集）。
      跨集群的批量迁移本身没有合法目标 —— PVE 的迁移只能在同一个集群里换节点，
@@ -1458,12 +1461,16 @@ export function GuestListPage({ kind }: { kind: GuestKind }) {
   /* ---- 确认批量操作范围 ----
      执行前把「动哪些机器」逐台摆出来：名称、类型、当前状态、所属分组。
      选择跨页保留之后，批量条上的台数只是数字，用户点「关机」时必须能核对
-     另外 30 台是谁 —— 所以本页可见 / 其他页要分开列，且电源类动作无论是否
-     跨页都走这一步（与批量启动一致）。 */
+     另外 30 台是谁 —— 所以本页可见 / 其他页要分开列。只有勾选超过一台才算
+     批量；单台走单机确认，不显示这一步。 */
   const confirmBulkScopeFor = useCallback(
     async (action: BulkAction): Promise<boolean> => {
       const targets = selectedGuests;
       if (targets.length === 0) return false;
+      /* 只勾了一台时不弹「确认批量操作范围」：范围清单是给「看不见的另外几台」
+         核对用的，单台没有这个歧义。电源类动作改由单机确认兜住（见 askBulkPower），
+         其余动作本来就有自己的参数 / 结果对话框。 */
+      if (targets.length === 1) return true;
 
       const pageKeys = new Set(filtered.map(rowKeyOf));
       const byLocation = (a: VmSummary, b: VmSummary) =>
@@ -1587,9 +1594,14 @@ export function GuestListPage({ kind }: { kind: GuestKind }) {
      * 归属校验、按目标解析 PVE 连接这些只能在服务端做（前端拿不到全部连接信息）；
      * 后端返回逐台清单，失败的留在选择里，可以「仅重试失败的」。
 
+     结果的提示口径：
+     * 勾选 ≥2 台才算批量 —— 弹「批量…完成」toast + 逐台结果面板；
+     * 只勾 1 台时按单机操作说话，只给一条普通成功 / 失败 toast，不出现「批量」字样。
+
      执行前的范围确认：
-     * 所有批量动作（电源、打标签、改配、迁移、快照、指派…）都先确认范围，
-       与批量启动一致；只有「仅重试失败项」和删除走各自的既有确认；
+     * 勾选超过一台的批量动作（电源、打标签、改配、迁移、快照、指派…）都先
+       确认范围；只有单台（走单机确认 / 各自的参数对话框）、「仅重试失败项」
+       和删除走各自的既有确认；
      * 单批上限 200（见 schemas.BulkRequest），更大的范围分段顺序执行，
        逐段累计结果、显示进度，最后仍然是一张逐台清单。 */
   const runBulk = useCallback(
@@ -1659,14 +1671,22 @@ export function GuestListPage({ kind }: { kind: GuestKind }) {
             total: targets.length,
           });
         }
-        setBulkResult(merged);
+        /* 单台不算「批量」：不弹逐台结果面板，也不说「批量…完成」，按行内操作的
+           口径只给一条普通成功 / 失败提示；多台才走批量结果清单。 */
+        const single = targets.length === 1;
+        if (single) setBulkResult(null);
+        else setBulkResult(merged);
 
         // 失败的留在选择里，方便直接重试；全成功才清空
         if (merged.failed === 0) {
           setSelected(new Map());
           toast.success(
-            t('guestList.bulkDone', { action: t(bulkActionKey(action)) }),
-            t('guestList.bulkProcessed', { count: merged.ok, unit: L.unit }),
+            single
+              ? t('task.succeeded', { title: t(bulkActionKey(action)) })
+              : t('guestList.bulkDone', { action: t(bulkActionKey(action)) }),
+            single
+              ? undefined
+              : t('guestList.bulkProcessed', { count: merged.ok, unit: L.unit }),
           );
         } else {
           /* 逐台结果里没有 connection_id：按 node/vmid/type 找回原行，
@@ -1683,6 +1703,13 @@ export function GuestListPage({ kind }: { kind: GuestKind }) {
             if (hit) failedRows.set(rowKeyOf(hit), hit);
           }
           setSelected(failedRows);
+          if (single) {
+            const failedItem = merged.results.find((r) => !r.ok);
+            toast.error(
+              t('task.failed', { title: t(bulkActionKey(action)) }),
+              failedItem?.error ?? undefined,
+            );
+          }
         }
         invalidateGuests();
         /* 删除会连同这些机器的置顶 / 收藏一起清掉（见后端 prefs.forget_guest_refs）。
@@ -1740,11 +1767,21 @@ export function GuestListPage({ kind }: { kind: GuestKind }) {
 
   /* 批量电源操作：先核对范围（与批量启动同一步骤），强制停止再补一道最终确认。
      一次点击打的是勾选里的每一台，代价比单台大得多，所以不能只靠批量条上的
-     台数判断影响面。 */
+     台数判断影响面。
+     只勾了一台时不算批量：不弹范围清单，按单机电源按钮的口径点名确认这一次
+     动作（仍然是关机 / 停止 / 重启前拦一道，不会直接执行）。 */
   const askBulkPower = useCallback(
     async (action: DestructivePower) => {
       const count = selectedGuests.length;
       if (count === 0) return;
+      if (count === 1) {
+        const ok = await confirmPower(
+          powerConfirmOptions(t, action, selectedGuests[0], isLxc ? 'lxc' : 'qemu'),
+        );
+        if (!ok) return;
+        await runBulk(action, undefined, { skipScopeConfirm: true });
+        return;
+      }
       /* 第一步：逐台列出会被操作的机器（名称 / 类型 / 状态 / 分组） */
       if (!(await confirmBulkScopeFor(action))) return;
       /* 第二步：强制停止 = 直接断电，未落盘的数据会丢 —— 范围确认之后再要
@@ -1758,9 +1795,10 @@ export function GuestListPage({ kind }: { kind: GuestKind }) {
       await runBulk(action, undefined, { skipScopeConfirm: true });
     },
     [
-      selectedGuests.length,
+      selectedGuests,
       confirmBulkScopeFor,
       confirmPower,
+      isLxc,
       t,
       L.unit,
       L.noun,
@@ -1813,6 +1851,15 @@ export function GuestListPage({ kind }: { kind: GuestKind }) {
         destructive: true,
       });
       setDeleteTarget(null);
+      /* 从批量条点进来的那台也要从选择里摘掉，否则画面上留着一台已经不存在的
+         机器，下一次批量操作还会把它算进去。 */
+      setSelected((prev) => {
+        const key = rowKeyOf(vm);
+        if (!prev.has(key)) return prev;
+        const next = new Map(prev);
+        next.delete(key);
+        return next;
+      });
     } catch {
       /* toast 已提示 */
     } finally {
@@ -2906,35 +2953,79 @@ export function GuestListPage({ kind }: { kind: GuestKind }) {
                 }}
                 disabled={pendingAction}
                 options={[
-                  { label: t('guestList.bulkMore'), value: '' },
+                  {
+                    label: t(
+                      singleSelected ? 'guestList.moreActions' : 'guestList.bulkMore',
+                    ),
+                    value: '',
+                  },
                   /* 指派归在最前面：它是管理员在这个页面最常做的批量动作 */
                   ...(canAssign
-                    ? [{ label: t('guestList.bulkAssign'), value: 'assign' as BulkAction }]
+                    ? [
+                        {
+                          label: t(
+                            singleSelected ? 'bulk.assign' : 'guestList.bulkAssign',
+                          ),
+                          value: 'assign' as BulkAction,
+                        },
+                      ]
                     : []),
                   ...(canConfig
                     ? [
-                        { label: t('guestList.bulkTag'), value: 'tag' as BulkAction },
-                        { label: t('guestList.bulkBalloon'), value: 'balloon' as BulkAction },
                         {
-                          label: t('guestList.bulkSpecChange'),
+                          label: t(singleSelected ? 'bulk.tag' : 'guestList.bulkTag'),
+                          value: 'tag' as BulkAction,
+                        },
+                        {
+                          label: t(
+                            singleSelected ? 'bulk.balloon' : 'guestList.bulkBalloon',
+                          ),
+                          value: 'balloon' as BulkAction,
+                        },
+                        {
+                          label: t(
+                            singleSelected
+                              ? 'bulk.spec_change'
+                              : 'guestList.bulkSpecChange',
+                          ),
                           value: 'spec_change' as BulkAction,
                         },
                       ]
                     : []),
                   ...(canMigrate
-                    ? [{ label: t('guestList.bulkMigrate'), value: 'migrate' as BulkAction }]
+                    ? [
+                        {
+                          label: t(
+                            singleSelected ? 'bulk.migrate' : 'guestList.bulkMigrate',
+                          ),
+                          value: 'migrate' as BulkAction,
+                        },
+                      ]
                     : []),
                   ...(canSnapshot
                     ? [
-                        { label: t('guestList.bulkSnapshot'), value: 'snapshot' as BulkAction },
                         {
-                          label: t('guestList.bulkSnapshotRestore'),
+                          label: t(
+                            singleSelected ? 'bulk.snapshot' : 'guestList.bulkSnapshot',
+                          ),
+                          value: 'snapshot' as BulkAction,
+                        },
+                        {
+                          label: t(
+                            singleSelected
+                              ? 'bulk.snapshot_restore'
+                              : 'guestList.bulkSnapshotRestore',
+                          ),
                           value: 'snapshot_restore' as BulkAction,
                         },
                       ]
                     : []),
                 ]}
-                aria-label={t('guestList.bulkMoreAria')}
+                aria-label={t(
+                  singleSelected
+                    ? 'guestList.moreActions'
+                    : 'guestList.bulkMoreAria',
+                )}
               />
             ) : null}
 
@@ -2944,7 +3035,12 @@ export function GuestListPage({ kind }: { kind: GuestKind }) {
                 size="sm"
                 icon={<IconTrash size={14} />}
                 disabled={pendingAction}
-                onClick={() => setBulkDelete(true)}
+                onClick={() => {
+                  /* 单台走单机删除的确认弹窗（点名 VMID / 节点、隔离机器会被
+                     引导去应急响应页）；只有 ≥2 台才进批量删除确认。 */
+                  if (selectedGuests.length === 1) setDeleteTarget(selectedGuests[0]);
+                  else setBulkDelete(true);
+                }}
               >
                 {t('common.delete')}
               </Button>
@@ -4398,14 +4494,23 @@ function BulkParamsDialog({
       onClose={onClose}
       title={
         action
-          ? t(titles[action] ?? 'guestList.bulkDialog.titleDefault')
+          ? count === 1
+            ? t(bulkActionKey(action))
+            : t(titles[action] ?? 'guestList.bulkDialog.titleDefault')
           : t('guestList.bulkDialog.titleDefault')
       }
       description={t('guestList.bulkDialog.desc', {
         count,
         unit,
         noun,
-        extra: action === 'snapshot' ? t('guestList.bulkDialog.descSnapshot') : '',
+        extra:
+          action === 'snapshot'
+            ? t(
+                count === 1
+                  ? 'guestList.bulkDialog.descSnapshotSingle'
+                  : 'guestList.bulkDialog.descSnapshot',
+              )
+            : '',
       })}
       size={action === 'spec_change' ? 'lg' : 'sm'}
       footer={

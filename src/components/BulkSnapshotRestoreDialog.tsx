@@ -80,6 +80,9 @@ export function BulkSnapshotRestoreDialog({
   const { hasPermission } = useAuth();
   const pveReady = usePveReady();
   const queryClient = useQueryClient();
+  /* 只勾了一台时这就是一次单机还原：标题 / 提示 / 结果都不该带「批量」，
+     与列表里单台操作的口径保持一致。 */
+  const singleGuest = guests.length === 1;
 
   /** 行 key → 目标快照名。逐台独立，这是本弹窗的核心状态。 */
   const [targets, setTargets] = useState<Record<string, string>>({});
@@ -259,8 +262,10 @@ export function BulkSnapshotRestoreDialog({
 
       if (merged.failed === 0) {
         toast.success(
-          t('snapRestore.done'),
-          t('snapRestore.processed', { ok: merged.ok, failed: merged.failed }),
+          t(singleGuest ? 'snapRestore.doneSingle' : 'snapRestore.done'),
+          singleGuest
+            ? undefined
+            : t('snapRestore.processed', { ok: merged.ok, failed: merged.failed }),
         );
       } else if (merged.ok > 0) {
         toast.warning(
@@ -269,8 +274,10 @@ export function BulkSnapshotRestoreDialog({
         );
       } else {
         toast.error(
-          t('snapRestore.failed'),
-          t('snapRestore.processed', { ok: merged.ok, failed: merged.failed }),
+          t(singleGuest ? 'snapRestore.failedSingle' : 'snapRestore.failed'),
+          singleGuest
+            ? (merged.results[0]?.error ?? undefined)
+            : t('snapRestore.processed', { ok: merged.ok, failed: merged.failed }),
         );
       }
 
@@ -314,7 +321,7 @@ export function BulkSnapshotRestoreDialog({
       open={open}
       onClose={busy ? () => undefined : onClose}
       size="xl"
-      title={t('snapRestore.title')}
+      title={t(singleGuest ? 'snapRestore.titleSingle' : 'snapRestore.title')}
       description={
         snapshotsQuery.isLoading
           ? t('snapRestore.subtitleLoading')
@@ -389,12 +396,26 @@ export function BulkSnapshotRestoreDialog({
       ) : null}
 
       {result ? (
-        <BulkResultNotice
-          result={result}
-          retrying={busy}
-          onRetryFailed={retryFailed}
-          onClose={() => setResult(null)}
-        />
+        singleGuest ? (
+          /* 单台还原只报这一台的结果：没有「批量…完成」汇总，也没有逐台清单 */
+          <Notice
+            tone={result.failed === 0 ? 'success' : 'danger'}
+            title={t(
+              result.failed === 0
+                ? 'snapRestore.doneSingle'
+                : 'snapRestore.failedSingle',
+            )}
+          >
+            {result.failed === 0 ? undefined : (result.results[0]?.error ?? undefined)}
+          </Notice>
+        ) : (
+          <BulkResultNotice
+            result={result}
+            retrying={busy}
+            onRetryFailed={retryFailed}
+            onClose={() => setResult(null)}
+          />
+        )
       ) : null}
 
       {snapshotsQuery.isError ? (
