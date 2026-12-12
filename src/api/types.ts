@@ -2043,6 +2043,46 @@ export type VmStatus =
   | string;
 
 /**
+ * 面板发起的虚拟机操作态（与后端 `app.guest_ops` 的 kind 一一对应）。
+ *
+ * 它和 `VmStatus` 是两个维度：`status` 是 PVE 的生命周期真相，`operation`
+ * 是「面板正在对它做什么」。例如重启期间 `status` 可能仍是 `running`，
+ * 但 `operation = 'rebooting'`，列表应显示「重启中」。
+ */
+export type GuestOperationKind =
+  | 'creating'
+  | 'starting'
+  /** 优雅关机：通知客户机自己停（可能被忽略、也会超时） */
+  | 'shutting_down'
+  /** 强制停止：直接掐掉 QEMU */
+  | 'stopping'
+  | 'rebooting'
+  | 'reinstalling'
+  | 'deleting'
+  | 'suspending'
+  | 'resuming';
+
+/** `/vms/operations` 的一行：谁、对哪台机器、在做什么、从什么时候开始 */
+export interface GuestOperation {
+  connection_id?: string;
+  connection_name?: string;
+  node: string;
+  vmid: number;
+  name?: string;
+  kind: GuestOperationKind;
+  /**
+   * 这台机器是虚拟机还是容器。列表页用它把占位行分流到正确的页面 ——
+   * 少了它，容器创建中会往虚拟机列表里插一行 `type=qemu`，点进去是个 404。
+   */
+  guest_type?: 'qemu' | 'lxc';
+  /** 开始时间（秒级 Unix 时间戳），前端据此判断是否「耗时较长」 */
+  started_at: number;
+  /** 后端清理时间；前端只作参考，实际以 started_at + 阈值判 */
+  expires_at?: number;
+  username?: string;
+}
+
+/**
  * 客户机列表的服务端查询参数（`/api/vms` 与 `/api/lxc` 共用）。
  *
  * 筛选/排序规则在后端 `app/guestquery.py`，两边口径必须一致；前端只负责把
@@ -2133,6 +2173,22 @@ export interface VmSummary {
   pool?: string;
   /** 操作锁（如 backup、migrate、clone），非空时表示有任务进行中 */
   lock?: string;
+  /**
+   * 面板发起的操作态（见 `/vms/operations`）。
+   *
+   * 由列表页合并进来，不是 `/vms` 接口的字段；创建中的占位行也会带这个值。
+   */
+  operation?: GuestOperationKind;
+  /** 操作开始时间（秒级 Unix 时间戳），配合 operation 判断是否耗时较长 */
+  operation_started_at?: number;
+  /**
+   * QMP 运行态，**只在异常时**才有值（`io-error` / `guest-panicked` /
+   * `internal-error` / `watchdog` / `shutdown`）。
+   *
+   * 与 `status` 是两个维度：机器在 PVE 眼里仍是 `running`，但客户机已经
+   * 因为 I/O 错误或内核 panic 停住了。见 backend/app/guest_qmp.py。
+   */
+  qmpstatus?: string | null;
   /**
    * 是否处于隔离状态（面板登记过的隔离动作，见 ``app/quarantine_store``）。
    *
@@ -2402,6 +2458,24 @@ export interface VmDetail {
   disk?: number;
   maxdisk?: number;
   uptime?: number;
+  /**
+   * 异常 QMP 运行态（``io-error`` / ``guest-panicked`` …）。
+   *
+   * 详情页的 ``status`` 来自 ``status/current``，那里同样只有 running /
+   * stopped —— 一台 I/O 出错被 QEMU 挂起的机器看起来一切正常。这个字段由
+   * 实时推送补齐（见 hooks/useMetricsStream），后台轮询里没有。
+   */
+  qmpstatus?: string | null;
+  /**
+   * 面板正对这台机器做的操作（重启中 / 关机中 / 挂起中 …）。
+   *
+   * 与列表页同一个来源：``/vms/operations`` 登记、实时帧下发（见
+   * ``hooks/useMetricsStream``）。详情接口本身不返回它 —— 操作态是「正在
+   * 发生什么」，不是「这台机器是什么」，两者的过期与清理规则也不同。
+   */
+  operation?: GuestOperationKind;
+  /** 操作开始时间（秒级 Unix 时间戳），配合 operation 判断是否耗时较长 */
+  operation_started_at?: number;
   /** 创建时间；面板记录优先，其次 PVE 的 `meta.ctime`，都没有时为 null */
   created?: number | null;
   /**
@@ -2709,6 +2783,13 @@ export interface LxcDetail {
   diskread?: number;
   diskwrite?: number;
   lock?: string;
+  /**
+   * 面板发起的操作态（见 `/vms/operations`）。与列表页同源：启停过程中
+   * `status` 可能还是旧值，只有它能把徽标换成「重启中 / 关机中」。
+   */
+  operation?: GuestOperationKind;
+  /** 操作开始时间（秒级 Unix 时间戳），配合 operation 判断是否耗时较长 */
+  operation_started_at?: number;
 }
 
 /** 节点上可用的容器模板（vztmpl） */

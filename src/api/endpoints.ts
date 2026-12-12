@@ -261,6 +261,7 @@ import type {
   RoleQuotaReport,
   UserQuotaReport,
   GuestListQuery,
+  GuestOperation,
   GuestPasswordMethods,
   GuestPasswordRequest,
   GuestPasswordResult,
@@ -1184,6 +1185,14 @@ export const vmsApi = {
       },
       ...scoped(opts?.connectionId),
     }),
+  /**
+   * 面板正在进行的虚拟机操作（创建中 / 启动中 / 关机中 / 重启中）。
+   *
+   * 列表页用它给已有行挂操作徽标，并给还没出现在 PVE 列表里的创建操作
+   * 生成占位行。只包含面板自己发起的操作。
+   */
+  operations: (connectionId?: string) =>
+    get<{ items: GuestOperation[] }>('/vms/operations', scoped(connectionId)),
   create: (body: VmCreateRequest, connectionId?: string) =>
     post<VmCreateResponse>('/vms', body, scoped(connectionId)),
   /** 一次下发多台（逐台结果；每台的 task 由前端继续轮询） */

@@ -138,6 +138,9 @@ TABLES = (
     "inspection_host_report",
     "inspection_history",
     "guest_ip",
+    # 面板发起的操作态（创建中 / 启动中 / 重启中）：不清的话上一条用例登记的
+    # 操作会被下一条用例的列表读到，「没有操作时不显示徽标」的断言就会误判。
+    "guest_operation",
     # IP 地址池的分配登记：不清的话上一条用例占住的地址会让下一条用例
     # 「池里应该有空闲地址」的断言命中残留登记。
     "ip_allocation",
@@ -482,12 +485,27 @@ def _clear_process_caches() -> None:
     * ``guestostype``：系统类型索引（单台 6 小时），不清的话上一个用例桩出来的
       ostype 会被下一个用例命中，「列表按名称兜底」这类断言就测不出来。
     """
-    from app import guestostype, pbs, pvecache, reportcache, scopedsettings, store
+    from app import (
+        guestostype,
+        guest_ops,
+        guest_qmp,
+        pbs,
+        pvecache,
+        reportcache,
+        scopedsettings,
+        store,
+    )
 
     reportcache._cache.clear()
     reportcache._locks.clear()
     reportcache._refresh_marks.clear()
     guestostype.clear()
+    # 任务终态缓存（upid -> 已结束）：跨用例共用会让「任务仍在跑」的断言
+    # 命中上一条用例桩出来的终态。
+    guest_ops._FINISHED_CACHE.clear()
+    # QMP 运行态按「连接|节点」缓存 15 秒：不清的话上一条用例桩出来的 io-error
+    # 会被下一条用例的列表读到，断言看到的不是自己造的数据。
+    guest_qmp.clear()
     pvecache.invalidate()
     # PBS 概览缓存同样是模块级全局：不清的话，上一个用例桩出来的“已配置”会在
     # 下一个用例里被直接命中，断言看到的不是自己造的数据。

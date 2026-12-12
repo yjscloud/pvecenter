@@ -173,6 +173,8 @@ from . import quota_templates
 from . import database
 from . import reqmetrics
 from . import guest_created
+# 面板发起的虚拟机操作态（创建中 / 启动中 / 关机中 / 重启中）
+from . import guest_ops
 # 巡检快照：把「端口进程」「安全基线」的结果落库，读接口只读快照
 from . import inspection
 # 客户机 IP 落库缓存（虚拟机列表的 IP 列不再在请求内等 Guest Agent）
@@ -249,6 +251,8 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     await quarantine_store.init_table()
     # 面板发起的建机 / 克隆 / 恢复记录（创建时间字段的准确来源，见 app.guest_created）
     await guest_created.init_table()
+    # 面板发起的操作态（创建中 / 启动中 / 关机中 / 重启中），见 app.guest_ops
+    await guest_ops.init_table()
     # 归属表的一次性迁移：把升级前记在 KIND_VM 下的容器归属改到 KIND_CT
     # （虚拟机 / 容器权限与归属拆分）。要用到上面的 guest_created_record 判断
     # 哪些机器是容器，所以必须排在建表之后；纯读面板库，PVE 连不上也能跑。

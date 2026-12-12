@@ -18,6 +18,8 @@ from .. import (
     defaults,
     diskspec,
     guest_created,
+    guest_ops,
+    guest_qmp,
     guestquery,
     guestostype,
     guestguard,
@@ -111,6 +113,51 @@ def _is_disk_key(key: str) -> bool:
 def _op_connection() -> str:
     """本次操作作用在哪条连接上（与 get_client() 的解析保持一致）。"""
     return requested_connection() or str(store.get_active_connection_id() or "")
+
+
+def _vm_display_name(vm: Dict[str, Any], cid: str, op: Any) -> str:
+    """列表里这一行显示什么名字。
+
+    PVE 的 ``/cluster/resources`` 在两种时机会给出不可用的 ``name``：
+
+    * **刚建出来**：字段还是空的（实测克隆约 10 秒后才填上）；
+    * **VMID 复用**：新机器还没建好时，它还挂着上一台同号机器的旧名字
+      （实测新建 ``myname-test`` 的第一帧显示成上一台的 ``test``）。
+
+    两种情况 PVE 都会在几秒内自我修正，而用户在这几秒里看到的正是「名字不对」
+    （`VM 121`，或者更糟 —— 别人那台机器的名字）。面板在创建时已经知道用户填了
+    什么，创建期间就以它为准。
+
+    其余情况一律用 PVE 的：面板之外改的名（PVE 原生界面、qm set）要能如实
+    反映出来，不能拿很久以前登记的名字盖住它。
+    """
+    pve_name = str(vm.get("name") or "").strip()
+    # 只有**创建中**才以面板登记的名字为准：那时 PVE 还没有这台机器的名字
+    # （或是同号旧机器的残留）。启动 / 重启的对象是已存在的机器，名字早就在
+    # PVE 里定下来了，面板外的改名必须如实反映，不能被旧登记盖住。
+    if str((op or {}).get("kind") or "") == guest_ops.KIND_CREATING:
+        registered = str((op or {}).get("name") or "").strip()
+        if registered:
+            return registered
+    if pve_name:
+        return pve_name
+    return (
+        f"CT {vm.get('vmid')}" if vm.get("type") == "lxc" else f"VM {vm.get('vmid')}"
+    )
+
+
+async def _op_kind_of(connection_id: str, node: str, vmid: int) -> Optional[str]:
+    """这台机器上有没有面板登记的操作态（只取 kind，没有就 ``None``）。
+
+    单机读取路径（详情页）用它把「创建中的空壳」翻成「创建中」—— 见
+    :func:`guest_ops.display_status`。读不到操作态不影响读数本身。
+    """
+    try:
+        index = await guest_ops.live_index()
+    except Exception:  # noqa: BLE001 - 附加信息，失败就当没有操作
+        return None
+    entry = index.get((str(connection_id or ""), str(node or ""), int(vmid or 0)))
+    return str((entry or {}).get("kind") or "") or None
 
 
 def _managed_conn_id() -> str:
@@ -375,6 +422,15 @@ async def collect_vms(
     # 旧节点，按节点匹配会让隔离标签凭空消失（而那台机器其实还 protected）。
     isolation_index = await quarantine_store.index()
 
+    # 面板正在进行的操作（创建中 / 启动中 …）：列表要把「创建中的空壳」
+    # 翻成「创建中」，否则 PVE 给的 status=unknown 会原样显示成「未知」。
+    # 一次取全，下面逐行按 (连接, 节点, vmid) 查。
+    operation_index: Dict[Tuple[str, str, int], Dict[str, Any]] = {
+        (str(item.get("connection_id") or ""), str(item.get("node") or ""),
+         int(item.get("vmid") or 0)): item
+        for item in await guest_ops.active()
+    }
+
     for (profile, client), resources in zip(targets, resources_list):
         if isinstance(resources, BaseException):
             if isinstance(resources, ProxmoxError):
@@ -421,6 +477,42 @@ async def collect_vms(
                     for vmid, ostype in mapping.items():
                         ostype_index[(_n, vmid)] = ostype
 
+        # QMP 运行态（io-error / guest-panicked …）：``/cluster/resources`` 不带
+        # 这个字段，而它是「机器在跑但已经出错」的唯一信号 —— 只看到 running，
+        # 用户会以为一切正常。按节点取一次（``?full=1`` 才带），不逐台问。
+        # 轻量列表跳过：仪表盘只数台数，不值得为它多打一轮。
+        qmp_index: Dict[Tuple[str, int], str] = {}
+        # 全量 QMP 态（含 paused）：只用于把 ``/cluster/resources`` 的
+        # ``running`` 纠正成真实的「已挂起」。资源视图刷新有几秒延迟，挂起刚生效
+        # 时它仍报 running，列表就会说「运行中」而徽标已经收起了 —— 恰好是
+        # 用户最容易看到的那一帧。
+        qmp_all: Dict[Tuple[str, int], str] = {}
+        if not lightweight:
+            qemu_nodes = sorted(
+                {
+                    str(v.get("node") or "")
+                    for v in vms
+                    if (v.get("type") or "qemu") == "qemu" and v.get("node")
+                }
+            )
+            if qemu_nodes:
+                qmp_maps = await parallel(
+                    (
+                        guest_qmp.node_index(client, n, connection_id=cid)
+                        for n in qemu_nodes
+                    ),
+                    limit=8,
+                )
+                for n, mapping in zip(qemu_nodes, qmp_maps):
+                    if not isinstance(mapping, dict):
+                        continue
+                    for qmp_vmid, state in mapping.items():
+                        qmp_all[(n, qmp_vmid)] = state
+                        # 只留异常态：正常与过渡态不进索引，下面按 key 取用的地方
+                        # 自然拿到 None，不必在字面量里再判一次
+                        if guest_qmp.is_abnormal(state):
+                            qmp_index[(n, qmp_vmid)] = state
+
         items: List[Dict[str, Any]] = [
             {
                 "id": vm.get("id"),
@@ -428,9 +520,38 @@ async def collect_vms(
                 "vmid": vm.get("vmid"),
                 # 前端靠它决定跳 /vms/:id 还是 /lxc/:id、调哪套接口
                 "type": vm.get("type") or "qemu",
-                "name": vm.get("name")
-                or (f"CT {vm.get('vmid')}" if vm.get("type") == "lxc" else f"VM {vm.get('vmid')}"),
-                "status": vm.get("status", "unknown"),
+                "name": _vm_display_name(
+                    vm,
+                    cid,
+                    operation_index.get(
+                        (cid, str(vm.get("node") or ""), int(vm.get("vmid") or 0))
+                    ),
+                ),
+                # 挂起后资源视图与 status/current 的口径不一致（前者几秒后变
+                # paused，后者始终 running）：统一按 qmpstatus 纠正，列表与
+                # 详情页才不会一个说「已挂起」一个说「运行中」。
+                # 创建中的空壳（status=unknown）也在这里翻成「创建中」，否则
+                # 用户看到的是「未知」。
+                #
+                # 容器走同一条路（方案 A）：它没有 qmpstatus（``qmp_all`` 里
+                # 本来就没有它的条目），但「权威状态覆盖」对它一样必要 ——
+                # 实测容器 start 的任务 1.1 秒就结束、而 /cluster/resources
+                # 要 3 秒后才变 running，不覆盖的话徽标一收起，列表就先回到
+                # 「已关机」再跳到「运行中」。
+                "status": guest_ops.display_status(
+                    # 先用「最近一次实测」覆盖资源视图的缓存值：刚建完 / 刚开机的
+                    # 机器在 /cluster/resources 里会抖（实测 stopped → running →
+                    # stopped → running），只信它会让列表来回倒挂。
+                    guest_ops.authoritative_status(
+                        cid, str(vm.get("node") or ""), int(vm.get("vmid") or 0)
+                    )
+                    or vm.get("status", "unknown"),
+                    qmp_all.get(
+                        (str(vm.get("node") or ""), int(vm.get("vmid") or 0))
+                    ),
+                    (operation_index.get((cid, str(vm.get("node") or ""),
+                                          int(vm.get("vmid") or 0))) or {}).get("kind"),
+                ),
                 "template": pve_flag(vm.get("template", 0)) == 1,
                 "cpu": vm.get("cpu"),
                 "maxcpu": vm.get("maxcpu"),
@@ -460,6 +581,16 @@ async def collect_vms(
                 "netout": vm.get("netout"),
                 "diskread": vm.get("diskread"),
                 "diskwrite": vm.get("diskwrite"),
+                # QMP 运行态（io-error / guest-panicked …）：索引里只有异常态，
+                # 正常与过渡态取不到值即 None —— 前端据此渲染「异常」徽标。
+                # 再叠一道 ``status == running``：PVE 里**已关机**的机器
+                # ``qmpstatus`` 同样是 ``shutdown``（QEMU 进程退出后的终态），
+                # 只看 qmpstatus 会把每台关机的机器和模板都标成红灯。
+                "qmpstatus": qmp_index.get(
+                    (str(vm.get("node") or ""), int(vm.get("vmid") or 0))
+                )
+                if str(vm.get("status") or "") == "running"
+                else None,
                 "connection_id": cid,
                 "connection_name": label,
                 # 内部字段：区域管理员按它判断「这台在不在我负责的区域」，
@@ -764,7 +895,15 @@ async def get_vm(
         "vmid": vmid,
         "name": config.get("name") or status.get("name") or f"VM {vmid}",
         "template": pve_flag(config.get("template", 0)) == 1,
-        "status": status.get("status", "unknown"),
+        # 挂起后 ``status/current`` 仍报 running（只有 qmpstatus=paused），
+        # 而列表侧的资源视图会变成 paused。不纠正的话，同一台机器在列表里
+        # 是「已挂起」、点进详情却是「运行中」，还给出关机 / 重启 / 挂起按钮。
+        # 创建中的空壳（status=unknown）同样翻成「创建中」。
+        "status": guest_ops.display_status(
+            status.get("status", "unknown"),
+            status.get("qmpstatus"),
+            _op_kind_of(_op_connection(), node, vmid),
+        ),
         "uptime": status.get("uptime"),
         # 创建时间：详情本来就已经把 config 取在手里了，这里是零成本
         "created": await guest_created.resolve(
@@ -1148,6 +1287,55 @@ async def enable_serial_login(
 
 
 # ============================================================== create path
+@router.get("/vms/operations")
+async def list_vm_operations(
+    user: Dict[str, Any] = Depends(security.require_permission("vm.view")),
+) -> Dict[str, Any]:
+    """面板正在对哪些虚拟机做什么（创建中 / 启动中 / 关机中 / 重启中）。
+
+    只登记面板自己发起的操作（见 :mod:`app.guest_ops`）。列表页拿它做两件事：
+
+    * 给已经在列表里的机器挂「启动中 / 重启中」徽标；
+    * 给**还没出现在 PVE 列表里**的创建操作生成占位行 —— 用户点完下发不必
+      盯着空列表猜是不是失败了。
+
+    可见性：管理员看全部；其余账号按 ``visible_owners``（自己 / 同租户 /
+    区域管理员只有自己）过滤。创建中的机器还没有归属记录，所以这里按
+    「谁发起的」判，而不是按 guest ref。
+    """
+    items = await guest_ops.active()
+
+    # 顶栏聚焦某条连接时只回那一套（与列表的 scoped 请求一致）
+    conn = requested_connection()
+    if conn:
+        items = [item for item in items if item["connection_id"] == conn]
+
+    owners = await security.visible_owners(user)
+    if owners is not None:
+        items = [item for item in items if item["username"] in owners]
+
+    # 区域管理员还要按区域收窄：上面那层只回答「谁发起的」，而列表本身是按
+    # 连接所属区域过滤的（见 collect_vms）。区域被改派之后，旧操作不该越区可见。
+    if security.is_region_admin(user):
+        items = [
+            item
+            for item in items
+            if security.region_in_scope(
+                user, store.connection_region(item["connection_id"])
+            )
+        ]
+
+    if items:
+        labels = {
+            str(c.get("id") or ""): connection_label(c)
+            for c in store.get_connections()
+        }
+        for item in items:
+            item["connection_name"] = labels.get(item["connection_id"], "")
+
+    return {"items": items}
+
+
 @router.get("/vms/quota")
 async def get_vm_quota(
     user: Dict[str, Any] = Depends(security.get_current_user),
@@ -1676,6 +1864,21 @@ async def _create_vm_core(
 
     upid = result if isinstance(result, str) else (result or {}).get("task", "")
 
+    # 创建中的占位状态：PVE 要先把 config 写出来，这台机器才会出现在
+    # /cluster/resources 里。这段时间列表里没有它，用户会以为下发失败。
+    # 记下 vmid / 名称，列表页据此先插一行「创建中」。
+    # 转模板的机器不进列表（模板统一在模板页管理），不登记占位。
+    if not payload.template_mode and isinstance(upid, str) and upid.startswith("UPID:"):
+        await guest_ops.record(
+            guest_ops.KIND_CREATING,
+            connection_id=_op_connection(),
+            node=payload.node,
+            vmid=vmid,
+            name=payload.name,
+            upid=upid,
+            username=str(user.get("username") or ""),
+        )
+
     # 审计与「创建时间」互不依赖，并发写掉：串行时是两次数据库往返，批量下发
     # N 台就是 2N 次，而这段本来就在建机请求的关键路径上。
     # 创建时间这份记录是必需的：PVE 的 meta.ctime 在建机瞬间可能还没写好（列表
@@ -2018,6 +2221,20 @@ async def _create_from_clone(
 
     upid = result if isinstance(result, str) else (result or {}).get("task", "")
 
+    # 克隆可能跑几分钟（完整克隆更久），这期间目标机器还没出现在列表里。
+    # 先登记「创建中」，列表页就能给用户一行占位；任务结束或 TTL 到点自动清掉。
+    # 转模板的克隆不进列表，不登记占位。
+    if not payload.template_mode and isinstance(upid, str) and upid.startswith("UPID:"):
+        await guest_ops.record(
+            guest_ops.KIND_CREATING,
+            connection_id=_op_connection(),
+            node=target_node,
+            vmid=vmid,
+            name=payload.name,
+            upid=upid,
+            username=str(user.get("username") or ""),
+        )
+
     # A full clone can take a while; overrides applied too early are lost.
     if isinstance(upid, str) and upid.startswith("UPID:"):
         try:
@@ -2163,13 +2380,28 @@ async def _create_from_clone(
             ) from exc
 
     # 克隆完成、覆盖配置已应用后按需自动开机（best-effort，失败不影响克隆结果）。
+    # 开机同样是「用户发起的一次操作」，必须登记操作态 —— 但**不能盖掉**
+    # 「创建中」：自动开机是创建流程的一部分，此时机器还在收尾。盖成「启动中」
+    # 会让用户几乎看不到「创建中」，机器看起来像「建好就跳过去了」。
     started = False
     if clone.start:
         try:
-            await client.qemu_power(target_node, vmid, "start")
-            started = True
+            start_upid = await client.qemu_power(target_node, vmid, "start")
         except ProxmoxError:
             started = False
+        else:
+            started = True
+            if isinstance(start_upid, str) and start_upid.startswith("UPID:"):
+                await guest_ops.record(
+                    guest_ops.KIND_STARTING,
+                    connection_id=_op_connection(),
+                    node=target_node,
+                    vmid=vmid,
+                    name=payload.name,
+                    upid=start_upid,
+                    username=str(user.get("username") or ""),
+                    keep=(guest_ops.KIND_CREATING,),
+                )
 
     # 审计 / 创建时间 / 归属三者互不依赖，并发写（串行时是三次数据库往返）。
     # 创建时间：**必须记面板这一份** —— PVE 克隆是整体复制模板的 config，
@@ -2302,6 +2534,37 @@ async def vm_power(
         _raise(exc)
 
     task = result if isinstance(result, str) else (result or {}).get("task", "")
+    # 启停 / 重启的过渡态：PVE 的 status 在过程中仍是 running（关机要等 QEMU
+    # 真正退出才变 stopped），reboot 更是连 lock 都不挂。面板自己发起的操作
+    # 在这里登记一行，列表侧就能显示「启动中 / 关闭中 / 停止中 / 重启中」。
+    #
+    # 优雅关机与强制停止分开登记：两者对用户的含义完全不同 —— 「关机」是通知
+    # 客户机自己停（可能被忽略、也会超时），「停止」是直接掐掉 QEMU。都写成
+    # 「正在停止」会让用户以为系统被强杀了。
+    if action == "shutdown":
+        op_kind = (
+            guest_ops.KIND_STOPPING
+            if payload.force_stop
+            else guest_ops.KIND_SHUTTING_DOWN
+        )
+    else:
+        op_kind = {
+            "start": guest_ops.KIND_STARTING,
+            "stop": guest_ops.KIND_STOPPING,
+            "reboot": guest_ops.KIND_REBOOTING,
+            # 挂起 / 恢复：``lock=suspend`` 只覆盖挂起前半段，恢复完全没有信号
+            "suspend": guest_ops.KIND_SUSPENDING,
+            "resume": guest_ops.KIND_RESUMING,
+        }.get(action)
+    if op_kind and isinstance(task, str) and task.startswith("UPID:"):
+        await guest_ops.record(
+            op_kind,
+            connection_id=_op_connection(),
+            node=node,
+            vmid=vmid,
+            upid=task,
+            username=str(user.get("username") or ""),
+        )
     await security.audit(
         request, user, f"vm.{action}", target=f"{node}/{vmid}"
     )
@@ -2396,6 +2659,17 @@ async def delete_vm(
         _raise_guest_delete_error(node, vmid, "qemu", exc)
 
     task = result if isinstance(result, str) else (result or {}).get("task", "")
+    # 「删除中」：destroy 是异步任务，机器在列表里要过一会儿才消失。不登记的话
+    # 用户点完删除看不到任何变化，会以为没删掉又点一次。
+    if isinstance(task, str) and task.startswith("UPID:"):
+        await guest_ops.record(
+            guest_ops.KIND_DELETING,
+            connection_id=_op_connection(),
+            node=node,
+            vmid=vmid,
+            username=str(user.get("username") or ""),
+            upid=task,
+        )
     await security.audit(request, user, "vm.delete", target=f"{node}/{vmid}")
     # 受管主机（勾了「接入安全管控」才会有）**紧贴 destroy 之后**清掉，连同它在
     # 「SSH 安全 / 登录审计 / 端口进程 / 安全基线」里的数据 —— 机器都没了，再
@@ -2409,6 +2683,9 @@ async def delete_vm(
     await _best_effort(
         "创建时间记录", guest_created.drop_record(conn_id, node, vmid, "qemu")
     )
+    # 「删除中」这行由销毁任务自己收尾（任务一结束 guest_ops.active 就会清掉），
+    # 这里不能立刻删：任务还在跑时删掉，列表里那行会在消失前突然变回「运行中」。
+    # 机器已经不存在了，若任务很快结束、行被清掉，占位也随之消失 —— 这正是要的。
     # IP 缓存同样要清：VMID 回收后，旧地址会贴着同号的新机器显示一分钟
     await _best_effort("IP 缓存", guestip.forget(conn_id, node, vmid, "qemu"))
     # 系统类型缓存（单台 6 小时 + 节点汇总 2 分钟）：不清的话，同号重建的机器
@@ -2431,6 +2708,9 @@ async def delete_vm(
     # 面板备注（手动 IP / 系统标识）同样是按 vmid 记账的：不清的话，同号的新机器
     # 会显示上一台的系统 logo（例如刚下发的 TencentOS 顶着 Windows 的图标）。
     await _best_effort("面板备注", drop_vm_meta(conn_id, node, vmid))
+    # 刚实测到的状态缓存也要丢：VMID 会被回收，否则同号的新机器一出生就
+    # 带着上一台的「已关机 / 运行中」（见 guest_ops.authoritative_status）。
+    guest_ops.forget_status(conn_id, node, vmid)
     # 读数缓存里还留着这台机器，主动作废掉 —— 否则删除后的几秒内
     # 「我的额度」仍旧显示旧用量，看起来就像额度没恢复。
     quota.invalidate()

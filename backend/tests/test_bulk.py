@@ -834,3 +834,140 @@ class TestBulkSteward:
         assert result["ok"] == 1, result
         assert seen == [(ownership.KIND_VM, "conn-1:pve:100", "bob",
                          {"notify": False, "restart": False})]
+
+
+# ------------------------------------------------- 操作态（批量也必须登记）
+class TestOperationRegistration:
+    """批量电源 / 删除要登记「重启中 / 删除中」。
+
+    回归：批量走的是 ``bulk._run_one``，与单机接口是两条独立路径。此前
+    只给单机接口加了登记，于是用户**一次勾几台点重启**（前端正是这么走批量）
+    时列表上毫无变化 —— 「我点了重启却看不到重启中」的根因就在这里。
+    """
+
+    def _record_spy(self, monkeypatch) -> list:
+        seen: list = []
+
+        async def _record(kind, **kwargs):
+            seen.append((kind, kwargs.get("vmid"), kwargs.get("connection_id")))
+
+        monkeypatch.setattr(bulk.guest_ops, "record", _record)
+        return seen
+
+    def test_bulk_reboot_registers_rebooting(self, monkeypatch) -> None:
+        seen = self._record_spy(monkeypatch)
+        _install(monkeypatch, FakeClient())
+        item = run(
+            bulk._run_one(
+                _request(),
+                _user(),
+                "reboot",
+                BulkTarget(node="pve", vmid=100, type="qemu"),
+                BulkParams(),
+            )
+        )
+        assert item["ok"] is True, item
+        assert seen == [("rebooting", 100, "conn-1")], seen
+
+    def test_bulk_delete_registers_deleting(self, monkeypatch) -> None:
+        seen = self._record_spy(monkeypatch)
+        _install(monkeypatch, FakeClient())
+        item = run(
+            bulk._run_one(
+                _request(),
+                _user(),
+                "delete",
+                BulkTarget(node="pve", vmid=100, type="qemu"),
+                BulkParams(),
+            )
+        )
+        assert item["ok"] is True, item
+        assert seen == [("deleting", 100, "conn-1")], seen
+
+    def test_bulk_container_power_is_registered(self, monkeypatch) -> None:
+        """方案 A：容器的启停 / 重启同样登记（与单机接口一致）。
+
+        以前这里断言「容器不登记」，结果是容器页勾几台点重启时列表毫无变化，
+        而单台点重启却有徽标 —— 同一个动作两条路径两种表现。
+        """
+        seen = self._record_spy(monkeypatch)
+        _install(monkeypatch, FakeClient(kind="lxc"))
+        item = run(
+            bulk._run_one(
+                _request(),
+                _user(),
+                "reboot",
+                BulkTarget(node="pve", vmid=100, type="lxc"),
+                BulkParams(),
+            )
+        )
+        assert item["ok"] is True, item
+        assert seen == [("rebooting", 100, "conn-1")], seen
+
+    def test_bulk_container_suspend_is_not_registered(self, monkeypatch) -> None:
+        """挂起 / 恢复不登记：容器的 vzsuspend 依赖 CRIU，实测直接失败。"""
+        seen = self._record_spy(monkeypatch)
+        _install(monkeypatch, FakeClient(kind="lxc"))
+        item = run(
+            bulk._run_one(
+                _request(),
+                _user(),
+                "suspend",
+                BulkTarget(node="pve", vmid=100, type="lxc"),
+                BulkParams(),
+            )
+        )
+        assert item["ok"] is True, item
+        assert seen == []
+
+    def test_bulk_container_delete_registers_deleting(self, monkeypatch) -> None:
+        """容器删除同样出「删除中」：销毁是异步任务，列表要留个交代。"""
+        seen = self._record_spy(monkeypatch)
+        client = FakeClient(kind="lxc", status="stopped")
+        _install(monkeypatch, client)
+
+        async def _noop(*args, **kwargs):
+            return None
+
+        monkeypatch.setattr(bulk.ownership, "forget_guest", _noop)
+        monkeypatch.setattr(bulk.ippool, "release_guest", _noop)
+        monkeypatch.setattr(bulk.prefs, "forget_guest_refs", _noop)
+
+        item = run(
+            bulk._run_one(
+                _request(),
+                _user(),
+                "delete",
+                BulkTarget(node="pve", vmid=101, type="lxc"),
+                BulkParams(purge=False),
+            )
+        )
+        assert item["ok"] is True, item
+        assert seen == [("deleting", 101, "conn-1")], seen
+
+    def test_bulk_power_without_upid_does_not_register(self, monkeypatch) -> None:
+        """PVE 没回 UPID（200 + 空 data）时不要登记操作态。
+
+        没有任务号就无从判断「到位了没」，这条行会一直挂到 TTL 用完 ——
+        界面上的「关机中」要等十几分钟才消失，比不登记更糟。
+        与单机接口同一口径（见 vms.vm_power 的 ``task.startswith("UPID:")``）。
+        """
+        seen = self._record_spy(monkeypatch)
+
+        class _NoUpidClient(FakeClient):
+            async def qemu_power(self, node, vmid, action, timeout=None, force_stop=False):
+                self.calls.append(("qemu_power", node, vmid, action, timeout, force_stop))
+                return None
+
+        _install(monkeypatch, _NoUpidClient())
+        item = run(
+            bulk._run_one(
+                _request(),
+                _user(),
+                "shutdown",
+                BulkTarget(node="pve", vmid=100, type="qemu"),
+                BulkParams(),
+            )
+        )
+        assert item["ok"] is True, item
+        assert seen == [], seen

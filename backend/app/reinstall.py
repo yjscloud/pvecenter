@@ -32,6 +32,7 @@ from urllib.parse import quote
 
 from . import (
     alerting,
+    guest_ops,
     guestip,
     guestostype,
     i18n,
@@ -1541,6 +1542,17 @@ async def start_reinstall(
     }
     _JOBS[job.id] = job
     _prune_jobs()
+    # 重装要复制整块系统盘，几十 GB 跑几分钟到十几分钟；这期间 PVE 侧不一定挂
+    # lock（换盘是在面板这一侧编排的），列表里看不出任何动静。登记一条操作态，
+    # 列表与详情页就能显示「重装中」。作业结束（含失败）时在 _run_reinstall 里清掉。
+    await guest_ops.record(
+        guest_ops.KIND_REINSTALLING,
+        connection_id=connection,
+        node=node,
+        vmid=vmid,
+        name=job.name,
+        username=owner,
+    )
     # task 挂在作业上：事件循环对 create_task 的结果只持弱引用，被回收掉的话，
     # 一次跑到一半的重装会无声无息地消失
     job.task = asyncio.create_task(_run_reinstall(job, kwargs))
@@ -1584,6 +1596,10 @@ async def _run_reinstall(job: ReinstallJob, kwargs: Dict[str, Any]) -> None:
     finally:
         job.finished = time.time()
         job.stage = ""
+        # 作业结束（成功或失败）都要摘掉「重装中」：失败时机器可能已经不存在，
+        # 留着这行会让列表一直挂一个永远不结束的徽标。放在这里而不是成功分支，
+        # 是因为异常路径也要走到。
+        await guest_ops.clear(job.connection, job.node, job.vmid)
         # 旧机器已经删掉、重装又失败了：这台机器不存在了，池里那条分配登记不能
         # 继续占着地址 —— 否则要等 15 分钟保鲜期才回池，用户立刻重试时会被分到
         # 另一个地址，看起来像「重装把 IP 弄丢了」。

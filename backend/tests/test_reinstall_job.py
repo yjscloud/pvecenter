@@ -250,3 +250,110 @@ def test_reclone_delete_sends_query_as_params(monkeypatch):
             {"purge": 1, "destroy-unreferenced-disks": 1},
         )
     ]
+
+
+def test_reinstall_registers_and_clears_operation(monkeypatch):
+    """重装要登记「重装中」，并在作业结束（成功或失败）时摘掉。
+
+    换盘是在面板这一侧编排的，PVE 侧不一定挂 lock，列表里本来什么都不会变。
+    这里只钉接线（record 的 kind/upid 归属、clear 一定会跑到）：真实落库由
+    ``tests/test_guest_ops.py`` 覆盖。
+    """
+    from app import guest_ops
+
+    events: list = []
+
+    async def fake_reinstall(client, **kwargs):
+        return {"old_volume": "a", "new_volume": "b", "steps": []}
+
+    async def fake_audit(*args, **kwargs):
+        return None
+
+    async def fake_record(kind, **kwargs):
+        events.append(("record", kind, kwargs["vmid"]))
+
+    async def fake_clear(connection_id, node, vmid):
+        events.append(("clear", vmid))
+
+    monkeypatch.setattr(reinstall, "reinstall", fake_reinstall)
+    monkeypatch.setattr(reinstall.security, "audit", fake_audit)
+    monkeypatch.setattr(
+        reinstall, "client_for_connection", lambda _conn: FakeClient()
+    )
+    monkeypatch.setattr(reinstall.guest_ops, "record", fake_record)
+    monkeypatch.setattr(reinstall.guest_ops, "clear", fake_clear)
+
+    async def main():
+        job = await reinstall.start_reinstall(
+            FakeClient(),
+            owner="tester",
+            connection="conn-1",
+            node="pve",
+            vmid=110,
+            template_node="pve",
+            template_vmid=9000,
+            target_storage="local-lvm",
+            wipe_data_disks=False,
+        )
+        await job.task
+        return job
+
+    job = asyncio.run(main())
+
+    assert job.status == "success", job.detail
+    assert events == [
+        ("record", guest_ops.KIND_REINSTALLING, 110),
+        ("clear", 110),
+    ]
+
+
+def test_reinstall_clears_operation_on_failure(monkeypatch):
+    """作业失败也要摘掉徽标：失败时机器可能已经不存在，留着就是永远转不完。"""
+
+    async def broken_reinstall(client, **kwargs):
+        raise reinstall.ReinstallError("模板不可用")
+
+    async def fake_audit(*args, **kwargs):
+        return None
+
+    cleared: list = []
+
+    async def fake_record(*args, **kwargs):
+        return None
+
+    async def fake_clear(connection_id, node, vmid):
+        cleared.append((connection_id, node, vmid))
+
+    async def noop(*args, **kwargs):
+        return None
+
+    monkeypatch.setattr(reinstall, "reinstall", broken_reinstall)
+    monkeypatch.setattr(reinstall.security, "audit", fake_audit)
+    monkeypatch.setattr(
+        reinstall, "client_for_connection", lambda _conn: FakeClient()
+    )
+    monkeypatch.setattr(reinstall.guest_ops, "record", fake_record)
+    monkeypatch.setattr(reinstall.guest_ops, "clear", fake_clear)
+    # 失败分支还会去释放地址池、写消息中心：单测里都不是重点
+    monkeypatch.setattr(reinstall.ippool, "release_guest", noop)
+    monkeypatch.setattr(reinstall, "_notify_job", noop)
+
+    async def main():
+        job = await reinstall.start_reinstall(
+            FakeClient(),
+            owner="tester",
+            connection="conn-1",
+            node="pve",
+            vmid=111,
+            template_node="pve",
+            template_vmid=9000,
+            target_storage="local-lvm",
+            wipe_data_disks=False,
+        )
+        await job.task
+        return job
+
+    job = asyncio.run(main())
+
+    assert job.status == "failed"
+    assert cleared == [("conn-1", "pve", 111)]

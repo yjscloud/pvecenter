@@ -19,7 +19,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import uuid
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 logger = logging.getLogger(__name__)
 
@@ -36,6 +36,7 @@ from .. import (
     guestname,
     guestnotify,
     guest_osinfo,
+    guest_ops,
     guestpasswd,
     guestguard,
     i18n,
@@ -87,6 +88,7 @@ from .vms import (
     _raise,
     _raise_guest_read_error,
     _require_snapshot_access,
+    _spawn_deploy_notice,
     require_ct_access,
 )
 
@@ -94,6 +96,135 @@ from .vms import (
 # 同样是**白名单** —— 删除接口直接改 PVE 配置项，放开会让一个误传的
 # key（memory / rootfs / unprivileged …）把容器改坏。
 CT_HARDWARE_KEY_PREFIXES = ("net", "mp")
+
+
+def _ct_display_name(ct: Dict[str, Any], op: Any) -> str:
+    """列表里这一行显示什么名字（与 ``vms._vm_display_name`` 同一口径）。
+
+    PVE 的 ``/cluster/resources`` 在两种时机会给出不可用的 ``name``：
+
+    * **刚建出来**：字段还是空的 —— 实测容器从 ``vzcreate`` 下发到 config
+      写出来有好几秒，这段时间列表拿到的是 ``name=""``；
+    * **VMID 复用**：新容器还没建好时，它还挂着上一台同号容器的旧名字。
+
+    两种情况 PVE 都会在几秒内自我修正，而用户在这几秒里看到的正是「名字不对」
+    （``CT 110``，或者更糟 —— 上一台容器的名字）。面板在创建时已经知道用户填了
+    什么 hostname，创建期间就以它为准。
+
+    其余情况一律用 PVE 的：面板之外改的名（PVE 原生界面、pct set）要能如实
+    反映出来，不能拿很久以前登记的名字盖住它。
+    """
+    pve_name = str(ct.get("name") or "").strip()
+    # 只有**创建中**才以面板登记的名字为准：那时 PVE 还没有这台容器的名字
+    # （或是同号旧容器的残留）。启动 / 重启的对象是已存在的容器，名字早就在
+    # PVE 里定下来了，面板外改名必须如实反映。
+    if str((op or {}).get("kind") or "") == guest_ops.KIND_CREATING:
+        registered = str((op or {}).get("name") or "").strip()
+        if registered:
+            return registered
+    if pve_name:
+        return pve_name
+    return f"CT {ct.get('vmid')}"
+
+
+#: 后台 IP 预热任务的强引用（``asyncio`` 只持弱引用，见 vms._BACKGROUND_TASKS）。
+_IP_WARM_TASKS: set = set()
+
+
+def _spawn_ip_warm(client: Any, guest: Dict[str, Any]) -> None:
+    """建机 / 开机之后在后台把这个客户机的 IP 解析一次并落库。
+
+    为什么需要：列表内的现场解析对容器是「进容器里执行 ``ip``」，而 PVE 那侧
+    要等 init 把网卡配好才有结果 —— 刚起来的容器几乎必然超过
+    :data:`guestip.AGENT_TIMEOUT_SECONDS`（1.2 秒）的上限，这一次就算「没有
+    地址」，还会被当成结论缓存一档。于是地址要等下一轮周期性预热
+    （``guest_ip_warm``，默认 120 秒）才出现，用户看到的就是「IP 回填很慢」。
+
+    这里在任务结束后自己解析一次（用预热那个更宽的容器超时），落库之后列表
+    下一轮直接命中，等于把「最长 2 分钟」压到「任务结束后几秒」。
+
+    全程吞异常、不阻塞请求：IP 只是列表里的一列。
+    """
+
+    async def _run() -> None:
+        try:
+            upid = str(guest.get("upid") or "")
+            if upid:
+                # 等建机 / 开机任务真正结束：任务跑着的时候容器还进不去
+                try:
+                    await client.wait_for_task(upid, timeout=600)
+                except Exception:  # noqa: BLE001 - 超时也照样试一次解析
+                    pass
+                guest.pop("upid", None)
+
+            # 任务结束 ≠ 网卡已就绪：``vzcreate`` 只负责解包 + 写 config，容器
+            # 从「起来了」到「网卡配好、能读到 inet」还有几秒（实测 3~8 秒，
+            # 取决于里面的 init）。只试一次的话拿到的总是空，而空值会被
+            # ``guestip`` 当成结论缓存 30 秒 —— 那正是「IP 要等半分钟才出现」。
+            #
+            # 所以这里**重试几次**：每次重新解析并落库，拿到地址就停。
+            # 退避到 20 秒为止，总共约 40 秒 —— 比等下一轮周期预热（120 秒）
+            # 快得多，又不会对 PVE 造成明显负担（一次只问一台容器）。
+            for delay in (2.0, 3.0, 5.0, 8.0, 12.0, 20.0):
+                await asyncio.sleep(delay)
+                ip = await _warm_once(guest)
+                if ip:
+                    logger.debug(
+                        "客户机 %s/%s 的地址已回填：%s",
+                        guest.get("node"), guest.get("vmid"), ip,
+                    )
+                    return
+        except Exception:  # noqa: BLE001 - 附加信息，失败就等周期预热兜底
+            logger.debug("后台解析客户机 IP 失败", exc_info=True)
+
+    async def _warm_once(guest_row: Dict[str, Any]) -> str:
+        """解析一次并落库，返回拿到的地址（拿不到就是空串）。"""
+        # 状态要现读：任务结束 ≠ 已经 running（PVE 的资源视图还有缓存）
+        status = ""
+        try:
+            detail = await client.lxc_status(
+                str(guest_row.get("node") or ""), int(guest_row.get("vmid") or 0)
+            )
+            status = str((detail or {}).get("status") or "")
+        except Exception:  # noqa: BLE001
+            status = ""
+        if status and status != "running":
+            # 还没起来（或已经停了）：这一轮不可能有地址，别浪费一次进容器的请求
+            return ""
+        return await guestip.resolve(
+            client,
+            {**guest_row, "status": "running"},
+            timeout=guestip.CT_IFACE_TIMEOUT_SECONDS,
+            ct_iface_timeout=guestip.CT_IFACE_TIMEOUT_SECONDS,
+            # 强制现场解析：上一轮留下的「没有地址」正躺在缓存里（运行中的空值
+            # 保鲜 30 秒），不跳过的话每次重试都命中它，永远等不到地址。
+            refresh=True,
+        )
+
+    try:
+        task = asyncio.create_task(_run())
+    except RuntimeError:  # pragma: no cover - 没有运行中的事件循环（单测直接调用）
+        return
+    _IP_WARM_TASKS.add(task)
+    task.add_done_callback(_IP_WARM_TASKS.discard)
+
+
+async def _op_entry(
+    connection_id: str, node: str, vmid: int
+) -> Dict[str, Any]:
+    """这台容器上有没有面板登记的操作态（``{kind, started_at}``，没有就空）。
+
+    单机读取路径（详情页）用它把「启停过程中仍是旧值的 status」补成「重启中 /
+    关机中」—— 与虚拟机详情页的 ``vms._op_kind_of`` 同一口径。读不到不影响
+    读数本身，一律当作「没有操作」。
+    """
+    try:
+        index = await guest_ops.live_index()
+    except Exception:  # noqa: BLE001 - 附加信息，失败就当没有操作
+        return {}
+    return index.get(
+        (str(connection_id or ""), str(node or ""), int(vmid or 0))
+    ) or {}
 
 
 def _has_digit_suffix(key: str, prefix: str) -> bool:
@@ -220,6 +351,17 @@ async def list_containers(
 
     result: List[Dict[str, Any]] = []
     failure: Optional[ProxmoxError] = None
+    # 走一遍 active()（同 /vms）：它会把「任务结束但状态还没到位」的操作继续
+    # 留着，并顺手把刚实测到的状态写进权威缓存。少了这一步，容器列表只能读
+    # 到上一次写进去的旧值 —— 断线重连 / 多 worker 时尤其明显。
+    #
+    # 返回值同时当「操作态索引」用：创建期间 PVE 还没有这台容器的名字（或是同号
+    # 旧容器的残留），名称与「创建中」都得以面板登记的为准。
+    operation_index: Dict[Tuple[str, str, int], Dict[str, Any]] = {
+        (str(item.get("connection_id") or ""), str(item.get("node") or ""),
+         int(item.get("vmid") or 0)): item
+        for item in await guest_ops.active()
+    }
     # 手动备注 IP（与 /vms 同口径）：自动解析不到时用它算「网络」归属。
     manual_ips = await manual_ip_index(user) if with_ip else {}
 
@@ -255,8 +397,24 @@ async def list_containers(
                 "id": ct.get("id"),
                 "node": ct.get("node"),
                 "vmid": ct.get("vmid"),
-                "name": ct.get("name") or f"CT {ct.get('vmid')}",
-                "status": ct.get("status", "unknown"),
+                # 创建期间用面板登记的 hostname：PVE 在 config 写出来之前给不出
+                # 名字（或是同号旧容器的残留），直接取就会显示成「CT 110」或者
+                # 别人那台的名字。其余情况一律用 PVE 的（面板外改名要如实反映）。
+                "name": _ct_display_name(
+                    ct,
+                    operation_index.get(
+                        (cid, str(ct.get("node") or ""), int(ct.get("vmid") or 0))
+                    ),
+                ),
+                # 先用「最近一次实测」覆盖资源视图的缓存值（同 /vms）：容器的
+                # ``vzstart`` 任务 1.1 秒就结束，而 /cluster/resources 要 3 秒
+                # 后才变 running —— 只信它的话，徽标一收起列表就退回「已关机」，
+                # 过两秒再跳成「运行中」。容器没有 qmpstatus，故不走
+                # display_status 的挂起纠正。
+                "status": guest_ops.authoritative_status(
+                    cid, ct.get("node"), ct.get("vmid")
+                )
+                or ct.get("status", "unknown"),
                 "template": pve_flag(ct.get("template", 0)) == 1,
                 "cpu": ct.get("cpu"),
                 "maxcpu": ct.get("maxcpu"),
@@ -540,6 +698,11 @@ async def get_container(
             # vmid 留 0：模板文件不是一台机器，界面据此只显示名字、不拼 ``#0``
             source_template = {"node": "", "vmid": 0, "name": file_name}
 
+    # 面板登记的操作态（与虚拟机详情同一口径，见 vms._op_kind_of）：
+    # ``status/current`` 在启停过程中仍是旧值，只有它能证明「正在重启 / 关机」。
+    entry = await _op_entry(_op_connection(), node, vmid)
+    op_kind = str(entry.get("kind") or "") or None
+
     return {
         "node": node,
         "vmid": vmid,
@@ -547,7 +710,14 @@ async def get_container(
         "hostname": config.get("hostname", ""),
         "type": "lxc",
         "template": pve_flag(config.get("template", 0)) == 1,
-        "status": status.get("status", "unknown"),
+        # 容器没有 qmpstatus，故只做「创建 / 启动中的空壳」翻译，不做挂起纠正
+        "status": guest_ops.display_status(
+            status.get("status", "unknown"), None, op_kind
+        ),
+        # 操作态与开始时间：详情页据此把徽标换成「重启中 / 关机中」，并能算出
+        # 是否「耗时较长」。列表页已有同一份，详情页不接的话点进去徽标会消失。
+        "operation": op_kind,
+        "operation_started_at": entry.get("started_at") if op_kind else None,
         "uptime": status.get("uptime"),
         # 创建时间：详情本来就已经把 config 取在手里了，这里是零成本
         "created": await guest_created.resolve(
@@ -780,6 +950,22 @@ async def _create_lxc_core(
 
     upid = result if isinstance(result, str) else (result or {}).get("task", "")
 
+    # 「创建中」：PVE 要先把 config 写出来，容器才会出现在 /cluster/resources 里，
+    # 而解包系统模板往往要十几秒。这段空窗里列表根本没有这台机器，用户会以为
+    # 下发失败。登记之后列表先插一行「创建中」（名称用面板登记的 hostname），
+    # 任务结束或 TTL 到点自动清掉。与虚拟机 create / clone 同一口径。
+    if isinstance(upid, str) and upid.startswith("UPID:"):
+        await guest_ops.record(
+            guest_ops.KIND_CREATING,
+            connection_id=_op_connection(),
+            node=payload.node,
+            vmid=vmid,
+            name=payload.hostname,
+            upid=upid,
+            username=str(user.get("username") or ""),
+            guest_type="lxc",
+        )
+
     # 口令 / 公钥是敏感值，审计里只记「有没有设」
     await security.audit(
         request, user, "ct.create", target=f"{payload.node}/{vmid}",
@@ -825,7 +1011,12 @@ async def _create_lxc_core(
 
     # 下发通知：容器没有 cloud-init，root 口令只在这次创建时存在 ——
     # 这条消息（以及它触发的邮件）往往就是用户拿到它的唯一机会。
-    await guestnotify.notify_deployed(
+    #
+    # 走虚拟机那条后台通道（``vms._spawn_deploy_notice``）：通知里除了写站内信
+    # 还会发 SMTP 邮件，收件服务器慢一点就是几秒到几十秒。挂在请求路径上的话，
+    # 创建接口明明早就拿到 UPID 了，界面却还卡在「提交中」—— 用户自然也就看不到
+    # 「创建中 → 运行中」那段变化（这正是「没有状态变化」的根因之一）。
+    _spawn_deploy_notice(
         user,
         guestnotify.from_lxc_request(
             payload,
@@ -833,6 +1024,25 @@ async def _create_lxc_core(
             vmid=vmid,
             origin=str(payload.ostemplate or ""),
         ),
+    )
+
+    # IP 回填：建机任务跑完再解析一次并落库。
+    #
+    # 不这么做的话，容器起来之后要等**周期性**预热（``guest_ip_warm``，默认
+    # 120 秒一轮）才会有一条可用的落库记录；而列表内的现场解析对容器是
+    # 「进容器里执行 ip」，刚起来的容器几乎必然超过 1.2 秒的超时上限 ——
+    # 于是用户看到的就是「IP 列空着，要等一两分钟才冒出来」。
+    #
+    # 同样丢后台：``vzcreate`` 解包系统模板要十几秒，不能让创建响应等它。
+    _spawn_ip_warm(
+        client,
+        {
+            "connection_id": _op_connection(),
+            "node": payload.node,
+            "vmid": vmid,
+            "type": "lxc",
+            "upid": upid,
+        },
     )
 
     return {
@@ -926,6 +1136,38 @@ async def container_power(
         _raise(exc)
 
     task = result if isinstance(result, str) else (result or {}).get("task", "")
+    # 与虚拟机同一套操作态（见 app/guest_ops）：PVE 的 status 在过程中仍是
+    # running（关机要等容器真正退出才变 stopped），reboot 更是连 lock 都不挂。
+    # 不登记的话，用户点完容器重启只会看到「运行中」不变。
+    #
+    # 优雅关机与强制停止分开登记，理由同 vms.py：「关机」是通知容器自己停，
+    # 「停止」是直接掐掉，都写成「正在停止」会让人以为系统被强杀了。
+    #
+    # 挂起 / 恢复**不登记**：PVE 的 vzstart/vzsuspend 走 CRIU checkpoint，实测
+    # 这台 PVE 上直接失败（``lxc-checkpoint ... failed``），登记一个注定失败的
+    # 中间态只会误导。容器没有 qmpstatus，那套判据也不适用。
+    if action == "shutdown":
+        op_kind = (
+            guest_ops.KIND_STOPPING
+            if payload.force_stop
+            else guest_ops.KIND_SHUTTING_DOWN
+        )
+    else:
+        op_kind = {
+            "start": guest_ops.KIND_STARTING,
+            "stop": guest_ops.KIND_STOPPING,
+            "reboot": guest_ops.KIND_REBOOTING,
+        }.get(action)
+    if op_kind and isinstance(task, str) and task.startswith("UPID:"):
+        await guest_ops.record(
+            op_kind,
+            connection_id=_op_connection(),
+            node=node,
+            vmid=vmid,
+            upid=task,
+            username=str(user.get("username") or ""),
+            guest_type="lxc",
+        )
     await security.audit(request, user, f"ct.{action}", target=f"{node}/{vmid}")
     # 开机 / 重启后再确认一次系统信息（同 vms.vm_power：失败只保留上一次快照）
     if action in ("start", "reboot", "resume"):
@@ -937,6 +1179,18 @@ async def container_power(
             reason=f"power.{action}",
             actor=str(user.get("username") or ""),
             restore_os=True,
+        )
+        # 起来之后立刻把地址捡回来：容器停机期间进不去，列表里那一列是空的
+        # （或者旧地址）。等周期预热的话要一两分钟，用户会以为没配好。
+        _spawn_ip_warm(
+            client,
+            {
+                "connection_id": _op_connection(),
+                "node": node,
+                "vmid": vmid,
+                "type": "lxc",
+                "upid": task if isinstance(task, str) else "",
+            },
         )
     return {"task": task}
 
@@ -974,6 +1228,18 @@ async def delete_container(
         _raise_guest_delete_error(node, vmid, exc)
 
     task = result if isinstance(result, str) else (result or {}).get("task", "")
+    # 「删除中」：销毁是异步任务，容器还要过一会儿才从列表里消失。
+    # 与虚拟机同一口径（见 vms.py 的删除路径）。
+    if isinstance(task, str) and task.startswith("UPID:"):
+        await guest_ops.record(
+            guest_ops.KIND_DELETING,
+            connection_id=_op_connection(),
+            node=node,
+            vmid=vmid,
+            upid=task,
+            username=str(user.get("username") or ""),
+            guest_type="lxc",
+        )
     await security.audit(request, user, "ct.delete", target=f"{node}/{vmid}")
     # 容器同样可能被登记成受管主机（手工添加并绑定了这台容器的场景）：机器已经
     # 没了，它在「SSH 安全 / 登录审计 / 端口进程 / 安全基线」里的数据也一并清掉。
@@ -996,6 +1262,9 @@ async def delete_container(
     await prefs.forget_guest_refs(_op_connection(), node, vmid)
     # 面板备注同理（手动 IP / 系统标识）：同号的新容器不该继承旧容器的系统标识
     await drop_vm_meta(_op_connection(), node, vmid)
+    # 刚实测到的状态缓存也要丢：VMID 会被回收，否则同号的新容器一出生就
+    # 带着上一台的「已关机 / 运行中」（见 guest_ops.authoritative_status）。
+    guest_ops.forget_status(_op_connection(), node, vmid)
     quota.invalidate()
     return {"task": task}
 

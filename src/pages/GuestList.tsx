@@ -110,6 +110,7 @@ import {
   IconSearch,
   IconPlay,
   IconPower,
+  IconPause,
   IconStop,
   IconRestart,
   IconConsole,
@@ -139,10 +140,13 @@ import {
   toPercent,
 } from '../utils/format';
 import {
+  isOperationBusy,
   isRunning,
   isStopped,
   isTransient,
   lockLabel,
+  operationMeta,
+  qmpAbnormalMeta,
   vmStatusMeta,
 } from '../utils/status';
 import {
@@ -160,6 +164,7 @@ import type {
   BulkParams,
   BulkResponse,
   GuestListQuery,
+  GuestOperation,
   VmSummary,
 } from '../api/types';
 import {
@@ -181,6 +186,10 @@ const BULK_CHUNK_SIZE = 200;
 /* 后端 /export/vms/selected 单次最多 10000 个 ref（见 MAX_SELECTED_REFS）。
    导出的 CSV 是一次性附件、没法分段下载，超限只能请用户缩小选择范围。 */
 const EXPORT_SELECTED_MAX = 10_000;
+
+/* 稳定的空数组：`operationsQuery.data?.items ?? []` 每次渲染都会生成新引用，
+   让下面的 guestRows memo 每帧重算整页。容器页与没有操作时都复用它。 */
+const NO_OPERATIONS: GuestOperation[] = [];
 
 /** 列表要有两种：虚拟机（qemu）/ 容器（lxc） */
 export type GuestKind = 'qemu' | 'lxc';
@@ -255,6 +264,13 @@ interface RowMenuProps {
   onMigrate: () => void;
   /* 重装系统：只有虚拟机有（容器换系统盘就是换模板，没有对应端点） */
   onReinstall: () => void;
+  /**
+   * 挂起虚拟机。只有虚拟机有（PVE 的 LXC 没有 suspend 端点）。
+   *
+   * 放在「更多」里而不是行内图标：挂起远不如启停常用，而操作列已经很挤
+   * （关机 / 强制停止 / 重启 / 控制台 / 更多 五个图标），再塞一个就放不下了。
+   */
+  onSuspend: () => void;
   onAssign: () => void;
   onResetPassword: () => void;
   /** 打开「备注」：面板侧的手动 IP + 系统标识（不写回 PVE） */
@@ -292,6 +308,7 @@ function RowMenu({
   onSnapshot,
   onMigrate,
   onReinstall,
+  onSuspend,
   onAssign,
   onResetPassword,
   onMeta,
@@ -327,6 +344,15 @@ function RowMenu({
   const canDeleteRow = hasPermission(`${permPrefix}.delete`);
   /* 重装只有虚拟机有，权限点与详情页 VmMoreMenu 同一把钥匙（vm.reinstall） */
   const canReinstallRow = !isLxc && hasPermission('vm.reinstall');
+  /* 挂起：PVE 的 LXC 没有 suspend 端点，只有虚拟机有；要求机器正在运行
+     （已关机 / 已挂起 / 正在切换时点它只会被 PVE 拒绝或没有意义）。
+     与行内电源动作同一把钥匙（vm.power）。 */
+  const canSuspendRow =
+    !isLxc &&
+    hasPermission(`${permPrefix}.power`) &&
+    vm.status === 'running' &&
+    !vm.operation &&
+    !vm.lock;
   /* 「问 AI」能不能出现：与详情页那个按钮同一套判定（权限 + 面板级开关），
      见 AskAiButton.useAiAssistantEntry */
   const aiAvailable = useAiAssistantEntry();
@@ -519,6 +545,11 @@ function RowMenu({
               容器不摆这一项 —— 它没有重装的概念（换系统盘就是换模板）。 */}
           {canReinstallRow
             ? item(t('vmReinstall.menu'), <IconDisk size={15} />, onReinstall)
+            : null}
+          {/* 挂起：不如启停常用，放进「更多」而不是行内图标。只对运行中的
+              虚拟机出现 —— 已关机 / 已挂起 / 有任务在跑时摆出来也点不动。 */}
+          {canSuspendRow
+            ? item(t('power.suspend'), <IconPause size={15} />, onSuspend)
             : null}
           {canAssign
             ? item(t('guestList.assign'), <IconUser size={15} />, onAssign)
@@ -765,6 +796,14 @@ export function GuestListPage({ kind }: { kind: GuestKind }) {
   /* 轮询间隔跟「设置 → 面板设置 → 数据刷新间隔」走（见 useRefreshInterval） */
   const refresh = useRefreshInterval();
 
+  /* 刚刚在面板里发起过一次写操作（电源 / 删除 / 重装…）的时刻。
+     为什么要它：``/cluster/resources`` 里的 status 在操作过程中仍是 running，
+     而 ``qmreboot`` 这类任务实测只活 3–5 秒。若操作态只靠「返回数据」驱动
+     快刷，会陷入死循环 —— 没有数据 → 按 30 秒查一次 → 数据早已过期 → 永远
+     没有数据。点完按钮前端明明知道刚发起了操作，就该立刻进入快刷。 */
+  const [lastActionAt, setLastActionAt] = useState(0);
+  const markAction = useCallback(() => setLastActionAt(Date.now()), []);
+
   /* 服务端分页：页大小跟「设置 → 列表每页条数」的默认值走；翻页不再由前端
      对已加载数组切片，总数以后端 X-Total-Count 为准。 */
   const [page, setPage] = useState(1);
@@ -880,6 +919,28 @@ export function GuestListPage({ kind }: { kind: GuestKind }) {
     /* 切回标签页时立刻对一次账。全局默认是关的（见 main.tsx），而这里的轮询
        可能被「数据刷新间隔」拉到 30 秒、甚至被用户关掉 —— 用户切回来第一眼
        看到的必须是真实状态，而不是几分钟前那一份。 */
+    refetchOnWindowFocus: 'always',
+  });
+
+  /* 面板正在进行的操作（创建中 / 启动中 / 关机中 / 重启中）。
+     只做虚拟机；容器页不请求。下面三种情况按 3 秒快刷，与任务运行的节奏一致：
+       * 已经查到有操作在跑；
+       * 刚刚在面板里发起过操作（否则点完到第一次查到之间就是空窗）；
+       * 实时帧（P0）已经在展示操作态 —— 此时仍保持快刷，保证 HTTP 侧的数据
+         与帧一致，不至于任务结束后徽标靠帧收掉、列表状态却还是旧的。
+     其余情况跟「数据刷新间隔」，避免空轮询。 */
+  const recentlyActed = () => Date.now() - lastActionAt < 60_000;
+  const operationsQuery = useQuery({
+    queryKey: ['vms', 'operations', connFilter || 'all'],
+    queryFn: () => vmsApi.operations(connFilter || undefined),
+    /* 容器同样要拉：接口返回的是全部客户机的操作态（后端按 guest_type 区分），
+       容器页以前关掉它，所以容器点完重启看不到「重启中」。 */
+    enabled: pveReady,
+    staleTime: 0,
+    refetchInterval: (query) =>
+      (query.state.data?.items?.length ?? 0) > 0 || recentlyActed()
+        ? 3_000
+        : refresh,
     refetchOnWindowFocus: 'always',
   });
 
@@ -1100,41 +1161,150 @@ export function GuestListPage({ kind }: { kind: GuestKind }) {
     ];
   }, [nodesQuery.data, t]);
 
-  /* 清单 + 实时读数：只替换真的变了的那几行，其余保持原对象引用 —— 表格的
-     行是 memo 的，引用不变就不会白白重渲染一遍整页。断线时原样用轮询数据。 */
-  const guestRows = useMemo(() => {
-    const rows = guestsQuery.data?.data ?? [];
-    if (!live.connected) return rows;
-    let patched = false;
-    const next = rows.map((vm) => {
-      const hit = live.guests[guestLiveKey(vm.connection_id, vm.node, vm.vmid)];
-      if (!hit) return vm;
-      const lock = hit.lock ?? undefined;
-      if (
-        hit.status === vm.status &&
-        hit.cpu === vm.cpu &&
-        hit.mem === vm.mem &&
-        hit.maxmem === vm.maxmem &&
-        hit.uptime === vm.uptime &&
-        lock === vm.lock
-      ) {
-        return vm;
+  /* 面板登记的操作态：按「连接:节点/VMID」索引，列表行与占位行共用同一把键。
+     接口已按 guest_type 区分返回，容器页也用同一份 —— 否则容器点完重启 / 关机
+     看不到「重启中」「关机中」，只会在几秒后状态突跳。 */
+  const operations = useMemo(
+    () => operationsQuery.data?.items ?? NO_OPERATIONS,
+    [operationsQuery.data],
+  );
+  const operationsByKey = useMemo(() => {
+    const map = new Map<string, GuestOperation>();
+    for (const op of operations) {
+      map.set(`${op.connection_id ?? ''}:${op.node}/${op.vmid}`, op);
+    }
+    return map;
+  }, [operations]);
+
+  /* 清单 + 实时读数 + 操作态 + 创建中占位行。
+     只替换真的变了的那几行，其余保持原对象引用 —— 表格的行是 memo 的，
+     引用不变就不会白白重渲染一遍整页。断线时原样用轮询数据。 */
+  const { guestRows, pendingCount } = useMemo(() => {
+    const keyOf = (vm: { connection_id?: string; node: string; vmid: number }) =>
+      `${vm.connection_id ?? ''}:${vm.node}/${vm.vmid}`;
+    let rows = guestsQuery.data?.data ?? [];
+
+    if (live.connected) {
+      let patched = false;
+      const next = rows.map((vm) => {
+        const hit = live.guests[guestLiveKey(vm.connection_id, vm.node, vm.vmid)];
+        if (!hit) return vm;
+        const lock = hit.lock ?? undefined;
+        /* 实时帧里的操作态 / 异常态：重启任务往往只活几秒，HTTP 轮询
+           （默认 30 秒）抓不到，只有这条 3 秒一帧的通道能把它显示出来。
+           ``?? undefined`` 是为了把帧里的 null（「确认没有」）落成「无值」。 */
+        const operation = hit.operation ?? undefined;
+        const operationStartedAt = hit.operation_started_at ?? undefined;
+        const qmpstatus = hit.qmpstatus ?? undefined;
+        if (
+          hit.status === vm.status &&
+          hit.cpu === vm.cpu &&
+          hit.mem === vm.mem &&
+          hit.maxmem === vm.maxmem &&
+          hit.uptime === vm.uptime &&
+          lock === vm.lock &&
+          operation === vm.operation &&
+          operationStartedAt === vm.operation_started_at &&
+          qmpstatus === vm.qmpstatus
+        ) {
+          return vm;
+        }
+        patched = true;
+        return {
+          ...vm,
+          status: hit.status ?? vm.status,
+          cpu: hit.cpu ?? vm.cpu,
+          maxcpu: hit.maxcpu ?? vm.maxcpu,
+          mem: hit.mem ?? vm.mem,
+          maxmem: hit.maxmem ?? vm.maxmem,
+          uptime: hit.uptime ?? vm.uptime,
+          lock,
+          operation,
+          operation_started_at: operationStartedAt,
+          qmpstatus,
+        };
+      });
+      if (patched) rows = next;
+    }
+
+    /* 已经在列表里的机器：把操作态挂上去。重启期间 PVE 的 status 仍是
+       running，只有这一层能显示「重启中」。 */
+    if (operationsByKey.size) {
+      let patched = false;
+      const next = rows.map((vm) => {
+        const op = operationsByKey.get(keyOf(vm));
+        if (!op) return vm;
+        if (vm.operation === op.kind && vm.operation_started_at === op.started_at) {
+          return vm;
+        }
+        patched = true;
+        return { ...vm, operation: op.kind, operation_started_at: op.started_at };
+      });
+      if (patched) rows = next;
+    }
+
+    /* 还没出现在 PVE 列表里的创建操作：插一行占位。
+       只在第一页、且没有筛选时插 —— 用户翻到第 2 页或正在搜别的机器时，
+       突然多出一行不属于当前结果集的机器会更困惑。
+       容器也要插（方案 A 起容器同样登记 creating）：解包系统模板要十几秒，
+       这段时间列表里根本没有它，不插占位用户会以为下发失败。 */
+    let pending: GuestOperation[] = [];
+    const showPending =
+      page === 1 &&
+      statusFilter === 'all' &&
+      !appliedSearch &&
+      ownerFilter === 'all' &&
+      !starredOnly;
+    if (showPending && operations.length) {
+      const seen = new Set(rows.map(keyOf));
+      pending = operations.filter(
+        (op) =>
+          op.kind === 'creating' &&
+          /* 类型必须对得上：接口返回的是全部客户机，虚拟机页不能插容器的占位行
+             （点进去会打到 /vms/{id} 上，而那台机器其实是 LXC）。缺字段时按
+             虚拟机处理 —— 老后端的创建登记只有虚拟机。 */
+          (op.guest_type === 'lxc') === isLxc &&
+          !seen.has(`${op.connection_id ?? ''}:${op.node}/${op.vmid}`) &&
+          (!connFilter || (op.connection_id ?? '') === connFilter) &&
+          (!nodeFilter || op.node === nodeFilter),
+      );
+      if (pending.length) {
+        const placeholders: VmSummary[] = pending.map((op) => ({
+          node: op.node,
+          connection_id: op.connection_id,
+          connection_name: op.connection_name,
+          vmid: op.vmid,
+          name: op.name || `${isLxc ? 'CT' : 'VM'} ${op.vmid}`,
+          status: 'stopped',
+          type: isLxc ? 'lxc' : 'qemu',
+          template: false,
+          created: Math.round(op.started_at) || null,
+          operation: 'creating',
+          operation_started_at: op.started_at,
+        }));
+        rows = [...placeholders, ...rows];
       }
-      patched = true;
-      return {
-        ...vm,
-        status: hit.status ?? vm.status,
-        cpu: hit.cpu ?? vm.cpu,
-        maxcpu: hit.maxcpu ?? vm.maxcpu,
-        mem: hit.mem ?? vm.mem,
-        maxmem: hit.maxmem ?? vm.maxmem,
-        uptime: hit.uptime ?? vm.uptime,
-        lock,
-      };
-    });
-    return patched ? next : rows;
-  }, [guestsQuery.data, live]);
-  const guestTotal = guestsQuery.data?.total ?? guestRows.length;
+    }
+
+    return { guestRows: rows, pendingCount: pending.length };
+  }, [
+    guestsQuery.data,
+    live,
+    operations,
+    operationsByKey,
+    isLxc,
+    page,
+    statusFilter,
+    appliedSearch,
+    ownerFilter,
+    starredOnly,
+    connFilter,
+    nodeFilter,
+  ]);
+  /* 占位行不属于后端结果集，单独加进总数，否则页头会显示「共 0 台」却在下面
+     列着一行「创建中」。 */
+  const guestTotal =
+    (guestsQuery.data?.total ?? guestRows.length - pendingCount) + pendingCount;
 
 
   /* 多台 PVE 合并展示时，不同主机的同名节点/VMID 会撞车，键里必须带连接。
@@ -1195,11 +1365,20 @@ export function GuestListPage({ kind }: { kind: GuestKind }) {
 
   /* ---- 选择 ----
      表头全选框只勾 / 取消**本页**；跨页勾选保留在 selected 里，操作条会
-     单独说明「其中 N 台不在本页」，执行前再确认一次范围（见 runBulk）。 */
+     单独说明「其中 N 台不在本页」，执行前再确认一次范围（见 runBulk）。
+     创建中的占位行不是真实资源，不参与勾选与批量操作。 */
+  const selectableRows = useMemo(
+    () =>
+      filtered.filter(
+        (vm) => vm.operation !== 'creating' && vm.operation !== 'deleting',
+      ),
+    [filtered],
+  );
   const allSelected =
-    filtered.length > 0 && filtered.every((vm) => selected.has(rowKeyOf(vm)));
-  const someSelected = filtered.some((vm) => selected.has(rowKeyOf(vm)));
-  const pageSelectedCount = filtered.reduce(
+    selectableRows.length > 0 &&
+    selectableRows.every((vm) => selected.has(rowKeyOf(vm)));
+  const someSelected = selectableRows.some((vm) => selected.has(rowKeyOf(vm)));
+  const pageSelectedCount = selectableRows.reduce(
     (n, vm) => n + (selected.has(rowKeyOf(vm)) ? 1 : 0),
     0,
   );
@@ -1209,8 +1388,8 @@ export function GuestListPage({ kind }: { kind: GuestKind }) {
   const toggleAll = () => {
     setSelected((prev) => {
       const next = new Map(prev);
-      if (allSelected) for (const vm of filtered) next.delete(rowKeyOf(vm));
-      else for (const vm of filtered) next.set(rowKeyOf(vm), vm);
+      if (allSelected) for (const vm of selectableRows) next.delete(rowKeyOf(vm));
+      else for (const vm of selectableRows) next.set(rowKeyOf(vm), vm);
       return next;
     });
   };
@@ -1407,7 +1586,10 @@ export function GuestListPage({ kind }: { kind: GuestKind }) {
   }, [queryClient, isLxc]);
 
   const doPower = useCallback(
-    async (vm: VmSummary, action: 'start' | 'stop' | 'shutdown' | 'reboot') => {
+    async (
+      vm: VmSummary,
+      action: 'start' | 'stop' | 'shutdown' | 'reboot' | 'suspend',
+    ) => {
       /* 按**具体权限**判，不按角色粗判：自定义角色（角色名不是 operator）完全
          可能有 power 权限，用 canWrite 会把它们一律当成只读 —— 表现就是「明明勾了
          电源权限，点下去却提示权限不足」。容器对应 ct.power。 */
@@ -1428,13 +1610,17 @@ export function GuestListPage({ kind }: { kind: GuestKind }) {
         stop: 'power.stop',
         shutdown: 'power.shutdown',
         reboot: 'power.reboot',
+        suspend: 'power.suspend',
       };
+      /* 打点必须早于请求：真正要覆盖的是「请求发出到后端登记完成」这段空窗 */
+      markAction();
       // 容器与虚拟机是两套 PVE 端点，按类型分派
       const call: Record<typeof action, () => Promise<{ task?: string }>> = {
         start: () => guestPower.start(vm),
         stop: () => guestPower.stop(vm),
         shutdown: () => guestPower.shutdown(vm, 60, false),
         reboot: () => guestPower.reboot(vm),
+        suspend: () => guestPower.suspend(vm),
       };
 
       try {
@@ -1455,7 +1641,7 @@ export function GuestListPage({ kind }: { kind: GuestKind }) {
         /* toast 已提示 */
       }
     },
-    [hasPermission, permPrefix, runner, toast, isLxc, t, confirmPower],
+    [hasPermission, permPrefix, runner, toast, isLxc, t, confirmPower, markAction],
   );
 
   /* ---- 确认批量操作范围 ----
@@ -1620,6 +1806,9 @@ export function GuestListPage({ kind }: { kind: GuestKind }) {
 
       setPendingAction(true);
       lastBulkParams.current = params;
+      /* 批量电源 / 删除同样要进入快刷：一次勾几台点重启时，后端已经登记了
+         「重启中」（见 app/bulk.py），但若还按 30 秒轮询，任务早就结束了 */
+      markAction();
       const chunks = Math.ceil(targets.length / BULK_CHUNK_SIZE);
       setBulkProgress(chunks > 1 ? { done: 0, total: targets.length } : null);
       const merged: BulkResponse = {
@@ -1738,6 +1927,7 @@ export function GuestListPage({ kind }: { kind: GuestKind }) {
       t,
       L.unit,
       pins.reload,
+      markAction,
     ],
   );
 
@@ -1828,6 +2018,8 @@ export function GuestListPage({ kind }: { kind: GuestKind }) {
       return;
     }
     setPendingAction(true);
+    /* 删除同样是异步任务：行要等销毁任务结束才消失，这段时间必须快刷 */
+    markAction();
     try {
       await runner.run(guestsApi.remove(vm), {
         title: t('guestList.deleteTask', { name: vm.name || vm.vmid }),
@@ -2036,11 +2228,11 @@ export function GuestListPage({ kind }: { kind: GuestKind }) {
              看到 10 台被勾上，就以为 3000 台都选了。跨页 / 全选匹配的入口
              在下方操作条，写清台数再执行。 */
           aria-label={t('guestList.selectPage', {
-            count: filtered.length,
+            count: selectableRows.length,
             unit: L.unit,
           })}
           title={t('guestList.selectPageHint', {
-            count: filtered.length,
+            count: selectableRows.length,
             unit: L.unit,
           })}
         />
@@ -2051,6 +2243,9 @@ export function GuestListPage({ kind }: { kind: GuestKind }) {
           <Checkbox
             checked={selected.has(rowKeyOf(vm))}
             onChange={() => toggleOne(vm)}
+            disabled={
+              vm.operation === 'creating' || vm.operation === 'deleting'
+            }
             aria-label={t('guestList.selectOne', { name: vm.name || vm.vmid })}
           />
         </span>
@@ -2159,16 +2354,36 @@ export function GuestListPage({ kind }: { kind: GuestKind }) {
       header: t('guestList.colStatus'),
       width: 128,
       render: (vm) => {
-        const status = vmStatusMeta(vm.status, t);
+        /* 面板发起的操作优先显示：重启期间 PVE 的 status 仍是 running，
+           只看 status 的话用户点完重启看不到任何变化。操作态覆盖
+           starting / stopping / rebooting / creating，其余仍按 PVE 状态显示。 */
+        const status = vm.operation
+          ? operationMeta(vm.operation, vm.operation_started_at, t)
+          : vmStatusMeta(vm.status, t);
         /* PVE 在任务进行中只挂 ``lock``，``status`` 往往还是 running（关机要等
            QEMU 真正退出）。不把锁画出来，用户点完关机就是几十秒的「毫无反应」：
-           按钮是灰的，状态还是「运行中」，看不出到底有没有在执行。 */
-        const lock = lockLabel(vm.lock, t);
+           按钮是灰的，状态还是「运行中」，看不出到底有没有在执行。
+           已经有操作态时不再叠一个同义的锁徽标（例如「关机中」+「shutdown」）。 */
+        const lock = vm.operation ? null : lockLabel(vm.lock, t);
+        /* 异常 QMP 态（io-error / guest-panicked …）：PVE 眼里它还是 running，
+           但它已经不干活了。单独一颗红色徽标，不能混进「运行中」里。 */
+        const abnormal = qmpAbnormalMeta(vm.qmpstatus, t);
         return (
           <span className="row-status">
-            <Badge variant={status.variant} dot pulse={status.pulse} size="sm">
+            <Badge
+              variant={status.variant}
+              dot
+              pulse={status.pulse}
+              size="sm"
+              title={status.title}
+            >
               {status.label}
             </Badge>
+            {abnormal ? (
+              <Badge variant={abnormal.variant} size="sm" title={abnormal.title}>
+                {abnormal.label}
+              </Badge>
+            ) : null}
             {lock ? (
               <Badge variant="info" size="sm">
                 {lock}
@@ -2538,10 +2753,14 @@ export function GuestListPage({ kind }: { kind: GuestKind }) {
          见 responsive.css 里 .col-actions 的宽度覆盖。 */
       className: 'col-actions',
       render: (vm) => {
-        const running = isRunning(vm.status);
-        const stopped = isStopped(vm.status);
-        const frozen = vm.status === 'paused' || vm.status === 'suspended';
-        const busy = isTransient(vm.status);
+        /* 创建中 / 删除中的行没有可执行的电源动作：前者在 PVE 里还不存在，
+           后者正在被销毁。整体不摆按钮，而不是摆一排灰按钮假装可以点。 */
+        const gone = vm.operation === 'creating' || vm.operation === 'deleting';
+        const running = !gone && isRunning(vm.status);
+        const stopped = !gone && isStopped(vm.status);
+        const frozen =
+          !gone && (vm.status === 'paused' || vm.status === 'suspended');
+        const busy = isTransient(vm.status) || isOperationBusy(vm.operation);
         const noPower =
           !hasPermission(`${permPrefix}.power`) || busy || Boolean(vm.lock);
 
@@ -2614,6 +2833,7 @@ export function GuestListPage({ kind }: { kind: GuestKind }) {
                 /* 带上 tab 必须走 guestPath 的 extra：自己接 `?tab=console` 会在
                    连接参数后多出一个问号，后端收到的连接 id 就带上了 `?tab=console` */
                 onClick={() => navigate(guestPath(vm, { tab: 'console' }))}
+                disabled={busy}
               >
                 <IconConsole size={15} />
               </IconButton>
@@ -2630,6 +2850,7 @@ export function GuestListPage({ kind }: { kind: GuestKind }) {
               onSnapshot={() => setSnapshotTarget(vm)}
               onMigrate={() => setMigrateTarget(vm)}
               onReinstall={() => setReinstallTarget(reinstallTargetOf(vm))}
+              onSuspend={() => void doPower(vm, 'suspend')}
               onAssign={() => setAssignTarget(vm)}
               canAssign={canAssign}
               onResetPassword={() => setPasswordTarget(vm)}
@@ -3211,7 +3432,12 @@ export function GuestListPage({ kind }: { kind: GuestKind }) {
             sort={sort}
             onSortChange={setSort}
             presorted
-            onRowClick={(vm) => navigate(guestPath(vm))}
+            onRowClick={(vm) => {
+              /* 创建中 / 删除中的行点进去只会 404：前者在 PVE 里还没有详情，
+                 后者正在被销毁。 */
+              if (vm.operation === 'creating' || vm.operation === 'deleting') return;
+              navigate(guestPath(vm));
+            }}
             isRowSelected={(vm) => selected.has(rowKeyOf(vm))}
             emptyTitle={
               hasActiveFilters
@@ -4873,7 +5099,9 @@ const BulkScopeMachineList = memo(function BulkScopeMachineList({
           </div>
           <div className="bulk-scope-rows">
             {group.rows.map((vm) => {
-              const status = vmStatusMeta(vm.status, t);
+              const status = vm.operation
+                ? operationMeta(vm.operation, vm.operation_started_at, t)
+                : vmStatusMeta(vm.status, t);
               const name = vm.name || `${prefix} ${vm.vmid}`;
               /* 分组 = PVE 的资源池。没加入任何池的机器也要显式说「未分组」，
                  否则空着会被当成「信息还没加载出来」。 */

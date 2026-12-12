@@ -119,6 +119,20 @@ class MockPveHandler(BaseHTTPRequestHandler):
     ):
         """Resolve a route, using patterns where the VMID varies."""
         key = (method, path)
+
+        # 节点级虚拟机列表带 ``?full=1``：真实 PVE 只有那时才回 qmpstatus
+        # （见 app.guest_qmp）。路径本身不变，按查询参数分流，所以**必须**在
+        # 精确匹配 ROUTES 之前判 —— ROUTES 里的键只含路径、不含查询串，先查
+        # 表的话这条分支永远走不到，QMP 相关用例就成了空转。
+        if method == "GET" and path.endswith("/qemu") and (
+            query.get("full") in ("1", "true")
+        ):
+            snapshot = dict(QMP_STATES)
+            return lambda: [
+                {"vmid": vmid, "name": name, "qmpstatus": state}
+                for vmid, (name, state) in snapshot.items()
+            ]
+
         if key in ROUTES:
             return ROUTES[key]
 
@@ -539,6 +553,14 @@ class MockPveHandler(BaseHTTPRequestHandler):
 SNAPSHOT_STORE: Dict[Tuple[str, str], List[Dict[str, Any]]] = {}
 JOB_STORE: Dict[str, Dict[str, Any]] = {}
 
+# ``?full=1`` 的节点级列表返回的 QMP 态：``{vmid: (name, qmpstatus)}``。
+# 用例可以改它来构造「机器在跑但已经出错」；默认两台，一台正常、一台已关机
+# （后者的 qmpstatus 就是 shutdown，用来钉住「关机不等于异常」）。
+QMP_STATES: Dict[int, Tuple[str, str]] = {
+    100: ("web-01", "running"),
+    9000: ("ubuntu-template", "shutdown"),
+}
+
 # 防火墙：三级规则（cluster / node / vm）、选项、安全组、IP 集合。
 # 键是作用域串（"cluster" / "nodes/pve1" / "nodes/pve1/qemu/100"），
 # 值是该作用域的规则列表，pos 与列表下标保持一致 —— 与真实 PVE 语义相同。
@@ -753,6 +775,7 @@ ROUTES = {
         {"vmid": 100, "name": "web-01"},
         {"vmid": 9000, "name": "ubuntu-template"},
     ],
+    # ``?full=1`` 才带 qmpstatus（见 app.guest_qmp；实际分流在 _route 里按查询参数做）
     (
         "GET",
         "/api2/json/nodes/pve1/lxc",
@@ -767,6 +790,13 @@ ROUTES = {
     ),
     ("POST", "/api2/json/nodes/pve1/qemu/100/status/start"): lambda: (
         "UPID:pve1:0000A1B3:00C3D4E6:65F00002:qmstart:100:root@pam:"
+    ),
+    # 关机 / 停止：两条路径登记的操作态不同（见 app/guest_ops），接口测试要用
+    ("POST", "/api2/json/nodes/pve1/qemu/100/status/shutdown"): lambda: (
+        "UPID:pve1:0000A1B8:00C3D4EB:65F00007:qmshutdown:100:root@pam:"
+    ),
+    ("POST", "/api2/json/nodes/pve1/qemu/100/status/stop"): lambda: (
+        "UPID:pve1:0000A1B9:00C3D4EC:65F00008:qmstop:100:root@pam:"
     ),
     # 模板机的 config：`/api/templates` 靠它补 ostype。刻意与模板名（ubuntu-template）
     # 不一致 —— 模板可以同名而系统不同，图标必须认 ostype 这个硬事实。

@@ -84,7 +84,14 @@ import {
   usageColor,
   usageTone,
 } from '../utils/format';
-import { isRunning, isTransient, lockLabel, vmStatusMeta } from '../utils/status'
+import {
+  isOperationBusy,
+  isRunning,
+  isTransient,
+  lockLabel,
+  operationMeta,
+  vmStatusMeta,
+} from '../utils/status'
 import { isDestructivePower, powerConfirmOptions } from '../utils/powerConfirm';
 import { isValidGuestName, suggestGuestName } from '../utils/guestName';
 import { useT, type MessageKey } from '../i18n';
@@ -224,13 +231,19 @@ export function LxcDetail() {
     const hit = live.guests[guestLiveKey(pageConnection, node, ctId)];
     if (!hit) return data;
     const lock = hit.lock ?? undefined;
+    /* 操作态同样跟帧走（同虚拟机详情）：重启任务往往只活几秒，15 秒一次的
+       轮询抓不到，「重启中」徽标就得靠这条 3 秒一帧的通道。 */
+    const operation = hit.operation ?? undefined;
+    const operationStartedAt = hit.operation_started_at ?? undefined;
     if (
       hit.status === data.status &&
       hit.cpu === data.cpu &&
       hit.mem === data.mem &&
       hit.maxmem === data.maxmem &&
       hit.uptime === data.uptime &&
-      lock === data.lock
+      lock === data.lock &&
+      operation === data.operation &&
+      operationStartedAt === data.operation_started_at
     ) {
       return data;
     }
@@ -242,6 +255,8 @@ export function LxcDetail() {
       maxmem: hit.maxmem ?? data.maxmem,
       uptime: hit.uptime ?? data.uptime,
       lock,
+      operation,
+      operation_started_at: operationStartedAt,
     };
   }, [ctQuery.data, live, node, ctId, pageConnection]);
 
@@ -683,14 +698,23 @@ export function LxcDetail() {
     );
   }
 
-  const status = vmStatusMeta(ct.status, t);
-  /* 同虚拟机详情：把 PVE 的 lock 翻成「关机中 / 迁移中」，任务期间才有东西可看 */
-  const lockText = lockLabel(ct.lock, t);
+  /* 面板发起的操作优先显示（与虚拟机详情 / 列表页同一口径）：容器重启期间
+     ``status`` 仍是 running，只看 status 的话点完重启看不到任何变化。 */
+  const statusMeta = ct.operation
+    ? operationMeta(ct.operation, ct.operation_started_at, t)
+    : vmStatusMeta(ct.status, t);
+  /* 同虚拟机详情：把 PVE 的 lock 翻成「关机中 / 迁移中」，任务期间才有东西可看。
+     已经有操作态时不再叠一个同义的锁徽标。 */
+  const lockText = ct.operation ? null : lockLabel(ct.lock, t);
   const running = isRunning(ct.status);
   /* 挂起中的容器要单独给一个「恢复」按钮 —— 它既不算运行也不算停止，
      少了这个出口就只能去列表页操作。取值与虚拟机详情页同一口径。 */
   const frozen = ct.status === 'paused' || ct.status === 'suspended';
-  const busy = isTransient(ct.status) || pending || Boolean(ct.lock);
+  const busy =
+    isTransient(ct.status) ||
+    pending ||
+    Boolean(ct.lock) ||
+    isOperationBusy(ct.operation);
 
   const memPct = toPercent(toNumber(ct.mem) / Math.max(toNumber(ct.maxmem), 1));
   const cpuPct = toPercent(ct.cpu ?? 0) * Math.max(Number(ct.cpus ?? 1), 1);
@@ -884,8 +908,8 @@ export function LxcDetail() {
               { label: ct.name || `CT ${ctId}` },
             ]}
           />
-          <Badge variant={status.variant} dot pulse={status.pulse}>
-            {status.label}
+          <Badge variant={statusMeta.variant} dot pulse={statusMeta.pulse}>
+            {statusMeta.label}
           </Badge>
           <Badge variant="neutral" size="sm">
             {t('lxcDetail.lxcBadge')}
@@ -1118,7 +1142,7 @@ export function LxcDetail() {
                       : t('lxcDetail.privileged')
                   }
                 />
-                <InfoRow label={t('lxcDetail.fieldStatus')} value={status.label} />
+                <InfoRow label={t('lxcDetail.fieldStatus')} value={statusMeta.label} />
                 <InfoRow
                   label={t('lxcDetail.fieldUptime')}
                   value={formatUptimeShort(ct.uptime)}

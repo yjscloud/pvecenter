@@ -2,7 +2,7 @@
    pvecenter — 状态映射工具
    ========================================================================== */
 
-import type { BadgeVariant, TaskStatus, VmStatus } from '../api/types';
+import type { BadgeVariant, GuestOperationKind, TaskStatus, VmStatus } from '../api/types';
 import type { MessageKey, TFunc } from '../i18n';
 
 export interface StatusMeta {
@@ -12,6 +12,8 @@ export interface StatusMeta {
   variant: BadgeVariant;
   /** 圆点是否脉冲（运行中）*/
   pulse?: boolean;
+  /** 悬停说明（耗时较长时的原因提示等） */
+  title?: string;
 }
 
 /**
@@ -52,6 +54,9 @@ const VM_STATUS_KEYS: Record<string, StatusTableEntry> = {
   stopped: { key: 'status.vm.stopped', variant: 'neutral' },
   paused: { key: 'status.vm.paused', variant: 'warning' },
   suspended: { key: 'status.vm.suspended', variant: 'warning' },
+  /* 容器被 ``pct freeze`` 冻结：进程还在、内存还占着，但不接受调度。
+     不登记的话这一档会原样显示 "frozen"，用户看不出它和 paused 的区别。 */
+  frozen: { key: 'status.vm.frozen', variant: 'warning' },
   stopping: { key: 'status.vm.stopping', variant: 'warning', pulse: true },
   starting: { key: 'status.vm.starting', variant: 'info', pulse: true },
   unknown: { key: 'status.unknown', variant: 'neutral' },
@@ -80,6 +85,144 @@ export function isStopped(status?: VmStatus | null): boolean {
 }
 
 /* ---------------------------------------------------------------------------
+   面板发起的操作态（创建中 / 启动中 / 关机中 / 重启中）
+   ---------------------------------------------------------------------------
+   PVE 的 status 在启停过程中仍是 running（关机要等 QEMU 真正退出），reboot
+   连 lock 都不挂 —— 只看 status 的话，用户点完操作看不到任何变化。操作态由
+   后端在面板发起的写操作里登记（见 app/guest_ops.py），前端把它当主徽标。 */
+
+/** 中间态展示阈值（秒）。与后端 app/guest_ops.py 的 TTL_SECONDS 保持一致。 */
+export const OPERATION_TIMEOUT: Record<GuestOperationKind, number> = {
+  creating: 10 * 60,
+  rebooting: 5 * 60,
+  starting: 90,
+  shutting_down: 90,
+  stopping: 90,
+  // 重装要复制整块系统盘，比建机更慢
+  reinstalling: 20 * 60,
+  deleting: 3 * 60,
+  suspending: 3 * 60,
+  resuming: 3 * 60,
+};
+
+const OPERATION_KEYS: Record<
+  GuestOperationKind,
+  { key: MessageKey; slowKey: MessageKey; variant: BadgeVariant }
+> = {
+  creating: {
+    key: 'status.op.creating',
+    slowKey: 'status.op.creatingSlow',
+    variant: 'info',
+  },
+  starting: {
+    key: 'status.vm.starting',
+    slowKey: 'status.op.startingSlow',
+    variant: 'info',
+  },
+  /* 优雅关机与强制停止分开：前者是通知客户机自己停（可能被忽略、会超时），
+     后者是直接掐掉 QEMU。都写成「正在停止」会让用户以为系统被强杀了。 */
+  shutting_down: {
+    key: 'status.op.shuttingDown',
+    slowKey: 'status.op.shuttingDownSlow',
+    variant: 'warning',
+  },
+  stopping: {
+    key: 'status.op.stopping',
+    slowKey: 'status.op.stoppingSlow',
+    variant: 'warning',
+  },
+  rebooting: {
+    key: 'status.op.rebooting',
+    slowKey: 'status.op.rebootingSlow',
+    variant: 'info',
+  },
+  reinstalling: {
+    key: 'status.op.reinstalling',
+    slowKey: 'status.op.reinstallingSlow',
+    variant: 'warning',
+  },
+  deleting: {
+    key: 'status.op.deleting',
+    slowKey: 'status.op.deletingSlow',
+    variant: 'warning',
+  },
+  suspending: {
+    key: 'status.op.suspending',
+    slowKey: 'status.op.suspendingSlow',
+    variant: 'warning',
+  },
+  resuming: {
+    key: 'status.op.resuming',
+    slowKey: 'status.op.resumingSlow',
+    variant: 'info',
+  },
+};
+
+/**
+ * 操作态 → 徽标。超过阈值后不再脉冲，改成警告色 + 「耗时较长」，并给出
+ * 已等待分钟数 —— 中间态最怕的是「一直转圈，不知道是慢还是卡死」。
+ */
+export function operationMeta(
+  kind: GuestOperationKind | null | undefined,
+  startedAt: number | null | undefined,
+  t: TFunc,
+): StatusMeta {
+  const entry = kind ? OPERATION_KEYS[kind] : undefined;
+  if (!entry) {
+    return { label: kind ? String(kind) : t('status.unknown'), variant: 'neutral' };
+  }
+  const limit = OPERATION_TIMEOUT[kind as GuestOperationKind] ?? 90;
+  const started = Number(startedAt) || 0;
+  const elapsed = started ? Math.max(0, Math.floor(Date.now() / 1000 - started)) : 0;
+  if (started && elapsed >= limit) {
+    return {
+      label: t(entry.slowKey),
+      variant: 'warning',
+      title: t('status.op.slowHint', {
+        minutes: Math.max(1, Math.round(elapsed / 60)),
+      }),
+    };
+  }
+  return { label: t(entry.key), variant: entry.variant, pulse: true };
+}
+
+/** 是否处于面板登记的操作中（创建 / 启停 / 重启 / 重装 / 删除 / 挂起恢复）
+ *  —— 动作按钮据此置灰 */
+export function isOperationBusy(op?: GuestOperationKind | null): boolean {
+  return Boolean(op);
+}
+
+/* ---------------------------------------------------------------------------
+   QMP 运行态：机器在 PVE 眼里还在 running，但客户机已经停住了
+   ---------------------------------------------------------------------------
+   io-error（I/O 失败被 QEMU 挂起）、guest-panicked（客户机内核 panic）这些
+   状态不会体现在 ``status`` 上，也不挂 lock —— 只看 status 的话，一台已经
+   不干活的机器在列表里和正常机器长得一模一样。 */
+
+const QMP_KEYS: Record<string, MessageKey> = {
+  'io-error': 'status.qmp.ioError',
+  'guest-panicked': 'status.qmp.guestPanicked',
+  'internal-error': 'status.qmp.internalError',
+  watchdog: 'status.qmp.watchdog',
+  shutdown: 'status.qmp.shutdown',
+};
+
+/** 异常 QMP 态 → 徽标；不是异常态（或没有值）返回 ``null``，调用方不渲染。 */
+export function qmpAbnormalMeta(
+  state: string | null | undefined,
+  t: TFunc,
+): StatusMeta | null {
+  const text = String(state ?? '').trim().toLowerCase();
+  if (!text) return null;
+  const key = QMP_KEYS[text];
+  return {
+    label: key ? t(key) : text,
+    variant: 'danger',
+    title: t('status.qmp.hint'),
+  };
+}
+
+/* ---------------------------------------------------------------------------
    客户机操作锁（PVE 的 ``lock``）
    ---------------------------------------------------------------------------
    PVE 在任务进行中会往客户机配置写 ``lock``（备份 / 迁移 / 关机 / 克隆…），
@@ -93,6 +236,7 @@ const LOCK_KEYS: Record<string, MessageKey> = {
   create: 'status.lock.create',
   migrate: 'status.lock.migrate',
   mounted: 'status.lock.mounted',
+  restore: 'status.lock.restore',
   rollback: 'status.lock.rollback',
   shutdown: 'status.lock.shutdown',
   snapshot: 'status.lock.snapshot',

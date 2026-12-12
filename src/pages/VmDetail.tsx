@@ -99,11 +99,14 @@ import {
   usageTone,
 } from '../utils/format';
 import {
+  isOperationBusy,
   isRunning,
   isStopped,
   isTransient,
   lockLabel,
+  operationMeta,
   ostypeLabel,
+  qmpAbnormalMeta,
   taskStatusMeta,
   vmStatusMeta,
 } from '../utils/status'
@@ -337,13 +340,25 @@ export function VmDetail() {
     const hit = live.guests[guestLiveKey(pageConnection, node, vmid)];
     if (!hit) return data;
     const lock = hit.lock ?? undefined;
+    /* 异常 QMP 态只从实时帧来：``status/current`` 不带它，而一台 I/O 出错
+       被 QEMU 挂起的机器在那里仍是 running。``?? undefined`` 把帧里的 null
+       （「确认没有」）落成「无值」。 */
+    const qmpstatus = hit.qmpstatus ?? undefined;
+    /* 面板发起的操作态：``qmreboot`` 这类任务只活几秒，而详情页的轮询默认
+       30 秒（还可能被关掉）。不接这条通道，用户在详情页点完重启 / 挂起
+       只会看到状态一动不动。 */
+    const operation = hit.operation ?? undefined;
+    const operationStartedAt = hit.operation_started_at ?? undefined;
     if (
       hit.status === data.status &&
       hit.cpu === data.cpu &&
       hit.mem === data.mem &&
       hit.maxmem === data.maxmem &&
       hit.uptime === data.uptime &&
-      lock === data.lock
+      lock === data.lock &&
+      qmpstatus === data.qmpstatus &&
+      operation === data.operation &&
+      operationStartedAt === data.operation_started_at
     ) {
       return data;
     }
@@ -355,6 +370,9 @@ export function VmDetail() {
       maxmem: hit.maxmem ?? data.maxmem,
       uptime: hit.uptime ?? data.uptime,
       lock,
+      qmpstatus,
+      operation,
+      operation_started_at: operationStartedAt,
     };
   }, [vmQuery.data, live, node, vmid, pageConnection]);
 
@@ -606,14 +624,23 @@ export function VmDetail() {
     );
   }
 
-  const statusMeta = vmStatusMeta(vm.status, tStatic);
+  /* 面板发起的操作优先显示：重启期间 PVE 的 status 仍是 running，只看 status
+     的话用户点完重启看不到任何变化。与列表页同一口径。 */
+  const statusMeta = vm.operation
+    ? operationMeta(vm.operation, vm.operation_started_at, t)
+    : vmStatusMeta(vm.status, tStatic);
   /* 任务进行中时 PVE 只挂 lock、status 仍是 running：把锁翻成人话（「关机中」
-     「迁移中」），用户才知道底下确实在忙，而不是面板没反应。 */
-  const lockText = lockLabel(vm.lock, t);
+     「迁移中」），用户才知道底下确实在忙，而不是面板没反应。
+     已经有操作态时不再叠一个同义的锁徽标。 */
+  const lockText = vm.operation ? null : lockLabel(vm.lock, t);
+  /* 异常 QMP 态（io-error / guest-panicked …）：``status/current`` 里它仍是
+     running，只有实时帧补上的 qmpstatus 能揭示「已经不干活了」。 */
+  const qmpAbnormal = qmpAbnormalMeta(vm.qmpstatus, t);
   const running = isRunning(vm.status);
   const stopped = isStopped(vm.status);
   const frozen = vm.status === 'paused' || vm.status === 'suspended';
-  const busy = isTransient(vm.status) || Boolean(vm.lock);
+  const busy =
+    isTransient(vm.status) || Boolean(vm.lock) || isOperationBusy(vm.operation);
   const noWrite = !canPower || busy;
   /* 模板是「用来克隆的底图」，不是可运行的机器：PVE 本身也拒绝启动模板。
      详情页因此不摆电源操作 —— 摆一个点了必定失败的按钮只会让人以为面板坏了。 */
@@ -680,6 +707,13 @@ export function VmDetail() {
             {lockText ? (
               <Badge variant="warning" size="sm">
                 {lockText}
+              </Badge>
+            ) : null}
+            {/* 异常 QMP 态：PVE 眼里它还是 running，但客户机已经不干活了。
+                只在运行中才可能成立（关机机器的 qmpstatus 本来就是 shutdown）。 */}
+            {qmpAbnormal ? (
+              <Badge variant="danger" size="sm" title={qmpAbnormal.title}>
+                {qmpAbnormal.label}
               </Badge>
             ) : null}
           </div>

@@ -8,7 +8,7 @@ from typing import Any, Dict, List, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
 
-from .. import guestguard, i18n, security, store
+from .. import guest_qmp, guest_ops, guestguard, i18n, security, store
 from ..formatters import normalize_task
 from ..pve import ProxmoxError, get_client, node_from_upid
 from ..task_scope import build_scope
@@ -397,6 +397,42 @@ class _MetricsHub:
         except ProxmoxError as exc:
             return {"type": "error", "message": exc.message}
 
+        connection = guestguard.call_connection()
+
+        # 面板自己登记的操作态（重启中 / 关机中 / 删除中 …）。这是本帧相比
+        # ``/cluster/resources`` 多出来的东西：PVE 那边 status 仍是 running，
+        # 而 qmreboot 这类任务往往只活几秒 —— 只靠 HTTP 轮询（默认 30 秒）
+        # 根本抓不到，用户点完重启只会看到「运行中」不变。
+        operations = await guest_ops.live_index()
+
+        # QMP 运行态（io-error / guest-panicked …）：``/cluster/resources``
+        # 不带这个字段，它只对「机器在跑但已经不干活」有意义，所以同样按节点
+        # 取一次（``?full=1``），并且**只在该节点有运行中的虚拟机时**才取，
+        # 空转节点不必多打一轮。
+        qmp_index: Dict[tuple, str] = {}
+        # 全量 QMP 态（含 paused / suspended）：异常态用来打徽标，暂停态用来把
+        # 资源视图里陈旧的 ``running`` 纠正成「已挂起」（见 guest_ops.
+        # qmp_display_status）。两种用途不同，不能合并。
+        qmp_all: Dict[tuple, str] = {}
+        nodes_with_running = sorted(
+            {
+                str(item.get("node") or "")
+                for item in resources
+                if isinstance(item, dict)
+                and str(item.get("type") or "") == "qemu"
+                and str(item.get("status") or "") == "running"
+                and item.get("node")
+            }
+        )
+        for node_name in nodes_with_running:
+            mapping = await guest_qmp.node_index(
+                client, node_name, connection_id=connection
+            )
+            for qmp_vmid, state in (mapping or {}).items():
+                qmp_all[(node_name, qmp_vmid)] = state
+                if guest_qmp.is_abnormal(state):
+                    qmp_index[(node_name, qmp_vmid)] = state
+
         nodes: List[Dict[str, Any]] = []
         guests: List[Dict[str, Any]] = []
         for item in resources:
@@ -418,12 +454,34 @@ class _MetricsHub:
                     }
                 )
             elif rtype in ("qemu", "lxc"):
+                node_name = str(item.get("node") or "")
+                try:
+                    vmid = int(item.get("vmid") or 0)
+                except (TypeError, ValueError):
+                    vmid = 0
+                op = operations.get((connection, node_name, vmid)) or {}
+                # 状态以「最近一次实测」为准：``/cluster/resources`` 有十几秒
+                # 缓存，刚启动完的机器在它眼里还是 stopped。实测值由
+                # guest_ops 在判定操作是否到位时记下（见 authoritative_status），
+                # 行被清掉之后依然有效。
+                measured = guest_ops.authoritative_status(connection, node_name, vmid)
+                # ``settled`` 表示状态已到位：只剩状态覆盖，不再显示操作徽标。
+                op_kind = None if op.get("settled") else (op.get("kind") or None)
+                # 挂起后资源视图与 status/current 的口径不一致：前者几秒后才变
+                # paused，后者始终 running。按 qmpstatus 纠正，帧、列表、详情
+                # 三处才不会各说一套。创建中的空壳（status=unknown）同样在此
+                # 翻成「创建中」，否则界面会先闪一下「未知」。
+                effective_status = guest_ops.display_status(
+                    measured or item.get("status"),
+                    qmp_all.get((node_name, vmid)),
+                    op_kind,
+                )
                 guests.append(
                     {
                         "node": item.get("node"),
                         "vmid": item.get("vmid"),
                         "type": rtype,
-                        "status": item.get("status"),
+                        "status": effective_status,
                         "cpu": item.get("cpu"),
                         "maxcpu": item.get("maxcpu"),
                         "mem": item.get("mem"),
@@ -436,6 +494,17 @@ class _MetricsHub:
                         # 也画出来，省略会被当成「这一帧没说」而保留旧值。
                         "lock": item.get("lock") or None,
                         "template": item.get("template"),
+                        # 面板登记的操作态。同样显式给 None（「这一帧确认没有」），
+                        # 前端才能据此把已经结束的徽标收掉。
+                        "operation": op_kind,
+                        "operation_started_at": (
+                            None if op.get("settled") else (op.get("started_at") or None)
+                        ),
+                        # 异常 QMP 态（只对运行中的机器有意义）：已关机的机器
+                        # qmpstatus 本来就是 shutdown，不能当成异常。
+                        "qmpstatus": qmp_index.get((node_name, vmid))
+                        if str(effective_status or "") == "running"
+                        else None,
                     }
                 )
 
@@ -508,6 +577,12 @@ class _MetricsHub:
                         i.get("vmid"),
                         i.get("status"),
                         i.get("lock"),
+                        # 操作态 / 异常态同样要进指纹：它们变化时视图一定变，
+                        # 漏在这里就会出现「徽标该出来却等下一轮」或「该收掉
+                        # 却一直挂着」——后者更糟，用户会以为操作还没结束。
+                        i.get("operation"),
+                        i.get("operation_started_at"),
+                        i.get("qmpstatus"),
                         _round(i.get("cpu")),
                         i.get("mem"),
                     )

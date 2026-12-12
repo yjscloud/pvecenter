@@ -21,6 +21,7 @@
 
 import { useCallback, useSyncExternalStore } from 'react';
 import { metricsWsUrl } from '../api/endpoints';
+import type { GuestOperationKind } from '../api/types';
 import { useDocumentVisible } from './useDocumentVisible';
 
 export interface NodeMetric {
@@ -49,6 +50,19 @@ export interface GuestMetric {
   uptime?: number;
   /** PVE 正挂着的任务（shutdown / migrate / backup…）；null = 没有锁 */
   lock?: string | null;
+  /**
+   * 面板自己登记的操作态（重启中 / 关机中 / 删除中 …）。
+   *
+   * 为什么必须走这条实时通道：``cluster_resources`` 里的 ``status`` 在操作
+   * 过程中仍是 ``running``，而 ``qmreboot`` 这类任务往往只活几秒 —— HTTP
+   * 轮询（默认 30 秒）根本抓不到，用户点完重启只会看到「运行中」不变。
+   * ``null`` 表示「这一帧确认没有操作」，与「这一帧没说」（``undefined``）不同。
+   */
+  operation?: GuestOperationKind | null;
+  /** 操作开始时间（Unix 秒），配合 operation 判断是否「耗时较长」 */
+  operation_started_at?: number | null;
+  /** 异常 QMP 态（io-error / guest-panicked…）；只对运行中的机器有意义 */
+  qmpstatus?: string | null;
   template?: number | boolean;
   /**
    * 这条读数来自哪条 PVE 连接。
@@ -106,6 +120,11 @@ const VOLATILE_FIELDS = [
 const GUEST_FIELDS = [
   'status',
   'lock',
+  // 操作态 / 异常态：漏在比较之外的话，帧里的新值不会替换旧对象，
+  // 徽标就永远不会出现（或永远收不掉）
+  'operation',
+  'operation_started_at',
+  'qmpstatus',
   'cpu',
   'maxcpu',
   'mem',

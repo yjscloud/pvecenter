@@ -26,6 +26,7 @@ from fastapi import HTTPException, Request
 
 from . import (
     frp,
+    guest_ops,
     guestguard,
     guestostype,
     i18n,
@@ -57,6 +58,26 @@ logger = logging.getLogger(__name__)
 CONCURRENCY = 6
 
 POWER_ACTIONS = ("start", "stop", "shutdown", "reboot", "suspend", "resume")
+
+#: 电源动作 -> 面板操作态（见 app.guest_ops）。批量接口与单机接口必须登记
+#: 同一套值，否则「我点重启看不到重启中」会一边好一边坏。
+#: 容器不在其中：按既定范围，操作态只做虚拟机。
+_POWER_OP_KINDS = {
+    "start": guest_ops.KIND_STARTING,
+    "stop": guest_ops.KIND_STOPPING,
+    # 优雅关机。「shutdown」带 forceStop 时改登记为 STOPPING，见调用点。
+    "shutdown": guest_ops.KIND_SHUTTING_DOWN,
+    "reboot": guest_ops.KIND_REBOOTING,
+    "suspend": guest_ops.KIND_SUSPENDING,
+    "resume": guest_ops.KIND_RESUMING,
+}
+
+#: 容器不支持的操作态。PVE 的 vzstart/vzsuspend 走 CRIU checkpoint，
+#: 实测这台 PVE 上直接失败（``lxc-checkpoint ... failed``）；登记一个注定
+#: 失败的中间态只会误导用户。容器也没有 qmpstatus，那套判据不适用。
+_LXC_UNSUPPORTED = frozenset(
+    {guest_ops.KIND_SUSPENDING, guest_ops.KIND_RESUMING}
+)
 
 # action -> 需要的权限（**虚拟机**侧）。容器侧见 ACTION_PERMISSION_CT。
 ACTION_PERMISSION: Dict[str, str] = {
@@ -374,6 +395,37 @@ async def _run_one(
                 timeout=params.timeout,
                 force_stop=params.force_stop,
             )
+            # 批量电源同样要登记操作态：PVE 的 status 在过程中仍是 running，
+            # 而 reboot 根本不挂 lock。不登记的话，用户一次勾 30 台点重启，
+            # 列表上 30 行全都毫无变化 —— 这也正是「批量操作看不到状态」的根因
+            # （批量走的是本函数，单机接口那条登记路径根本不经过）。
+            op_kind = _POWER_OP_KINDS.get(action)
+            # 带 forceStop 的 shutdown 实际上是强杀：与「关机」区别登记，
+            # 否则批量里用户看到「正在关闭」却等不到系统优雅退出。
+            if action == "shutdown" and params.force_stop:
+                op_kind = guest_ops.KIND_STOPPING
+            # 容器同样登记（方案 A）：启停 / 重启两边一致，界面才不会
+            # 「虚拟机有中间态、容器没有」。挂起 / 恢复只对虚拟机 ——
+            # 容器的 vzsuspend 依赖 CRIU，实测直接失败，不登记。
+            #
+            # 只在拿到 UPID 时登记，与单机接口同一口径（见 vms.vm_power）：
+            # 没有任务号就无从判断「到位了没」，这条行会一直挂到 TTL 用完，
+            # 界面上的「关机中」要等十几分钟才消失 —— 比不登记更糟。
+            task_upid = result if isinstance(result, str) else ""
+            if (
+                op_kind
+                and task_upid.startswith("UPID:")
+                and (gtype == "qemu" or op_kind not in _LXC_UNSUPPORTED)
+            ):
+                await guest_ops.record(
+                    op_kind,
+                    connection_id=conn_id,
+                    node=node,
+                    vmid=vmid,
+                    upid=task_upid,
+                    username=str(user.get("username") or ""),
+                    guest_type="lxc" if gtype == "lxc" else "qemu",
+                )
 
         elif action == "delete":
             # 隔离中的机器就是证据：与单机删除同一口径，先拦下来并告诉他去哪儿
@@ -391,6 +443,18 @@ async def _run_one(
                 raise ProxmoxError(f"{vmid} 正在运行，请先关机后再删除", 409)
             destroy = client.qemu_destroy if gtype == "qemu" else client.lxc_destroy
             result = await destroy(node, vmid, purge=params.purge)
+            # 「删除中」：销毁是异步任务，机器还要过一会儿才从列表里消失。
+            # 批量删 20 台时若不出这个状态，用户会以为没删掉又点一次。
+            # 容器同样登记（方案 A）。
+            await guest_ops.record(
+                guest_ops.KIND_DELETING,
+                connection_id=conn_id,
+                node=node,
+                vmid=vmid,
+                upid=result if isinstance(result, str) else "",
+                username=str(user.get("username") or ""),
+                guest_type="lxc" if gtype == "lxc" else "qemu",
+            )
             # 面板登记 / 显式绑定到这台的受管主机要**立刻**清掉：它就是「端口进程」
             # 页里的那台服务器。以前这里只处理 qemu，容器（docker 常跑在 LXC 里）
             # 被批量删除后，主机行和四套安全数据会一直留着，界面上就是一台永远

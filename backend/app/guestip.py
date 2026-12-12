@@ -473,6 +473,7 @@ async def resolve(
     *,
     timeout: float = AGENT_TIMEOUT_SECONDS,
     ct_iface_timeout: Optional[float] = None,
+    refresh: bool = False,
 ) -> str:
     """列表用：尽力解析一台客户机的 IP（虚拟机与容器都走这里）。
 
@@ -482,6 +483,10 @@ async def resolve(
     ``ct_iface_timeout`` 只对容器生效（容器要进里面执行 ``ip``，见
     :data:`CT_IFACE_TIMEOUT_SECONDS`）；不传就与 ``timeout`` 一致 —— 列表请求走
     默认值，后台预热才放宽。
+
+    ``refresh=True`` 跳过两级缓存、强制现场解析并写回。给「刚起来的机器」用：
+    那时缓存里通常正躺着一条「没有地址」（见 :data:`MISS_TTL_RUNNING_SECONDS`），
+    不跳过的话每次重试都会命中它、永远等不到地址。
 
     带进程内缓存（见上面「缓存」一节）：列表每刷新一次都会把每台机器重新问一遍，
     而其中总有一两台会一直拖到超时 —— 缓存让这种机器几十秒内只问一次。
@@ -500,7 +505,7 @@ async def resolve(
     # * 没有连接就分不清两台 PVE 上同名节点、同 VMID 的机器，可能把别人家的地址
     #   显示到这台机器上。
     key = cache_key(guest) if guest.get("connection_id") else ""
-    if key:
+    if key and not refresh:
         hit = _cache.get(key)
         if hit is not None and time.time() < hit[0]:
             return hit[1]
