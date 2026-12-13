@@ -2213,6 +2213,26 @@ export const enCompute: Partial<Record<MessageKey, string>> = {
   'quickDeploy.storageOption': '{name} ({type}, {avail} free)',
   'quickDeploy.errName': 'Please enter an instance name',
   'quickDeploy.errSpec': 'Please select a resource preset',
+  /* ---- Pre-create validation: what is missing, how to fix it, where to go ---- */
+  'quickDeploy.missingTitle': '{n} item(s) still need attention before creating',
+  'quickDeploy.missingJump': 'Click to jump to this field',
+  'quickDeploy.missingJumpAction': 'Fix',
+  'quickDeploy.missName': 'Fill in the instance name under "Instance name" above',
+  'quickDeploy.missNamePattern':
+    'The naming pattern expands to an empty name: keep [name] or [i] in the pattern',
+  'quickDeploy.missPasswordVm':
+    'Set an initial password so you can sign in once the VM is up; use "Generate" for a strong one',
+  'quickDeploy.missPasswordCt':
+    'Set the root password used to sign in after creation; use "Generate" for a strong one',
+  'quickDeploy.missSpec': 'Pick a CPU / memory / disk preset under "Resource preset"',
+  'quickDeploy.missImageVm':
+    'Choose the template to clone under "System image" (without it the VM has no system disk)',
+  'quickDeploy.missImageCt':
+    'Choose an OS template under "System image" (without it the container cannot be created)',
+  'quickDeploy.missNode':
+    'Pick a node under "Placement", or choose a cluster and let the panel recommend one',
+  'quickDeploy.missStorage': 'Choose which storage holds the system disk',
+  'quickDeploy.labelQuantityQuota': 'Instance count',
   'quickDeploy.errNode': 'Please select a node',
   'quickDeploy.errTemplate': 'Please select a template',
   'quickDeploy.errOsTemplate': 'Please select an OS template',
@@ -2501,6 +2521,7 @@ export const enCompute: Partial<Record<MessageKey, string>> = {
   'quickDeploy.loginSubtitleVm': 'Written via cloud-init (template must support it)',
   'quickDeploy.pwStateNone': 'No password',
   'quickDeploy.pwStateSet': 'Password set',
+  'quickDeploy.pwStateMissingRequired': 'Required · no password set',
   'quickDeploy.qtyDecrease': 'One fewer',
   'quickDeploy.qtyIncrease': 'One more',
   'quickDeploy.labelUser': 'Username',
@@ -2508,7 +2529,7 @@ export const enCompute: Partial<Record<MessageKey, string>> = {
   'quickDeploy.labelRootPassword': 'root password',
   'quickDeploy.passwordPlaceholder': 'Set a password',
   'quickDeploy.generatePassword': 'Generate',
-  'quickDeploy.passwordHint': 'Leave empty to skip',
+  'quickDeploy.passwordHint': 'Required; use "Generate" to create a strong one',
   'quickDeploy.loginBatchShared': 'Shared by all {n} guests in this batch',
   'quickDeploy.showPassword': 'Show password',
   'quickDeploy.hidePassword': 'Hide password',

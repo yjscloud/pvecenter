@@ -51,7 +51,7 @@
    「创建虚拟机」或「创建容器」。
    ========================================================================== */
 
-import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { useLocation, useNavigate } from 'react-router';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
@@ -155,6 +155,19 @@ export const QUICK_SECTION_IDS = [
   'qd-config',
   'qd-network',
 ] as const;
+
+/**
+ * 分区内部的字段锚点（名称 / 密码 / 数量）。
+ *
+ * 校验失败要「定位到具体字段」而不是只滚到分区顶部：名称与密码同在一个
+ * 分区里，只滚到分区开头时密码框可能还在折叠区外，用户仍要自己找。
+ * 与 QUICK_SECTION_IDS 一样导出给向导复用。
+ */
+export const QUICK_FIELD_IDS = {
+  name: 'qd-field-name',
+  quantity: 'qd-field-quantity',
+  password: 'qd-field-password',
+} as const;
 
 /** GB → MB（规格里存 MB，界面上说 GB） */
 const gb = (mb: number) => Math.round(mb / 1024);
@@ -261,14 +274,19 @@ function blankNic(ipMode: IpMode = 'dhcp'): QuickNic {
   };
 }
 
-/** 批量命名的序号从 1 开始；``{i:02}`` 表示至少两位、不足补零 */
+/** 批量命名的序号从 1 开始；``[i:02]`` 表示至少两位、不足补零。
+    界面提示写的是方括号，模板默认值和旧草稿用的是花括号，两种都认：
+    只认一种会让照着提示输入的用户拿到带括号的字面名称。 */
 function expandName(pattern: string, base: string, index: number): string {
   return pattern
-    .replace(/\{name\}/g, base)
-    .replace(/\{i(?::(\d+))?\}/g, (_match, width: string | undefined) => {
-      const digits = Number(width || 0);
-      return digits > 0 ? String(index).padStart(digits, '0') : String(index);
-    })
+    .replace(/[\{\[]name[}\]]/g, base)
+    .replace(
+      /[\{\[]i(?::(\d+))?[}\]]/g,
+      (_match, width: string | undefined) => {
+        const digits = Number(width || 0);
+        return digits > 0 ? String(index).padStart(digits, '0') : String(index);
+      },
+    )
     .trim();
 }
 
@@ -1558,85 +1576,249 @@ export function QuickDeployForm({
   /** 有没有哪台被手改过：有才需要「重新按空闲地址填充」这个回头路 */
   const hasBatchIpEdits = Object.keys(batchIpEdits).length > 0;
 
-  const error = useMemo(() => {
-    if (!name.trim()) return t('quickDeploy.errName');
-    if (!Number.isInteger(quantity) || quantity < 1 || quantity > 50) {
-      return t('batchCreate.errQuantity');
+  /* ---- 必填校验 ----
+     一次收集**全部**缺失项，而不是遇到第一条就返回。
+     以前的写法只给出第一条错误：用户填了名称再点，才被告知还缺密码；补上密码
+     再点，才轮到规格；规格选完还要再点一次才知道镜像没选 —— 四次点击、四次
+     打回，每次还要自己在长表单里找是哪一项。
+
+     现在一次列全，并且每一项都带「锚点」（对应字段 / 分区）与「怎么补」的
+     引导，前端在提交时用它做逐项高亮与定位（见 submit 与 missing 渲染）。 */
+  type MissingField = {
+    /** 稳定键：只用于 React list 与高亮判定 */
+    key:
+      | 'name'
+      | 'password'
+      | 'spec'
+      | 'image'
+      | 'node'
+      | 'storage'
+      | 'ip'
+      | 'disk'
+      | 'quota'
+      | 'quantity';
+    /** 给人看的字段名（「实例名称」「初始密码」…） */
+    label: string;
+    /** 具体怎么补 */
+    message: string;
+    /** 要定位 / 高亮的 DOM 锚点：字段 id 或分区 id */
+    anchor: string;
+  };
+
+  const missingFields = useMemo<MissingField[]>(() => {
+    const items: MissingField[] = [];
+
+    /* 名称：批量时名称是模板，展开后逐台的最终名单也要有值 */
+    if (!name.trim()) {
+      items.push({
+        key: 'name',
+        label: t('quickDeploy.labelName'),
+        message: t('quickDeploy.missName'),
+        anchor: QUICK_FIELD_IDS.name,
+      });
+    } else if (quantity > 1 && batchNames.some((item) => !item)) {
+      /* 模板把唯一的 {i}/{name} 占位符都写掉了，展开出来是空名字 */
+      items.push({
+        key: 'name',
+        label: t('quickDeploy.labelName'),
+        message: t('quickDeploy.missNamePattern'),
+        anchor: QUICK_FIELD_IDS.name,
+      });
     }
-    if (quantity > 1) {
-      if (
-        batchNames.some((item) => !item) ||
-        new Set(batchNames).size !== batchNames.length
-      ) {
-        return t('batchCreate.errPattern');
-      }
-      /* 批量可以静态，但每台必须拿到不同地址：默认由池子预填、用户可逐台改，
-         所以这里校验最终名单 —— 空地址、格式不对、越界、撞网关或两台撞同一
-         地址都不放行。 */
-      if (primaryNic?.ipMode === 'static') {
-        if (!primaryNic.poolId) return t('quickDeploy.errBatchPool');
+
+    /* 初始密码：不给密码就建出来的机器，用户拿不到任何登录方式 */
+    if (!password.trim()) {
+      items.push({
+        key: 'password',
+        label: isVm
+          ? t('quickDeploy.labelPassword')
+          : t('quickDeploy.labelRootPassword'),
+        message: isVm
+          ? t('quickDeploy.missPasswordVm')
+          : t('quickDeploy.missPasswordCt'),
+        anchor: QUICK_FIELD_IDS.password,
+      });
+    }
+
+    /* 资源规格：没选模板就不存在「装不下」的问题，先只报「没选」 */
+    if (!spec) {
+      items.push({
+        key: 'spec',
+        label: t('quickDeploy.summarySpecKey'),
+        message: t('quickDeploy.missSpec'),
+        anchor: QUICK_SECTION_IDS[2],
+      });
+    } else if (isVm && requiredDiskGb && spec.disk < requiredDiskGb) {
+      items.push({
+        key: 'spec',
+        label: t('quickDeploy.summarySpecKey'),
+        message: t('quickDeploy.errSpecDiskSmall', {
+          required: requiredDiskGb,
+          selected: spec.disk,
+        }),
+        anchor: QUICK_SECTION_IDS[2],
+      });
+    }
+
+    /* 系统镜像：虚拟机是模板，容器是系统模板 —— 两者是同一个位置的两套来源 */
+    if (isVm && !templateRef) {
+      items.push({
+        key: 'image',
+        label: t('quickDeploy.sectionImage'),
+        message: t('quickDeploy.missImageVm'),
+        anchor: QUICK_SECTION_IDS[2],
+      });
+    }
+    if (!isVm && !osTemplate) {
+      items.push({
+        key: 'image',
+        label: t('quickDeploy.sectionImage'),
+        message: t('quickDeploy.missImageCt'),
+        anchor: QUICK_SECTION_IDS[2],
+      });
+    }
+
+    /* 部署位置 */
+    if (!node) {
+      items.push({
+        key: 'node',
+        label: t('quickDeploy.labelNode'),
+        message: t('quickDeploy.missNode'),
+        anchor: QUICK_SECTION_IDS[1],
+      });
+    }
+
+    if (storageNeeded && !storage) {
+      items.push({
+        key: 'storage',
+        label: t('quickDeploy.labelStorage'),
+        message: t('quickDeploy.missStorage'),
+        anchor: QUICK_SECTION_IDS[2],
+      });
+    }
+
+    /* 数据盘填了一半（容量空着、挂载点不合法 / 重复）：先拦，别把 0G 的盘
+       发给后端。换节点后原来的存储可能不在新节点上，同样当场拦下。 */
+    if (diskStorageMissing(extraDisks, diskStorages)) {
+      items.push({
+        key: 'disk',
+        label: t('quickDeploy.summaryDisks'),
+        message: t('quickDeploy.errDiskStorage'),
+        anchor: QUICK_SECTION_IDS[2],
+      });
+    } else if (extraDiskInvalid(extraDisks, isVm ? 'qemu' : 'lxc')) {
+      items.push({
+        key: 'disk',
+        label: t('quickDeploy.summaryDisks'),
+        message: t('quickDeploy.errDiskInvalid'),
+        anchor: QUICK_SECTION_IDS[2],
+      });
+    }
+
+    /* 数量本身不合法时，后面的「逐台地址」「额度」判断都没有意义 */
+    if (!Number.isInteger(quantity) || quantity < 1 || quantity > 50) {
+      items.push({
+        key: 'quantity',
+        label: t('batchCreate.quantity'),
+        message: t('batchCreate.errQuantity'),
+        anchor: QUICK_FIELD_IDS.quantity,
+      });
+      return items;
+    }
+
+    /* 批量命名展开后的名字必须互不相同，否则 PVE 侧会撞名 */
+    if (
+      quantity > 1 &&
+      new Set(batchNames).size !== batchNames.length
+    ) {
+      items.push({
+        key: 'name',
+        label: t('quickDeploy.labelName'),
+        message: t('batchCreate.errPattern'),
+        anchor: QUICK_FIELD_IDS.name,
+      });
+    }
+
+    /* 静态地址：批量逐台校验，单台看主网卡那一个 */
+    if (quantity > 1 && primaryNic?.ipMode === 'static') {
+      if (!primaryNic.poolId) {
+        items.push({
+          key: 'ip',
+          label: t('quickDeploy.sectionNetwork'),
+          message: t('quickDeploy.errBatchPool'),
+          anchor: QUICK_SECTION_IDS[3],
+        });
+      } else {
         for (let i = 0; i < quantity; i += 1) {
           const problem = batchIpRowError(i);
           if (problem) {
             const who =
               batchNames[i] || t('quickDeploy.batchIpGuest', { n: i + 1 });
-            return t('quickDeploy.batchIpErrorFor', { who, problem });
+            items.push({
+              key: 'ip',
+              label: t('quickDeploy.sectionNetwork'),
+              message: t('quickDeploy.batchIpErrorFor', { who, problem }),
+              anchor: QUICK_SECTION_IDS[3],
+            });
+            break;
           }
         }
       }
-      const remaining = quota?.remaining;
-      if (remaining !== null && remaining !== undefined && quantity > remaining) {
-        return t('batchCreate.errQuota', { n: remaining });
+    } else if (!batchStatic && primaryNic?.ipMode === 'static') {
+      if (!primaryNic.ip.trim()) {
+        items.push({
+          key: 'ip',
+          label: t('quickDeploy.sectionNetwork'),
+          message: t('quickDeploy.errStaticIpUnavailable'),
+          anchor: QUICK_SECTION_IDS[3],
+        });
+      } else {
+        const problem = singleIpProblem(primaryNic.ip);
+        if (problem) {
+          items.push({
+            key: 'ip',
+            label: t('quickDeploy.sectionNetwork'),
+            message: problem,
+            anchor: QUICK_SECTION_IDS[3],
+          });
+        }
       }
     }
-    if (!spec) return t('quickDeploy.errSpec');
-    /* 规格盘 < 模板系统盘：装不下。规格行已经禁用，这里兜住残留状态与批量路径。 */
-    if (isVm && requiredDiskGb && spec.disk < requiredDiskGb) {
-      return t('quickDeploy.errSpecDiskSmall', {
-        required: requiredDiskGb,
-        selected: spec.disk,
+
+    /* 额度：台数超了与规格超了是两种不同的补救动作，分开说 */
+    const remaining = quota?.remaining;
+    if (quantity > 1 && remaining !== null && remaining !== undefined && quantity > remaining) {
+      items.push({
+        key: 'quota',
+        label: t('quickDeploy.labelQuantityQuota'),
+        message: t('batchCreate.errQuota', { n: remaining }),
+        anchor: QUICK_FIELD_IDS.quantity,
       });
     }
-    if (!node) return t('quickDeploy.errNode');
-    if (isVm && !templateRef) return t('quickDeploy.errTemplate');
-    if (!isVm && !osTemplate) return t('quickDeploy.errOsTemplate');
-    if (storageNeeded && !storage) return t('quickDeploy.errStorage');
-    /* 换节点后原来的存储可能不在新节点上：数据盘指向一个不存在的池子时
-       当场拦下，别等后端在建机中途失败。 */
-    if (diskStorageMissing(extraDisks, diskStorages)) {
-      return t('quickDeploy.errDiskStorage');
-    }
-    /* 数据盘填了一半（容量空着、挂载点不合法 / 重复）：同样先拦，别把 0G 的盘
-       发给后端。 */
-    if (extraDiskInvalid(extraDisks, isVm ? 'qemu' : 'lxc')) {
-      return t('quickDeploy.errDiskInvalid');
-    }
-    /* 静态：地址可以手改，空地址 / 格式不对 / 撞网关 / 越界都不放行 ——
-       不能把空地址按 DHCP 悄悄提交。批量走的是逐台地址卡，上面已经逐台
-       校验过，这里不能再看主网卡那一个地址 —— 池子一个空闲都没有、用户却
-       手填了 N 个合法地址时，这条会误拦。 */
-    if (!batchStatic && primaryNic?.ipMode === 'static') {
-      if (!primaryNic.ip.trim()) return t('quickDeploy.errStaticIpUnavailable');
-      const problem = singleIpProblem(primaryNic.ip);
-      if (problem) return problem;
-    }
     if (quotaBlocked) {
-      return quotaOver.length
-        ? t('quickDeploy.errQuotaSpec')
-        : t('quickDeploy.errQuota', {
-            label: quota?.label ?? t('quickDeploy.quotaFallback'),
-          });
+      items.push({
+        key: 'quota',
+        label: t('quickDeploy.summarySpecKey'),
+        message: quotaOver.length
+          ? t('quickDeploy.errQuotaSpec')
+          : t('quickDeploy.errQuota', {
+              label: quota?.label ?? t('quickDeploy.quotaFallback'),
+            }),
+        anchor: QUICK_SECTION_IDS[2],
+      });
     }
-    return '';
+
+    return items;
   }, [
     name,
+    password,
+    isVm,
     quantity,
     namePattern,
     batchNames,
     spec,
     nics,
     node,
-    isVm,
     requiredDiskGb,
     templateRef,
     osTemplate,
@@ -1656,14 +1838,59 @@ export function QuickDeployForm({
     t,
   ]);
 
+  /** 提交过一次之后才高亮：一开始就把所有必填项标红，像在指责用户没填 */
+  const [showMissing, setShowMissing] = useState(false);
+  /** 被点开的缺失项（点清单里的某一项时高亮对应字段） */
+  const missingKeys = useMemo(
+    () => new Set(missingFields.map((item) => item.key)),
+    [missingFields],
+  );
+  /** 当前被清单点中的那一项：只高亮它一个，避免整页到处闪 */
+  const [focusedMissing, setFocusedMissing] = useState<string>('');
+
+  /**
+   * 滚到某个缺失项并短暂高亮它。
+   *
+   * 两件事一起做，用户在长表单里才不会「被丢在页面顶部自己找」：
+   *   1. `scrollIntoView` 把它带到视野中央；
+   *   2. 加一个短暂的 `is-attention` class（见 create-page.css），2 秒后摘掉 ——
+   *      只靠滚动不足以让人认出是哪一个，尤其是名称、密码这种同一分区里的
+   *      相邻字段。
+   */
+  const focusMissing = useCallback((field: MissingField) => {
+    setFocusedMissing(field.key);
+    const node = document.getElementById(field.anchor);
+    if (!node) return;
+    /* 收起的分区会先展开（调用方已 setPlaceOpen），等一帧再滚，否则滚的是
+       展开前的高度 */
+    window.requestAnimationFrame(() => {
+      const target = document.getElementById(field.anchor);
+      if (!target) return;
+      target.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      target.classList.add('is-attention');
+      window.setTimeout(() => target.classList.remove('is-attention'), 2000);
+      /* 能聚焦的就聚焦：键盘用户可以直接开始输入 */
+      const input = target.matches('input, select, textarea')
+        ? target
+        : target.querySelector<HTMLElement>('input, select, textarea');
+      input?.focus({ preventScroll: true });
+    });
+  }, []);
+
   const submit = async () => {
     if (!canCreate) return;
-    /* 校验没过：先把收起的位置选择展开，再让用户看到是哪一项 ——
-       否则「按钮就在眼前、点了却什么也没发生」比直接报错更难受。 */
-    if (!spec || error) {
+    /* 校验没过：把这次要补的项摆出来，再滚到第一项并高亮。
+       以前这里只 setPlaceOpen(true) 就返回 —— 「按钮就在眼前、点了却什么也
+       没发生」，而且不说是哪一项没填。 */
+    if (missingFields.length) {
+      setShowMissing(true);
       setPlaceOpen(true);
+      focusMissing(missingFields[0]);
       return;
     }
+    /* 上面已保证没有缺失项（缺规格 / 缺镜像都在 missingFields 里），这里只是
+       让类型收窄：spec 在整段 payload 组装里都要用。 */
+    if (!spec) return;
     setBusy(true);
     try {
       /* 静态时补 /24（云镜像默认掩码），网关留空就交给 DHCP/RA —— 后端对空
@@ -2237,9 +2464,12 @@ export function QuickDeployForm({
           <dt>{t('quickDeploy.loginBlockTitle')}</dt>
           <dd>
             {isVm ? ciUser || 'root' : 'root'} ·{' '}
-            {password
-              ? t('vmCreate.ciPasswordSet')
-              : t('vmCreate.ciPasswordUnset')}
+            {/* 密码是必填项：没填时用警示色，别让汇总看起来「一切就绪」 */}
+            <span className={password ? undefined : 'quick-place-missing'}>
+              {password
+                ? t('vmCreate.ciPasswordSet')
+                : t('quickDeploy.pwStateMissingRequired')}
+            </span>
           </dd>
         </div>
       </dl>
@@ -2248,8 +2478,37 @@ export function QuickDeployForm({
 
   const orderActions = (
     <>
-      {error ? (
-        <div className="field-message text-danger">{error}</div>
+      {/* 校验清单：点过「创建」才出现，一次列全所有还缺的必填项。
+          每条都能点 —— 点了滚到对应字段并高亮，用户不必自己在长表单里找。
+          只显示第一条（旧行为）时，用户要「补一项 → 再点 → 再被打回」来回
+          好几轮，每次都还得自己定位。 */}
+      {showMissing && missingFields.length ? (
+        <div className="quick-missing" role="alert">
+          <div className="quick-missing-title">
+            {t('quickDeploy.missingTitle', { n: missingFields.length })}
+          </div>
+          <ul className="quick-missing-list">
+            {missingFields.map((field) => (
+              <li key={`${field.key}-${field.label}`}>
+                <button
+                  type="button"
+                  className={`quick-missing-item${
+                    focusedMissing === field.key ? ' is-focus' : ''
+                  }`}
+                  onClick={() => focusMissing(field)}
+                  /* 让「点它做什么」可被读屏念出来 */
+                  title={t('quickDeploy.missingJump')}
+                >
+                  <span className="quick-missing-label">{field.label}</span>
+                  <span className="quick-missing-text">{field.message}</span>
+                  <span className="quick-missing-jump" aria-hidden="true">
+                    {t('quickDeploy.missingJumpAction')}
+                  </span>
+                </button>
+              </li>
+            ))}
+          </ul>
+        </div>
       ) : null}
       <Button
         variant="primary"
@@ -2374,8 +2633,15 @@ export function QuickDeployForm({
                 <Input
                   label={t('quickDeploy.labelName')}
                   required
+                  id={QUICK_FIELD_IDS.name}
                   value={name}
                   onChange={(e) => setName(e.target.value)}
+                  /* 点过创建之后才报：见 showMissing 的说明 */
+                  error={
+                    showMissing && missingKeys.has('name')
+                      ? t('quickDeploy.missName')
+                      : undefined
+                  }
                   placeholder={
                     isVm
                       ? t('quickDeploy.namePlaceholderVm')
@@ -2384,10 +2650,16 @@ export function QuickDeployForm({
                 />
                 <Input
                   label={t('batchCreate.quantity')}
+                  id={QUICK_FIELD_IDS.quantity}
                   type="number"
                   min={1}
                   max={50}
                   value={quantity}
+                  error={
+                    showMissing && missingKeys.has('quantity')
+                      ? t('batchCreate.errQuantity')
+                      : undefined
+                  }
                   onChange={(e) => {
                     const next = Number(e.target.value);
                     setQuantity(Number.isFinite(next) ? Math.floor(next) : 1);
@@ -2489,6 +2761,8 @@ export function QuickDeployForm({
                       ? t('quickDeploy.labelPassword')
                       : t('quickDeploy.labelRootPassword')
                   }
+                  required
+                  id={QUICK_FIELD_IDS.password}
                   labelExtra={
                     <button
                       type="button"
@@ -2503,7 +2777,20 @@ export function QuickDeployForm({
                   onChange={(e) => setPassword(e.target.value)}
                   autoComplete="new-password"
                   placeholder={t('quickDeploy.passwordPlaceholder')}
-                  aria-describedby={`${loginGroupId}-hint`}
+                  /* 错误优先于 hint：两者同时显示会让这段变两行，且
+                     aria-describedby 指向两个 id 时读屏会重复念 */
+                  error={
+                    showMissing && missingKeys.has('password')
+                      ? isVm
+                        ? t('quickDeploy.missPasswordVm')
+                        : t('quickDeploy.missPasswordCt')
+                      : undefined
+                  }
+                  aria-describedby={
+                    showMissing && missingKeys.has('password')
+                      ? undefined
+                      : `${loginGroupId}-hint`
+                  }
                   suffix={
                     <IconButton
                       label={

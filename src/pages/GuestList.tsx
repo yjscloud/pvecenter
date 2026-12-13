@@ -191,6 +191,23 @@ const EXPORT_SELECTED_MAX = 10_000;
    让下面的 guestRows memo 每帧重算整页。容器页与没有操作时都复用它。 */
 const NO_OPERATIONS: GuestOperation[] = [];
 
+/* 「创建中」占位行在操作态撤掉之后还要留多久（毫秒）。
+ *
+ * 为什么需要这段保留期：后端判「创建做完」用的是 ``status/current``（实时，
+ * 见 app/guest_ops._guest_settled），而列表数据来自 ``/cluster/resources``，
+ * 它有十几秒的缓存延迟。两者之间就有一段空窗 —— 操作态已经撤了、列表里还
+ * 没这台机器，于是占位行先消失、真实行还没到，整行凭空闪没；列表的轮询间隔
+ * 可能是 30 秒甚至被用户关掉，用户就只能手动刷新（这正是用户报的现象）。
+ *
+ * 所以占位行一旦出现过就记住它，直到真实行真的出现在结果集里为止。上限取
+ * 30 秒：够盖住资源视图的延迟（实测十几秒），又短到创建失败时不会长时间挂
+ * 一个假的「创建中」。
+ */
+const PLACEHOLDER_GRACE_MS = 30_000;
+
+/** 记住出现过的占位行：键 → { 行数据, 最晚保留到何时 } */
+type PlaceholderMemory = Map<string, { row: VmSummary; until: number }>;
+
 /** 列表要有两种：虚拟机（qemu）/ 容器（lxc） */
 export type GuestKind = 'qemu' | 'lxc';
 
@@ -804,6 +821,18 @@ export function GuestListPage({ kind }: { kind: GuestKind }) {
   const [lastActionAt, setLastActionAt] = useState(0);
   const markAction = useCallback(() => setLastActionAt(Date.now()), []);
 
+  /* 占位行的记忆（见 PLACEHOLDER_GRACE_MS）：键 → { 行数据, 最晚保留到何时 }。
+     用 ref 而不是 state：它只是渲染期的一本账，改动它本身不该触发重渲染 ——
+     重渲染由数据查询驱动。 */
+  const placeholderMemory = useRef<PlaceholderMemory>(new Map());
+
+  /* 还在等真实行就位的截止时刻。
+     占位行摆着的时候，列表按 3 秒快刷（而不是等「数据刷新间隔」，那可能是
+     30 秒、甚至被用户关掉）：资源视图一出现这台机器，占位行就被真实行替掉，
+     空窗只有几秒。没有这一条，占位行能撑住画面，却要等下一轮轮询才换成
+     真实数据。 */
+  const awaitingRealRowsUntil = useRef(0);
+
   /* 服务端分页：页大小跟「设置 → 列表每页条数」的默认值走；翻页不再由前端
      对已加载数组切片，总数以后端 X-Total-Count 为准。 */
   const [page, setPage] = useState(1);
@@ -915,7 +944,14 @@ export function GuestListPage({ kind }: { kind: GuestKind }) {
     /* IP 列现在读后端的落库快照（后台作业预热，见 app.inspection），请求本身
        已经很便宜；间隔由「数据刷新间隔」定，列表要的是「状态大致是新的」。 */
     enabled: pveReady,
-    refetchInterval: pveReady ? refresh : false,
+    /* 有占位行在等真实行时按 3 秒快刷（见 awaitingRealRowsUntil）：
+       ``/cluster/resources`` 比 ``status/current`` 慢十几秒，那段空窗里占位行
+       是在替真实行撑画面 —— 越快换上真实数据，用户越看不到任何跳变。
+       用函数形式：react-query 每次评估时才读，读得到占位行刚写下的截止时刻。 */
+    refetchInterval: () => {
+      if (!pveReady) return false;
+      return Date.now() < awaitingRealRowsUntil.current ? 3_000 : refresh;
+    },
     /* 切回标签页时立刻对一次账。全局默认是关的（见 main.tsx），而这里的轮询
        可能被「数据刷新间隔」拉到 30 秒、甚至被用户关掉 —— 用户切回来第一眼
        看到的必须是真实状态，而不是几分钟前那一份。 */
@@ -1176,6 +1212,9 @@ export function GuestListPage({ kind }: { kind: GuestKind }) {
     return map;
   }, [operations]);
 
+  /* 出现过的「创建中」占位行（见 PLACEHOLDER_GRACE_MS）。
+     记账用的 ref 声明在数据查询之前（见 placeholderMemory）。 */
+
   /* 清单 + 实时读数 + 操作态 + 创建中占位行。
      只替换真的变了的那几行，其余保持原对象引用 —— 表格的行是 memo 的，
      引用不变就不会白白重渲染一遍整页。断线时原样用轮询数据。 */
@@ -1255,6 +1294,7 @@ export function GuestListPage({ kind }: { kind: GuestKind }) {
       !appliedSearch &&
       ownerFilter === 'all' &&
       !starredOnly;
+    const livePlaceholders: VmSummary[] = [];
     if (showPending && operations.length) {
       const seen = new Set(rows.map(keyOf));
       pending = operations.filter(
@@ -1268,8 +1308,8 @@ export function GuestListPage({ kind }: { kind: GuestKind }) {
           (!connFilter || (op.connection_id ?? '') === connFilter) &&
           (!nodeFilter || op.node === nodeFilter),
       );
-      if (pending.length) {
-        const placeholders: VmSummary[] = pending.map((op) => ({
+      for (const op of pending) {
+        livePlaceholders.push({
           node: op.node,
           connection_id: op.connection_id,
           connection_name: op.connection_name,
@@ -1281,17 +1321,67 @@ export function GuestListPage({ kind }: { kind: GuestKind }) {
           created: Math.round(op.started_at) || null,
           operation: 'creating',
           operation_started_at: op.started_at,
-        }));
-        rows = [...placeholders, ...rows];
+        });
       }
     }
 
-    return { guestRows: rows, pendingCount: pending.length };
+    /* 记账：刚出现的占位行记进记忆；真实行已经出现的（在任何位置，不限于第
+       一页）立刻忘掉 —— 那说明资源视图已经对上了，占位行不再需要。 */
+    const memory = placeholderMemory.current;
+    const presentKeys = new Set(rows.map(keyOf));
+    for (const key of [...memory.keys()]) {
+      if (presentKeys.has(key)) memory.delete(key);
+    }
+    if (livePlaceholders.length) {
+      const now = Date.now();
+      for (const row of livePlaceholders) {
+        memory.set(keyOf(row), {
+          row,
+          until: now + PLACEHOLDER_GRACE_MS,
+        });
+      }
+    }
+
+    /* 操作态撤了、真实行还没到：把记忆里的占位行继续摆出来，盖住那段空窗。
+       这是「创建完成后整行闪没、要手动刷新才回来」的直接解法。 */
+    const carried: VmSummary[] = [];
+    if (showPending) {
+      const now = Date.now();
+      for (const [key, entry] of memory) {
+        if (presentKeys.has(key)) continue;
+        if (entry.until <= now) {
+          memory.delete(key);
+          continue;
+        }
+        /* 已经出现在 livePlaceholders 里的不要加两遍 */
+        if (livePlaceholders.some((row) => keyOf(row) === key)) continue;
+        /* 换了筛选范围（连接 / 节点）就别再摆不属于当前视图的行 */
+        if (connFilter && (entry.row.connection_id ?? '') !== connFilter) continue;
+        if (nodeFilter && entry.row.node !== nodeFilter) continue;
+        carried.push(entry.row);
+      }
+    }
+
+    if (livePlaceholders.length || carried.length) {
+      rows = [...livePlaceholders, ...carried, ...rows];
+      /* 有占位行在等真实行：让列表按 3 秒快刷（见 awaitingRealRowsUntil） */
+      awaitingRealRowsUntil.current = Date.now() + PLACEHOLDER_GRACE_MS;
+    } else if (memory.size === 0 && !livePlaceholders.length) {
+      /* 没有任何占位行要等（也说明创建已完成 / 记录已过期）：恢复正常轮询间隔。
+         只在记忆也空时清，避免「这轮因筛选没摆出来」把快刷误关掉。 */
+      awaitingRealRowsUntil.current = 0;
+    }
+
+    return {
+      guestRows: rows,
+      pendingCount: livePlaceholders.length + carried.length,
+    };
   }, [
     guestsQuery.data,
     live,
     operations,
     operationsByKey,
+    placeholderMemory,
     isLxc,
     page,
     statusFilter,

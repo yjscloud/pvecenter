@@ -2534,6 +2534,107 @@
   gap: 10px 16px;
 }
 
+/* ---- 创建前校验清单 ----
+   点「创建」时若还有必填项没填，在按钮上方一次列全：每条是「字段名 + 怎么补」，
+   整条可点，点了会滚到对应字段并高亮（见 QuickDeployForm 的 focusMissing）。
+   为什么不用一条红字：用户往往同时缺两三项，逐条打回意味着「补一项 → 再点 →
+   再被打回」，每次还得自己在长表单里找是哪一项。 */
+.quick-missing {
+  padding: 10px 12px;
+  border: 1px solid var(--danger-dim);
+  border-radius: var(--radius-sm);
+  background: var(--danger-dim);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.quick-missing-title {
+  font-size: var(--font-size-xs);
+  font-weight: var(--font-weight-semibold);
+  color: var(--danger);
+}
+
+.quick-missing-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+/* 整条是按钮：目标区域够大，手机上也好点 */
+.quick-missing-item {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  width: 100%;
+  padding: 4px 6px;
+  border: 1px solid transparent;
+  border-radius: var(--radius-xs, 4px);
+  background: none;
+  color: var(--text-secondary);
+  font-family: inherit;
+  font-size: var(--font-size-xs);
+  line-height: 1.5;
+  text-align: left;
+  cursor: pointer;
+  transition: background-color 0.12s ease, border-color 0.12s ease;
+}
+
+.quick-missing-item:hover,
+.quick-missing-item.is-focus {
+  border-color: var(--danger-dim);
+  background: var(--bg-base);
+}
+
+.quick-missing-label {
+  flex: none;
+  font-weight: var(--font-weight-semibold);
+  color: var(--text-primary);
+}
+
+/* 说明文字可以换行：这一列的宽度本来就窄 */
+.quick-missing-text {
+  flex: 1 1 auto;
+  min-width: 0;
+  color: var(--danger);
+  word-break: break-word;
+}
+
+.quick-missing-jump {
+  flex: none;
+  color: var(--accent);
+  font-weight: var(--font-weight-semibold);
+  white-space: nowrap;
+}
+
+/* 被定位到的字段闪一下：只靠滚动，用户未必看得出是哪一个 —— 名称与密码
+   就挨在一起，整块滚到视野里仍然分不清该填哪个 */
+.is-attention {
+  animation: quick-attention 2s ease-out 1;
+  border-radius: var(--radius-sm);
+}
+
+@keyframes quick-attention {
+  0%,
+  60% {
+    box-shadow: 0 0 0 3px var(--danger-dim);
+  }
+  100% {
+    box-shadow: 0 0 0 0 transparent;
+  }
+}
+
+/* 减少动效偏好：不做脉冲，只留一个静态描边提示 */
+@media (prefers-reduced-motion: reduce) {
+  .is-attention {
+    animation: none;
+    box-shadow: 0 0 0 3px var(--danger-dim);
+  }
+}
+
 /* 密码标签右侧的「自动生成」：小号链接按钮，不抢字段本身的注意力 */
 .quick-login-generate {
   flex: none;
