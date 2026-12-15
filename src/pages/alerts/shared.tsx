@@ -356,11 +356,12 @@ export const TPL_DOMAINS = [
 ] as const;
 export type TplDomain = (typeof TPL_DOMAINS)[number];
 
-/** 非指标来源族：端口 / SSH、备份与平台、额度与根因。 */
+/** 非指标来源族：端口 / SSH、备份与平台、额度与根因、frps 网关。 */
 export const TPL_SOURCE_FAMILIES = [
   "source_security",
   "source_platform",
   "source_quota",
+  "source_frp",
 ] as const;
 export type TplSourceFamily = (typeof TPL_SOURCE_FAMILIES)[number];
 
@@ -443,6 +444,7 @@ export const TPL_TAB_KEYS: Record<TplTab, MessageKey> = {  mem: "alerts.tplTab.m
   source_security: "alerts.tplTab.sourceSecurity",
   source_platform: "alerts.tplTab.sourcePlatform",
   source_quota: "alerts.tplTab.sourceQuota",
+  source_frp: "alerts.tplTab.sourceFrp",
   recovery: "alerts.tplTab.recovery",
 };
 export const TPL_MAIL_GUIDE_KEYS: Record<TplTab, MessageKey> = {
@@ -458,6 +460,7 @@ export const TPL_MAIL_GUIDE_KEYS: Record<TplTab, MessageKey> = {
   source_security: "alerts.templateGuideMail.sourceSecurity",
   source_platform: "alerts.templateGuideMail.sourcePlatform",
   source_quota: "alerts.templateGuideMail.sourceQuota",
+  source_frp: "alerts.templateGuideMail.sourceFrp",
   recovery: "alerts.templateGuideMail.recovery",
 };
 export const TPL_FEISHU_GUIDE_KEYS: Record<TplTab, MessageKey> = {
@@ -473,6 +476,7 @@ export const TPL_FEISHU_GUIDE_KEYS: Record<TplTab, MessageKey> = {
   source_security: "alerts.templateGuideFeishu.sourceSecurity",
   source_platform: "alerts.templateGuideFeishu.sourcePlatform",
   source_quota: "alerts.templateGuideFeishu.sourceQuota",
+  source_frp: "alerts.templateGuideFeishu.sourceFrp",
   recovery: "alerts.templateGuideFeishu.recovery",
 };
 

@@ -651,6 +651,10 @@ PROXY_RETENTION = 72 * 3_600
 METRICS_RETENTION = 7 * 86_400
 #: 单台服务端一次最多记多少条代理：极端情况下（几千条规则）截断，保住写入量。
 PROXY_MAX_PER_SERVER = 400
+#: 倍数展示封顶：超过这个倍数，通知里写「≥100×」。
+#: 放大后的倍数（实测见过 17024×）不说明问题，写出来只会让人以为监控坏了；
+#: 真正有意义的是绝对速率与增量，倍数只用来提示「确实反常」。
+RATIO_DISPLAY_CAP = 100.0
 
 
 def _step() -> int:
@@ -1419,12 +1423,26 @@ async def proxy_spikes(
     *,
     threshold: float = 3.0,
     floor: int = 64 * 1_024,
+    min_baseline: int = 16 * 1_024,
+    min_delta: int = 512 * 1_024,
     window: int = 900,
 ) -> List[Dict[str, Any]]:
     """代理级流量突增：近 15 分钟速率 ≥ 昨日同时段 3 倍且 ≥ 64 KB/s。
 
     基线取「24 小时前的同一个窗口」，而不是全天均值 —— 白天和凌晨的流量差
     一个数量级，用全天均值做基线，每天上午都会误报一轮。
+
+    倍数只是必要条件之一，还得过 ``min_baseline`` / ``min_delta`` 两道门槛：
+
+    * ``min_baseline``：昨日基线本身太小时，倍数没有意义。实测过一条代理昨日
+      同时段只有 3 个采样点、其中 2 个是 0，均值 1 KB/s，于是今天正常的
+      17 MB/s 被算成「17024 倍」—— 数字吓人，结论却什么也没说明。
+      基线低于这个量级一律不确认倍数（等价于「昨天没业务」）。
+    * ``min_delta``：绝对增量太小也一样。半夜 2 KB/s → 90 KB/s 是 45 倍，
+      但没有任何处置价值，报了只会让人把这类告警当背景噪音。
+
+    返回项的 ``ratio`` 同时带上 ``ratio_capped``：调用方拿它渲染「≥100×」，
+    避免把 17024 这种放大后的数字当成结论写进通知。
     """
     checked = int(now if now is not None else time.time())
     sql = (
@@ -1455,8 +1473,11 @@ async def proxy_spikes(
         for direction, field in (("in", "rate_in"), ("out", "rate_out")):
             rate = float(row.get(field) or 0)
             ref = float(base.get(field) or 0)
-            if ref <= 0 or rate < floor or rate < ref * threshold:
+            if ref < min_baseline or rate < floor or rate < ref * threshold:
                 continue
+            if rate - ref < min_delta:
+                continue
+            ratio = rate / ref
             out.append(
                 {
                     "server_id": key[0],
@@ -1464,7 +1485,11 @@ async def proxy_spikes(
                     "direction": direction,
                     "rate": round(rate),
                     "baseline": round(ref),
-                    "ratio": round(rate / ref, 1),
+                    "delta": round(rate - ref),
+                    "ratio": round(ratio, 1),
+                    # 展示用：超过 100 倍就写「≥100×」，不把 17024 当结论
+                    "ratio_capped": round(min(ratio, RATIO_DISPLAY_CAP), 1),
+                    "ratio_overflow": ratio > RATIO_DISPLAY_CAP,
                 }
             )
     out.sort(key=lambda item: item["rate"], reverse=True)

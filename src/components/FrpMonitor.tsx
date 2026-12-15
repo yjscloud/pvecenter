@@ -1587,7 +1587,8 @@ export function FrpMonitor({
                             {item.direction === 'in'
                               ? t('frp.monitorSpikeIn')
                               : t('frp.monitorSpikeOut')}{' '}
-                            {item.ratio}×
+                            {/* 倍数封顶：17024× 这种放大后的数字不该出现在界面上 */}
+                            {item.ratio_overflow ? '≥100×' : `${item.ratio}×`}
                           </strong>
                           <em>
                             {t('frp.monitorSpikeDetail', {

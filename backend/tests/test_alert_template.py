@@ -308,6 +308,93 @@ def test_dispatch_uses_template_for_mail_and_feishu(db, monkeypatch) -> None:
     assert out_card["elements"][-1]["tag"] == "note", "页脚的触发时间不该被模板吃掉"
 
 
+def test_card_body_divider_splits_elements() -> None:
+    """模板里独占一行的 --- 切成卡片分隔线，正文不再糊成一整块。
+
+    只替换正文时整段是一个 div：主数字、事实、建议挤在一起，卡片看着像
+    没排版的文字。分段标记让用户能把「结论 / 事实 / 建议」拉开，而且不需要
+    懂卡片 JSON。
+    """
+    card = {"header": {"title": "t"}, "elements": [{"tag": "note", "elements": []}]}
+    out = alerting._apply_card_body(
+        card,
+        "**17.4 MB/s 下行**　代理流量突增\n---\n代理 pve3_http_nas 的流量达到 17.4 MB/s。\n---\n**建议**　确认是预期业务。",
+    )
+    tags = [item["tag"] for item in out["elements"]]
+    assert tags == ["div", "hr", "div", "hr", "div", "note"]
+    assert out["elements"][2]["text"]["content"].startswith("代理 pve3_http_nas")
+    assert out["elements"][-1]["tag"] == "note", "页脚的触发时间不能被分隔线逻辑吃掉"
+
+
+def test_card_body_field_lines_become_two_columns() -> None:
+    """连续几行「键 :: 值」合并成一块两列 fields，标签灰、值加粗。
+
+    竖排的「服务端：xxx」标签长短不一、冒号对不齐，手机上还要多滑两屏。
+    fields 是飞书原生两列布局：宽屏并排、窄屏堆叠，正好覆盖「不同终端都要
+    好读」，而且是卡片 1.0 就有的结构，不会像 column_set 那样老客户端整块不渲染。
+    """
+    card = {"header": {"title": "t"}, "elements": [{"tag": "note", "elements": []}]}
+    out = alerting._apply_card_body(
+        card,
+        "事实一行\n---\n服务端 :: 腾讯云 frps 节点\n告警规则 :: frps 网关与运行状态",
+    )
+    tags = [item["tag"] for item in out["elements"]]
+    assert tags == ["div", "hr", "div", "note"]
+
+    block = out["elements"][2]
+    assert len(block["fields"]) == 2
+    name_cell = block["fields"][0]["text"]["content"]
+    assert "<font color='grey'>服务端</font>" in name_cell
+    assert "**腾讯云 frps 节点**" in name_cell
+    assert block["fields"][0]["is_short"] is True
+
+
+def test_card_body_single_colon_is_not_a_field() -> None:
+    """只有一个冒号的是普通句子：「服务端：xxx」不能被拆成两列字段块。"""
+    card = {"header": {"title": "t"}, "elements": [{"tag": "note", "elements": []}]}
+    out = alerting._apply_card_body(card, "服务端：腾讯云 frps 节点")
+    assert [item["tag"] for item in out["elements"]] == ["div", "note"]
+    assert "fields" not in out["elements"][0]
+    assert out["elements"][0]["text"]["content"] == "服务端：腾讯云 frps 节点"
+
+
+def test_frp_card_header_shows_severity_text() -> None:
+    """严重级别要同时给颜色和文字：红 / 橙在截图转灰、色弱场景下分不出来。"""
+    from app import frpalerts
+
+    critical = frpalerts.build_frp_card(
+        severity="critical", title="t", subtitle="网关离线",
+        advice="", now=0, note_hint="h",
+    )
+    assert critical["header"]["template"] == "red"
+    assert "网关离线" in critical["header"]["subtitle"]["content"]
+
+    major = frpalerts.build_frp_card(
+        severity="major", title="t", subtitle="代理流量突增",
+        advice="", now=0, note_hint="h",
+    )
+    assert major["header"]["template"] == "orange"
+    assert major["header"]["subtitle"]["content"] != critical["header"]["subtitle"]["content"]
+
+
+def test_card_body_without_divider_stays_one_block() -> None:
+    """没写 --- 时行为与升级前一致：仍然是单独一块 div。"""
+    card = {"header": {"title": "t"}, "elements": [{"tag": "note", "elements": []}]}
+    out = alerting._apply_card_body(card, "第一行\n第二行")
+    assert [item["tag"] for item in out["elements"]] == ["div", "note"]
+    assert out["elements"][0]["text"]["content"] == "第一行\n第二行"
+
+
+def test_frp_headline_is_readable_standalone() -> None:
+    """frp 首行的主数字要能独立成句，不能只是「3 次」这种离开表格读不懂的值。"""
+    from app import frpalerts
+
+    assert frpalerts.headline_for(frpalerts.METRIC_CERT, 9) == "证书还剩 9 天"
+    assert frpalerts.headline_for(frpalerts.METRIC_OFFLINE, 3) == "连续 3 次探测失败"
+    spike = frpalerts.headline_for(frpalerts.METRIC_SPIKE, 18_200_000, extra="下行")
+    assert spike == "17.4 MB/s 下行"
+
+
 def test_preview_uses_editing_config(db, monkeypatch) -> None:
     """「发送测试」用**编辑中**（还没保存）的模板，变量要换样例值。"""
     sent: List[Any] = []
@@ -417,7 +504,11 @@ def test_overview_exposes_builtin_copy(api) -> None:
 
 
 def test_builtin_copy_covers_every_template_section() -> None:
-    """每个分类都有内置文案（含来源族的飞书正文），预览与实发共用一份。"""
+    """每个分类都有内置文案：邮件正文与飞书正文都要能直接用。
+
+    ``source_frp`` 过去飞书留空（靠 ``build_frp_card`` 的结构），现在两栏都有
+    内置模板，模板页可以就地改。
+    """
     catalog = alerting.builtin_catalog()
     assert set(catalog) == {"zh", "en"}
     expected = {
@@ -659,8 +750,15 @@ def test_template_section_resolution_order() -> None:
     assert alerting._template_section(sections, "swap") == "性能域"
     # 没有指标上下文时按来源族（端口 / SSH）
     assert alerting._template_section(sections, "", "sshguard") == "安全族"
-    # 全都没写才落到 "*"
-    assert alerting._template_section({"*": "兜底"}, "unknown", "nope") == "兜底"
+    # 全都没写才落到 "*" —— 仅对资源告警成立
+    assert (
+        alerting._template_section({"*": "兜底"}, "unknown", alerting.SOURCE_RESOURCE)
+        == "兜底"
+    )
+    # 非资源来源不再落 "*"：库里的 "*" 往往写死了「内存 / 磁盘」措辞，
+    # 套到 frps / 端口告警上就是「内存 18125559%」那种错行。
+    assert alerting._template_section({"*": "兜底"}, "unknown", alerting.SOURCE_FRP) == ""
+    assert alerting._template_section({"*": "兜底"}, "unknown", "nope") == ""
     # 域页签留空时继续往下，而不是把空串当成命中
     assert (
         alerting._template_section(
@@ -669,6 +767,13 @@ def test_template_section_resolution_order() -> None:
             "sshguard",
         )
         == "安全族"
+    )
+    # 资源来源仍保留兜底：域写空了要能落到 "*"
+    assert (
+        alerting._template_section(
+            {"domain_performance": "", "*": "兜底"}, "swap", alerting.SOURCE_RESOURCE
+        )
+        == "兜底"
     )
 
 

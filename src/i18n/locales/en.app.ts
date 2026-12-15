@@ -928,7 +928,8 @@ export const enApp: Partial<Record<MessageKey, string>> = {
   'alerts.templateBody': 'Email body',
   'alerts.templateBodyHint': 'Plain text, line breaks preserved',
   'alerts.templateFeishu': 'Feishu card body',
-  'alerts.templateFeishuHint': 'Feishu markdown is supported (**bold**, etc.)',
+  'alerts.templateFeishuHint':
+    'Feishu markdown is supported (**bold**, etc.); a lone --- is a divider, and consecutive "key :: value" lines become two columns',
   /* recovery notification: its own layer, empty falls back to the alert template */
   'alerts.templateRecoverySubject': 'Recovery email subject',
   'alerts.templateRecoveryBody': 'Recovery email body',
@@ -1054,6 +1055,7 @@ export const enApp: Partial<Record<MessageKey, string>> = {
   'alerts.tplTab.sourceSecurity': 'Security / ports',
   'alerts.tplTab.sourcePlatform': 'Backup & platform',
   'alerts.tplTab.sourceQuota': 'Quota & root cause',
+  'alerts.tplTab.sourceFrp': 'frps gateway',
   'alerts.tplTab.recovery': 'Recovery',
   'alerts.templateGuideMail.mem':
     '{kind}: {target} (VMID {vmid})\nNode: {node}\nMemory usage: {value}{unit} (threshold {threshold}{unit})\nMemory usage: {used} / {total}\nStatus: {status}  IP: {ip}\nRule: {rule}\nTime: {time}',
@@ -1079,6 +1081,8 @@ export const enApp: Partial<Record<MessageKey, string>> = {
     '{title}\n{text}\nNode: {node}  Object: {target}\nTime: {time}',
   'alerts.templateGuideMail.sourceQuota':
     '{title}\n{text}\nObject: {target}\nTime: {time}',
+  'alerts.templateGuideMail.sourceFrp':
+    '{headline}\n{text}\nServer: {node}\nSuggested action: {advice}\nTriggered at: {time}',
   'alerts.templateGuideMail.recovery':
     '{kind}: {target} (VMID {vmid}) recovered\nMetric: {metric}\nCurrent: {value}{unit} (threshold {threshold}{unit})\nNode: {node}\nTime: {time}',
   'alerts.templateGuideFeishu.mem':
@@ -1105,10 +1109,12 @@ export const enApp: Partial<Record<MessageKey, string>> = {
     '**{title}**\n{text}\n**Node**: {node}  **Object**: {target}\n**Time**: {time}',
   'alerts.templateGuideFeishu.sourceQuota':
     '**{title}**\n{text}\n**Object**: {target}\n**Time**: {time}',
+  'alerts.templateGuideFeishu.sourceFrp':
+    '**{headline}**　{metric}\n---\n{text}\n---\nServer :: {node}\nRule :: {rule}\n---\n**Suggested**　{advice}',
   'alerts.templateGuideFeishu.recovery':
     '**{title}**\n**Object**: {kind} {target}\n**Metric**: {metric}  **Current**: {value}{unit}\n**Node**: {node}\n**Time**: {time}',
   'alerts.templateGuideNote':
-    'Tabs resolve as metric exception → resource domain → source family: a specific metric wins, then its domain, then the source family for port / SSH alerts. If none of the three is written, the category’s built-in copy is used (tabs are marked “Built-in”); only metrics without built-in copy fall back to the “fallback” tab. Keep variables in braces as they are; lines that do not apply are dropped automatically. Use “Send test” before saving to check the result.',
+    'Tabs resolve as metric exception → resource domain → source family: a specific metric wins, then its domain, then the source family for port / SSH / frps alerts. If none of the three is written, the category’s built-in copy is used (tabs are marked “Built-in”). The “fallback” tab only applies to resource alerts — other sources no longer fall back to it, since its memory / disk wording reads as plain wrong on a port or frps alert. Keep variables in braces as they are; lines that do not apply are dropped automatically. Use “Send test” before saving to check the result.',
   /* ---- notification template page: category list + editor / preview ---- */
   'alerts.tplLibraryTitle': 'Template categories',
   'alerts.tplCustomSummary': '{n} of {total} customised',
@@ -1244,6 +1250,8 @@ export const enApp: Partial<Record<MessageKey, string>> = {
   'alerts.tplVar.used': 'Used',
   'alerts.tplVar.total': 'Total',
   'alerts.tplVar.status': 'Status',
+  'alerts.tplVar.advice': 'Suggested action',
+  'alerts.tplVar.headline': 'Key figure',
   'alerts.tplVar.time': 'Triggered at',
   'alerts.tplSampleTitle': 'Alert test: {target}',
   'alerts.tplSampleVm': 'VM',
@@ -1254,6 +1262,7 @@ export const enApp: Partial<Record<MessageKey, string>> = {
   'alerts.tplSampleTitleSourcePlatform':
     'Backup protection alert: local:backup/vzdump-qemu-100',
   'alerts.tplSampleTitleSourceQuota': 'Quota nearly exhausted: alice',
+  'alerts.tplSampleTitleSourceFrp': 'frps traffic spike: Tencent Cloud frps node',
   'alerts.tplSampleRunning': 'running',
   'alerts.tplSampleStopped': 'stopped',
   'alerts.tplSampleNote':
@@ -1266,6 +1275,7 @@ export const enApp: Partial<Record<MessageKey, string>> = {
   'alerts.tplSampleRule.sourceSecurity': 'Exposed port risk',
   'alerts.tplSampleRule.sourcePlatform': 'Backup protection issue',
   'alerts.tplSampleRule.sourceQuota': 'Quota nearly exhausted',
+  'alerts.tplSampleRule.sourceFrp': 'frps gateway and runtime state',
   'alerts.tplSampleRule.recovery': 'CPU usage recovered',
   'alerts.tplSampleTitleRecovery': 'Recovery test: {target}',
   'alerts.tplSampleText.mem':
@@ -1285,6 +1295,12 @@ export const enApp: Partial<Record<MessageKey, string>> = {
   'alerts.tplSampleText.sourceQuota':
     'User alice has used 92% of the storage quota, close to the limit. Clean up data ' +
     'that is no longer needed or request a bigger quota.',
+  'alerts.tplSampleText.sourceFrp':
+    'Proxy pve3_http_nas is transferring 17.3 MB/s up.\n' +
+    'The same window yesterday was 4.2 MB/s: +13.1 MB/s (4.1×).',
+  'alerts.tplSampleHeadline.sourceFrp': '17.3 MB/s up',
+  'alerts.tplSampleAdvice.sourceFrp':
+    'Confirm this is expected; otherwise check the origin for abuse or a broken bandwidth limit.',
   'alerts.tplSampleText.recovery':
     'VM web-1 CPU usage dropped from 92.0% back below the 70% threshold.',
   /* named template library scope tags */

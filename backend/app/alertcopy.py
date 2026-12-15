@@ -480,6 +480,79 @@ _COPY: Dict[str, Dict[str, Tuple[str, str]]] = {
             "{text}\n\n**Time**: {time}",
         ),
     },
+    # frps 网关：实体是「服务端 / 代理」，没有客户机的 % 与容量。
+    #
+    # 邮件与飞书都给了内置文案，模板页可以直接改。变量以
+    # ``ALERT_TEMPLATE_PLACEHOLDERS`` 为准，其中 ``{advice}`` 是这一类专属：
+    # 五条告警的处置建议各不相同，写死在模板里没法兼顾（见 frpalerts.advice_for）。
+    #
+    # 飞书这边**正文就是最终正文**：``dispatch`` 会用渲染结果整段替换卡片正文区，
+    # 卡头（标题 / 副标题 / 严重度色）与页脚由 frpalerts.build_frp_card 生成。
+    #
+    # 版式按「结论 → 事实 → 定位 → 建议」分层，段与段之间用独占一行的
+    # ``---``（渲染成卡片分隔线，见 alerting.CARD_DIVIDER）：
+    #
+    #   **17.4 MB/s 下行**　代理流量突增      ← {headline} 独占一行，加粗即主次
+    #   ─────────────────────────────────
+    #   代理 xxx 的流量达到 …
+    #   ─────────────────────────────────
+    #   服务端 :: 腾讯云 frps 节点          ← 两列字段块，标签灰、值加粗
+    #   阈值 :: 4.0 MB/s                    宽屏两列并排、窄屏自动堆叠
+    #   ─────────────────────────────────
+    #   **建议**　…                          ← 单独一段
+    #
+    # 为什么定位信息用 ``键 :: 值`` 而不是「服务端：xxx」竖排：竖排的标签长短
+    # 不一，冒号对不齐，手机上还要多滑两屏。``fields`` 是飞书原生两列布局，
+    # 卡片 1.0 就有，老客户端不会整块不渲染（``column_set`` 会），正好对上
+    # 「不同终端与分辨率都要好读」。
+    #
+    # 首行用 {headline} 而不是 {value}{unit}：后者单独念是「3 次」，读不出
+    # 是什么的 3 次（见 frpalerts.headline_for）。也不写二级标题（``##``）：
+    # 飞书 lark_md 不认，会原样显示成井号。
+    "source_frp": {
+        "subject": (
+            "【{severity}】{title}",
+            "[{severity}] {title}",
+        ),
+        "body": (
+            "{headline}\n"
+            "\n"
+            "{text}\n"
+            "\n"
+            "服务端：{node}\n"
+            "建议：{advice}\n"
+            "\n"
+            "告警规则：{rule}\n"
+            "触发时间：{time}",
+            "{headline}\n"
+            "\n"
+            "{text}\n"
+            "\n"
+            "Server: {node}\n"
+            "Suggested action: {advice}\n"
+            "\n"
+            "Rule: {rule}\n"
+            "Triggered at: {time}",
+        ),
+        "feishu": (
+            "**{headline}**　{metric}\n"
+            "---\n"
+            "{text}\n"
+            "---\n"
+            "服务端 :: {node}\n"
+            "告警规则 :: {rule}\n"
+            "---\n"
+            "**建议**　{advice}",
+            "**{headline}**　{metric}\n"
+            "---\n"
+            "{text}\n"
+            "---\n"
+            "Server :: {node}\n"
+            "Rule :: {rule}\n"
+            "---\n"
+            "**Suggested**　{advice}",
+        ),
+    },
     # ------------------------------------------------------------ 恢复通知
     "recovery": {
         "subject": (

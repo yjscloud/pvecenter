@@ -552,6 +552,13 @@ ALERT_TEMPLATE_PLACEHOLDERS: List[str] = [
     "unit",
     "used",
     "total",
+    # 一句话主数字（「17.4 MB/s 下行」「还有 9 天到期」）：卡片首行要能独立成句，
+    # ``{value}{unit}`` 拼出来的「3 次」离开表格就读不懂。由各来源自己给，
+    # 没给的来源渲染成空白，那一行会被整行省略。
+    "headline",
+    # 处置建议：frps 这类「一条告警对应一种处置」的来源由模块给出，
+    # 与卡片上的「💡」是同一份文案（见 frpalerts.advice_for）。
+    "advice",
     "node",
     "status",
     "ip",
@@ -573,11 +580,13 @@ TEMPLATE_DOMAINS = (
     "domain_capacity",
     "domain_backup",
 )
-#: 非指标来源的族页签：端口 / SSH 走安全，备份类巡检走平台，额度与根因单独一组。
+#: 非指标来源的族页签：端口 / SSH 走安全，备份类巡检走平台，额度与根因单独一组，
+#: frps 网关单独一族。
 TEMPLATE_SOURCE_FAMILIES = (
     "source_security",
     "source_platform",
     "source_quota",
+    "source_frp",
 )
 #: 兜底页签：未分类来源回落到这里。
 TEMPLATE_FALLBACK_METRIC = "*"
@@ -593,6 +602,12 @@ def _template_section_candidates(metric_key: Any, source: str = "") -> List[str]
 
     指标与来源在真实投递里只会命中一条链路，但候选顺序让「只写域」的人也能
     覆盖该域下的所有指标；空字符串表示这一层没写，继续往下一层找。
+
+    ``*`` 只对资源告警开放：它是「所有指标共用一段」的兜底，绝大多数人写它时
+    脑子里想的是虚拟机（库里有人的 ``*`` 就写死了「内存：{used} / {total}
+    （{value}%）」）。拿它去发 frps / 端口 / 配额告警，就会出现「内存 18125559%」
+    这种把流量速率套进内存模板的卡片。非资源来源没有专属页签或内置文案时，
+    宁可回落到调用方拼好的正文，也不套一段明显不属于它的措辞。
     """
     candidates: List[str] = []
     metric = str(metric_key or "")
@@ -607,7 +622,10 @@ def _template_section_candidates(metric_key: Any, source: str = "") -> List[str]
     family = SOURCE_TEMPLATE_FAMILIES.get(str(source or ""))
     if family:
         candidates.append(family)
-    candidates.append(TEMPLATE_FALLBACK_METRIC)
+    # 非资源来源不认 ``*``：见上面的说明。来源为空（升级前的调用、第三方插件
+    # 裸调 dispatch）保持旧行为 —— 那时没有「资源 / 非资源」之分。
+    if _is_resource_source(source):
+        candidates.append(TEMPLATE_FALLBACK_METRIC)
     return candidates
 
 
@@ -682,7 +700,9 @@ def builtin_template_section(
             return alertcopy.section_copy("recovery")
         return {}
     if source in RESOURCE_DOMAIN_TEMPLATE_SECTIONS or source == SOURCE_RESOURCE:
-        for name in _template_section_candidates(metric_key, source):
+        # 候选链里「*」只对资源来源开放（见 _template_section_candidates），
+        # 但这里显式补一次，免得那条规则以后变化时资源告警悄悄丢掉兜底文案。
+        for name in (*_template_section_candidates(metric_key, source), TEMPLATE_FALLBACK_METRIC):
             if alertcopy.has_section(name):
                 return alertcopy.section_copy(name)
         return {}
@@ -865,6 +885,7 @@ SOURCE_TEMPLATE_FAMILIES: Dict[str, str] = {
     SOURCE_QUORUM: "source_platform",
     SOURCE_QUOTA: "source_quota",
     SOURCE_ROOTCAUSE: "source_quota",
+    SOURCE_FRP: "source_frp",
 }
 #: 命名模板库的适用范围标签：只用于筛选与提示，不限制复用。
 TEMPLATE_LIBRARY_SCOPES: Tuple[str, ...] = (
@@ -1304,6 +1325,20 @@ def resource_domain(metric: Any) -> str:
     不会被某个子开关误伤成永久静默。
     """
     return RESOURCE_METRIC_DOMAINS.get(str(metric or ""), SOURCE_RESOURCE)
+
+
+def _is_resource_source(source: Any) -> bool:
+    """这条告警状态是不是资源巡检自己写的。
+
+    ``alert_active`` 是所有来源共用的一张表，但恢复 / 清理只该动**自己的**行。
+    判据是 ``notify_source``：资源巡检写父开关或四个子域之一；其余来源
+    （frp / portguard / sshguard / pbsguard / quota ...）各有各的 key 命名，
+    交给各自的模块收尾。
+
+    空值按资源处理：升级前的旧行没有这一列，它们确实是资源巡检写的。
+    """
+    source = str(source or "")
+    return not source or source == SOURCE_RESOURCE or source in RESOURCE_DOMAIN_IDS
 
 
 def source_enabled(cfg: Dict[str, bool], source: str) -> bool:
@@ -2699,6 +2734,105 @@ def render_alert_template(text: str, values: Dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+#: 正文里单独成行写这三个字符，就是一条分隔线（飞书卡片的 ``hr``）。
+#:
+#: 只替换正文时，模板渲染出来是一整块 ``div`` —— 主数字、事实、建议糊在一起，
+#: 卡片看起来像一段没排版的文字。给一个极简的标记，写模板的人就能把「结论 /
+#: 事实 / 建议」分成几段；比让每个人去拼 fields 更省事，也不用把卡片结构
+#: 暴露成一套变量。
+CARD_DIVIDER = "---"
+
+#: 正文里的「键 :: 值」行，连续几行会合并成一块**两列字段**（飞书 ``fields``）。
+#:
+#: 为什么需要它：一串「服务端：xxx」「告警规则：yyy」竖排下来，标签长短不一，
+#: 冒号对不齐，手机上还要多滑两屏。``fields`` 是飞书原生的两列布局 —— 宽屏
+#: 两列并排、窄屏自动堆叠成单列，这正是「不同终端都要好读」的做法，而且它是
+#: 卡片 1.0 就有的结构，不像 ``column_set`` 那样在老客户端整块不渲染。
+#:
+#: 用 ``::`` 而不是 ``:``：中英文文案里的冒号太常见（「服务端：」），拿它当
+#: 分隔符会把普通句子误判成字段行。
+CARD_FIELD_SEP = "::"
+
+
+def _card_field_pair(line: str) -> Optional[tuple]:
+    """``键 :: 值`` → ``(键, 值)``；不是字段行就返回 None。"""
+    if CARD_FIELD_SEP not in line:
+        return None
+    name, _, value = line.partition(CARD_FIELD_SEP)
+    name = name.strip()
+    value = value.strip()
+    if not name or not value:
+        return None
+    return name, value
+
+
+def _card_fields_block(pairs: List[tuple]) -> Dict[str, Any]:
+    """两列字段块：标签灰、值加粗，视觉权重统一（与卡片其余部分同一套）。"""
+    return {
+        "tag": "div",
+        "fields": [
+            {
+                "is_short": True,
+                "text": {
+                    "tag": "lark_md",
+                    "content": f"<font color='grey'>{name}</font>\n**{value}**",
+                },
+            }
+            for name, value in pairs
+        ],
+    }
+
+
+def _card_body_elements(body: str) -> List[Dict[str, Any]]:
+    """把模板正文切成「段落 + 字段块 + 分隔线」。
+
+    三种行：
+
+    * ``---`` 独占一行 → ``hr``；
+    * 连续若干行 ``键 :: 值`` → 合并成一块两列 ``fields``；
+    * 其余 → 按段合并成一个 ``div``（``lark_md``）。
+
+    没有这些标记时仍然只有一块 ``div`` —— 与升级前完全一致。
+    """
+    elements: List[Dict[str, Any]] = []
+    chunk: List[str] = []
+    pairs: List[tuple] = []
+
+    def flush_chunk() -> None:
+        text = "\n".join(chunk).strip("\n")
+        chunk.clear()
+        if not text.strip():
+            return
+        if elements:
+            elements.append({"tag": "hr"})
+        elements.append({"tag": "div", "text": {"tag": "lark_md", "content": text}})
+
+    def flush_fields() -> None:
+        if not pairs:
+            return
+        if elements:
+            elements.append({"tag": "hr"})
+        elements.append(_card_fields_block(list(pairs)))
+        pairs.clear()
+
+    for line in str(body).splitlines():
+        if line.strip() == CARD_DIVIDER:
+            flush_chunk()
+            flush_fields()
+            continue
+        pair = _card_field_pair(line)
+        if pair is not None:
+            # 字段行前若已有正文，先把正文收掉：两类元素的排版规则不同。
+            flush_chunk()
+            pairs.append(pair)
+            continue
+        flush_fields()
+        chunk.append(line)
+    flush_chunk()
+    flush_fields()
+    return elements
+
+
 def _apply_card_body(card: Dict[str, Any], body: str) -> Dict[str, Any]:
     """用自定义正文替换卡片的固定字段，保留标题与页脚（触发时间等）。"""
     if not body.strip():
@@ -2708,13 +2842,7 @@ def _apply_card_body(card: Dict[str, Any], body: str) -> Dict[str, Any]:
         for item in (card.get("elements") or [])
         if isinstance(item, dict) and item.get("tag") == "note"
     ]
-    return {
-        **card,
-        "elements": [
-            {"tag": "div", "text": {"tag": "lark_md", "content": body}},
-            *notes,
-        ],
-    }
+    return {**card, "elements": [*_card_body_elements(body), *notes]}
 
 
 def _capacity(value: Any, unit: str = "GB") -> str:
@@ -2867,6 +2995,17 @@ async def dispatch(
     values["title"] = values.get("title") or title
     values["text"] = values.get("text") or text
     values["time"] = values.get("time") or _now_text()
+    # 容量类变量按来源**直接摘掉**，不只是置空。
+    #
+    # 「值为空就把整行省略」这条规则只在整行都取不到值时成立；一旦模板里
+    # 同一行还引用了别的变量（`内存：{used} / {total}（{value}%）`），行就留下了，
+    # 非资源来源渲染出来是「内存： / （18125559%）」—— 那个数是流量速率，被
+    # 套上了「内存」和「%」。摘掉键之后 {used} 变成未知变量，按
+    # render_alert_template 的约定原样保留，用户一眼能看出「这个页签不该写这行」，
+    # 而不是收到一条看起来正常、内容全是错的告警。
+    if not _is_resource_source(source):
+        for name in ("used", "total"):
+            values.pop(name, None)
     # 正文按「指标例外 → 资源域 → 来源族 → 内置文案 → *」取：CPU 仍优先用 CPU
     # 页签，存储池等没有专属页签的指标用容量域，SSH / 端口用安全族；分类没写时
     # 用该分类的内置文案，比「*」兜底更贴场景。恢复通知另有独立措辞：写了就用，
@@ -2983,6 +3122,7 @@ async def test_template(
         "source_security": "offline",
         "source_platform": "backup",
         "source_quota": "offline",
+        "source_frp": "offline",
         "recovery": "cpu",
     }
     section_probe = {
@@ -2995,6 +3135,7 @@ async def test_template(
         "source_security": "",
         "source_platform": "",
         "source_quota": "",
+        "source_frp": "",
     }
     metric = section_sample.get(section, section if section in TEMPLATE_METRICS else "mem")
     state_metric = metric in STATE_METRICS
@@ -3031,6 +3172,11 @@ async def test_template(
         "target": SAMPLE_TARGET,
         "target_type": "vm",
         "rule": rule,
+        # 内置主题写的是「【{severity}】{title}」：不给值就会渲染成「【】」，
+        # 用户点一次测试会以为模板坏了。样例按 critical 给，与告警截图一致。
+        "severity": i18n.tr(
+            SEVERITY_LABELS.get("critical", "critical")
+        ),
         "metric": metric_label,
         # 域/来源族测试：探针指标只用于命中页签，不显示在卡片上
         "metric_key": section_probe.get(section, metric),
@@ -3087,6 +3233,7 @@ async def test_template(
         "source_security": i18n.pick("端口暴露风险", "Exposed port risk"),
         "source_platform": i18n.pick("备份保护异常", "Backup protection issue"),
         "source_quota": i18n.pick("额度即将用尽", "Quota nearly exhausted"),
+        "source_frp": i18n.pick("frps 代理流量突增", "frps proxy traffic spike"),
     }
     source_text = {
         "source_security": i18n.pick(
@@ -3103,12 +3250,21 @@ async def test_template(
             "用户 alice 的存储额度已用 92%，接近上限。",
             "User alice has used 92% of the storage quota, close to the limit.",
         ),
+        "source_frp": i18n.pick(
+            "代理 pve3_http_nas 的上行流量达到 17.3 MB/s。\n"
+            "昨日同时段为 4.2 MB/s，本次高出 13.1 MB/s（4.1×）。",
+            "Proxy pve3_http_nas is transferring 17.3 MB/s up.\n"
+            "The same window yesterday was 4.2 MB/s: +13.1 MB/s (4.1×).",
+        ),
     }
     if section in source_text:
         rule = source_rule[section]
         text = source_text[section]
         state_metric = True
+        # rule 在 sample 里是**先前**就赋过值的那份（按 metric 取的），
+        # 这里换了 rule 必须一起写回，否则模板里的 {rule} 还是「虚拟机离线」。
         sample.update(
+            rule=rule,
             metric="",
             value="",
             threshold="",
@@ -3116,6 +3272,22 @@ async def test_template(
             total="",
             status=i18n.pick("运行中", "running"),
         )
+        if section == "source_frp":
+            # frps 的模板要写「{headline}」与「{value}{unit}（阈值 {threshold}{unit}）」：
+            # 这里不给值，测试消息里那几行会被整行省略，看起来像模板没生效。
+            sample.update(
+                metric=i18n.pick("代理流量突增", "Proxy traffic spike"),
+                headline=i18n.pick("17.3 MB/s 上行", "17.3 MB/s up"),
+                value="17.3 MB",
+                threshold="4.2 MB",
+                unit="/s",
+                node=i18n.pick("腾讯云 frps 节点", "Tencent Cloud frps node"),
+                advice=i18n.pick(
+                    "确认是预期业务；否则检查源站是否被刷、限速是否失效。",
+                    "Confirm this is expected; otherwise check the origin for abuse "
+                    "or a broken bandwidth limit.",
+                ),
+            )
     card_fields: List[Tuple[str, str]] = [
         (i18n.tr("对象"), i18n.pick("虚拟机 ", "VM ") + SAMPLE_TARGET),
         (i18n.tr("节点"), "pve-1"),
@@ -3157,6 +3329,7 @@ async def test_template(
         "source_security": SOURCE_SSHGUARD,
         "source_platform": SOURCE_BACKUPGUARD,
         "source_quota": SOURCE_QUOTA,
+        "source_frp": SOURCE_FRP,
     }.get(section) or resource_domain(metric)
     return await dispatch(
         owner,
@@ -4597,9 +4770,13 @@ async def evaluate(owner: Optional[str] = None) -> List[Dict[str, Any]]:
     )
     rules = [r for r in scoped_rules if r.get("enabled")]
     if not rules:
-        # 规则被全部停用/删除：清理它们的告警状态，避免下次重新启用时误报恢复
+        # 规则被全部停用/删除：清理它们的告警状态，避免下次重新启用时误报恢复。
+        # 只清资源巡检自己写的行（见 _is_resource_source）：`owner is None` 时这里
+        # 拿到的是全表，不过滤就等于把 frp / 端口 / PBS 的活动告警一并抹掉。
         scope_ids = {str(r.get("id")) for r in scoped_rules}
         for key, row in (await load_active()).items():
+            if not _is_resource_source(row.get("notify_source")):
+                continue
             if owner is not None and str(row.get("rule_id")) not in scope_ids:
                 continue
             await clear_active(key)
@@ -5093,6 +5270,13 @@ async def evaluate(owner: Optional[str] = None) -> List[Dict[str, Any]]:
             node_resources[res_key(res)[:2]] = res
     for key, row in list(active.items()):
         if key in alarming:
+            continue
+        if not _is_resource_source(row.get("notify_source")):
+            # 别的来源（frp / 端口 / SSH / PBS / 配额）的告警状态不归这里管。
+            # 不加这一层，下面「key 对不上就清」会把它们当成升级遗留行清掉：
+            # 那些 key 的尾段由各自模块自造（如 frp 的 ``sid:spike:proxy:dir``），
+            # 永远还原不出 alarm_subject_of_row 的形态，于是每分钟被清一次 ——
+            # 冷却、quiet_cycles、邮件计数全部失效，同一条告警每轮都算首次。
             continue
         if key in unmeasured:
             # 本轮没取到数据（agent 未就绪 / 无响应）：保持告警状态，不发恢复

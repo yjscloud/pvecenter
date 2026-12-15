@@ -35,6 +35,7 @@ import {
   IconDisk,
   IconEdit,
   IconEye,
+  IconGlobe,
   IconInfo,
   IconLayers,
   IconMail,
@@ -98,6 +99,7 @@ const METRIC_LABEL_KEYS: Record<TplTab, MessageKey | ""> = {
   source_security: "",
   source_platform: "",
   source_quota: "",
+  source_frp: "",
   recovery: "alerts.metric.cpu",
 };
 
@@ -114,6 +116,7 @@ const METRIC_ICONS: Record<TplTab, ReactNode> = {
   source_security: <IconShield size={15} />,
   source_platform: <IconBackup size={15} />,
   source_quota: <IconMemory size={15} />,
+  source_frp: <IconGlobe size={15} />,
   recovery: <IconCheck size={15} />,
 };
 
@@ -131,6 +134,7 @@ const TAB_SAMPLE_METRIC: Record<TplTab, string> = {
   source_security: "offline",
   source_platform: "backup",
   source_quota: "offline",
+  source_frp: "offline",
   recovery: "cpu",
 };
 
@@ -147,6 +151,7 @@ const SAMPLE_RULE_KEYS: Record<TplTab, MessageKey> = {
   source_security: "alerts.tplSampleRule.sourceSecurity",
   source_platform: "alerts.tplSampleRule.sourcePlatform",
   source_quota: "alerts.tplSampleRule.sourceQuota",
+  source_frp: "alerts.tplSampleRule.sourceFrp",
   recovery: "alerts.tplSampleRule.recovery",
 };
 
@@ -163,6 +168,7 @@ const SAMPLE_TEXT_KEYS: Record<TplTab, MessageKey> = {
   source_security: "alerts.tplSampleText.sourceSecurity",
   source_platform: "alerts.tplSampleText.sourcePlatform",
   source_quota: "alerts.tplSampleText.sourceQuota",
+  source_frp: "alerts.tplSampleText.sourceFrp",
   recovery: "alerts.tplSampleText.recovery",
 };
 
@@ -186,7 +192,7 @@ const VAR_GROUPS: Array<{ label: MessageKey; vars: string[] }> = [
   },
   {
     label: "alerts.tplVarGroup.metric",
-    vars: ["metric", "value", "threshold", "unit", "used", "total", "status"],
+    vars: ["metric", "value", "threshold", "unit", "used", "total", "status", "headline", "advice"],
   },
   { label: "alerts.tplVarGroup.time", vars: ["time"] },
 ];
@@ -210,6 +216,8 @@ const VAR_LABEL_KEYS: Record<string, MessageKey> = {
   used: "alerts.tplVar.used",
   total: "alerts.tplVar.total",
   status: "alerts.tplVar.status",
+  advice: "alerts.tplVar.advice",
+  headline: "alerts.tplVar.headline",
   time: "alerts.tplVar.time",
 };
 
@@ -277,9 +285,51 @@ function renderTemplate(
     .join("\n");
 }
 
-/** 飞书卡片的 lark_md 只用到 **加粗** 与换行，够还原正文形态了。 */
+/** 飞书卡片的 lark_md 只用到 **加粗**、换行、分隔线与两列字段，够还原正文形态了。 */
 function renderMarkdown(text: string): ReactNode {
-  return text.split("\n").map((line, lineIndex) => {
+  const lines = text.split("\n");
+  const out: ReactNode[] = [];
+  /* 连续若干行「键 :: 值」在飞书里会合并成一块两列字段
+     （后端 alerting.CARD_FIELD_SEP 同口径）：预览要按同样的两列画，
+     否则用户在编辑器里看到「服务端 :: xxx」，发出去却是对齐的两列。 */
+  let pending: Array<{ name: string; value: string }> = [];
+  const flushFields = () => {
+    if (!pending.length) return;
+    out.push(
+      <div className="alert-tpl-md-fields" key={`f-${out.length}`}>
+        {pending.map((field) => (
+          <div className="alert-tpl-md-field" key={field.name}>
+            <span className="alert-tpl-md-field-name">{field.name}</span>
+            <span className="alert-tpl-md-field-value">{field.value}</span>
+          </div>
+        ))}
+      </div>,
+    );
+    pending = [];
+  };
+  lines.forEach((line, lineIndex) => {
+    if (line.trim() === "---") {
+      flushFields();
+      out.push(
+        <div
+          key={`hr-${lineIndex}`}
+          className="alert-tpl-md-hr"
+          role="separator"
+          aria-hidden="true"
+        />,
+      );
+      return;
+    }
+    const sep = line.indexOf("::");
+    if (sep > 0) {
+      const name = line.slice(0, sep).trim();
+      const value = line.slice(sep + 2).trim();
+      if (name && value) {
+        pending.push({ name, value });
+        return;
+      }
+    }
+    flushFields();
     const nodes: ReactNode[] = [];
     const pattern = /\*\*([^*]+)\*\*/g;
     let last = 0;
@@ -290,15 +340,17 @@ function renderMarkdown(text: string): ReactNode {
       last = match.index + match[0].length;
     }
     if (last < line.length) nodes.push(line.slice(last));
-    return (
+    out.push(
       <div
-        key={lineIndex}
+        key={`l-${lineIndex}`}
         className={"alert-tpl-md-line" + (line.trim() ? "" : " is-blank")}
       >
         {nodes.length ? nodes : "\u00a0"}
-      </div>
+      </div>,
     );
   });
+  flushFields();
+  return out;
 }
 
 function insertToken(value: string, token: string, caret: number): string {
@@ -1284,6 +1336,17 @@ export function AlertTemplatesTab() {
         used: "90.0 GB",
         total: "200.0 GB",
       });
+    } else if (tplMetric === "source_frp") {
+      /* frps 的正文模板要写「{headline}」和「{value}{unit}（阈值 {threshold}{unit}）」：
+         样例不给值，那些行就被 renderTemplate 整行省略，页面上看不出模板
+         原本长什么样 —— 用一条真实的流量突增做样例。 */
+      Object.assign(base, {
+        headline: t("alerts.tplSampleHeadline.sourceFrp"),
+        value: "17.3 MB",
+        threshold: "4.2 MB",
+        unit: "/s",
+        advice: t("alerts.tplSampleAdvice.sourceFrp"),
+      });
     }
     return base;
   }, [tplMetric, t]);
@@ -1748,6 +1811,9 @@ export function AlertTemplatesTab() {
     toast.success(t("alerts.tplReusedMail"));
   }
 
+  /* 飞书预览：有正文就按模板渲染（frps 也一样，它的内置飞书文案非空），
+     只有整段留空时才退回字段视图 —— 与后端 _apply_card_body 的「正文为空
+     就不动卡片」保持一致。 */
   const feishuFields = [
     {
       name: t("alerts.colObject"),
@@ -1757,7 +1823,12 @@ export function AlertTemplatesTab() {
       ? [{ name: sample.metric, value: `${sample.value}%` }]
       : []),
     ...(sample.used
-      ? [{ name: t("alerts.tplUsage"), value: `${sample.used} / ${sample.total}` }]
+      ? [
+          {
+            name: t("alerts.tplUsage"),
+            value: `${sample.used} / ${sample.total}`,
+          },
+        ]
       : []),
     { name: t("common.node"), value: sample.node },
     { name: t("common.status"), value: sample.status },

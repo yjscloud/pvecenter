@@ -166,6 +166,7 @@ class TestNotifySourcesConfig:
             "backupverify",
             "pbsguard",
             "quorum",
+            "frp",
             "quota",
             "alert_rootcause",
         ]

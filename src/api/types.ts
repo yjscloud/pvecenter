@@ -4490,7 +4490,12 @@ export interface FrpGatewaySpike {
   rate: number;
   /** 昨日同一窗口的平均速率（字节/秒） */
   baseline: number;
+  /** 较昨日多出来的速率（字节/秒） */
+  delta: number;
   ratio: number;
+  /** 展示用倍数：超过 100 之后不再放大，配合 ratio_overflow 写成「≥100×」 */
+  ratio_capped: number;
+  ratio_overflow: boolean;
 }
 
 /** frps 进程自身指标（来自 /metrics，需 metricsServer） */

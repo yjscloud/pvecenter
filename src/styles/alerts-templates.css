@@ -1318,6 +1318,41 @@
   word-break: break-word;
 }
 
+/* 独占一行的 --- 在飞书里渲染成分隔线：预览按同一形态画出来，
+   否则用户写的「分段」在编辑器里看不见效果。 */
+.alert-tpl-md-hr {
+  height: 1px;
+  margin: 4px 0;
+  background: var(--border-muted);
+}
+
+/* 两列字段块：对应飞书卡片的 fields。宽屏并排、窄屏自动堆叠 ——
+   与飞书 is_short 的自适应行为一致，手机上按单列读。 */
+.alert-tpl-md-fields {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(140px, 1fr));
+  gap: 8px 16px;
+  margin: 2px 0;
+}
+
+.alert-tpl-md-field {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.alert-tpl-md-field-name {
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.alert-tpl-md-field-value {
+  font-weight: 600;
+  color: var(--text-primary);
+  word-break: break-word;
+}
+
 .alert-tpl-md-line.is-blank {
   height: 5px;
 }

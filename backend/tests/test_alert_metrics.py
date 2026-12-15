@@ -509,3 +509,46 @@ def test_recovery_uses_the_threshold_in_force_now(db, monkeypatch) -> None:
     assert recovery, "阈值上调后应发出恢复通知"
     assert recovery[-1]["value"] == "92.0"
     assert recovery[-1]["threshold"] == "95", "阈值要是这一轮生效的那个"
+
+
+def test_resource_pass_keeps_other_sources_active_alerts(db) -> None:
+    """资源巡检不许清掉别的来源的告警状态。
+
+    历史缺陷：恢复分支拿的是 ``load_active()`` 全表，凡是 ``alarm_subject_of_row``
+    还原不出预期 key 的行都当成「升级前遗留」静默删除。frp / 端口 / PBS 的 key
+    尾段由各自模块自造（frp 是 ``sid:spike:proxy``），永远对不上，于是每分钟被
+    清一次 —— 30 分钟冷却是摆设，同一条告警每轮都按首次发出去，收件箱里是
+    「14:39 → 16:16 连发 8 条流量突增」。
+    """
+    now = int(time.time())
+    frp_key = alerting.alarm_key("admin", "frp-gateway", "s1:spike:pve3_http_nas")
+    res_key = alerting.alarm_key("admin", "stale-rule", "a:pve:100")
+
+    def _state(rule_id: str, source: str, target: str) -> Dict[str, Any]:
+        return {
+            "username": "admin",
+            "rule_id": rule_id,
+            "rule_name": "x",
+            "target_type": "host",
+            "target": target,
+            "metric": "frp_traffic_spike" if source == "frp" else "cpu",
+            "value": 1.0,
+            "threshold": 1.0,
+            "node": "",
+            "ip": "",
+            "vmid": None,
+            "ts": now,
+            "notify_source": source,
+        }
+
+    async def _run_all():
+        await alerting.mark_active(frp_key, _state("frp-gateway", "frp", "s1/spike"))
+        # 资源来源的旧规则状态：规则已不存在 → 这才是该被清掉的那种行
+        await alerting.mark_active(res_key, _state("stale-rule", "resource", "a:pve:100"))
+        return await alerting.evaluate()
+
+    # 没有任何规则时走「规则全停用」分支；再走一次有规则的分支
+    _run(_run_all())
+    active = _run(alerting.load_active())
+    assert frp_key in active, "frp 的活动告警不能被资源巡检清掉"
+    assert res_key not in active, "资源来源的孤儿状态照旧要清理"

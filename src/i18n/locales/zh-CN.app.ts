@@ -925,7 +925,8 @@ export const zhApp = {
   'alerts.templateBody': '邮件正文',
   'alerts.templateBodyHint': '纯文本，换行保留',
   'alerts.templateFeishu': '飞书卡片正文',
-  'alerts.templateFeishuHint': '支持飞书 markdown（**加粗** 等）',
+  'alerts.templateFeishuHint':
+    '支持飞书 markdown（**加粗** 等）；独占一行的 --- 是分隔线，连续几行「键 :: 值」会排成两列',
   /* 恢复通知：独立一层，留空继续用上面的告警模板 */
   'alerts.templateRecoverySubject': '恢复邮件主题',
   'alerts.templateRecoveryBody': '恢复邮件正文',
@@ -1052,6 +1053,7 @@ export const zhApp = {
   'alerts.tplTab.sourceSecurity': '安全 / 端口',
   'alerts.tplTab.sourcePlatform': '备份与平台',
   'alerts.tplTab.sourceQuota': '配额与根因',
+  'alerts.tplTab.sourceFrp': 'frps 网关',
   'alerts.tplTab.recovery': '恢复通知',
   'alerts.templateGuideMail.mem':
     '{kind}：{target}（VMID {vmid}）\n节点：{node}\n内存使用率：{value}{unit}（阈值 {threshold}{unit}）\n内存用量：{used} / {total}\n状态：{status}　IP：{ip}\n规则：{rule}\n时间：{time}',
@@ -1077,6 +1079,8 @@ export const zhApp = {
     '{title}\n{text}\n节点：{node}　对象：{target}\n时间：{time}',
   'alerts.templateGuideMail.sourceQuota':
     '{title}\n{text}\n对象：{target}\n时间：{time}',
+  'alerts.templateGuideMail.sourceFrp':
+    '{headline}\n{text}\n服务端：{node}\n建议：{advice}\n时间：{time}',
   'alerts.templateGuideMail.recovery':
     '{kind}：{target}（VMID {vmid}）已恢复\n指标：{metric}\n当前值：{value}{unit}（阈值 {threshold}{unit}）\n节点：{node}\n时间：{time}',
   'alerts.templateGuideFeishu.mem':
@@ -1103,10 +1107,12 @@ export const zhApp = {
     '**{title}**\n{text}\n**节点**：{node}　**对象**：{target}\n**时间**：{time}',
   'alerts.templateGuideFeishu.sourceQuota':
     '**{title}**\n{text}\n**对象**：{target}\n**时间**：{time}',
+  'alerts.templateGuideFeishu.sourceFrp':
+    '**{headline}**　{metric}\n---\n{text}\n---\n服务端 :: {node}\n告警规则 :: {rule}\n---\n**建议**　{advice}',
   'alerts.templateGuideFeishu.recovery':
     '**{title}**\n**对象**：{kind} {target}\n**指标**：{metric}　**当前值**：{value}{unit}\n**节点**：{node}\n**时间**：{time}',
   'alerts.templateGuideNote':
-    '页签按「指标例外 → 资源域 → 来源族」回落：先看具体指标，没写就看所属资源域，端口 / SSH 等来源看来源族；这三层都没写时用该分类的内置文案（页签旁标着「内置文案」），内置文案也没有的指标才落到「兜底」页签。变量用大括号包起来、原样保留即可；不适用的行（如 CPU 页签里的内存行）会整行省略。改完先点「发送测试」，确认效果再保存。',
+    '页签按「指标例外 → 资源域 → 来源族」回落：先看具体指标，没写就看所属资源域，端口 / SSH / frps 等来源看来源族；这三层都没写时用该分类的内置文案（页签旁标着「内置文案」）。「兜底」页签只对资源告警生效，其它来源不会再套用它 —— 那里的「内存 / 磁盘」措辞放到端口或 frps 告警上会变成错行。变量用大括号包起来、原样保留即可；不适用的行（如 CPU 页签里的内存行）会整行省略。改完先点「发送测试」，确认效果再保存。',
   /* ---- 消息模板页：左侧分类 + 右侧编辑 / 预览 ---- */
   'alerts.tplLibraryTitle': '模板分类',
   'alerts.tplCustomSummary': '已自定义 {n} / {total} 类',
@@ -1235,6 +1241,8 @@ export const zhApp = {
   'alerts.tplVar.used': '已用量',
   'alerts.tplVar.total': '总量',
   'alerts.tplVar.status': '状态',
+  'alerts.tplVar.advice': '处置建议',
+  'alerts.tplVar.headline': '主数字',
   'alerts.tplVar.time': '触发时间',
   'alerts.tplSampleTitle': '告警测试：{target}',
   'alerts.tplSampleVm': '虚拟机',
@@ -1244,6 +1252,7 @@ export const zhApp = {
   'alerts.tplSampleTitleSourcePlatform':
     '备份防护告警：local:backup/vzdump-qemu-100',
   'alerts.tplSampleTitleSourceQuota': '额度即将用尽：alice',
+  'alerts.tplSampleTitleSourceFrp': 'frps 流量突增：腾讯云 frps 节点',
   'alerts.tplSampleRunning': '运行中',
   'alerts.tplSampleStopped': '已停止',
   'alerts.tplSampleNote': '触发时间 {time} · 恢复后会自动发送通知',
@@ -1255,6 +1264,7 @@ export const zhApp = {
   'alerts.tplSampleRule.sourceSecurity': '端口暴露风险',
   'alerts.tplSampleRule.sourcePlatform': '备份保护异常',
   'alerts.tplSampleRule.sourceQuota': '额度即将用尽',
+  'alerts.tplSampleRule.sourceFrp': 'frps 网关与运行状态',
   'alerts.tplSampleRule.recovery': 'CPU 使用率已恢复',
   'alerts.tplSampleTitleRecovery': '恢复测试：{target}',
   'alerts.tplSampleText.mem':
@@ -1273,6 +1283,12 @@ export const zhApp = {
     '请确认备份任务是否正常，并补跑一次备份。',
   'alerts.tplSampleText.sourceQuota':
     '用户 alice 的存储额度已用 92%，接近上限。建议清理不再需要的数据，或申请扩容。',
+  'alerts.tplSampleText.sourceFrp':
+    '代理 pve3_http_nas 的上行流量达到 17.3 MB/s。\n' +
+    '昨日同时段为 4.2 MB/s，本次高出 13.1 MB/s（4.1×）。',
+  'alerts.tplSampleHeadline.sourceFrp': '17.3 MB/s 上行',
+  'alerts.tplSampleAdvice.sourceFrp':
+    '确认是预期业务；否则检查源站是否被刷、限速是否失效。',
   'alerts.tplSampleText.recovery':
     '虚拟机 web-1 的 CPU 使用率 92.0%，已恢复到阈值 70% 以下。',
   /* 命名模板库的适用域标签 */

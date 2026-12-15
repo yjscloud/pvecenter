@@ -768,19 +768,19 @@ class _FakeConnect:
 
 def test_proxy_spikes_uses_same_window_yesterday(monkeypatch) -> None:
     current = [
-        # 3 倍以上且超过 64 KB/s → 报
-        {"server_id": "s1", "proxy": "pve3-pvecenter", "rate_in": 70_000.0, "rate_out": 0.0, "points": 3},
+        # 3 倍以上、超过 64 KB/s、基线也够大 → 报
+        {"server_id": "s1", "proxy": "pve3-pvecenter", "rate_in": 700_000.0, "rate_out": 0.0, "points": 3},
         # 倍数够但绝对值太小（夜间基线 1 KB/s）→ 不报
         {"server_id": "s1", "proxy": "idle", "rate_in": 1_200.0, "rate_out": 0.0, "points": 3},
         # 没有昨日基线 → 不报
         {"server_id": "s1", "proxy": "new", "rate_in": 900_000.0, "rate_out": 0.0, "points": 3},
         # 上行突增
-        {"server_id": "s2", "proxy": "backup", "rate_in": 0.0, "rate_out": 200_000.0, "points": 3},
+        {"server_id": "s2", "proxy": "backup", "rate_in": 0.0, "rate_out": 2_000_000.0, "points": 3},
     ]
     baseline = [
-        {"server_id": "s1", "proxy": "pve3-pvecenter", "rate_in": 10_000.0, "rate_out": 0.0, "points": 3},
+        {"server_id": "s1", "proxy": "pve3-pvecenter", "rate_in": 100_000.0, "rate_out": 0.0, "points": 3},
         {"server_id": "s1", "proxy": "idle", "rate_in": 400.0, "rate_out": 0.0, "points": 3},
-        {"server_id": "s2", "proxy": "backup", "rate_in": 0.0, "rate_out": 20_000.0, "points": 3},
+        {"server_id": "s2", "proxy": "backup", "rate_in": 0.0, "rate_out": 200_000.0, "points": 3},
     ]
     db = _FakeDB([current, baseline])
     monkeypatch.setattr(frpmon.database, "connect", lambda: _FakeConnect(db))
@@ -792,8 +792,50 @@ def test_proxy_spikes_uses_same_window_yesterday(monkeypatch) -> None:
         ("pve3-pvecenter", "in"),
     ]
     assert spikes[1]["ratio"] == 7.0
+    assert spikes[1]["delta"] == 600_000
     # 基线窗口确实取的是 24 小时前
     assert db.calls == 2
+
+
+def test_proxy_spikes_ignores_noise_baseline(monkeypatch) -> None:
+    """昨日基线接近 0 时不算突增：倍数放大会把噪声写成「17024 倍」。
+
+    实测案例：昨日同时段只有 3 个采样点、其中 2 个是 0，均值 1 KB/s，
+    今天正常的 17 MB/s 被算成 17024 倍，通知里全是这种数字。
+    """
+    current = [
+        # 基线 1 KB/s → 倍数再大也不报
+        {"server_id": "s1", "proxy": "nas", "rate_in": 18_000_000.0, "rate_out": 0.0, "points": 3},
+        # 基线够大但绝对增量太小 → 不报
+        {"server_id": "s1", "proxy": "trickle", "rate_in": 200_000.0, "rate_out": 0.0, "points": 3},
+    ]
+    baseline = [
+        {"server_id": "s1", "proxy": "nas", "rate_in": 1_000.0, "rate_out": 0.0, "points": 3},
+        {"server_id": "s1", "proxy": "trickle", "rate_in": 30_000.0, "rate_out": 0.0, "points": 3},
+    ]
+    db = _FakeDB([current, baseline])
+    monkeypatch.setattr(frpmon.database, "connect", lambda: _FakeConnect(db))
+
+    assert asyncio.run(frpmon.proxy_spikes(now=1_800_000_000)) == []
+
+
+def test_proxy_spikes_caps_absurd_ratio(monkeypatch) -> None:
+    """倍数超过封顶时给 ratio_capped，调用方据此写「≥100×」而不是 17024×。"""
+    current = [
+        {"server_id": "s1", "proxy": "nas", "rate_in": 18_000_000.0, "rate_out": 0.0, "points": 3},
+    ]
+    baseline = [
+        {"server_id": "s1", "proxy": "nas", "rate_in": 100_000.0, "rate_out": 0.0, "points": 3},
+    ]
+    db = _FakeDB([current, baseline])
+    monkeypatch.setattr(frpmon.database, "connect", lambda: _FakeConnect(db))
+
+    spikes = asyncio.run(frpmon.proxy_spikes(now=1_800_000_000))
+    assert len(spikes) == 1
+    item = spikes[0]
+    assert item["ratio"] == 180.0
+    assert item["ratio_capped"] == frpmon.RATIO_DISPLAY_CAP
+    assert item["ratio_overflow"] is True
 
 
 # ---------------------------------------------------------------------------
