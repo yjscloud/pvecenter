@@ -28,7 +28,7 @@
 
 适合家庭实验室（homelab）、小团队，以及要把 PVE 开放给多人用的场景。
 
-**在线演示**：<https://pvecenter.yjscloud.com>。不预置账号，登录页点「注册」自己开一个，管理员审批通过后就能进；急着看就扫码找我。
+**在线演示**：<https://pvecenter.yjscloud.com>。演示账号 `demo`，密码 `pvecenter@123`；也可以登录页点「注册」自己开一个，管理员审批通过后就能进；急着看就扫码找我。
 
 > Self-hosted **Proxmox VE (PVE) web UI** for QEMU VMs, LXC containers, cloud-init templates, networking, firewalls, backups, monitoring, certificates and RBAC.
 >
