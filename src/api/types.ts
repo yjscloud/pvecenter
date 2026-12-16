@@ -4676,6 +4676,19 @@ export interface FrpRule {
    * 拿别的时间凑数。只读：改规则不会更新它。
    */
   created_at?: number;
+  /**
+   * 用户是否启用这条规则（暂停 = `false`）。
+   *
+   * 与 `stale` **正交**：`stale` 是系统按目标归属 / 节点授权判定的「现在不该
+   * 生效」，条件恢复后会自动回来；`enabled` 是用户自己的意图，只有用户（或
+   * 管理员）能改回来。旧规则没有这个字段，读出来按启用处理 —— 判断暂停请用
+   * `rule.enabled === false`，不要用 `!rule.enabled`。
+   */
+  enabled?: boolean;
+  /** 暂停时间（Unix 秒）；仅暂停时有值，恢复后清空 */
+  paused_at?: number;
+  /** 暂停操作者；仅暂停时有值，恢复后清空 */
+  paused_by?: string;
 }
 
 export interface FrpRuleInput {

@@ -22,7 +22,7 @@ from pydantic import ValidationError
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from app import frpguard, guestip, ownership, pve  # noqa: E402
+from app import frp, frpguard, guestip, ownership, pve  # noqa: E402
 from app.config import settings  # noqa: E402
 from app.schemas import FrpRuleIn, FrpRuleUpdateIn  # noqa: E402
 from test_api_routes import (  # noqa: E402,F401
@@ -1085,3 +1085,234 @@ class TestFrpMultiServerApi:
             if g["id"] == sid
         )
         assert group["config"]["proxies"] == []
+
+
+class TestFrpRulePause:
+    """暂停 / 恢复：只改 ``enabled``，与 ``stale``（系统判定）正交。
+
+    暂停的规则留在列表里、继续占用公网端口，但不进 frpc 配置；恢复后重新渲染，
+    且只重启它所属的那台服务端。
+    """
+
+    @staticmethod
+    def _set_enabled(api, headers, rule_id: str, enabled: bool):
+        return api.put(
+            f"/api/frp/rules/{rule_id}/enabled",
+            headers=headers,
+            json={"enabled": enabled},
+        )
+
+    def test_pause_hides_rule_from_effective_and_resume_restores(self, api) -> None:
+        headers = auth_headers(api)
+        created = api.post("/api/frp/rules", headers=headers, json=RULE)
+        assert created.status_code == 200, created.text
+        rule_id = created.json()["id"]
+        assert created.json()["enabled"] is True
+
+        paused = self._set_enabled(api, headers, rule_id, False)
+        assert paused.status_code == 200, paused.text
+        body = paused.json()
+        assert body["enabled"] is False
+        assert body["paused_at"] > 0
+        assert body["paused_by"] == "admin"
+
+        # 规则仍在列表里，只是标记为暂停（不是删除）
+        listed = api.get("/api/frp/rules", headers=headers).json()["rules"]
+        target = next(r for r in listed if r["id"] == rule_id)
+        assert target["enabled"] is False
+        assert target["stale"] is False
+
+        # 不进入 frpc 渲染配置
+        effective = api.get("/api/frp/effective", headers=headers).json()
+        assert effective["config"]["proxies"] == []
+
+        resumed = self._set_enabled(api, headers, rule_id, True)
+        assert resumed.status_code == 200, resumed.text
+        assert resumed.json()["enabled"] is True
+        assert resumed.json()["paused_at"] == 0
+        assert resumed.json()["paused_by"] == ""
+        effective = api.get("/api/frp/effective", headers=headers).json()
+        assert len(effective["config"]["proxies"]) == 1
+        assert effective["config"]["proxies"][0]["remote_port"] == RULE["remote_port"]
+
+    def test_paused_rule_keeps_its_public_port(self, api) -> None:
+        """暂停只是不渲染，端口仍被占着：恢复时不会撞上后来者。"""
+        headers = auth_headers(api)
+        created = api.post("/api/frp/rules", headers=headers, json=RULE)
+        assert created.status_code == 200, created.text
+        rule_id = created.json()["id"]
+        assert self._set_enabled(api, headers, rule_id, False).status_code == 200
+
+        dup = api.post(
+            "/api/frp/rules", headers=headers, json={**RULE, "name": "tunnel-2"}
+        )
+        assert dup.status_code == 409
+
+        policy = api.get("/api/frp/policy", headers=headers).json()
+        assert RULE["remote_port"] in policy["used_remote_ports"]
+
+    def test_editing_a_paused_rule_keeps_it_paused(self, api) -> None:
+        """行内保存不该把暂停状态顺手恢复（normalise_rule 必须保留 enabled）。"""
+        headers = auth_headers(api)
+        created = api.post("/api/frp/rules", headers=headers, json=RULE)
+        assert created.status_code == 200, created.text
+        rule_id = created.json()["id"]
+        paused = self._set_enabled(api, headers, rule_id, False)
+        paused_at = paused.json()["paused_at"]
+
+        edited = api.put(
+            f"/api/frp/rules/{rule_id}",
+            headers=headers,
+            json={**RULE, "name": "renamed"},
+        )
+        assert edited.status_code == 200, edited.text
+        assert edited.json()["enabled"] is False
+        assert edited.json()["paused_at"] == paused_at
+        assert edited.json()["paused_by"] == "admin"
+        effective = api.get("/api/frp/effective", headers=headers).json()
+        assert effective["config"]["proxies"] == []
+
+    def test_pause_restarts_only_the_rules_own_server(self, api, monkeypatch) -> None:
+        headers = auth_headers(api)
+        a = api.post(
+            "/api/frp/servers",
+            headers=headers,
+            json={
+                "name": "A",
+                "server_addr": "a.example.com",
+                "server_port": 7000,
+                "token": "t0ken",
+            },
+        )
+        b = api.post(
+            "/api/frp/servers",
+            headers=headers,
+            json={
+                "name": "B",
+                "server_addr": "b.example.com",
+                "server_port": 7001,
+                "token": "t0ken",
+            },
+        )
+        a_id, b_id = a.json()["id"], b.json()["id"]
+        rule_a = api.post(
+            "/api/frp/rules", headers=headers, json={**RULE, "server_id": a_id}
+        )
+        rule_b = api.post(
+            "/api/frp/rules",
+            headers=headers,
+            json={**RULE, "name": "tunnel-b", "server_id": b_id},
+        )
+        assert rule_a.status_code == 200 and rule_b.status_code == 200
+
+        started: list = []
+        monkeypatch.setattr(frp, "is_running", lambda *_a, **_k: True)
+        monkeypatch.setattr(
+            frp, "start", lambda cfg, sid="default", **_kw: started.append(sid)
+        )
+
+        # 页头代理数按渲染结果算：暂停前 2 条，暂停 A 后只剩 B
+        assert api.get("/api/frp/status", headers=headers).json()["proxy_count"] == 2
+
+        assert (
+            self._set_enabled(api, headers, rule_a.json()["id"], False).status_code
+            == 200
+        )
+        # 只重启 A：其它节点上的隧道不该因为这条规则被抖一下
+        assert started == [a_id]
+        assert api.get("/api/frp/status", headers=headers).json()["proxy_count"] == 1
+
+        # 幂等：再暂停一次不产生新的重启
+        assert (
+            self._set_enabled(api, headers, rule_a.json()["id"], False).status_code
+            == 200
+        )
+        assert started == [a_id]
+
+        # 恢复也只重启 A
+        assert (
+            self._set_enabled(api, headers, rule_a.json()["id"], True).status_code
+            == 200
+        )
+        assert started == [a_id, a_id]
+
+    def test_only_owner_or_admin_can_pause(self, api) -> None:
+        admin = auth_headers(api)
+        created = api.post("/api/frp/rules", headers=admin, json=RULE)
+        assert created.status_code == 200, created.text
+        rule_id = created.json()["id"]
+
+        other = user_with_permissions(
+            api, ["frp.view", "frp.manage"], "pause-other"
+        )
+        denied = self._set_enabled(api, other, rule_id, False)
+        assert denied.status_code == 403
+
+        missing = self._set_enabled(api, admin, "not-there", False)
+        assert missing.status_code == 404
+
+        bad = api.put(
+            f"/api/frp/rules/{rule_id}/enabled", headers=admin, json={}
+        )
+        assert bad.status_code == 422
+
+    def test_pausing_the_last_rule_reloads_frpc_with_an_empty_config(
+        self, api, monkeypatch
+    ) -> None:
+        """最后一条规则被暂停后仍要重写配置并重启。
+
+        否则 ``start`` 的「请至少添加一条规则」校验会直接失败，旧 frpc 带着旧
+        配置继续跑 —— 用户看到的就是「点了暂停但隧道还通」。
+        """
+        headers = auth_headers(api)
+        created_server = api.post(
+            "/api/frp/servers",
+            headers=headers,
+            json={
+                "name": "only",
+                "server_addr": "only.example.com",
+                "server_port": 7000,
+                "token": "t0ken",
+            },
+        )
+        assert created_server.status_code == 200, created_server.text
+        sid = created_server.json()["id"]
+        created = api.post(
+            "/api/frp/rules", headers=headers, json={**RULE, "server_id": sid}
+        )
+        assert created.status_code == 200, created.text
+        rule_id = created.json()["id"]
+
+        reloads: list = []
+        monkeypatch.setattr(frp, "is_running", lambda *_a, **_k: True)
+        monkeypatch.setattr(
+            frp,
+            "start",
+            lambda cfg, sid="default", *, allow_empty=False: reloads.append(
+                (sid, allow_empty, [p["remote_port"] for p in cfg.get("proxies", [])])
+            ),
+        )
+
+        paused = self._set_enabled(api, headers, rule_id, False)
+        assert paused.status_code == 200, paused.text
+        assert paused.json()["restart_error"] == ""
+        # 空配置也要重载：allow_empty=True，proxies 为空
+        assert reloads == [(sid, True, [])]
+
+    def test_pause_and_resume_are_audited(self, api) -> None:
+        admin = auth_headers(api)
+        created = api.post("/api/frp/rules", headers=admin, json=RULE)
+        assert created.status_code == 200, created.text
+        rule_id = created.json()["id"]
+
+        assert self._set_enabled(api, admin, rule_id, False).status_code == 200
+        paused = api.get(
+            "/api/audit?action=frp.rule.pause", headers=admin
+        ).json()["items"]
+        assert any(row["target"] == f"frp/rule/{rule_id}" for row in paused)
+
+        assert self._set_enabled(api, admin, rule_id, True).status_code == 200
+        resumed = api.get(
+            "/api/audit?action=frp.rule.resume", headers=admin
+        ).json()["items"]
+        assert any(row["target"] == f"frp/rule/{rule_id}" for row in resumed)

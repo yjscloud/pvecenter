@@ -420,8 +420,16 @@ def normalise_rule(raw: Any, username: str = "") -> Dict[str, Any]:
 
     ``created_at`` 只在**新建**时由路由写入：这里必须原样保留，否则每次保存
     （改个名字、重新关联）都会把创建时间抹掉。
+
+    ``enabled`` 是**用户意图**（暂停 = False），与 ``stale`` 正交：后者是系统按
+    当前归属 / 节点授权算出来的「现在不该生效」，机器归还后会自动恢复；暂停则
+    一直有效，直到用户自己恢复。旧数据没有这个字段 → 默认启用，不需要迁移。
+    ``paused_at`` / ``paused_by`` 只在暂停时保留，恢复时清空（历史留在审计里）。
     """
     item = raw if isinstance(raw, dict) else {}
+    # 只认真正的布尔值：手改过的 JSON 里出现 0 / 1 也按布尔处理
+    enabled = item.get("enabled", True)
+    enabled = enabled if isinstance(enabled, bool) else bool(enabled)
     return {
         "id": str(item.get("id") or uuid.uuid4().hex[:12]),
         "username": str(item.get("username") or username or "").strip(),
@@ -435,6 +443,9 @@ def normalise_rule(raw: Any, username: str = "") -> Dict[str, Any]:
         # 旧单服务端配置的 id），既不丢规则，也不会把历史隧道改到别台上。
         "server_id": normalise_server_id(item.get("server_id"), DEFAULT_SERVER_ID),
         "created_at": _epoch(item.get("created_at")),
+        "enabled": enabled,
+        "paused_at": 0.0 if enabled else _epoch(item.get("paused_at")),
+        "paused_by": "" if enabled else str(item.get("paused_by") or "")[:64],
     }
 
 
@@ -845,11 +856,14 @@ async def relink_guests() -> Dict[str, Any]:
     }
 
 
-async def restart_if_running() -> str:
+async def restart_if_running(server_id: Optional[str] = None) -> str:
     """规则集合变了就重启**正在运行的服务端**，返回错误说明（空串 = 正常）。
 
     每台 frps 各自一个 frpc 进程、一份配置（见 ``_server_dir``）；只重启在跑的
     那些，没启动的服务端不该因为「别人改了条规则」凭空起来。
+
+    传 ``server_id`` 时只重启那一台：暂停 / 恢复单条规则只影响它所属的节点，
+    不该把其它节点上的隧道一起抖一下（全量重启的 1.5 秒空窗 × 每台）。
 
     放在本模块而不是路由层，是为了让「归属变更」也能触发它：改派会让某些规则
     失效，不重启的话那条隧道会一直跑到下一次手工重启为止 —— 也就是这次修复
@@ -858,17 +872,22 @@ async def restart_if_running() -> str:
     servers = await load_servers()
     if not servers:
         return ""
+    wanted = normalise_server_id(server_id) if server_id else ""
     rules = await annotate_rules(await load_rules())
     names = proxy_names(rules)
     errors: List[str] = []
     for server in servers:
+        if wanted and server["id"] != wanted:
+            continue
         if not is_running(server["id"]):
             continue
         cfg = effective_config(
             server, rules_for_server(rules, server["id"]), names=names
         )
         try:
-            await asyncio.to_thread(start, cfg, server["id"])
+            await asyncio.to_thread(
+                start, cfg, server["id"], allow_empty=True
+            )
         except FrpError as exc:
             errors.append(f"{server_label(server)}：{exc}")
     return "；".join(errors)
@@ -938,8 +957,12 @@ def effective_config(
 ) -> Dict[str, Any]:
     """合并成 frpc 实际使用的配置（服务端 + 所有人的规则）。
 
-    ``stale`` 的规则一律跳过：它们的目标机器已经不属于规则作者了
-    （判定见 :func:`annotate_rules`）。调用方即使传的是未过滤的列表也不会漏。
+    ``stale`` 与 ``enabled = False``（用户暂停）的规则一律跳过：前者目标机器
+    已经不属于规则作者（判定见 :func:`annotate_rules`），后者是用户主动关掉。
+    调用方即使传的是未过滤的列表也不会漏。
+
+    名字仍按**全量**规则算（``proxy_names`` 的调用方负责），暂停或失效都不影响
+    渲染名 —— 名字一漂移，frpc 里就会出现两套代理名。
 
     ``names`` 是 :func:`proxy_names` 的结果（id → 渲染名）。调用方如果只拿得到
     一份**子集**（普通用户只看自己的规则），要传完整规则集算出来的那份，否则
@@ -961,6 +984,9 @@ def effective_config(
         }
         for r in rules
         if not r.get("stale")
+        # 用户暂停的规则不进入 frpc 配置。端口仍由它占着（见 check_remote_port），
+        # 恢复时不会撞上后来者。
+        and r.get("enabled", True)
         # 节点授权在渲染这层再兜一次：即使调用方传了未标注的规则，也不能把
         # 未开放用户的隧道配置到这台 frps 上（与 annotate_rules 的判定一致）。
         and server_allows(
@@ -1258,12 +1284,22 @@ async def watchdog() -> Dict[str, Any]:
     return {"action": "running" if running else "idle"}
 
 
-def start(cfg: Dict[str, Any], server_id: str = DEFAULT_SERVER_ID) -> None:
+def start(
+    cfg: Dict[str, Any],
+    server_id: str = DEFAULT_SERVER_ID,
+    *,
+    allow_empty: bool = False,
+) -> None:
     """写出该服务端的 frpc.toml 并拉起它自己的 frpc 进程。
 
     整个「验证 → 写配置 → 停旧进程 → Popen → 写 pid」在 :func:`_lock_for` 的锁里
     串行执行。``sleep(1.5)`` 的探活留在锁外：否则一次启动会把同一台服务端上
     其它排队的请求（状态轮询、规则保存）一起堵上 1.5 秒。
+
+    ``allow_empty`` 给「规则集合变了」的重载用：把最后一条规则暂停 / 删除后，
+    配置里一条代理都没有，这时仍要**重写配置并重启**，否则旧进程会带着旧配置
+    继续把那条隧道跑下去 —— 用户看到的就是「点了暂停但隧道还通」。手动启动
+    仍然拒绝空配置（见下面的校验），避免空跑一个连接。
     """
     sid = normalise_server_id(server_id, DEFAULT_SERVER_ID)
     config_path, log_path, pid_path = _server_paths(sid)
@@ -1272,7 +1308,7 @@ def start(cfg: Dict[str, Any], server_id: str = DEFAULT_SERVER_ID) -> None:
         raise FrpError('未找到 frpc 可执行文件，请先点击「下载安装 frpc」。')
     if not cfg.get('server_addr'):
         raise FrpError('请先填写 frps 服务端地址。')
-    if not cfg.get('proxies'):
+    if not cfg.get('proxies') and not allow_empty:
         raise FrpError('请至少添加一条穿透规则。')
     config_path.parent.mkdir(parents=True, exist_ok=True)
 

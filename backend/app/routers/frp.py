@@ -31,6 +31,7 @@ from ..schemas import (
     FrpGrantIn,
     FrpPanelSubnetIn,
     FrpPortRangeIn,
+    FrpRuleEnabledIn,
     FrpRuleIn,
     FrpRuleUpdateIn,
 )
@@ -257,6 +258,13 @@ def _public_rule(
         # 创建时间（Unix 秒；0 = 加这个字段之前建的旧规则，界面显示「—」）。
         # 只读字段：接口写入不接受它，改规则也不会动它（见 frp.normalise_rule）。
         "created_at": float(rule.get("created_at") or 0),
+        # 用户是否启用这条规则（暂停 = False）。与 stale 正交：stale 是系统按
+        # 归属 / 节点授权判定的，enabled 是用户自己的意图。存量规则没有这个
+        # 字段，读出来按启用处理。
+        "enabled": bool(rule.get("enabled", True)),
+        # 暂停时间 / 操作者，仅暂停时有值（恢复时清空，历史留在审计里）。
+        "paused_at": float(rule.get("paused_at") or 0),
+        "paused_by": str(rule.get("paused_by") or ""),
     }
 
 
@@ -1640,6 +1648,78 @@ async def update_rule(
         frp.proxy_names(rules).get(rule_id, ""),
         next((s for s in servers if s["id"] == server_id), None),
     )
+
+
+@router.put("/rules/{rule_id}/enabled")
+async def set_rule_enabled(
+    rule_id: str,
+    payload: FrpRuleEnabledIn,
+    request: Request,
+    user: Dict[str, Any] = Depends(security.require_permission(_PERM_MANAGE_RULE)),
+) -> Dict[str, Any]:
+    """暂停 / 恢复一条规则（owner 或 admin）。
+
+    暂停 = 把规则从 frpc 配置里摘掉，并只重启它所属的那台 frpc；恢复 = 重新
+    渲染并重启同一台。其它节点上的隧道不受影响（见 ``frp.restart_if_running``）。
+
+    刻意**不要求二次确认**：操作可逆，恢复的也是用户自己已经建好的规则，不新增
+    对外暴露；但暂停 / 恢复都会写审计。暂停中的规则**仍然占用公网端口**
+    （``frpguard.check_remote_port`` 用全量规则判定），恢复时不会撞上后来者。
+
+    ``enabled`` 已经是目标值时直接返回（幂等）：连点、重试不会多一次重启。
+    """
+    rules = await _load_rules()
+    servers = await _load_servers()
+    idx = next((i for i, r in enumerate(rules) if r.get("id") == rule_id), None)
+    if idx is None:
+        raise HTTPException(status_code=404, detail="规则不存在")
+    target = rules[idx]
+    is_owner = target.get("username") == str(user.get("username") or "")
+    if not (is_owner or _is_admin(user)):
+        raise HTTPException(status_code=403, detail="只能暂停或恢复自己的规则")
+
+    server_id = frp.normalise_server_id(
+        target.get("server_id"), frp.DEFAULT_SERVER_ID
+    )
+    server = next((s for s in servers if str(s.get("id")) == server_id), None)
+    # 名字按全量规则算（暂停不影响渲染名，见 frp.proxy_names）
+    names = frp.proxy_names(rules)
+
+    if bool(target.get("enabled", True)) == payload.enabled:
+        annotated = await frp.annotate_rules([target])
+        return _public_rule(annotated[0], names.get(rule_id, ""), server)
+
+    updated = frp.normalise_rule(
+        {
+            **target,
+            "id": rule_id,
+            "enabled": payload.enabled,
+            # 暂停时记下操作者与时间；恢复时清空（历史在审计日志里）
+            "paused_at": 0.0 if payload.enabled else time.time(),
+            "paused_by": "" if payload.enabled else str(user.get("username") or ""),
+        },
+        username=target.get("username", ""),
+    )
+    rules[idx] = updated
+    await frp.save_rules(rules)
+    # 只重启这条规则所属的服务端：改一条规则不该抖所有节点
+    restart_error = await frp.restart_if_running(server_id)
+    await security.audit(
+        request,
+        user,
+        "frp.rule.resume" if payload.enabled else "frp.rule.pause",
+        f"frp/rule/{rule_id}",
+        "success" if not restart_error else "partial",
+        f"username={updated.get('username')} name={updated.get('name')} "
+        f"server={server_id}" + (f"：{restart_error}" if restart_error else ""),
+    )
+    annotated = await frp.annotate_rules([updated])
+    return {
+        **_public_rule(annotated[0], names.get(rule_id, ""), server),
+        # 落库成功但 frpc 没重载成功：前端据此提示「已暂停但节点未重载」，
+        # 免得用户以为隧道已经按预期断开了。
+        "restart_error": restart_error,
+    }
 
 
 @router.delete("/rules/{rule_id}")

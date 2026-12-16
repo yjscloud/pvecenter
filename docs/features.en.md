@@ -80,7 +80,11 @@ echoed back; leaving the field empty keeps the stored one.
 The client tab maps a guest `IP:port` to a public port on one of those servers, and every rule picks
 its server, so the same port may be used on two different servers. The range defaults to 40000-50000
 and is configurable for provider-side restrictions, while 22 / 80 / 443 / 7000 / 7001 / 8006 are always
-blocked. A background job restarts those frpc processes when they die. Users can only map their own
+blocked. A background job restarts those frpc processes when they die. Each rule can be paused on its
+own: a paused rule stays in the list and keeps its public port reserved, but is left out of the frpc
+config until resumed (which re-renders and restarts only the server it belongs to). Pausing is a user
+intent — only the owner or an administrator can change it back — and is shown separately from the
+automatic stale state. Both directions are audited. Users can only map their own
 guests, targets must pass a CIDR allowlist, and loopback, reserved and panel addresses are always
 refused. Rules left behind after a guest changes owner are marked stale.
 

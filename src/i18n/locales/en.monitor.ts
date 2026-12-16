@@ -810,6 +810,30 @@ export const enMonitor: Partial<Record<MessageKey, string>> = {
   'frp.createFailed': 'Create failed',
   'frp.effective': 'Active',
   'frp.notApplied': 'Not applied',
+  /* User-initiated pause, deliberately a different word than "Suspended"
+     (the system-driven stale state that recovers by itself). */
+  'frp.pausedBadge': 'Paused',
+  'frp.pausedNote':
+    'This rule is not included in the frpc config; the public port reopens only after it is resumed.',
+  'frp.pauseRule': 'Pause rule {name}',
+  'frp.resumeRule': 'Resume rule {name}',
+  'frp.pauseAction': 'Pause',
+  'frp.resumeAction': 'Resume',
+  'frp.pausingRule': 'Pausing rule {name}',
+  'frp.resumingRule': 'Resuming rule {name}',
+  'frp.pauseHint':
+    'Pausing removes this rule from the frpc config. Resuming restarts frpc, briefly interrupting other tunnels on that server',
+  'frp.resumeHint':
+    'Resuming puts the rule back into the frpc config. Restarting frpc briefly interrupts other tunnels on that server',
+  'frp.pauseBlockedDirty': 'Save or discard your edits before pausing this rule',
+  'frp.pausedToast': 'Rule paused',
+  'frp.resumedToast': 'Rule resumed',
+  'frp.reloadFailedDetail': 'Rule saved, but frpc failed to reload: {error}',
+  'frp.pauseFailed': 'Pause failed',
+  'frp.resumeFailed': 'Resume failed',
+  'frp.pausedStaleNote':
+    'Also paused, so it will not resume automatically even if the target guest returns or the node reopens.',
+  'frp.pausedBy': 'Paused by {name}.',
   /* Rule suspended because the target guest no longer belongs to its creator */
   'frp.staleBadge': 'Suspended',
   'frp.staleAssignedTo': 'Target guest was reassigned to {name}',

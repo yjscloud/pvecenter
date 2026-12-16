@@ -2595,6 +2595,17 @@ class FrpRuleUpdateIn(_FrpRuleTarget):
     """修改规则：与新建同样「全部必填」，避免「没传的字段沿用旧值」这种隐式行为。"""
 
 
+class FrpRuleEnabledIn(BaseModel):
+    """暂停 / 恢复一条穿透规则。
+
+    只改 ``enabled`` 一个字段，因此不复用全字段必填的 ``FrpRuleUpdateIn``：
+    暂停不需要重新校验目标地址与端口（那些字段没有变），也不该因为目标机器
+    今天解析不到、或端口区间被管理员收紧而失败。
+    """
+
+    enabled: bool
+
+
 class FrpGrantIn(BaseModel):
     """管理员给某个用户单独放行的目标（单个 IP 或网段）。"""
 

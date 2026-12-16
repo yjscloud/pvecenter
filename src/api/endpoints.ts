@@ -2617,6 +2617,17 @@ export const frpApi = {
       post<FrpRule>("/frp/rules", payload),
     update: (id: string, payload: FrpRulePatch) =>
       put<FrpRule>(`/frp/rules/${id}`, payload),
+    /**
+     * 暂停 / 恢复一条规则（owner 或 admin）。
+     *
+     * 只改 `enabled` 一个字段，所以不走全字段必填的 `update`：暂停不需要重新
+     * 校验目标地址与端口。后端只重启这条规则所属的那台 frpc，响应里的
+     * `restart_error` 非空表示「已落库但节点没重载成功」。
+     */
+    setEnabled: (id: string, enabled: boolean) =>
+      put<FrpRule & { restart_error?: string }>(`/frp/rules/${id}/enabled`, {
+        enabled,
+      }),
     remove: (id: string) =>
       del<{ deleted: string }>(`/frp/rules/${id}`),
     /**

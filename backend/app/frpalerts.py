@@ -612,6 +612,10 @@ async def evaluate(owner: Optional[str] = None) -> List[Dict[str, Any]]:
             names[str(rule.get("id") or "")]
             for rule in frp.rules_for_server(rules, sid)
             if str(rule.get("id") or "") in names
+            # 用户暂停的规则本来就不该出现在 frps 上，算成漂移会每轮误报一次。
+            # stale（归属 / 授权失效）是另一回事：它同样不进配置，但这里是
+            # 现存的判定口径，不随暂停一起改 —— 要调整应单独决定。
+            and rule.get("enabled", True)
         }
         if expected:
             actual = {

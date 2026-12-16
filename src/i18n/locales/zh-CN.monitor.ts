@@ -800,6 +800,29 @@ export const zhMonitor = {
   'frp.createFailed': '创建失败',
   'frp.effective': '已生效',
   'frp.notApplied': '未应用',
+  /* 用户主动暂停：与「已失效」（系统判定、会自动恢复）分开命名。
+     暂停的规则留在列表里，但不进 frpc 配置，恢复时重启所属节点。 */
+  'frp.pausedBadge': '已暂停',
+  'frp.pausedNote': '这条规则不会出现在 frpc 配置里，恢复后才会重新开放公网端口。',
+  'frp.pauseRule': '暂停规则 {name}',
+  'frp.resumeRule': '恢复规则 {name}',
+  'frp.pauseAction': '暂停',
+  'frp.resumeAction': '恢复',
+  'frp.pausingRule': '正在暂停规则 {name}',
+  'frp.resumingRule': '正在恢复规则 {name}',
+  'frp.pauseHint':
+    '暂停后这条规则不再下发到 frpc；恢复时重启 frpc，该服务端上其它隧道会短暂中断',
+  'frp.resumeHint':
+    '恢复后重新下发到 frpc；重启 frpc 时该服务端上其它隧道会短暂中断',
+  'frp.pauseBlockedDirty': '先保存或撤销当前修改，再暂停这条规则',
+  'frp.pausedToast': '规则已暂停',
+  'frp.resumedToast': '规则已恢复',
+  'frp.reloadFailedDetail': '规则已保存，但 frpc 重载失败：{error}',
+  'frp.pauseFailed': '暂停失败',
+  'frp.resumeFailed': '恢复失败',
+  'frp.pausedStaleNote':
+    '同时处于暂停状态，即使目标机器归还或节点重新开放也不会自动恢复。',
+  'frp.pausedBy': '由 {name} 暂停。',
   /* 目标机器改派 / 收回后规则自动失效：规则留在列表里，但不进 frpc 配置。
      机器改派回原主人会自动恢复，所以它是状态而不是错误。 */
   'frp.staleBadge': '已失效',

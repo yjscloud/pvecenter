@@ -35,6 +35,7 @@ import {
   IconFrp,
   IconPlay,
   IconStop,
+  IconPause,
   IconPlus,
   IconTrash,
   IconRefresh,
@@ -1007,6 +1008,31 @@ function RulesSection() {
                       toast.error(t('frp.saveFailed'), errorMessage(err));
                     }
                   }}
+                  onSetEnabled={async (enabled) => {
+                    try {
+                      const res = await frpApi.rules.setEnabled(r.id, enabled);
+                      const title = enabled
+                        ? t('frp.resumedToast')
+                        : t('frp.pausedToast');
+                      /* 规则已落库、但 frpc 没重载成功：隧道实际状态还没变，
+                         必须说清楚，不能让用户以为已经断开了 */
+                      if (res.restart_error) {
+                        toast.warning(
+                          title,
+                          t('frp.reloadFailedDetail', { error: res.restart_error }),
+                        );
+                      } else {
+                        toast.success(title, t('frp.ruleCreatedDetail'));
+                      }
+                      /* 等列表刷新完再结束行内「切换中」态，避免旧状态先闪回来 */
+                      await qc.invalidateQueries({ queryKey: ["frp"] }).catch(() => undefined);
+                    } catch (err) {
+                      toast.error(
+                        enabled ? t('frp.resumeFailed') : t('frp.pauseFailed'),
+                        errorMessage(err),
+                      );
+                    }
+                  }}
                   onDelete={async () => {
                     /* 删除即断开公网连接、且没有撤销入口：之前的行内红色图标
                        点一下就没，误触成本太高，先确认一次 */
@@ -1716,6 +1742,7 @@ function RuleRow({
   canManageRow,
   isEffective,
   onUpdate,
+  onSetEnabled,
   onDelete,
 }: {
   rule: FrpRule;
@@ -1733,16 +1760,26 @@ function RuleRow({
   canManageRow: boolean;
   isEffective: boolean;
   onUpdate: (patch: FrpRulePatch) => Promise<void>;
+  /** 设置启用状态（false = 暂停，true = 恢复）；只改 enabled 一个字段 */
+  onSetEnabled: (enabled: boolean) => Promise<void>;
   onDelete: () => Promise<void>;
 }) {
   const t = useT();
   const toast = useToast();
   const [draft, setDraft] = useState(rule);
   const [busy, setBusy] = useState(false);
+  /** 暂停 / 恢复请求进行中：按钮转圈、整行进入等待过渡态 */
+  const [toggling, setToggling] = useState(false);
+  /** 首次操作后才播放图标切换动画，避免页面初次渲染时整列图标一起闪动 */
+  const [toggledOnce, setToggledOnce] = useState(false);
   /** 复制成功的短暂反馈：按钮图标换成对勾，1.5 秒后还原 */
   const [copied, setCopied] = useState(false);
   const isDirty = JSON.stringify(draft) !== JSON.stringify(rule);
   const unsaved = useUnsavedChanges(isDirty);
+  /* 用户主动暂停：与 stale 正交 —— stale 是系统按归属 / 节点授权判定的，
+     enabled 是用户自己的意图。旧规则没有这个字段，读出来按启用处理。 */
+  const enabled = rule.enabled !== false;
+  const paused = !enabled;
 
   /* 这条规则连往的那台 frps 的 frpc 是否在跑：行里「已生效 / 未应用」讲的是
      规则自己，服务端停着时隧道根本不通，多台时很容易看漏，所以单独标出来。
@@ -1756,7 +1793,17 @@ function RuleRow({
      不能因为拿到新对象就把用户正在输入的内容覆盖掉 */
   useEffect(() => {
     setDraft(rule);
-  }, [rule.id, rule.name, rule.local_ip, rule.local_port, rule.remote_port, rule.server_id]);
+  }, [
+    rule.id,
+    rule.name,
+    rule.local_ip,
+    rule.local_port,
+    rule.remote_port,
+    rule.server_id,
+    /* 暂停 / 恢复也会从别处（管理员、另一个标签页）改到这一行；
+       不跟着同步的话草稿会瞬间变成「未保存」 */
+    rule.enabled,
+  ]);
 
   /* 行内保存前先按同一份规则自查一遍：端口清空 / 超范围这类问题后端也会拒，
      但报错要等一次往返，且 toast 里只有一句笼统的「保存失败」。先拦住，
@@ -1797,6 +1844,22 @@ function RuleRow({
     } catch (err) {
       toast.error(t('frp.saveFailed'), errorMessage(err));
     } finally {
+      setBusy(false);
+    }
+  }
+
+  /* 暂停 / 恢复只改 enabled 一个字段：不校验、不提交行内草稿。
+     草稿未保存时禁用 —— 否则暂停的是库里那条，屏幕上还显示着改过的值。
+     提交的是**目标状态**：现在启用 → 传 false（暂停）；现在暂停 → 传 true。 */
+  async function toggleEnabled() {
+    if (isDirty || busy) return;
+    setBusy(true);
+    setToggling(true);
+    setToggledOnce(true);
+    try {
+      await onSetEnabled(!enabled);
+    } finally {
+      setToggling(false);
       setBusy(false);
     }
   }
@@ -1844,12 +1907,25 @@ function RuleRow({
   const accessBlocked = rule.stale_kind === 'access';
   const locked = !canManageRow || busy || accessBlocked;
   const publicEndpoint = publicHost ? endpoint(publicHost, draft.remote_port) : '';
-  const indicator = rule.stale ? 'is-stale' : isEffective ? 'is-on' : 'is-off';
+  /* 管理员替别人暂停时把操作者说出来；自己停的自己知道，不再重复一遍 */
+  const pausedByOther =
+    paused && Boolean(rule.paused_by) && rule.paused_by !== rule.username;
+  /* 状态灯优先级：失效（系统排除）→ 暂停（用户主动）→ 已生效 / 未应用 */
+  const indicator = rule.stale
+    ? 'is-stale'
+    : paused
+      ? 'is-paused'
+      : isEffective
+        ? 'is-on'
+        : 'is-off';
 
   return (
     <div
-      className={`frp-rule${rule.stale ? ' is-stale' : ''}${isDirty ? ' is-dirty' : ''}`}
+      className={`frp-rule${rule.stale ? ' is-stale' : ''}${
+        paused ? ' is-paused' : ''
+      }${isDirty ? ' is-dirty' : ''}${toggling ? ' is-toggling' : ''}`}
       role="listitem"
+      aria-busy={toggling || undefined}
     >
       <UnsavedChangesDialog blocker={unsaved} />
       <div className="frp-rule-head">
@@ -1877,11 +1953,25 @@ function RuleRow({
               </>
             ) : null}
             <div className="frp-rule-status">
-              {/* 失效优先于「已生效 / 未应用」：它不是「还没应用」，而是被主动排除 */}
+              {/* 失效优先于「暂停 / 已生效 / 未应用」：它不是「还没应用」，
+                  而是被系统主动排除；暂停则叠加显示，两种原因各自看得见 */}
               {rule.stale ? (
-                <span className="frp-tag is-warning">
+                <>
+                  <span className="frp-tag is-warning">
+                    <span className="frp-dot" aria-hidden="true" />
+                    {accessBlocked ? t('frp.accessBlockedTag') : t('frp.staleBadge')}
+                  </span>
+                  {paused ? (
+                    <span className="frp-tag is-paused" title={t('frp.pausedNote')}>
+                      <span className="frp-dot" aria-hidden="true" />
+                      {t('frp.pausedBadge')}
+                    </span>
+                  ) : null}
+                </>
+              ) : paused ? (
+                <span className="frp-tag is-paused" title={t('frp.pausedNote')}>
                   <span className="frp-dot" aria-hidden="true" />
-                  {accessBlocked ? t('frp.accessBlockedTag') : t('frp.staleBadge')}
+                  {t('frp.pausedBadge')}
                 </span>
               ) : (
                 <span className={`frp-tag${isEffective ? ' is-success' : ' is-muted'}`}>
@@ -1898,6 +1988,51 @@ function RuleRow({
           </div>
         </div>
         <div className="frp-rule-actions">
+          {/* 暂停 / 恢复：只改 enabled，不提交行内草稿。草稿未保存时禁用，
+              避免用户以为暂停了屏幕上改过的版本 */}
+          {canManageRow ? (
+            <span
+              className="frp-toggle-wrap"
+              /* 禁用按钮本身收不到鼠标事件，提示挂在包一层的 span 上 */
+              title={
+                isDirty
+                  ? t('frp.pauseBlockedDirty')
+                  : paused
+                    ? t('frp.resumeHint')
+                    : t('frp.pauseHint')
+              }
+            >
+              <Button
+                variant="ghost"
+                size="sm"
+                className={`frp-toggle-btn ${paused ? 'is-resume' : 'is-pause'}${
+                  toggling ? ' is-pending' : ''
+                }`}
+                icon={
+                  <span
+                    key={paused ? 'resume' : 'pause'}
+                    className={`frp-toggle-icon${toggledOnce ? ' is-animated' : ''}`}
+                    aria-hidden="true"
+                  >
+                    {paused ? <IconPlay size={13} /> : <IconPause size={13} />}
+                  </span>
+                }
+                loading={toggling}
+                disabled={busy || isDirty}
+                aria-label={
+                  toggling
+                    ? t(paused ? 'frp.resumingRule' : 'frp.pausingRule', { name: rule.name })
+                    : paused
+                      ? t('frp.resumeRule', { name: rule.name })
+                      : t('frp.pauseRule', { name: rule.name })
+                }
+                aria-busy={toggling || undefined}
+                onClick={() => void toggleEnabled()}
+              >
+                {paused ? t('frp.resumeAction') : t('frp.pauseAction')}
+              </Button>
+            </span>
+          ) : null}
           {isDirty ? (
             <>
               <IconButton
@@ -2044,13 +2179,28 @@ function RuleRow({
         </div>
       </div>
 
-      {rule.stale ? (
-        <p className="frp-rule-note">
-          {accessBlocked
-            ? t('frp.staleAccessNote', { name: serverName })
-            : rule.stale_owner
-              ? t('frp.staleAssignedTo', { name: rule.stale_owner })
-              : t('frp.staleUnowned')}
+      {/* 暂停状态由标签本身表达，下面不再追加说明。这里只在有失效原因、
+          或需要说明「谁替你暂停的」时才占一行。 */}
+      {rule.stale || (paused && pausedByOther) ? (
+        <p className={`frp-rule-note${paused && !rule.stale ? ' is-paused' : ''}`}>
+          {rule.stale
+            ? accessBlocked
+              ? t('frp.staleAccessNote', { name: serverName })
+              : rule.stale_owner
+                ? t('frp.staleAssignedTo', { name: rule.stale_owner })
+                : t('frp.staleUnowned')
+            : null}
+          {paused ? (
+            <>
+              {rule.stale ? ` · ${t('frp.pausedStaleNote')}` : null}
+              {pausedByOther ? (
+                <>
+                  {rule.stale ? ' ' : ''}
+                  {t('frp.pausedBy', { name: rule.paused_by ?? '' })}
+                </>
+              ) : null}
+            </>
+          ) : null}
         </p>
       ) : null}
     </div>
