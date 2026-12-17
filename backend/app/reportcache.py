@@ -235,6 +235,11 @@ async def get_snapshot_or_scan(
     快照命中时**不写内存缓存**：内存只承载「本轮真扫的结果」（TTL 2 分钟），
     DB 快照每次现查（只有几行 JSON，很便宜）。这样后台的 ``refresh_later``
     才能正常生效（否则会被刚写入的内存条目顶回去、永不真扫）。
+
+    快照只有在**覆盖当前全部可见目标主机**时才算命中：单机详情刷新只会写入
+    这一台的一行快照，若仅凭「有一条快照」就聚合返回，总览会只剩这一台主机，
+    其余主机要等后台真扫完并强制刷新页面才回来（见 :func:`invalidate_host`）。
+    快照不完整时直接走 ``produce`` 真扫一轮，宁可多等几秒也不端出残缺总览。
     """
     hit = peek(key)
     if hit is not None:
@@ -244,9 +249,24 @@ async def get_snapshot_or_scan(
         namespace, host_ids, lang=i18n.current_language()
     )
     if reports:
-        payload = inspection.aggregate_reports(namespace, reports)
-        refresh_later(key, produce)
-        return payload, True
+        expected = await inspection.expected_host_ids(namespace, host_ids)
+        loaded = {str(report.get("host_id") or "") for report in reports}
+        if expected and expected <= loaded:
+            # 只保留本轮真正的巡检目标（禁用 / 已删主机的残留快照不混进总览）
+            scoped = [
+                report
+                for report in reports
+                if str(report.get("host_id") or "") in expected
+            ]
+            payload = inspection.aggregate_reports(namespace, scoped)
+            refresh_later(key, produce)
+            return payload, True
+        logger.info(
+            "巡检快照不完整（%s：期望 %d 台，已有 %d 台），回落现场巡检",
+            namespace,
+            len(expected),
+            len(expected & loaded),
+        )
 
     payload = await produce()
     store(key, payload)
@@ -294,3 +314,18 @@ async def clear() -> None:
     _locks.clear()
     _refresh_marks.clear()
     await inspection.purge_snapshots()
+
+
+async def invalidate_host(host_id: str, namespace: Optional[str] = None) -> None:
+    """只让**一台主机**的巡检报告失效（加固 / 结束进程这类单机变更）。
+
+    内存缓存整片丢掉（key 带可见主机集合，没法按主机剔），落库快照只删这台
+    （``namespace`` 为空则删它的所有功能快照），其他主机的快照得以保留。
+
+    为什么不能用 :func:`clear`：全量清空后，页面并发的单机详情刷新会把其中一台
+    的新快照写回表里；总览接口若把这「仅一条」当作整轮结果聚合，就会只剩这一台
+    主机，其余主机要等后台真扫完成并强制刷新页面才出现。精确失效配合
+    :func:`get_snapshot_or_scan` 的完整性校验，两侧都不再端出残缺总览。
+    """
+    clear_memory()
+    await inspection.purge_host(host_id, namespace)

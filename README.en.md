@@ -28,7 +28,7 @@ In short: PVE does the virtualization; pvecenter is the operations layer on top 
 
 Built for homelabs, small teams, and anyone who needs to open a PVE cluster to several people.
 
-**Live demo:** <https://pvecenter.yjscloud.com>. No shared account: register on the login page, and sign in once an admin approves; ping me on WeChat if you need one now.
+**Live demo:** <https://pvecenter.yjscloud.com>. Read-only demo account `demo`, password `pvecenter@123`; alternatively, register on the login page and sign in once an admin approves; ping me on WeChat if you need one now.
 
 > 自托管的 **Proxmox VE（PVE）Web 管理面板**：QEMU 虚拟机、LXC 容器、cloud-init 模板、网络与防火墙、备份、监控、证书与 RBAC。
 >

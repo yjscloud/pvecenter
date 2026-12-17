@@ -276,6 +276,84 @@ async def fleet_failures(
     }
 
 
+# ------------------------------------------- 主机维度的登录活动与已知 IP
+# 面板本机的旧接口（/logins、/known-ips）固定只读本机；普通用户看自己名下
+# 受管主机时走下面这一组按 host_id 寻址的接口，归属校验交给
+# ``hostscope.require_host_access``（本机仍只对管理员开放）。
+
+@router.get("/hosts/{host_id}/logins", dependencies=[Depends(hostscope.require_host_access)])
+async def host_logins(
+    host_id: str,
+    limit: int = Query(default=100, ge=1, le=1000),
+    user: Dict[str, Any] = Depends(SSH_VIEW),
+) -> Dict[str, Any]:
+    """某台主机（受管主机或本机）的成功登录记录与已知 IP 数量。"""
+    rows = await sshguard.login_history(limit, host_id=host_id)
+    known = await sshguard.known_ips(host_id)
+    return {"logins": rows, "known_ips": len(known)}
+
+
+@router.get(
+    "/hosts/{host_id}/known-ips",
+    dependencies=[Depends(hostscope.require_host_access)],
+)
+async def host_known_ips(
+    host_id: str,
+    user: Dict[str, Any] = Depends(SSH_VIEW),
+) -> List[Dict[str, Any]]:
+    known = await sshguard.known_ips(host_id)
+    return sorted(known.values(), key=lambda row: -int(row.get("last_seen") or 0))
+
+
+@router.post(
+    "/hosts/{host_id}/known-ips",
+    dependencies=[Depends(hostscope.require_host_access)],
+)
+async def host_trust_ip(
+    host_id: str,
+    payload: SshKnownIpIn,
+    request: Request,
+    user: Dict[str, Any] = Depends(SSH_MANAGE),
+) -> Dict[str, Any]:
+    """在某台主机上把一个 IP 标记为已知（不影响其它主机的陌生 IP 判断）。"""
+    if not sshguard.IP_RE.match(payload.ip):
+        raise HTTPException(status_code=400, detail="IP 地址不合法")
+    await sshguard.trust_ip(payload.ip, payload.note, host_id=host_id)
+    await security.audit(
+        request,
+        user,
+        "ssh.trust_ip",
+        payload.ip,
+        "success",
+        (f"host={host_id} " + (payload.note or "")).strip(),
+    )
+    return {"ok": True, "ip": payload.ip, "host_id": host_id}
+
+
+@router.delete(
+    "/hosts/{host_id}/known-ips/{ip}",
+    dependencies=[Depends(hostscope.require_host_access)],
+)
+async def host_forget_ip(
+    host_id: str,
+    ip: str,
+    request: Request,
+    user: Dict[str, Any] = Depends(SSH_MANAGE),
+) -> Dict[str, Any]:
+    if not sshguard.IP_RE.match(ip):
+        raise HTTPException(status_code=400, detail="IP 地址不合法")
+    removed = await sshguard.forget_ip(ip, host_id=host_id)
+    await security.audit(
+        request,
+        user,
+        "ssh.forget_ip",
+        ip,
+        "success",
+        f"host={host_id} 移除 {removed} 条",
+    )
+    return {"ok": True, "removed": removed, "host_id": host_id}
+
+
 @router.post("/fleet/{host_id}/fail2ban/ban", dependencies=[Depends(hostscope.require_host_access)])
 async def fleet_ban(
     host_id: str,
@@ -495,7 +573,7 @@ async def overview(
     policy = await sshguard.load_policy()
     window = hours or int(policy["window_hours"])
     report = await _report(window, refresh=refresh)
-    known = await sshguard.known_ips()
+    known = await sshguard.known_ips("local")
     fail2ban = await sshguard.fail2ban_status()
     return {
         "policy": policy,
@@ -532,8 +610,8 @@ async def logins(
     user: Dict[str, Any] = Depends(SSH_VIEW),
 ) -> Dict[str, Any]:
     """成功登录记录（面板每次检查时落库），new_ip=1 表示当时是陌生地址。"""
-    rows = await sshguard.login_history(limit)
-    known = await sshguard.known_ips()
+    rows = await sshguard.login_history(limit, host_id="local")
+    known = await sshguard.known_ips("local")
     return {
         "logins": rows,
         "known_ips": len(known),
@@ -544,7 +622,7 @@ async def logins(
 async def list_known_ips(
     user: Dict[str, Any] = Depends(SSH_VIEW),
 ) -> List[Dict[str, Any]]:
-    known = await sshguard.known_ips()
+    known = await sshguard.known_ips("local")
     return sorted(known.values(), key=lambda row: -int(row.get("last_seen") or 0))
 
 
@@ -557,7 +635,7 @@ async def trust_ip(
     """把一个 IP 标记为已知：之后它登录成功不再触发「陌生 IP」告警。"""
     if not sshguard.IP_RE.match(payload.ip):
         raise HTTPException(status_code=400, detail="IP 地址不合法")
-    await sshguard.trust_ip(payload.ip, payload.note)
+    await sshguard.trust_ip(payload.ip, payload.note, host_id="local")
     await security.audit(
         request, user, "ssh.trust_ip", payload.ip, "success", payload.note or ""
     )
@@ -573,7 +651,7 @@ async def forget_ip(
     """取消已知标记（下次它再登录会被重新当成陌生 IP）。"""
     if not sshguard.IP_RE.match(ip):
         raise HTTPException(status_code=400, detail="IP 地址不合法")
-    removed = await sshguard.forget_ip(ip)
+    removed = await sshguard.forget_ip(ip, host_id="local")
     await security.audit(
         request, user, "ssh.forget_ip", ip, "success", f"移除 {removed} 条"
     )
@@ -623,6 +701,19 @@ async def fail2ban_unban(
         request, user, "ssh.unban", payload.ip, "success", "jail=" + payload.jail
     )
     return {**result, "jail": payload.jail, "ip": payload.ip}
+
+
+@router.get("/policy")
+async def get_policy(
+    user: Dict[str, Any] = Depends(SSH_VIEW),
+) -> Dict[str, Any]:
+    """只读告警策略：阈值、窗口、冷却、接收人与忽略名单。
+
+    只要求 ``ssh.view``。配置页的只读账号需要看到当前策略值与启用状态；
+    本机日志报告、fail2ban 与已知 IP 等宿主机数据仍只走管理员专属的
+    ``/api/ssh/overview``，不从这里暴露。
+    """
+    return {"policy": await sshguard.load_policy()}
 
 
 @router.put("/policy")

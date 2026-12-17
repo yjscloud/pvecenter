@@ -290,7 +290,8 @@ async def kill_process(
         if not ok:
             raise HTTPException(status_code=502, detail=output.strip() or "远程结束进程失败")
 
-    await reportcache.clear()
+    # 只让这台主机的端口快照失效，其他主机的总览不必跟着消失
+    await reportcache.invalidate_host(host_id, "ports")
     await security.audit(
         request,
         user,
@@ -345,8 +346,13 @@ async def add_disposition(
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-    # 处置会改「待处理」的口径（加白还会写进策略），缓存与快照里的报告不再准确
-    await reportcache.clear()
+    # 处置会改「待处理」的口径（加白还会写进策略）：加白影响全平台策略，全清；
+    # 确认 / 忽略只影响这台主机，精确失效这台即可
+    host_id = payload.host_id or "local"
+    if result["record"]["action"] == "whitelist":
+        await reportcache.clear()
+    else:
+        await reportcache.invalidate_host(host_id, "ports")
     label = {
         "ack": "已确认",
         "ignore": "已忽略",
@@ -381,8 +387,8 @@ async def remove_disposition(
     removed = await portguard.clear_disposition(host_id, fingerprint)
     if not removed:
         raise HTTPException(status_code=404, detail="这条处置不存在或已过期")
-    # 撤销后这条发现重新计入待处理，缓存与快照里的报告不再准确
-    await reportcache.clear()
+    # 撤销后这条发现重新计入待处理，只需让这台主机的端口快照失效
+    await reportcache.invalidate_host(host_id, "ports")
     await security.audit(
         request,
         user,

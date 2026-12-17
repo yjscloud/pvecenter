@@ -241,6 +241,9 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     # 迁移必须在这里跑完，不能等第一次打开「SSH 安全」页才做 —— 删除虚拟机的
     # 清理逻辑（sshremote.purge_vm_hosts）可能先于那次访问被触发，届时找不到列。
     await sshremote.init_table()
+    # SSH 登录历史 / 已知 IP 本次加了 host_id 维度：同样在启动时补齐列与主键，
+    # 避免首次打开页面时才迁移（并发请求同时补列）。存量记录归到 local。
+    await sshguard.init_table()
     # 受保护备份登记表（防删 / 防篡改核对）
     await backupguard.init_table()
     # 节点备注的存量键（只有节点名）固定到升级时的当前连接，避免两套集群的

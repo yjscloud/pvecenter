@@ -24,7 +24,7 @@ import { AskAiButton } from '../components/AskAiButton';
 import { PageShell } from '../components/Layout';
 import { SshModuleNav } from '../components/SshModuleNav';
 import { SshChipTabs, SshStatBar } from '../components/SshChrome';
-import { Button } from '../components/ui/Button';
+import { Button, IconButton } from '../components/ui/Button';
 import {
   Field,
   Input,
@@ -40,12 +40,14 @@ import {
   IconCheck,
   IconChevronDown,
   IconClose,
+  IconCopy,
   IconLock,
   IconRefresh,
   IconSearch,
   IconShieldCheck,
 } from '../components/Icons';
 import { formatDateTime, formatNumber, formatRelative } from '../utils/format';
+import { copyText } from '../utils/clipboard';
 import { PagerBar, usePaged } from '../hooks/usePaged';
 import { useRefreshInterval } from '../hooks/useRefreshInterval';
 import { useAuth } from '../hooks/useAuth';
@@ -75,6 +77,20 @@ const SSH_GC_TIME = 30 * 60_000;
 type MonitorView = 'failures' | 'jails' | 'logins' | 'known';
 type FailureFilter = 'all' | 'unbanned' | 'banned';
 type LoginFilter = 'all' | 'new';
+type KnownFilter = 'all' | 'active' | 'stale' | 'banned';
+type KnownStatus = 'banned' | 'active' | 'stale';
+
+/** 已知 IP 的「近期活跃」窗口：最近 30 天内有登录记录。 */
+const KNOWN_ACTIVE_WINDOW = 30 * 86_400;
+
+/** IPv4 按数值序排：各段补零后比较；IPv6 退回普通字符串比较。 */
+function knownIpSortKey(ip: string): string {
+  const parts = ip.split('.');
+  if (parts.length === 4 && parts.every((part) => /^\d{1,3}$/.test(part))) {
+    return parts.map((part) => part.padStart(3, '0')).join('.');
+  }
+  return ip.toLowerCase();
+}
 
 export function SshSecurity() {
   const t = useT();
@@ -105,11 +121,19 @@ export function SshSecurity() {
   /** 失败来源只看未拦截：多数巡检就是奔着「还有谁没封」来的 */
   const [failureFilter, setFailureFilter] = useState<FailureFilter>('all');
   const [loginFilter, setLoginFilter] = useState<LoginFilter>('all');
+  const [knownFilter, setKnownFilter] = useState<KnownFilter>('all');
+  /** 正在取消标记的已知 IP：只让这一行的按钮转圈，不锁住整张表 */
+  const [knownBusy, setKnownBusy] = useState('');
   /** 当前视图的搜索词：表格一多，按 IP / 用户名 / 备注直接找 */
   const [search, setSearch] = useState('');
   /* 默认按次数倒序，与标题里的说明一致；用户点表头可以改成按最近一次排。 */
   const [failureSort, setFailureSort] = useState<SortState | null>({
     key: 'count',
+    direction: 'desc',
+  });
+  /* 已知 IP 默认最近登录优先；点表头可改为按地址 / 备注 / 登录次数 / 最近登录排序。 */
+  const [knownSort, setKnownSort] = useState<SortState | null>({
+    key: 'last',
     direction: 'desc',
   });
 
@@ -133,25 +157,15 @@ export function SshSecurity() {
     refetchInterval: pollInterval,
     retry: false,
   });
-  const loginsQuery = useQuery({
-    queryKey: ['ssh', 'logins'],
-    queryFn: () => sshApi.logins(100),
-    enabled: localReady,
-    /* 登录明细来自库里（巡检时落的），不是现读日志：留一分钟足够 */
-    staleTime: 60_000,
+  /* 告警策略走只读接口：普通账号（ssh.view）看不到管理员专属的本机概览，
+     但仍需要阈值来标红失败来源、显示正确的统计窗口。 */
+  const policyQuery = useQuery({
+    queryKey: ['ssh', 'policy'],
+    queryFn: () => sshApi.policy(),
+    staleTime: SSH_STALE_TIME,
     gcTime: SSH_GC_TIME,
     retry: false,
   });
-  const knownQuery = useQuery({
-    queryKey: ['ssh', 'known-ips'],
-    queryFn: sshApi.knownIps,
-    enabled: localReady,
-    /* 已知 IP 只有人工「信任 / 不再信任」才会变，且本地改动后自己会失效 */
-    staleTime: 60_000,
-    gcTime: SSH_GC_TIME,
-    retry: false,
-  });
-
   /* ---- 多机 ---- */
   const fleetQuery = useQuery({
     queryKey: ['ssh', 'fleet'],
@@ -218,7 +232,31 @@ export function SshSecurity() {
   const current: FleetHost | null =
     scopeId === 'local' ? localHost : (fleetById.get(scopeId) ?? null);
 
-  const policy = local?.policy ?? null;
+  /* 登录活动与已知 IP 跟随当前主机作用域（不再固定读面板本机）：
+     * 本机：仍只有管理员且已导入时可读（后端 hostscope 同样是这个门槛）；
+     * 受管主机：主机可达时读它自己的落库记录，普通用户只能读自己名下主机。 */
+  const loginsReady =
+    scopeId === 'local' ? localReady : Boolean(scopeId && current?.ok);
+  const loginsQuery = useQuery({
+    queryKey: ['ssh', 'logins', scopeId],
+    queryFn: () => sshFleetApi.hostLogins(scopeId, 100),
+    enabled: loginsReady,
+    /* 登录明细来自库里（巡检时落的），不是现读日志：留一分钟足够 */
+    staleTime: 60_000,
+    gcTime: SSH_GC_TIME,
+    retry: false,
+  });
+  const knownQuery = useQuery({
+    queryKey: ['ssh', 'known-ips', scopeId],
+    queryFn: () => sshFleetApi.hostKnownIps(scopeId),
+    enabled: loginsReady,
+    /* 已知 IP 只有人工「信任 / 不再信任」才会变，且本地改动后自己会失效 */
+    staleTime: 60_000,
+    gcTime: SSH_GC_TIME,
+    retry: false,
+  });
+
+  const policy = policyQuery.data?.policy ?? null;
   const jail = current?.fail2ban?.preferred || '';
   const windowHours = local?.window_hours ?? policy?.window_hours ?? 24;
 
@@ -257,11 +295,15 @@ export function SshSecurity() {
     void (async () => {
       try {
         await Promise.all([
-          qc.fetchQuery({
-            queryKey: ['ssh', 'overview'],
-            queryFn: () => sshApi.overview(undefined, true),
-            staleTime: 0,
-          }),
+          ...(localReady
+            ? [
+                qc.fetchQuery({
+                  queryKey: ['ssh', 'overview'],
+                  queryFn: () => sshApi.overview(undefined, true),
+                  staleTime: 0,
+                }),
+              ]
+            : []),
           qc.fetchQuery({
             queryKey: ['ssh', 'fleet'],
             queryFn: () => sshFleetApi.overview(undefined, true),
@@ -271,11 +313,14 @@ export function SshSecurity() {
       } catch {
         /* 失败已经落在各自的 query 状态上（页面顶部与卡片里会显示），
            这里不必再弹一次 */
+      } finally {
+        /* 受管主机的登录明细由刚采集的 fleet 报告落库，必须等它完成再重取 */
+        void loginsQuery.refetch();
+        void knownQuery.refetch();
       }
     })();
     void hostsQuery.refetch();
-    void loginsQuery.refetch();
-    void knownQuery.refetch();
+    void policyQuery.refetch();
   };
 
   /* --------------------------------------------------------------- 操作 */
@@ -345,9 +390,10 @@ export function SshSecurity() {
   };
 
   const trust = async (ip: string) => {
+    if (!scopeId) return;
     setBusy(true);
     try {
-      await sshApi.trustIp(ip, t('ssh.trustNote'));
+      await sshFleetApi.hostTrustIp(scopeId, ip, t('ssh.trustNote'));
       toast.success(t('ssh.trusted', { ip }));
       await invalidateSsh();
     } catch (err) {
@@ -358,16 +404,23 @@ export function SshSecurity() {
   };
 
   const forget = async (ip: string) => {
-    setBusy(true);
+    if (!scopeId || knownBusy) return;
+    setKnownBusy(ip);
     try {
-      await sshApi.forgetIp(ip);
+      await sshFleetApi.hostForgetIp(scopeId, ip);
       toast.success(t('ssh.untrusted', { ip }));
       await invalidateSsh();
     } catch (err) {
       toast.error(t('common.opFailed'), errorMessage(err));
     } finally {
-      setBusy(false);
+      setKnownBusy('');
     }
+  };
+
+  const copyIp = async (ip: string) => {
+    const ok = await copyText(ip);
+    if (ok) toast.success(t('common.copied'), ip);
+    else toast.error(t('common.copyFailed'), ip);
   };
 
   /* --------------------------------------------------------------- 表格 */
@@ -380,6 +433,22 @@ export function SshSecurity() {
   const logins = loginsQuery.data?.logins ?? [];
   const knownIps = knownQuery.data ?? [];
   const knownSet = useMemo(() => new Set(knownIps.map((row) => row.ip)), [knownIps]);
+  const knownNowSeconds = Math.floor(Date.now() / 1000);
+  const knownStatusOf = (row: SshKnownIp): KnownStatus => {
+    if (bannedJail(row.ip)) return 'banned';
+    const lastSeen = Number(row.last_seen) || 0;
+    return knownNowSeconds - lastSeen <= KNOWN_ACTIVE_WINDOW ? 'active' : 'stale';
+  };
+  const knownStats = knownIps.reduce(
+    (acc, row) => {
+      const status = knownStatusOf(row);
+      if (status === 'banned') acc.banned += 1;
+      else if (status === 'active') acc.active += 1;
+      else acc.stale += 1;
+      return acc;
+    },
+    { active: 0, stale: 0, banned: 0 },
+  );
   /* 「未拦截」是巡检里最常用的一个视图：把已经封住的地址折叠掉，
      剩下的才是需要动手的东西。 */
   const unbannedFailures = failures.filter((row) => !bannedJail(row.ip));
@@ -408,12 +477,17 @@ export function SshSecurity() {
     (row) => loginFilter === 'all' || (Boolean(row.new_ip) && !knownSet.has(row.ip)),
   );
 
-  const visibleKnown = knownIps.filter(
-    (row) =>
-      !keyword ||
-      row.ip.toLowerCase().includes(keyword) ||
-      (row.note ?? '').toLowerCase().includes(keyword),
-  );
+  const visibleKnown = knownIps.filter((row) => {
+    if (
+      keyword &&
+      !row.ip.toLowerCase().includes(keyword) &&
+      !(row.note ?? '').toLowerCase().includes(keyword)
+    ) {
+      return false;
+    }
+    if (knownFilter === 'all') return true;
+    return knownStatusOf(row) === knownFilter;
+  });
 
   /* 次数条的基准：当前过滤结果里失败最多的那个地址。用占比而不是绝对值，
      一行行读下来能直接看出「谁的攻击量最大」。 */
@@ -620,19 +694,66 @@ export function SshSecurity() {
     {
       key: 'ip',
       header: t('ssh.colIp'),
-      width: 176,
-      render: (row) => <span className="mono sshs-cell-strong">{row.ip}</span>,
+      width: 236,
+      sortable: true,
+      sortValue: (row) => knownIpSortKey(row.ip),
+      render: (row) => {
+        const status = knownStatusOf(row);
+        const inJail = bannedJail(row.ip);
+        return (
+          <span className="sshs-ip sshs-known-ip">
+            <span className="mono">{row.ip}</span>
+            {status === 'banned' ? (
+              <span
+                className="sshs-tag is-danger"
+                title={inJail ? t('ssh.bannedInJail', { jail: inJail }) : undefined}
+              >
+                <span className="sshs-tag-dot" aria-hidden="true" />
+                {t('ssh.knownStatusBanned')}
+              </span>
+            ) : status === 'active' ? (
+              <span className="sshs-tag is-ok" title={t('ssh.knownStatusTitleActive')}>
+                <span className="sshs-tag-dot" aria-hidden="true" />
+                {t('ssh.knownStatusActive')}
+              </span>
+            ) : (
+              <span className="sshs-tag is-muted" title={t('ssh.knownStatusTitleStale')}>
+                {t('ssh.knownStatusStale')}
+              </span>
+            )}
+            <IconButton
+              className="sshs-copy-btn"
+              label={t('ssh.copyIp', { ip: row.ip })}
+              onClick={() => void copyIp(row.ip)}
+            >
+              <IconCopy size={13} />
+            </IconButton>
+          </span>
+        );
+      },
     },
     {
       key: 'note',
       header: t('ssh.knownNote'),
-      render: (row) => <span className="sshs-muted">{row.note || '—'}</span>,
+      width: 140,
+      sortable: true,
+      sortValue: (row) => row.note ?? '',
+      render: (row) =>
+        row.note ? (
+          <span className="sshs-known-note" title={row.note}>
+            {row.note}
+          </span>
+        ) : (
+          <span className="sshs-muted">{t('ssh.knownNoteEmpty')}</span>
+        ),
     },
     {
       key: 'hits',
       header: t('ssh.colHits'),
-      width: 96,
+      width: 112,
       align: 'right',
+      sortable: true,
+      sortValue: (row) => (typeof row.hits === 'number' ? row.hits : 0),
       render: (row) => (
         <span className="sshs-cell-strong">
           {typeof row.hits === 'number' ? formatNumber(row.hits) : '—'}
@@ -642,10 +763,15 @@ export function SshSecurity() {
     {
       key: 'last',
       header: t('ssh.colLastSeen'),
-      width: 104,
+      width: 112,
       align: 'right',
+      sortable: true,
+      sortValue: (row) => Number(row.last_seen) || 0,
       render: (row) => (
-        <span className="sshs-muted" title={formatDateTime(row.last_seen)}>
+        <span
+          className="sshs-muted"
+          title={`${t('ssh.colFirst')}：${formatDateTime(row.first_seen)} · ${formatDateTime(row.last_seen)}`}
+        >
           {formatRelative(row.last_seen)}
         </span>
       ),
@@ -657,14 +783,19 @@ export function SshSecurity() {
       align: 'right',
       render: (row) =>
         canManage ? (
-          <Button
-            size="sm"
-            variant="ghost"
-            disabled={busy}
-            onClick={() => void forget(row.ip)}
-          >
-            {t('ssh.untrust')}
-          </Button>
+          <span className="sshs-acts">
+            <Button
+              size="sm"
+              variant="ghost"
+              className="sshs-known-untrust"
+              loading={knownBusy === row.ip}
+              disabled={Boolean(knownBusy) && knownBusy !== row.ip}
+              title={t('ssh.untrustTitle', { ip: row.ip })}
+              onClick={() => void forget(row.ip)}
+            >
+              {t('ssh.untrust')}
+            </Button>
+          </span>
         ) : (
           <span className="sshs-muted">{t('sshConfig.readOnly')}</span>
         ),
@@ -693,7 +824,15 @@ export function SshSecurity() {
   );
   const failurePage = usePaged(sortedFailures, `${scopeId}:${failureFilter}:${keyword}`);
   const loginPage = usePaged(visibleLogins, `${scopeId}:${loginFilter}:${keyword}`);
-  const knownPage = usePaged(visibleKnown, `${scopeId}:${keyword}`);
+  const sortedKnown = useMemo(
+    () => sortRows(visibleKnown, knownColumns, knownSort),
+    // knownColumns 每次渲染重建，但列定义只依赖 t / knownStatusOf，排序结果仍然稳定
+    [visibleKnown, knownColumns, knownSort],
+  );
+  const knownPage = usePaged(
+    sortedKnown,
+    `${scopeId}:${knownFilter}:${keyword}:${knownSort?.key ?? ''}:${knownSort?.direction ?? ''}`,
+  );
 
   /* 当前作用域的展示名与 fail2ban 状态：标题、徽章、提示条共用一份。 */
   const scopeName = current?.name || (scopeId === 'local' ? t('ssh.localName') : '');
@@ -862,6 +1001,27 @@ export function SshSecurity() {
     },
   ];
 
+  const knownFilterOptions = [
+    { value: 'all' as const, label: t('ssh.filterAll'), count: knownIps.length },
+    {
+      value: 'active' as const,
+      label: t('ssh.knownStatusActive'),
+      count: knownStats.active,
+      tone: 'success' as const,
+    },
+    {
+      value: 'stale' as const,
+      label: t('ssh.knownStatusStale'),
+      count: knownStats.stale,
+    },
+    {
+      value: 'banned' as const,
+      label: t('ssh.knownStatusBanned'),
+      count: knownStats.banned,
+      tone: 'danger' as const,
+    },
+  ];
+
   const viewOptions: Array<{ label: string; value: MonitorView }> = [
     { label: t('ssh.viewLogins'), value: 'logins' },
     { label: t('ssh.viewKnown'), value: 'known' },
@@ -881,7 +1041,8 @@ export function SshSecurity() {
   const searchPlaceholder =
     view === 'logins' ? t('ssh.searchLogins') : t('ssh.searchKnown');
   const showSearch =
-    view === 'failures' || (localReady && (view === 'logins' || view === 'known'));
+    view === 'failures' ||
+    ((view === 'logins' || view === 'known') && loginsReady);
 
   /* 切换视图时清掉搜索词与筛选：上一个视图的关键词留在下一个视图里只会让人
      以为「数据没了」。 */
@@ -890,35 +1051,63 @@ export function SshSecurity() {
     setSearch('');
     if (next === 'failures') setFailureFilter('all');
     if (next === 'logins') setLoginFilter('all');
+    if (next === 'known') setKnownFilter('all');
   };
 
-  const localNotice = !localReady ? (
-    isAdmin && !localHostInfo.state ? (
-      <div className="sshs-panel-body">
-        <p className="sshs-loading">{t('common.loading')}</p>
-      </div>
-    ) : (
-      <div className="sshs-panel-body">
-        {isAdmin ? (
-          <Notice
-            tone="info"
-            title={t('ssh.localPendingTitle')}
-            action={
-              <Link className="btn btn-secondary btn-sm" to="/ssh-security/config">
-                {t('ssh.goConfig')}
-              </Link>
-            }
-          >
-            {t('ssh.localPendingLine')}
-          </Notice>
-        ) : (
-          <Notice tone="info" title={t('ssh.localNotManagedTitle')}>
-            {t('ssh.localNotManagedBody')}
-          </Notice>
-        )}
-      </div>
-    )
-  ) : null;
+  const resetKnownFilters = () => {
+    setSearch('');
+    setKnownFilter('all');
+  };
+
+  /* 仅在明确选中「面板本机」但本机不可读时提示（普通管理员未导入 / 非管理员）。
+     受管主机作用域不再落到这条管理员专属提示上。 */
+  const localNotice =
+    scopeId === 'local' && !localReady ? (
+      isAdmin && !localHostInfo.state ? (
+        <div className="sshs-panel-body">
+          <p className="sshs-loading">{t('common.loading')}</p>
+        </div>
+      ) : (
+        <div className="sshs-panel-body">
+          {isAdmin ? (
+            <Notice
+              tone="info"
+              title={t('ssh.localPendingTitle')}
+              action={
+                <Link className="btn btn-secondary btn-sm" to="/ssh-security/config">
+                  {t('ssh.goConfig')}
+                </Link>
+              }
+            >
+              {t('ssh.localPendingLine')}
+            </Notice>
+          ) : (
+            <Notice tone="info" title={t('ssh.localNotManagedTitle')}>
+              {t('ssh.localNotManagedBody')}
+            </Notice>
+          )}
+        </div>
+      )
+    ) : null;
+
+  /* 登录活动 / 已知 IP 的空态与失败态：本机沿用本机提示，受管主机沿用
+     作用域级的错误 / 无主机提示。 */
+  const loginNotice =
+    scopeId === 'local'
+      ? localNotice
+      : failureNotice
+        ? (
+          <div className="sshs-panel-body">
+            <Notice
+              tone={failureNotice.tone}
+              title={failureNotice.title}
+              action={failureNotice.action}
+            >
+              {failureNotice.body}
+            </Notice>
+          </div>
+        )
+        : null;
 
   return (
     <PageShell
@@ -1084,12 +1273,19 @@ export function SshSecurity() {
               ariaLabel={t('ssh.filterLabel')}
               options={failureFilterOptions}
             />
-          ) : view === 'logins' && localReady ? (
+          ) : view === 'logins' && loginsReady ? (
             <SshChipTabs<LoginFilter>
               value={loginFilter}
               onChange={setLoginFilter}
               ariaLabel={t('ssh.loginsFilterAria')}
               options={loginFilterOptions}
+            />
+          ) : view === 'known' && loginsReady ? (
+            <SshChipTabs<KnownFilter>
+              value={knownFilter}
+              onChange={setKnownFilter}
+              ariaLabel={t('ssh.knownFilterAria')}
+              options={knownFilterOptions}
             />
           ) : null}
           {showSearch ? (
@@ -1108,11 +1304,14 @@ export function SshSecurity() {
                   onChange={(event) => setSearch(event.target.value)}
                 />
               </div>
-              {search ? (
+              {search || (view === 'known' && knownFilter !== 'all') ? (
                 <button
                   type="button"
                   className="sshs-linkbtn"
-                  onClick={() => setSearch('')}
+                  onClick={() => {
+                    if (view === 'known') resetKnownFilters();
+                    else setSearch('');
+                  }}
                 >
                   {t('ssh.filterReset')}
                 </button>
@@ -1442,7 +1641,7 @@ export function SshSecurity() {
         ) : null}
 
         {view === 'logins' ? (
-          localNotice ?? (
+          loginNotice ?? (
             <>
               <div className="sshs-tablewrap">
                 <Table
@@ -1450,7 +1649,7 @@ export function SshSecurity() {
                   rows={loginPage.rows}
                   columns={loginColumns}
                   rowKey={(row) => String(row.id ?? `${row.ip}-${row.ts}`)}
-                  loading={loginsQuery.isLoading}
+                  loading={scopeLoading || loginsQuery.isLoading}
                   dense
                   mobileCards
                   emptyTitle={logins.length ? t('ssh.noMatch') : t('ssh.loginsEmpty')}
@@ -1467,20 +1666,30 @@ export function SshSecurity() {
         ) : null}
 
         {view === 'known' ? (
-          localNotice ?? (
+          loginNotice ?? (
             <>
-              <div className="sshs-tablewrap">
+              <div className="sshs-tablewrap sshs-known-table">
                 <Table
                   caption={t('ssh.knownCaption')}
                   rows={knownPage.rows}
                   columns={knownColumns}
                   rowKey={(row) => row.ip}
-                  loading={knownQuery.isLoading}
+                  loading={scopeLoading || knownQuery.isLoading}
                   dense
                   mobileCards
+                  presorted
+                  sort={knownSort}
+                  onSortChange={setKnownSort}
                   emptyTitle={knownIps.length ? t('ssh.noMatch') : t('ssh.knownEmpty')}
                   emptyDescription={
                     knownIps.length ? t('ssh.noMatchHint') : t('ssh.knownEmptyDesc')
+                  }
+                  emptyAction={
+                    knownIps.length ? (
+                      <Button size="sm" variant="secondary" onClick={resetKnownFilters}>
+                        {t('ssh.filterReset')}
+                      </Button>
+                    ) : undefined
                   }
                 />
               </div>

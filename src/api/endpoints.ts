@@ -3326,6 +3326,8 @@ export const sshApi = {
     ),
 
   /* ---- 策略与手动检测 ---- */
+  /** 只读告警策略（ssh.view；不返回本机日志报告等宿主机数据） */
+  policy: () => get<{ policy: SshPolicy }>('/ssh/policy'),
   savePolicy: (policy: SshPolicy) =>
     put<{ policy: SshPolicy }>('/ssh/policy', policy),
   check: () => post<SshCheckResult>('/ssh/check'),
@@ -3528,6 +3530,24 @@ export const sshFleetApi = {
     }>(`/ssh/fleet/${hostId}/failures`, {
       params: { hours, min_count: minCount },
     }),
+  /** 某台主机（本机或受管主机）的成功登录记录与已知 IP 数量 */
+  hostLogins: (hostId: string, limit = 100) =>
+    get<{ logins: SshLoginRow[]; known_ips: number }>(
+      `/ssh/hosts/${encodeURIComponent(hostId)}/logins`,
+      { params: { limit } },
+    ),
+  /** 某台主机的已知 IP 列表 */
+  hostKnownIps: (hostId: string) =>
+    get<SshKnownIp[]>(`/ssh/hosts/${encodeURIComponent(hostId)}/known-ips`),
+  hostTrustIp: (hostId: string, ip: string, note = '') =>
+    post<{ ok: boolean }>(`/ssh/hosts/${encodeURIComponent(hostId)}/known-ips`, {
+      ip,
+      note,
+    }),
+  hostForgetIp: (hostId: string, ip: string) =>
+    del<{ ok: boolean; removed: number }>(
+      `/ssh/hosts/${encodeURIComponent(hostId)}/known-ips/${encodeURIComponent(ip)}`,
+    ),
   ban: (hostId: string, jail: string, ip: string) =>
     post<{ ok: boolean; detail: string }>(`/ssh/fleet/${hostId}/fail2ban/ban`, { jail, ip }),
   unban: (hostId: string, jail: string, ip: string) =>

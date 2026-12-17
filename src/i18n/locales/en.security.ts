@@ -249,6 +249,7 @@ export const enSecurity: Partial<Record<MessageKey, string>> = {
   'sshConfig.checkAlert': 'Login alerts',
   'sshConfig.policyShort': '{n} in {hours} h',
   'sshConfig.checkAlertOff': 'Checks paused',
+  'sshConfig.checkAlertUnknown': 'Unavailable',
   'sshConfig.checkLocalNote': 'Reads local logs',
   /* --- Two groups --- */
   'sshConfig.accessSection': 'Access & credentials',
@@ -347,7 +348,11 @@ export const enSecurity: Partial<Record<MessageKey, string>> = {
   'sshConfig.policySummary':
     '{n} failures in {hours} h · cooldown {cooldown} min',
   'sshConfig.policySummaryOff': 'Checks are paused; no new alerts will be raised',
-  'sshConfig.policyUnavailable': 'The alert policy is unavailable — refresh and try again',
+  'sshConfig.policyForbidden': 'Your account cannot view the alert policy',
+  'sshConfig.policyForbiddenHint':
+    'Viewing the alert policy requires the ssh.view permission; ask an administrator to grant it.',
+  'sshConfig.policyUnavailable': 'The alert policy is temporarily unavailable',
+  'sshConfig.policyUnavailableHint': 'Try again shortly, or use Refresh at the top right.',
   'sshConfig.saveHint': 'Saved changes apply from the next inspection round',
   'sshConfig.dirtyHint': 'Unsaved changes',
   'sshConfig.editHostTitle': 'Edit host: {name}',
@@ -555,7 +560,7 @@ export const enSecurity: Partial<Record<MessageKey, string>> = {
   'ssh.kpi.ipsHint': '{n} usernames attempted',
   'ssh.kpi.logins': 'Successful logins',
   'ssh.kpi.loginsHintLocal': 'See “Panel host login activity” below',
-  'ssh.kpi.loginsHintRemote': 'Remote hosts are counted only',
+  'ssh.kpi.loginsHintRemote': 'See the current host’s login activity below',
   'ssh.kpi.banned': 'Currently banned',
   'ssh.kpi.bannedHint': '{n} banned in total',
   'ssh.kpi.failuresFoot': 'last {hours} h',
@@ -643,7 +648,7 @@ export const enSecurity: Partial<Record<MessageKey, string>> = {
   'ssh.loginsCaption': 'SSH successful logins',
   'ssh.loginsEmpty': 'No records yet',
   'ssh.loginsEmptyDesc':
-    'The panel records the host\u2019s successful logins on every check',
+    'Successful logins are recorded automatically during inspection and shown for the selected host scope above',
   'ssh.knownTitle': 'Known IPs ({n})',
   'ssh.knownSubtitle':
     'Successful logins from these addresses no longer count as unknown IPs',
@@ -684,6 +689,16 @@ export const enSecurity: Partial<Record<MessageKey, string>> = {
   'ssh.noMatchHint': 'Try another keyword, or clear the filter.',
   'ssh.colMethod': 'Method',
   'ssh.knownNote': 'Note',
+  'ssh.knownNoteEmpty': 'No note',
+  'ssh.knownStatusActive': 'Recently active',
+  'ssh.knownStatusStale': 'Long inactive',
+  'ssh.knownStatusBanned': 'Banned',
+  'ssh.knownStatusTitleActive': 'Successful login within the last 30 days',
+  'ssh.knownStatusTitleStale': 'No successful login for more than 30 days',
+  'ssh.copyIp': 'Copy {ip}',
+  'ssh.untrustTitle':
+    'Remove the known mark from {ip}; its logins will count as unknown IPs again',
+  'ssh.knownFilterAria': 'Filter known IPs by status',
   'ssh.statUnbanned': 'Unblocked',
   'ssh.statUnbannedHint': '{pct}% blocked',
   'ssh.actionReview': 'Show unblocked only',
@@ -693,7 +708,7 @@ export const enSecurity: Partial<Record<MessageKey, string>> = {
   'ssh.f2bStatusLine': 'fail2ban {state}',
   'ssh.rescanningShort': 'Collecting in background',
   'ssh.footnote':
-    'Failure sources and blocking follow the scope above; login activity and known IPs always come from the panel host.',
+    'Failure sources, blocking, login activity and known IPs follow the host scope above; panel host data is admin-only.',
 
 
   /* ---------------------------------------------------- Security baseline */

@@ -1768,6 +1768,75 @@
   overflow-wrap: anywhere;
 }
 
+/* ------------------------------------------------------------------ 已知 IP */
+.sshs-known-table .table {
+  min-width: 640px;
+}
+
+.sshs-known-ip {
+  gap: 6px;
+}
+
+.sshs-known-ip .mono {
+  flex: none;
+}
+
+.sshs-copy-btn {
+  width: 22px;
+  height: 22px;
+  color: var(--text-muted);
+  opacity: 0.45;
+  transition:
+    opacity var(--transition-fast),
+    background var(--transition-fast),
+    color var(--transition-fast);
+}
+
+.sshs-known-table tbody tr:hover .sshs-copy-btn,
+.sshs-copy-btn:focus-visible {
+  opacity: 1;
+}
+
+.sshs-copy-btn:hover:not(:disabled) {
+  background: var(--accent-dim);
+  color: var(--accent);
+}
+
+.sshs-known-note {
+  display: block;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-secondary);
+  font-size: var(--font-size-sm);
+  line-height: 1.5;
+}
+
+.sshs-tablewrap .sshs-acts .sshs-known-untrust:hover:not(:disabled) {
+  background: var(--danger-dim);
+  color: var(--danger);
+}
+
+/* 已知 IP 折成卡片：IP 行不显示标签，和登录活动里「用户 / 来源 IP」的
+   卡片密度保持一致，其余单元格沿用通用 table-cards。 */
+@media (max-width: 767px) {
+  .sshs-known-table .table-cards .sshs-copy-btn {
+    width: 28px;
+    height: 28px;
+    opacity: 1;
+  }
+
+  .sshs-known-table .table-cards .sshs-known-ip {
+    justify-content: flex-end;
+  }
+
+  .sshs-known-table .table-cards .sshs-known-note {
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+}
+
 /* ------------------------------------------------------------------ 响应式 */
 @media (max-width: 1180px) {
   .sshs-policy {
@@ -2132,6 +2201,7 @@
 
 @media (prefers-reduced-motion: reduce) {
   .sshs-chiptab,
+  .sshs-copy-btn,
   .sshs-fold-caret,
   .sshs-jail-chevron,
   .sshcfg-disclosure-chevron {

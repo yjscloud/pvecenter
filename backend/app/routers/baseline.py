@@ -258,8 +258,8 @@ async def fix(
             detail=str(exc)[:500],
         )
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-    # 这台机器的配置变了，缓存与落库快照里的体检报告已经过时
-    await reportcache.clear()
+    # 只让这台机器的基线快照失效：全量清空会让其他主机的总览短暂消失
+    await reportcache.invalidate_host(host_id, "baseline")
     await security.audit(
         request,
         user,
@@ -286,9 +286,9 @@ async def fix_all(
     await hostscope.assert_host_access(user, host_id)
     keys = [key for key in (payload.keys or []) if key] or None
     result = await baseline.apply_fixes(keys, host_id)
-    # 改成功了几项就足以让缓存与快照里的报告过时（哪怕有失败项，成功的那几项也算数）
+    # 改成功了几项就足以让这台机器的基线快照过时（哪怕有失败项，成功的那几项也算数）
     if result["fixed"]:
-        await reportcache.clear()
+        await reportcache.invalidate_host(host_id, "baseline")
     await security.audit(
         request,
         user,

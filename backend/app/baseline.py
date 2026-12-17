@@ -40,6 +40,7 @@ import platform
 import re
 import shlex
 import shutil
+import stat
 import time
 from typing import Any, Awaitable, Callable, Dict, Iterable, List, Optional, Tuple
 
@@ -55,6 +56,16 @@ SSHD_MAIN = "/etc/ssh/sshd_config"
 SSHD_DROPIN_DIR = "/etc/ssh/sshd_config.d"
 # 面板托管的两处加固文件：只碰它们，不动发行版自带配置
 SSHD_DROPIN = os.path.join(SSHD_DROPIN_DIR, "99-panel-baseline.conf")
+
+# 「云模板初始化 / 一键开启 root 登录」会在主配置顶部写一段面板托管块，
+# 并在 sshd_config.d 下写同名 drop-in。块位于 Include 之前，而 sshd 对同名
+# 选项取首次出现的值 —— 它会盖过基线 drop-in 里的设置，导致加固写完校验时
+# 一直读到旧值。两条路径都是面板自己命名的文件 / 注释标记，所以加固时若
+# 发现设置未生效，同步改掉其中冲突的键（先备份，随本次加固一起回滚）。
+PANEL_ROOT_LOGIN_MARKER = "# pvecenter: enable root password SSH login"
+SSHD_ROOT_LOGIN_DROPIN = os.path.join(
+    SSHD_DROPIN_DIR, "99-pvecenter-root-login.conf"
+)
 
 #: 允许面板以 sudo 执行的 sshd 绝对路径白名单。远端 ``command -v sshd`` 的结果
 #: 会被拼进命令，而 PATH 里可能有可写目录 —— 只认这几个固定值。
@@ -1958,6 +1969,49 @@ def _ssh_value_equal(actual: str, expected: str) -> bool:
     return left == right
 
 
+_BLOCK_KV_RE = re.compile(r"^(\s*)([A-Za-z][A-Za-z0-9]*)([\s=]+)(\S.*?)(\s*)$")
+
+
+def merge_panel_root_ssh_block(text: str, updates: Dict[str, str]) -> Tuple[str, bool]:
+    """改写面板托管的 root 登录块里的同名键，返回 (新文本, 是否有改动)。
+
+    只认带 :data:`PANEL_ROOT_LOGIN_MARKER` 注释的文件，且只改标记之后、下一个
+    ``Include`` 之前的那几行键值 —— 绝不碰发行版自带配置。块外的同名键
+    （例如云镜像自带的 ``50-cloud-init.conf``）不在这里处理，仍由调用方按
+    「设置未生效」回滚报错。
+    """
+    if not text or PANEL_ROOT_LOGIN_MARKER not in text:
+        return text, False
+    wanted = {str(key).strip().lower(): str(value) for key, value in updates.items()}
+    lines = text.splitlines(keepends=True)
+    out: List[str] = []
+    active = False
+    changed = False
+    for raw in lines:
+        stripped = raw.strip()
+        if stripped == PANEL_ROOT_LOGIN_MARKER:
+            out.append(raw)
+            active = True
+            continue
+        if not active:
+            out.append(raw)
+            continue
+        if stripped.lower().startswith("include "):
+            active = False
+            out.append(raw)
+            continue
+        match = _BLOCK_KV_RE.match(raw.rstrip("\r\n"))
+        if match and match.group(2).lower() in wanted:
+            indent, key, sep, _old, tail = match.groups()
+            new_line = f"{indent}{key}{sep}{wanted[match.group(2).lower()]}{tail}\n"
+            if new_line != raw:
+                changed = True
+            out.append(new_line)
+            continue
+        out.append(raw)
+    return "".join(out), changed
+
+
 def _reload_ssh() -> str:
     systemctl = _which("systemctl")
     if systemctl:
@@ -1973,12 +2027,37 @@ def _reload_ssh() -> str:
     return ""
 
 
+def _file_mode(path: str, default: int = 0o600) -> int:
+    try:
+        return stat.S_IMODE(os.stat(path).st_mode)
+    except OSError:
+        return default
+
+
+def _panel_conflicts(
+    updates: Dict[str, str],
+    readers: Iterable[Tuple[str, Optional[str]]],
+) -> List[Tuple[str, Optional[str], str]]:
+    """从面板托管块里找出需要同步改写的文件，返回 ``(路径, 旧内容, 新内容)``。"""
+    out: List[Tuple[str, Optional[str], str]] = []
+    seen = set()
+    for path, before in readers:
+        if path in seen or not before or PANEL_ROOT_LOGIN_MARKER not in before:
+            continue
+        seen.add(path)
+        merged, changed = merge_panel_root_ssh_block(before, updates)
+        if changed:
+            out.append((path, before, merged))
+    return out
+
+
 def apply_sshd_settings(updates: Dict[str, str]) -> Dict[str, Any]:
     """把若干 sshd 设置写入面板托管的 drop-in 并重载 SSH。
 
     安全措施：写前先存旧内容 → 写后 ``sshd -t`` 校验 → 校验不过或发现 drop-in
-    根本没被主配置 Include（设置不生效）时**回滚**并报错。改 SSH 配置最怕的就是
-    改完重启连不上去，所以宁可不改也不留下一个校验不过的文件。
+    根本没被主配置 Include / 被面板自己更靠前的 root 登录托管块盖住（设置不生效）
+    时**回滚**并报错。改 SSH 配置最怕的就是改完重启连不上去，所以宁可不改也不
+    留下一个校验不过的文件。
     """
     _require_root("修改 SSH 配置")
     binary = _sshd_binary()
@@ -1990,11 +2069,27 @@ def apply_sshd_settings(updates: Dict[str, str]) -> Dict[str, Any]:
     merged = {**current, **{k.lower(): v for k, v in updates.items()}}
     content = render_sshd_dropin(merged)
 
+    conflicts = _panel_conflicts(
+        updates,
+        [
+            (SSHD_MAIN, _read_text(SSHD_MAIN)),
+            (SSHD_ROOT_LOGIN_DROPIN, _read_text(SSHD_ROOT_LOGIN_DROPIN)),
+        ],
+    )
+    conflict_before = {path: _file_mode(path) for path, _old, _new in conflicts}
+
     _write_text(SSHD_DROPIN, content, mode=0o600)
+    for path, _old, new in conflicts:
+        _write_text(path, new, mode=conflict_before[path])
+
+    def _rollback() -> None:
+        _restore(SSHD_DROPIN, before)
+        for path, old, _new in conflicts:
+            _restore(path, old, mode=conflict_before[path])
 
     ok, output = _run([binary, "-t"], timeout=10)
     if not ok:
-        _restore(SSHD_DROPIN, before)
+        _rollback()
         raise FixError(tr("sshd 配置校验失败，已回滚：") + output.strip()[:300])
 
     # 确认 drop-in 真的被主配置 Include 了：没有的话设置不会生效，写了也是白写
@@ -2005,11 +2100,12 @@ def apply_sshd_settings(updates: Dict[str, str]) -> Dict[str, Any]:
         if not _ssh_value_equal(effective.get(key.lower(), ""), value)
     ]
     if not_applied:
-        _restore(SSHD_DROPIN, before)
+        _rollback()
         raise FixError(
             tr(
                 "写入成功但设置未生效：主配置可能没有 Include "
-                f"{SSHD_DROPIN_DIR}/*.conf。请在 /etc/ssh/sshd_config 里加上 "
+                f"{SSHD_DROPIN_DIR}/*.conf，或被更靠前的同名配置覆盖。"
+                "请在 /etc/ssh/sshd_config 里加上 "
                 "`Include /etc/ssh/sshd_config.d/*.conf` 后重试（已回滚本次改动）。"
             )
         )
@@ -2023,13 +2119,13 @@ def apply_sshd_settings(updates: Dict[str, str]) -> Dict[str, Any]:
     }
 
 
-def _restore(path: str, before: Optional[str]) -> None:
+def _restore(path: str, before: Optional[str], mode: int = 0o600) -> None:
     try:
         if before is None:
             if os.path.exists(path):
                 os.remove(path)
         else:
-            _write_text(path, before, mode=0o600)
+            _write_text(path, before, mode=mode)
     except OSError as exc:  # pragma: no cover - 回滚失败只能记日志
         logger.error("回滚 %s 失败：%s", path, exc)
 
@@ -2318,7 +2414,35 @@ async def _remote_apply_sshd(
     before = await _remote_read_file(row, SSHD_DROPIN, sudo)
     merged = {**_parse_kv_file(before), **{k.lower(): v for k, v in updates.items()}}
     content = render_sshd_dropin(merged)
+
+    # 面板托管的 root 登录块若在主配置顶部 / 同名 drop-in 里先出现，会盖住
+    # 本次写入的设置（sshd 取首个值）。读出来看看需不需要同步改写。
+    main_before = await _remote_read_file(row, SSHD_MAIN, sudo)
+    root_dropin_before = await _remote_read_file(row, SSHD_ROOT_LOGIN_DROPIN, sudo)
+    conflicts = _panel_conflicts(
+        updates,
+        [
+            (SSHD_MAIN, main_before),
+            (SSHD_ROOT_LOGIN_DROPIN, root_dropin_before),
+        ],
+    )
+
     await _remote_write_file(row, SSHD_DROPIN, content, sudo)
+    written: List[Tuple[str, Optional[str], str]] = []
+    for path, old, new in conflicts:
+        try:
+            await _remote_write_file(row, path, new, sudo)
+            written.append((path, old, new))
+        except FixError:
+            await _remote_restore(row, SSHD_DROPIN, before, sudo)
+            for done_path, done_old, _new in written:
+                await _remote_restore(row, done_path, done_old, sudo)
+            raise
+
+    async def _rollback() -> None:
+        await _remote_restore(row, SSHD_DROPIN, before, sudo)
+        for path, old, _new in conflicts:
+            await _remote_restore(row, path, old, sudo)
 
     _ok, binary_out = await _remote_run(
         row, "command -v sshd 2>/dev/null || ls /usr/sbin/sshd 2>/dev/null"
@@ -2330,12 +2454,12 @@ async def _remote_apply_sshd(
     if binary and binary not in _SSHD_BINARIES:
         binary = "/usr/sbin/sshd"
     if not binary:
-        await _remote_restore(row, SSHD_DROPIN, before, sudo)
+        await _rollback()
         raise FixError("远程主机上找不到 sshd 可执行文件，无法校验配置")
 
     ok, output = await _remote_run(row, f"{sudo}{binary} -t")
     if not ok:
-        await _remote_restore(row, SSHD_DROPIN, before, sudo)
+        await _rollback()
         raise FixError(tr("sshd 配置校验失败，已回滚：") + output.strip()[:300])
 
     effective = await _remote_sshd_settings(row, sudo)
@@ -2345,11 +2469,11 @@ async def _remote_apply_sshd(
         if not _ssh_value_equal(effective.get(key.lower(), ""), value)
     ]
     if not_applied:
-        await _remote_restore(row, SSHD_DROPIN, before, sudo)
+        await _rollback()
         raise FixError(
             tr(
-                f"写入成功但设置未生效：主配置可能没有 Include {SSHD_DROPIN_DIR}/*.conf。"
-                "请在它的 /etc/ssh/sshd_config 里加上 "
+                f"写入成功但设置未生效：主配置可能没有 Include {SSHD_DROPIN_DIR}/*.conf，"
+                "或被更靠前的同名配置覆盖。请在它的 /etc/ssh/sshd_config 里加上 "
                 "`Include /etc/ssh/sshd_config.d/*.conf` 后重试（已回滚本次改动）。"
             )
         )

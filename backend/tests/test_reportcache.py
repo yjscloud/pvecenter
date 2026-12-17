@@ -203,3 +203,97 @@ class TestStalePath:
         asyncio.run(main())
         # 旧值还在，没被这次失败抹掉
         assert reportcache.peek_stale(key) == {"value": 0}
+
+
+class TestSnapshotCompleteness:
+    """落库快照必须覆盖全部可见目标，否则不能当作完整总览返回。"""
+
+    def test_incomplete_snapshot_falls_back_to_real_scan(self, monkeypatch) -> None:
+        from app import inspection
+
+        calls: List[str] = []
+
+        async def _load(_namespace, _host_ids, *, lang=None):
+            return [{"host_id": "h1", "name": "h1"}]
+
+        async def _expected(_namespace, _host_ids):
+            return {"h1", "h2"}
+
+        async def _aggregate(_namespace, _reports):
+            raise AssertionError("不完整快照不该被直接聚合返回")
+
+        async def _produce() -> Dict[str, Any]:
+            calls.append("scan")
+            return {"hosts": ["h1", "h2"], "totals": {"hosts": 2}}
+
+        monkeypatch.setattr(inspection, "load_reports", _load)
+        monkeypatch.setattr(inspection, "expected_host_ids", _expected)
+        monkeypatch.setattr(inspection, "aggregate_reports", _aggregate)
+
+        key = reportcache.scope_key("baseline", None)
+        payload, cached = asyncio.run(
+            reportcache.get_snapshot_or_scan(key, "baseline", None, _produce)
+        )
+        assert cached is False
+        assert calls == ["scan"]
+        assert payload["totals"]["hosts"] == 2
+        assert reportcache.peek(key) == payload
+
+    def test_complete_snapshot_aggregates_and_filters_stale_rows(
+        self, monkeypatch
+    ) -> None:
+        from app import inspection
+
+        reports = [
+            {"host_id": "h1", "name": "h1"},
+            {"host_id": "h2", "name": "h2"},
+            {"host_id": "gone", "name": "gone"},
+        ]
+        seen: Dict[str, Any] = {}
+
+        async def _load(_namespace, _host_ids, *, lang=None):
+            return list(reports)
+
+        async def _expected(_namespace, _host_ids):
+            return {"h1", "h2"}
+
+        def _aggregate(_namespace, items):
+            seen["ids"] = [item["host_id"] for item in items]
+            return {"hosts": [], "totals": {"hosts": len(items)}}
+
+        async def _produce() -> Dict[str, Any]:
+            raise AssertionError("完整快照不该同步真扫")
+
+        monkeypatch.setattr(inspection, "load_reports", _load)
+        monkeypatch.setattr(inspection, "expected_host_ids", _expected)
+        monkeypatch.setattr(inspection, "aggregate_reports", _aggregate)
+        monkeypatch.setattr(reportcache, "refresh_later", lambda *_a, **_k: None)
+
+        key = reportcache.scope_key("baseline", None)
+        payload, cached = asyncio.run(
+            reportcache.get_snapshot_or_scan(key, "baseline", None, _produce)
+        )
+        assert cached is True
+        assert seen["ids"] == ["h1", "h2"]
+        assert payload["totals"]["hosts"] == 2
+
+    def test_invalidate_host_only_purges_that_host(self, monkeypatch) -> None:
+        from app import inspection
+
+        purged: List[Any] = []
+
+        async def _purge(host_id, namespace=None):
+            purged.append((host_id, namespace))
+            return 1
+
+        async def _boom():
+            raise AssertionError("单机失效不该清空全部快照")
+
+        monkeypatch.setattr(inspection, "purge_host", _purge)
+        monkeypatch.setattr(reportcache, "clear", _boom)
+
+        key = reportcache.scope_key("baseline", None)
+        reportcache.store(key, {"sentinel": True})
+        asyncio.run(reportcache.invalidate_host("h1", "baseline"))
+        assert purged == [("h1", "baseline")]
+        assert reportcache.peek(key) is None

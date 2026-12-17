@@ -464,6 +464,33 @@ class TestSshApi:
             "/api/ssh/fail2ban/ban", headers=viewer, json={"jail": "sshd", "ip": "1.2.3.4"}
         ).status_code == 403
 
+    def test_viewer_can_read_policy_only(self, api) -> None:
+        """只读策略接口只要求 ssh.view，且只返回策略，不夹带本机概览数据。"""
+        admin = auth_headers(api)
+        saved = api.put(
+            "/api/ssh/policy",
+            headers=admin,
+            json={"max_failures": 7, "window_hours": 12},
+        )
+        assert saved.status_code == 200, saved.text
+
+        viewer = user_with_permissions(api, ["ssh.view"], "sshpolicyviewer")
+        resp = api.get("/api/ssh/policy", headers=viewer)
+        assert resp.status_code == 200, resp.text
+        body = resp.json()
+        assert set(body) == {"policy"}
+        assert body["policy"]["max_failures"] == 7
+        assert body["policy"]["window_hours"] == 12
+
+        # 只读策略接口不放开本机概览或写策略
+        assert api.get("/api/ssh/overview", headers=viewer).status_code == 403
+        assert api.put(
+            "/api/ssh/policy", headers=viewer, json={"max_failures": 1}
+        ).status_code == 403
+
+        no_view = user_with_permissions(api, ["baseline.view"], "sshpolicyother")
+        assert api.get("/api/ssh/policy", headers=no_view).status_code == 403
+
     def test_check_fires_threshold_alert_and_recovers(self, api, log_file) -> None:
         headers = auth_headers(api)
         api.put("/api/ssh/policy", headers=headers, json={"max_failures": 2, "window_hours": 24})

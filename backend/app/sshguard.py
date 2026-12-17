@@ -66,21 +66,24 @@ DEFAULT_POLICY: Dict[str, Any] = {
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS ssh_login (
     id       BIGINT NOT NULL AUTO_INCREMENT,
+    host_id  VARCHAR(64) NOT NULL DEFAULT 'local',
     ts       BIGINT,
     username VARCHAR(64),
     ip       VARCHAR(64),
     method   VARCHAR(32),
     new_ip   TINYINT DEFAULT 0,
     PRIMARY KEY (id),
-    KEY idx_ssh_login_ts (ts DESC)
+    KEY idx_ssh_login_ts (ts DESC),
+    KEY idx_ssh_login_host_ts (host_id, ts DESC)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 CREATE TABLE IF NOT EXISTS ssh_known_ip (
+    host_id    VARCHAR(64) NOT NULL DEFAULT 'local',
     ip         VARCHAR(64) NOT NULL,
     first_seen BIGINT,
     last_seen  BIGINT,
     hits       INT DEFAULT 0,
     note       VARCHAR(128) DEFAULT '',
-    PRIMARY KEY (ip),
+    PRIMARY KEY (host_id, ip),
     KEY idx_ssh_known_seen (last_seen DESC)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 """
@@ -89,6 +92,46 @@ CREATE TABLE IF NOT EXISTS ssh_known_ip (
 async def init_table() -> None:
     async with database.connect() as db:
         await db.executescript(SCHEMA)
+        # 旧库升级：登录历史与已知 IP 原先只有「面板本机」一个全局口径。
+        # 受管主机也要有自己的登录活动/已知 IP，所以补 host_id 维度；存量记录
+        # 一律归到 local（它们本来就是本机的数据）。
+        await database.add_columns(
+            db,
+            "ssh_login",
+            [
+                (
+                    "host_id",
+                    "ALTER TABLE ssh_login ADD COLUMN host_id VARCHAR(64)"
+                    " NOT NULL DEFAULT 'local', ADD KEY idx_ssh_login_host_ts (host_id, ts DESC)",
+                )
+            ],
+        )
+        await database.add_columns(
+            db,
+            "ssh_known_ip",
+            [
+                (
+                    "host_id",
+                    "ALTER TABLE ssh_known_ip ADD COLUMN host_id VARCHAR(64)"
+                    " NOT NULL DEFAULT 'local'",
+                )
+            ],
+        )
+        # ssh_known_ip 的主键原来是 (ip)：同一 IP 在不同主机上应各自「已知」，
+        # 否则在一台主机上标记可信会连带影响另一台主机的陌生 IP 判断。
+        cursor = await db.execute(
+            "SELECT COLUMN_NAME FROM information_schema.key_column_usage"
+            " WHERE table_schema = DATABASE()"
+            " AND table_name = 'ssh_known_ip'"
+            " AND constraint_name = 'PRIMARY'"
+            " ORDER BY ordinal_position"
+        )
+        key_columns = tuple(str(row["COLUMN_NAME"]) for row in await cursor.fetchall())
+        if key_columns != ("host_id", "ip"):
+            await db.execute(
+                "ALTER TABLE ssh_known_ip DROP PRIMARY KEY,"
+                " ADD PRIMARY KEY (host_id, ip)"
+            )
         await db.commit()
 
 
@@ -534,10 +577,18 @@ async def collect_cached(hours: int = 24, refresh: bool = False) -> Dict[str, An
     return payload
 
 
-async def known_ips() -> Dict[str, Dict[str, Any]]:
+async def known_ips(host_id: str = "local") -> Dict[str, Dict[str, Any]]:
+    """某台主机的「已知 IP」集合（默认面板本机）。
+
+    同一个地址在不同主机上可以各自已知：受管主机归各自的拥有者管理，
+    在一台上标记可信不该连带改变另一台的陌生 IP 提醒。
+    """
     await init_table()
+    host = str(host_id or "local")
     async with database.connect() as db:
-        cursor = await db.execute("SELECT * FROM ssh_known_ip")
+        cursor = await db.execute(
+            "SELECT * FROM ssh_known_ip WHERE host_id = ?", (host,)
+        )
         rows = await cursor.fetchall()
     return {str(r["ip"]): dict(r) for r in rows}
 
@@ -556,78 +607,137 @@ def mark_new_logins(
     return out
 
 
-async def remember(logins: List[Dict[str, Any]]) -> None:
-    """把成功登录写进历史，并把这些 IP 记入已知集合。"""
+async def remember(logins: List[Dict[str, Any]], host_id: str = "local") -> None:
+    """把某台主机的成功登录写进历史，并把这些 IP 记入它自己的已知集合。
+
+    幂等：巡检会反复读到同一段日志窗口，同样的 ``(ts, username, ip, method)``
+    不重复落库，否则每分钟巡检都会把同一批登录再插一遍。
+    """
     if not logins:
         return
     await init_table()
+    host = str(host_id or "local")
     now = int(time.time())
+    min_ts = min(int(item.get("ts") or now) for item in logins)
     async with database.connect() as db:
-        for item in logins:
-            await db.execute(
-                "INSERT INTO ssh_login (ts, username, ip, method, new_ip)"
-                " VALUES (?,?,?,?,?)",
+        cursor = await db.execute(
+            "SELECT ts, username, ip, method FROM ssh_login"
+            " WHERE host_id = ? AND ts >= ?",
+            (host, min_ts),
+        )
+        seen: set = set()
+        for row in await cursor.fetchall():
+            seen.add(
                 (
-                    int(item.get("ts") or now),
-                    str(item.get("username") or "")[:64],
-                    str(item.get("ip") or "")[:64],
-                    str(item.get("method") or "")[:32],
-                    1 if item.get("new_ip") else 0,
-                ),
+                    int(row["ts"] or 0),
+                    str(row["username"] or ""),
+                    str(row["ip"] or ""),
+                    str(row["method"] or ""),
+                )
             )
+        known_ts: Dict[str, int] = {}
+        for item in logins:
+            ts = int(item.get("ts") or now)
+            username = str(item.get("username") or "")[:64]
+            ip = str(item.get("ip") or "")[:64]
+            method = str(item.get("method") or "")[:32]
+            key = (ts, username, ip, method)
+            if key not in seen:
+                seen.add(key)
+                await db.execute(
+                    "INSERT INTO ssh_login (host_id, ts, username, ip, method, new_ip)"
+                    " VALUES (?,?,?,?,?,?)",
+                    (
+                        host,
+                        ts,
+                        username,
+                        ip,
+                        method,
+                        1 if item.get("new_ip") else 0,
+                    ),
+                )
+            if ip:
+                known_ts[ip] = ts
+        for ip, ts in known_ts.items():
             await db.execute(
                 database.upsert_sql(
                     "ssh_known_ip",
-                    ["ip", "first_seen", "last_seen", "hits", "note"],
-                    ["ip"],
+                    ["host_id", "ip", "first_seen", "last_seen", "hits", "note"],
+                    ["host_id", "ip"],
                     ["last_seen", "hits"],
                 ),
-                (str(item.get("ip") or ""), int(item.get("ts") or now), now, 1, ""),
+                (host, ip, ts, now, 1, ""),
             )
         await db.commit()
-        # 只留最近 N 条，SSH 登录记录不值得无限增长
+        # 每台主机只留最近 N 条，SSH 登录记录不值得无限增长（按主机分别保留，
+        # 免得高流量的一台把其它主机的历史挤掉）
         await db.execute(
-            "DELETE FROM ssh_login WHERE id NOT IN"
-            " (SELECT id FROM (SELECT id FROM ssh_login ORDER BY ts DESC LIMIT ?) t)",
-            (LOGIN_KEEP,),
+            "DELETE FROM ssh_login WHERE host_id = ? AND id NOT IN"
+            " (SELECT id FROM (SELECT id FROM ssh_login WHERE host_id = ?"
+            " ORDER BY ts DESC, id DESC LIMIT ?) t)",
+            (host, host, LOGIN_KEEP),
         )
         await db.commit()
 
 
-async def login_history(limit: int = 100) -> List[Dict[str, Any]]:
+async def login_history(limit: int = 100, host_id: str = "local") -> List[Dict[str, Any]]:
     await init_table()
+    host = str(host_id or "local")
     async with database.connect() as db:
         cursor = await db.execute(
-            "SELECT * FROM ssh_login ORDER BY ts DESC LIMIT ?",
-            (max(1, min(1000, limit)),),
+            "SELECT * FROM ssh_login WHERE host_id = ? ORDER BY ts DESC LIMIT ?",
+            (host, max(1, min(1000, limit))),
         )
         rows = await cursor.fetchall()
     return [dict(r) for r in rows]
 
 
-async def trust_ip(ip: str, note: str = "") -> None:
-    """把一个 IP 标记为已知（用来消掉「陌生 IP」告警）。"""
+async def trust_ip(ip: str, note: str = "", host_id: str = "local") -> None:
+    """把某台主机上的一个 IP 标记为已知（用来消掉「陌生 IP」告警）。"""
     await init_table()
+    host = str(host_id or "local")
     now = int(time.time())
     async with database.connect() as db:
         await db.execute(
             database.upsert_sql(
                 "ssh_known_ip",
-                ["ip", "first_seen", "last_seen", "hits", "note"],
-                ["ip"],
+                ["host_id", "ip", "first_seen", "last_seen", "hits", "note"],
+                ["host_id", "ip"],
                 ["note"],
             ),
-            (ip, now, now, 0, note[:128]),
+            (host, ip, now, now, 0, note[:128]),
         )
         await db.commit()
 
 
-async def forget_ip(ip: str) -> int:
-    """取消「已知 IP」标记：下次它再登录又会被当成陌生 IP。"""
+async def forget_ip(ip: str, host_id: str = "local") -> int:
+    """取消某台主机上的「已知 IP」标记：下次它再登录又会被当成陌生 IP。"""
+    await init_table()
+    host = str(host_id or "local")
+    async with database.connect() as db:
+        cursor = await db.execute(
+            "DELETE FROM ssh_known_ip WHERE host_id = ? AND ip = ?", (host, ip)
+        )
+        removed = cursor.rowcount or 0
+        await db.commit()
+    return removed
+
+
+async def forget_host(host_id: str) -> int:
+    """主机被移除时清掉它的登录历史与已知 IP，返回删掉的总行数。
+
+    与 ``hostaudit.forget_host`` 同理：主机 id 可能被复用，旧机器的登录记录
+    留在新机器名下会张冠李戴；面板本机（``local``）不在这里清。
+    """
+    host = str(host_id or "")
+    if not host or host == "local":
+        return 0
     await init_table()
     async with database.connect() as db:
-        cursor = await db.execute("DELETE FROM ssh_known_ip WHERE ip = ?", (ip,))
-        removed = cursor.rowcount or 0
+        cur = await db.execute("DELETE FROM ssh_login WHERE host_id = ?", (host,))
+        removed = cur.rowcount or 0
+        cur = await db.execute("DELETE FROM ssh_known_ip WHERE host_id = ?", (host,))
+        removed += cur.rowcount or 0
         await db.commit()
     return removed
 

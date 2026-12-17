@@ -754,6 +754,142 @@ class TestFixes:
         assert "Include" in str(exc.value)
         assert not target.exists()
 
+    def test_sshd_fix_updates_panel_root_login_block(self, tmp_path, monkeypatch) -> None:
+        """面板自己的 root 登录块在 Include 之前，加固时必须同步改掉它的同名键。"""
+        target = tmp_path / "99-panel-baseline.conf"
+        main = tmp_path / "sshd_config"
+        main.write_text(
+            "# pvecenter: enable root password SSH login\n"
+            "PermitRootLogin yes\n"
+            "PasswordAuthentication yes\n"
+            "Include /etc/ssh/sshd_config.d/*.conf\n"
+            "PermitRootLogin yes\n",
+            encoding="utf-8",
+        )
+        monkeypatch.setattr(baseline, "SSHD_DROPIN", str(target))
+        monkeypatch.setattr(baseline, "SSHD_MAIN", str(main))
+        monkeypatch.setattr(
+            baseline, "SSHD_ROOT_LOGIN_DROPIN", str(tmp_path / "root-login.conf")
+        )
+        monkeypatch.setattr(baseline, "_require_root", lambda action: None)
+        monkeypatch.setattr(baseline, "_sshd_binary", lambda: "/usr/sbin/sshd")
+        monkeypatch.setattr(baseline, "_run", lambda cmd, timeout=8: (True, ""))
+        monkeypatch.setattr(
+            baseline,
+            "sshd_settings",
+            lambda: ({"permitrootlogin": "prohibit-password"}, "stub"),
+        )
+        monkeypatch.setattr(baseline, "_reload_ssh", lambda: "systemctl reload sshd")
+
+        result = baseline.apply_sshd_settings({"PermitRootLogin": "prohibit-password"})
+
+        assert result["ok"] is True
+        assert "PermitRootLogin prohibit-password" in target.read_text(encoding="utf-8")
+        main_text = main.read_text(encoding="utf-8")
+        # 托管块被改，块外（发行版默认行）保持原样
+        assert main_text.splitlines()[1] == "PermitRootLogin prohibit-password"
+        assert main_text.splitlines()[-1] == "PermitRootLogin yes"
+
+    def test_sshd_fix_rolls_back_panel_root_login_block(self, tmp_path, monkeypatch) -> None:
+        target = tmp_path / "99-panel-baseline.conf"
+        main = tmp_path / "sshd_config"
+        original = (
+            "# pvecenter: enable root password SSH login\n"
+            "PermitRootLogin yes\n"
+            "Include /etc/ssh/sshd_config.d/*.conf\n"
+        )
+        main.write_text(original, encoding="utf-8")
+        monkeypatch.setattr(baseline, "SSHD_DROPIN", str(target))
+        monkeypatch.setattr(baseline, "SSHD_MAIN", str(main))
+        monkeypatch.setattr(
+            baseline, "SSHD_ROOT_LOGIN_DROPIN", str(tmp_path / "root-login.conf")
+        )
+        monkeypatch.setattr(baseline, "_require_root", lambda action: None)
+        monkeypatch.setattr(baseline, "_sshd_binary", lambda: "/usr/sbin/sshd")
+        monkeypatch.setattr(baseline, "_run", lambda cmd, timeout=8: (True, ""))
+        monkeypatch.setattr(baseline, "sshd_settings", lambda: ({}, "stub"))
+
+        with pytest.raises(baseline.FixError):
+            baseline.apply_sshd_settings({"PermitRootLogin": "prohibit-password"})
+
+        assert not target.exists()
+        assert main.read_text(encoding="utf-8") == original
+
+    def test_merge_panel_root_ssh_block_scope_only(self) -> None:
+        text = (
+            "# pvecenter: enable root password SSH login\n"
+            "PermitRootLogin yes\n"
+            "PasswordAuthentication yes\n"
+            "Include /etc/ssh/sshd_config.d/*.conf\n"
+            "PermitRootLogin yes\n"
+        )
+        merged, changed = baseline.merge_panel_root_ssh_block(
+            text, {"PermitRootLogin": "prohibit-password"}
+        )
+        assert changed is True
+        lines = merged.splitlines()
+        assert lines[1] == "PermitRootLogin prohibit-password"
+        assert lines[4] == "PermitRootLogin yes"
+
+        same, changed = baseline.merge_panel_root_ssh_block(
+            text, {"MaxAuthTries": "4"}
+        )
+        assert changed is False and same == text
+        untouched, changed = baseline.merge_panel_root_ssh_block(
+            "PermitRootLogin yes\n", {"PermitRootLogin": "no"}
+        )
+        assert changed is False and untouched == "PermitRootLogin yes\n"
+
+    def test_remote_sshd_fix_syncs_panel_root_login_block(self, monkeypatch) -> None:
+        files: Dict[str, Optional[str]] = {
+            baseline.SSHD_DROPIN: None,
+            baseline.SSHD_MAIN: (
+                "# pvecenter: enable root password SSH login\n"
+                "PermitRootLogin yes\n"
+                "Include /etc/ssh/sshd_config.d/*.conf\n"
+            ),
+            baseline.SSHD_ROOT_LOGIN_DROPIN: None,
+        }
+        writes: List[tuple] = []
+
+        async def fake_read(row, path, sudo):
+            return files.get(path)
+
+        async def fake_write(row, path, content, sudo):
+            writes.append((path, content))
+            files[path] = content
+
+        async def fake_run(row, command, timeout=30.0):
+            if "command -v sshd" in command:
+                return True, "/usr/sbin/sshd\n"
+            return True, ""
+
+        async def fake_effective(row, sudo):
+            return {"permitrootlogin": "prohibit-password"}
+
+        async def fake_restore(row, path, before, sudo):
+            files[path] = before
+
+        monkeypatch.setattr(baseline, "_remote_read_file", fake_read)
+        monkeypatch.setattr(baseline, "_remote_write_file", fake_write)
+        monkeypatch.setattr(baseline, "_remote_run", fake_run)
+        monkeypatch.setattr(baseline, "_remote_sshd_settings", fake_effective)
+        monkeypatch.setattr(baseline, "_remote_restore", fake_restore)
+
+        result = asyncio.run(
+            baseline._remote_apply_sshd(
+                {"id": "h1"}, {"PermitRootLogin": "prohibit-password"}, "sudo -n "
+            )
+        )
+
+        assert result["ok"] is True
+        assert "PermitRootLogin prohibit-password" in files[baseline.SSHD_DROPIN]
+        assert (
+            files[baseline.SSHD_MAIN].splitlines()[1]
+            == "PermitRootLogin prohibit-password"
+        )
+        assert any(path == baseline.SSHD_MAIN for path, _content in writes)
+
     def test_apply_fix_rejects_unknown_key(self) -> None:
         with pytest.raises(baseline.FixError):
             asyncio.run(baseline.apply_fix("not-a-real-check"))
@@ -893,6 +1029,84 @@ class TestApi:
         assert resp.status_code == 200, resp.text
         assert called == {"keys": None, "host_id": "remote-1"}
         assert "baseline.fix_all" in _audit_actions()
+
+    def test_fix_all_invalidates_only_the_fixed_host(self, api, monkeypatch) -> None:
+        """加固一台主机不能让其他主机的快照跟着消失（总览只剩一台的回归）。"""
+        from app import inspection
+
+        async def _fixed(keys=None, host_id: str = "local") -> Dict[str, Any]:
+            return {"applied": [], "fixed": 1, "failed": 0}
+
+        purged: List[Any] = []
+
+        async def _purge(host_id, namespace=None):
+            purged.append((host_id, namespace))
+            return 1
+
+        async def _boom():
+            raise AssertionError("加固不该全量清空快照")
+
+        monkeypatch.setattr(baseline, "apply_fixes", _fixed)
+        monkeypatch.setattr(inspection, "purge_host", _purge)
+        monkeypatch.setattr(reportcache, "clear", _boom)
+
+        host_id = _ensure_managed_host(api, "remote-1")
+        # 登记主机本身也会按主机精确失效一次，这里只看加固请求造成的那次
+        purged.clear()
+        resp = api.post(
+            "/api/baseline/fix-all",
+            headers=auth_headers(api),
+            json={"host_id": host_id},
+        )
+        assert resp.status_code == 200, resp.text
+        assert purged == [(host_id, "baseline")]
+
+    def test_fleet_after_fix_all_still_lists_all_hosts(self, api, monkeypatch) -> None:
+        """加固一台后返回总览，其他主机的行不能消失（无需强制刷新页面）。"""
+        from app import inspection
+
+        headers = auth_headers(api)
+
+        async def _collect(host_id: str) -> Dict[str, Any]:
+            return _stub_report(host_id)
+
+        async def _apply_fixes(keys=None, host_id: str = "local") -> Dict[str, Any]:
+            return {"applied": [], "fixed": 1, "failed": 0}
+
+        async def _fake_reports(host_ids=None):
+            return [_stub_report("local"), _stub_report(remote_id)]
+
+        monkeypatch.setattr(baseline, "collect_host", _collect)
+        monkeypatch.setattr(baseline, "apply_fixes", _apply_fixes)
+        monkeypatch.setattr(baseline, "fleet_reports", _fake_reports)
+        # 总览里的后台刷新不在这条用例的断言范围内，避免测试结束时还挂着任务
+        monkeypatch.setattr(reportcache, "refresh_later", lambda *_a, **_k: None)
+
+        remote_id = _ensure_managed_host(api, "remote-1")
+        # 先把本机与受管主机的基线快照写入库中
+        assert api.get("/api/baseline/hosts/local", headers=headers).status_code == 200
+        assert (
+            api.get(f"/api/baseline/hosts/{remote_id}", headers=headers).status_code
+            == 200
+        )
+
+        fix = api.post(
+            "/api/baseline/fix-all",
+            headers=headers,
+            json={"host_id": remote_id},
+        )
+        assert fix.status_code == 200, fix.text
+        # 加固后页面会刷新这台主机详情（不再命中刚被清掉的快照，而是重新采集落库）
+        assert (
+            api.get(f"/api/baseline/hosts/{remote_id}", headers=headers).status_code
+            == 200
+        )
+
+        fleet = api.get("/api/baseline/fleet?stale=1", headers=headers)
+        assert fleet.status_code == 200, fleet.text
+        host_ids = {row["host_id"] for row in fleet.json()["hosts"]}
+        assert host_ids == {"local", remote_id}
+        assert fleet.json()["totals"]["hosts"] == 2
 
     def test_non_admin_cannot_view_panel_host_report(self, api, monkeypatch) -> None:
         """基线报告默认取面板本机，普通用户拿不到（授权也放不开）。

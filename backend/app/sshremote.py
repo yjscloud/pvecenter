@@ -405,6 +405,10 @@ async def _drop_host_data(row: Dict[str, Any]) -> None:
         except Exception:  # noqa: BLE001 - 清理失败不该影响移除动作
             logger.warning("清理主机 %s 的登录审计游标失败", host_id, exc_info=True)
         try:
+            await sshguard.forget_host(host_id)
+        except Exception:  # noqa: BLE001
+            logger.warning("清理主机 %s 的 SSH 登录历史失败", host_id, exc_info=True)
+        try:
             await portguard.forget_host(host_id)
         except Exception:  # noqa: BLE001
             logger.warning("清理主机 %s 的端口处置记录失败", host_id, exc_info=True)
@@ -1917,8 +1921,12 @@ async def open_command(
     return client, stdout, stderr
 
 
-async def write_file_sync(row: Dict[str, Any], path: str, content: str) -> Tuple[bool, str]:
-    """写远程文件：先用 SFTP，失败再退回 sudo tee（口令 / 非 root 场景）。"""
+def write_file_sync(row: Dict[str, Any], path: str, content: str) -> Tuple[bool, str]:
+    """写远程文件：先用 SFTP，失败再退回 sudo tee（口令 / 非 root 场景）。
+
+    这是阻塞实现，由 :func:`write_file` 丢进线程池执行；不能声明为 ``async def``，
+    否则 ``asyncio.to_thread`` 只会拿到一个未 await 的协程对象。
+    """
     client, _ = _connect(row)
     try:
         try:
@@ -2211,6 +2219,27 @@ async def remote_write_jail(
 
 # --------------------------------------------------------------- 多机聚合
 
+async def _remember_report_logins(report: Dict[str, Any]) -> None:
+    """把受管主机的成功登录落库（按主机区分），供「登录活动 / 已知 IP」查看。
+
+    与本机 :func:`app.sshguard.evaluate` 同一套口径：先用该主机已有的已知 IP
+    标注哪些是陌生地址，再写登录历史与已知集合。失败只记日志 —— 展示用的
+    落库动作不该让整个 fleet 总览返回 500。
+    """
+    host_id = str(report.get("host_id") or "")
+    if not host_id or host_id == "local" or not report.get("ok"):
+        return
+    logins = report.get("logins") or []
+    if not logins:
+        return
+    try:
+        known = await sshguard.known_ips(host_id)
+        marked = sshguard.mark_new_logins(logins, known)
+        await sshguard.remember(marked, host_id)
+    except Exception:  # noqa: BLE001
+        logger.warning("记录受管主机 %s 的 SSH 登录历史失败", host_id, exc_info=True)
+
+
 async def fleet_reports(
     hours: Optional[int] = None,
     host_ids: Optional[Iterable[str]] = None,
@@ -2331,6 +2360,8 @@ async def fleet_overview(
         row = None
         if report.get("host_id") != "local":
             row = await get_host(str(report.get("host_id") or ""))
+            if report.get("ok"):
+                await _remember_report_logins(report)
         if row is not None and report.get("ok"):
             fail2ban = await remote_fail2ban_status(row)
         elif report.get("host_id") == "local":
@@ -2403,6 +2434,7 @@ async def evaluate_fleet() -> List[Dict[str, Any]]:
             continue
         if report.get("host_id") == "local":
             continue  # 本机由 sshguard.evaluate() 负责，避免重复告警
+        await _remember_report_logins(report)
         label = str(report.get("name") or report.get("host") or "")
         recipient = await book.host_recipient(fallback_owner, report.get("host_id"))
         chans = await channels.of(recipient)

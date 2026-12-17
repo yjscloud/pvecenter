@@ -291,6 +291,23 @@ async def load_reports(
     return reports
 
 
+async def expected_host_ids(
+    namespace: str, host_ids: Optional[Iterable[str]] = None
+) -> Set[str]:
+    """本轮巡检应当覆盖的主机 id 集合（与真扫共用同一份目标计划）。
+
+    读接口据此校验落库快照是否完整：只有覆盖全部目标的快照才能直接聚合返回，
+    否则回落现场巡检，避免只剩一两台主机的残缺快照被当成全平台结果。
+    """
+    module = _fleet_module(namespace)
+    plan = await module.fleet_plan(host_ids)
+    ids: Set[str] = set()
+    for row, _factory in plan:
+        ids.add("local" if row is None else str(row.get("id") or ""))
+    ids.discard("")
+    return ids
+
+
 async def load_host_report(
     namespace: str, host_id: str, *, lang: Optional[str] = None
 ) -> Optional[Dict[str, Any]]:

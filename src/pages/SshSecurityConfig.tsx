@@ -18,7 +18,7 @@ import { useMemo, useState } from 'react';
 import { useNavigate } from 'react-router';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { lxcApi, sshApi, sshFleetApi, vmsApi } from '../api/endpoints';
-import { errorMessage } from '../api/client';
+import { ApiError, errorMessage } from '../api/client';
 import { PageShell } from '../components/Layout';
 import { SshModuleNav, SSH_MONITOR_PATH } from '../components/SshModuleNav';
 import { SshChipTabs, SshStatBar } from '../components/SshChrome';
@@ -119,12 +119,16 @@ export function SshSecurityConfig() {
     queryFn: sshFleetApi.hosts,
     retry: false,
   });
-  /* 策略挂在概览接口里（后端就这一处给出），这里只需要其中的 policy */
-  const overviewQuery = useQuery({
-    queryKey: ['ssh', 'overview'],
-    queryFn: () => sshApi.overview(),
+  /* 告警策略单独走只读接口：只读账号（ssh.view）也需要看到当前策略值；
+     本机日志报告等宿主机数据仍只在管理员专属的 /ssh/overview 里。 */
+  const policyQuery = useQuery({
+    queryKey: ['ssh', 'policy'],
+    queryFn: () => sshApi.policy(),
     retry: false,
   });
+  const policyError = policyQuery.error;
+  const policyForbidden =
+    policyError instanceof ApiError && policyError.status === 403;
 
   const hosts = hostsQuery.data ?? [];
   /* 「这台主机对应哪台虚拟机」的可选列表。
@@ -156,14 +160,14 @@ export function SshSecurityConfig() {
     const vmid = hostDraft.vmid as number | null | undefined;
     return vmid ? `${String(hostDraft.node ?? '')}/${vmid}` : '';
   })();
-  const policy = overviewQuery.data?.policy ?? null;
+  const policy = policyQuery.data?.policy ?? null;
 
   /* 页首状态带要读本机是否已导入；与下面的「面板本机」行共用同一条查询 */
   const localHostInfo = useLocalHost();
   const enabledHosts = hosts.filter((row) => row.enabled).length;
   const disabledHosts = hosts.length - enabledHosts;
   const policyOn = Boolean(policy?.enabled);
-  const ovLoading = hostsQuery.isLoading || overviewQuery.isLoading;
+  const ovLoading = hostsQuery.isLoading || policyQuery.isLoading;
   /* 「就绪」只看两件必须做的事：有启用的受管主机、告警策略开着。
      本机导入是可选增强，未导入不该让整条状态带变成警告色。 */
   const ready = enabledHosts > 0 && policyOn;
@@ -722,18 +726,33 @@ export function SshSecurityConfig() {
   const hostCols = useColumnSettings(hostColumns, 'ssh-hosts', 1);
   const hostWidthKey = `${user?.username || 'anonymous'}:ssh-hosts`;
 
-  const statusTone = ovLoading ? 'accent' : ready && untrusted === 0 ? 'success' : 'warn';
+  const policyUnreadable = !ovLoading && !policy;
+  const statusTone = ovLoading
+    ? 'accent'
+    : policyUnreadable && policyForbidden
+      ? 'accent'
+      : ready && untrusted === 0
+        ? 'success'
+        : 'warn';
   const statusTitle = ovLoading
     ? t('sshConfig.ovLoading')
-    : ready
-      ? t('sshConfig.ovReady')
-      : t('sshConfig.ovPending');
+    : policyUnreadable
+      ? policyForbidden
+        ? t('sshConfig.policyForbidden')
+        : t('sshConfig.policyUnavailable')
+      : ready
+        ? t('sshConfig.ovReady')
+        : t('sshConfig.ovPending');
   const statusText = ovLoading
     ? t('sshConfig.ovLoadingHint')
-    : ready
-      ? t('sshConfig.ovReadyHint', { n: enabledHosts }) +
-        (untrusted > 0 ? t('sshConfig.ovReadyWarn', { n: untrusted }) : '')
-      : t('sshConfig.ovPendingHint');
+    : policyUnreadable
+      ? policyForbidden
+        ? t('sshConfig.policyForbiddenHint')
+        : t('sshConfig.policyUnavailableHint')
+      : ready
+        ? t('sshConfig.ovReadyHint', { n: enabledHosts }) +
+          (untrusted > 0 ? t('sshConfig.ovReadyWarn', { n: untrusted }) : '')
+        : t('sshConfig.ovPendingHint');
 
   const resetHostFilter = () => {
     setHostFilter('all');
@@ -754,10 +773,10 @@ export function SshSecurityConfig() {
             variant="ghost"
             icon={<IconRefresh size={14} />}
             onClick={() => {
-              void overviewQuery.refetch();
+              void policyQuery.refetch();
               void hostsQuery.refetch();
             }}
-            loading={overviewQuery.isFetching}
+            loading={policyQuery.isFetching}
           >
             {t('common.refresh')}
           </Button>
@@ -820,15 +839,30 @@ export function SshSecurityConfig() {
           {
             key: 'policy',
             label: t('sshConfig.checkAlert'),
-            value: policy ? (policyOn ? t('sshConfig.ovOn') : t('sshConfig.ovOff')) : '—',
-            hint:
-              policy && policyOn
+            value: policy
+              ? policyOn
+                ? t('sshConfig.ovOn')
+                : t('sshConfig.ovOff')
+              : policyQuery.isLoading
+                ? '—'
+                : t('sshConfig.checkAlertUnknown'),
+            hint: policy
+              ? policyOn
                 ? t('sshConfig.policyShort', {
                     n: policy.max_failures,
                     hours: policy.window_hours,
                   })
-                : t('sshConfig.checkAlertOff'),
-            tone: policy ? (policyOn ? undefined : 'warning') : undefined,
+                : t('sshConfig.checkAlertOff')
+              : policyForbidden
+                ? t('sshConfig.policyForbidden')
+                : t('sshConfig.policyUnavailable'),
+            tone: policy
+              ? policyOn
+                ? undefined
+                : 'warning'
+              : policyQuery.isLoading || policyForbidden
+                ? undefined
+                : 'warning',
           },
           ...(isAdmin && !localHostInfo.container
             ? [
@@ -864,7 +898,17 @@ export function SshSecurityConfig() {
         </span>
         <b className="sshs-verdictbar-title">{statusTitle}</b>
         <span className="sshs-verdictbar-text">{statusText}</span>
-        {!ovLoading && untrusted > 0 ? (
+        {!ovLoading && !policy && !policyForbidden ? (
+          <span className="sshs-verdictbar-action">
+            <Button
+              size="sm"
+              variant="secondary"
+              onClick={() => void policyQuery.refetch()}
+            >
+              {t('common.retry')}
+            </Button>
+          </span>
+        ) : !ovLoading && untrusted > 0 ? (
           <span className="sshs-verdictbar-action">
             <Button
               size="sm"
@@ -877,7 +921,7 @@ export function SshSecurityConfig() {
               {t('sshConfig.actionUntrusted', { n: untrusted })}
             </Button>
           </span>
-        ) : !ovLoading && !policyOn ? (
+        ) : !ovLoading && policy && !policyOn ? (
           <span className="sshs-verdictbar-action">
             <Button
               size="sm"
@@ -1077,13 +1121,18 @@ export function SshSecurityConfig() {
 
       <PolicyPanel
         policy={policy}
-        loading={overviewQuery.isLoading}
+        loading={policyQuery.isLoading}
+        forbidden={policyForbidden}
+        onRetry={() => void policyQuery.refetch()}
         canManage={canManage}
         onSave={async (next) => {
           try {
             await sshApi.savePolicy(next);
             toast.success(t('sshConfig.policySaved'));
-            await overviewQuery.refetch();
+            await Promise.all([
+              qc.invalidateQueries({ queryKey: ['ssh', 'policy'] }),
+              qc.invalidateQueries({ queryKey: ['ssh', 'overview'] }),
+            ]);
           } catch (err) {
             toast.error(t('sshConfig.saveFailed'), errorMessage(err));
             throw err;
@@ -1359,11 +1408,15 @@ export function SshSecurityConfig() {
 function PolicyPanel({
   policy,
   loading = false,
+  forbidden = false,
+  onRetry,
   canManage,
   onSave,
 }: {
   policy: SshPolicy | null;
   loading?: boolean;
+  forbidden?: boolean;
+  onRetry?: () => void;
   canManage: boolean;
   onSave: (next: SshPolicy) => Promise<void>;
 }) {
@@ -1411,8 +1464,27 @@ function PolicyPanel({
         <div className="sshs-panel-body">
           {loading ? (
             <p className="sshs-loading">{t('common.loading')}</p>
+          ) : forbidden ? (
+            <Notice
+              tone="info"
+              title={t('sshConfig.policyForbidden')}
+            >
+              {t('sshConfig.policyForbiddenHint')}
+            </Notice>
           ) : (
-            <Notice tone="warning" title={t('sshConfig.policyUnavailable')} />
+            <Notice
+              tone="warning"
+              title={t('sshConfig.policyUnavailable')}
+              action={
+                onRetry ? (
+                  <Button size="sm" variant="secondary" onClick={onRetry}>
+                    {t('common.retry')}
+                  </Button>
+                ) : undefined
+              }
+            >
+              {t('sshConfig.policyUnavailableHint')}
+            </Notice>
           )}
         </div>
       ) : (

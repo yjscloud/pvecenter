@@ -432,6 +432,81 @@ class TestFleetApi:
         assert resp.status_code == 200, resp.text
         assert "fail2ban-client set sshd banip 1.2.3.4" in stub_remote["calls"]
 
+    def test_managed_host_login_activity_and_known_ips_are_host_scoped(
+        self, api, stub_remote
+    ) -> None:
+        """普通用户能看自己名下受管主机的「登录活动 / 已知 IP」，且看不到别人的。
+
+        面板本机恒为管理员专属；受管主机的登录历史与已知 IP 按 host_id 落库，
+        接口走 hostscope.require_host_access，前端按当前作用域调用。
+        """
+        admin = auth_headers(api)
+        host = self._create_host(api, admin, name="pve-u", host="10.0.0.26")
+        viewer = user_with_permissions(api, ["ssh.view", "ssh.manage"], "sshowner")
+        other = user_with_permissions(api, ["ssh.view", "ssh.manage"], "sshother")
+
+        # 管理员添加的主机默认不归普通用户：受管主机接口都是 403
+        assert (
+            api.get(f"/api/ssh/hosts/{host['id']}/logins", headers=viewer).status_code
+            == 403
+        )
+        assert (
+            api.get(
+                f"/api/ssh/hosts/{host['id']}/known-ips", headers=viewer
+            ).status_code
+            == 403
+        )
+        assert api.get("/api/ssh/hosts/local/logins", headers=viewer).status_code == 403
+
+        # 指派给 viewer 之后，它采集该主机的 SSH 登录并落库
+        assigned = api.put(
+            f"/api/ssh/hosts/{host['id']}/owner",
+            headers=admin,
+            json={"username": "sshowner"},
+        )
+        assert assigned.status_code == 200, assigned.text
+
+        stub_remote["outputs"]["journalctl"] = line_iso(
+            NOW - 30, "Accepted password for root from 10.9.9.9 port 24 ssh2", 4
+        )
+        fleet = api.get("/api/ssh/fleet?refresh=1", headers=viewer)
+        assert fleet.status_code == 200, fleet.text
+        assert any(item["id"] == host["id"] for item in fleet.json()["hosts"])
+
+        logins = api.get(f"/api/ssh/hosts/{host['id']}/logins", headers=viewer)
+        assert logins.status_code == 200, logins.text
+        rows = logins.json()["logins"]
+        assert rows and rows[0]["ip"] == "10.9.9.9"
+        assert rows[0]["new_ip"] == 1
+
+        # 标记已知 → 取消已知，只影响这台主机；另一台主机不受影响
+        trusted = api.post(
+            f"/api/ssh/hosts/{host['id']}/known-ips",
+            headers=viewer,
+            json={"ip": "10.9.9.9", "note": "跳板机"},
+        )
+        assert trusted.status_code == 200, trusted.text
+        known = api.get(f"/api/ssh/hosts/{host['id']}/known-ips", headers=viewer)
+        assert known.status_code == 200
+        assert [row["ip"] for row in known.json()] == ["10.9.9.9"]
+        forgotten = api.delete(
+            f"/api/ssh/hosts/{host['id']}/known-ips/10.9.9.9", headers=viewer
+        )
+        assert forgotten.status_code == 200, forgotten.text
+        assert forgotten.json()["removed"] == 1
+
+        # 别人的主机（owner=admin）对 viewer 不可见，反之亦然
+        assert (
+            api.get(
+                f"/api/ssh/hosts/{host['id']}/logins", headers=other
+            ).status_code
+            == 403
+        )
+
+        # 面板本机数据仍只对管理员开放
+        assert api.get("/api/ssh/logins", headers=viewer).status_code == 403
+        assert api.get("/api/ssh/known-ips", headers=viewer).status_code == 403
+
 
 # ------------------------------------------------------------------- 指纹采集
 class TestFingerprintCapture:
@@ -1176,3 +1251,153 @@ class TestReportCacheInvalidation:
         assert purged == ["h1"]
         # 内存缓存照旧整片丢：key 里带可见主机集合，没法按主机剔
         assert reportcache.peek(key) is None
+
+
+class TestWriteFile:
+    """远程写文件必须真的在线程里执行，并返回 ``(成功?, 错误)`` 二元组。
+
+    回归：``write_file_sync`` 曾被误写成 ``async def``，``asyncio.to_thread``
+    只拿回一个未 await 的协程对象，基线与远程策略写入都在解包处炸成
+    ``TypeError: cannot unpack non-iterable coroutine object``（``fix-all`` 表现为
+    全部加固失败，``fix`` 直接 500）。
+    """
+
+    def test_returns_tuple_after_writing_via_sftp(self, monkeypatch) -> None:
+        written: Dict[str, str] = {}
+
+        class FakeFile:
+            def __init__(self, path: str) -> None:
+                self.path = path
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc) -> None:
+                return None
+
+            def write(self, content: str) -> None:
+                written[self.path] = content
+
+        class FakeSftp:
+            def open(self, path: str, mode: str) -> FakeFile:
+                return FakeFile(path)
+
+            def close(self) -> None:
+                return None
+
+        class FakeClient:
+            def open_sftp(self) -> FakeSftp:
+                return FakeSftp()
+
+            def close(self) -> None:
+                return None
+
+        monkeypatch.setattr(
+            sshremote, "_connect", lambda row, trust_first=False: (FakeClient(), "fp")
+        )
+
+        path = "/etc/ssh/sshd_config.d/99-panel-baseline.conf"
+        content = "PermitRootLogin prohibit-password\n"
+        result = run(sshremote.write_file({"host": "10.0.0.30"}, path, content))
+
+        assert result == (True, "")
+        assert written == {path: content}
+
+    def test_sftp_failure_falls_back_to_tee(self, monkeypatch) -> None:
+        sent: Dict[str, Any] = {}
+
+        class FakeStream:
+            def __init__(self) -> None:
+                self.channel = FakeChannel()
+
+        class FakeChannel:
+            def __init__(self) -> None:
+                self.payload = b""
+
+            def send(self, data: bytes) -> None:
+                self.payload += data
+
+            def shutdown_write(self) -> None:
+                return None
+
+            def recv_exit_status(self) -> int:
+                return 0
+
+        class FakeStdout:
+            def __init__(self) -> None:
+                self.channel = FakeChannel()
+
+        class FailingSftp:
+            def open(self, path: str, mode: str):
+                raise PermissionError("denied")
+
+            def close(self) -> None:
+                return None
+
+        class FakeClient:
+            def open_sftp(self) -> FailingSftp:
+                return FailingSftp()
+
+            def exec_command(self, command: str, timeout: float = 20):
+                sent["command"] = command
+                stdout = FakeStdout()
+                sent["stdout"] = stdout
+                return None, stdout, types.SimpleNamespace(read=lambda: b"")
+
+            def close(self) -> None:
+                return None
+
+        monkeypatch.setattr(
+            sshremote, "_connect", lambda row, trust_first=False: (FakeClient(), "fp")
+        )
+
+        result = run(
+            sshremote.write_file(
+                {"host": "10.0.0.30", "use_sudo": True}, "/etc/ssh/sshd_config", "x\n"
+            )
+        )
+
+        assert result == (True, "")
+        assert sent["command"].startswith("sudo -n tee ")
+        assert sent["stdout"].channel.payload == b"x\n"
+
+    def test_tee_failure_returns_error_tuple(self, monkeypatch) -> None:
+        class FailingSftp:
+            def open(self, path: str, mode: str):
+                raise PermissionError("denied")
+
+            def close(self) -> None:
+                return None
+
+        class FakeChannel:
+            def send(self, data: bytes) -> None:
+                return None
+
+            def shutdown_write(self) -> None:
+                return None
+
+            def recv_exit_status(self) -> int:
+                return 1
+
+        class FakeStdout:
+            def __init__(self) -> None:
+                self.channel = FakeChannel()
+
+        class FakeClient:
+            def open_sftp(self) -> FailingSftp:
+                return FailingSftp()
+
+            def exec_command(self, command: str, timeout: float = 20):
+                return None, FakeStdout(), types.SimpleNamespace(read=lambda: b"denied")
+
+            def close(self) -> None:
+                return None
+
+        monkeypatch.setattr(
+            sshremote, "_connect", lambda row, trust_first=False: (FakeClient(), "fp")
+        )
+
+        ok, error = run(sshremote.write_file({"host": "10.0.0.30"}, "/etc/x", "x\n"))
+
+        assert ok is False
+        assert "SFTP 写入失败" in error and "tee 也失败" in error
