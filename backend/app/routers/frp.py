@@ -128,6 +128,9 @@ def _public_server(
         "server_addr": server.get("server_addr", ""),
         "server_port": server.get("server_port", 7000),
         "public_addr": str(server.get("public_addr") or ""),
+        "subdomain_host": str(server.get("subdomain_host") or ""),
+        "vhost_http_port": int(server.get("vhost_http_port") or 0),
+        "vhost_https_port": int(server.get("vhost_https_port") or 0),
         "token_set": bool(server.get("token")),
         "open_to_all": bool(server.get("open_to_all", True)),
         # 添加日期：0 表示旧数据没有记录，前端显示“—”
@@ -169,7 +172,9 @@ def _public_server_row(
     """
     sid = str(server.get("id") or frp.DEFAULT_SERVER_ID)
     scoped = frp.rules_for_server(rules, sid)
-    own = _scope_rules(scoped, username)
+    # 「规则数」只统计由面板 frpc 接管的规则：仅登记规则只在监控页作为已登记
+    # 标记，不出现在穿透规则列表里，也不应让这里的计数看起来比列表多。
+    own = frp.takeover_rules(_scope_rules(scoped, username))
     row: Dict[str, Any] = {
         **_public_server(server, with_access=with_access),
         "running": frp.is_running(sid),
@@ -178,7 +183,7 @@ def _public_server_row(
     if not with_runtime:
         return row
     # 端口占用按「这台」算：不同 frps 的公网端口空间互相独立（与写入校验同口径）
-    used = frpguard.used_remote_ports(scoped)
+    used = frpguard.used_remote_ports(frp.takeover_rules(scoped))
     row["used_ports"] = used
     if port_range is not None:
         row["port_min"], row["port_max"] = port_range
@@ -221,11 +226,134 @@ def _public_host(server: Dict[str, Any]) -> str:
     return str(server.get("public_addr") or server.get("server_addr") or "").strip()
 
 
+def _public_url(
+    rule: Dict[str, Any],
+    server: Optional[Dict[str, Any]],
+    domains: List[str],
+) -> str:
+    """HTTP / HTTPS 规则的完整公网地址；端口未配置或普通规则返回空串。"""
+    mode = frp.normalise_rule_mode(rule.get("mode"))
+    rtype = str(rule.get("type") or "tcp").strip().lower()
+    if mode == "record" or rtype not in ("http", "https") or not domains or not server:
+        return ""
+    port = int(
+        (server.get("vhost_http_port") if rtype == "http" else server.get("vhost_https_port"))
+        or 0
+    )
+    if not port:
+        return ""
+    default_port = 80 if rtype == "http" else 443
+    host = domains[0]
+    if port == default_port:
+        return f"{rtype}://{host}"
+    return f"{rtype}://{host}:{port}"
+
+
+def _record_domains(
+    rule: Dict[str, Any], server: Optional[Dict[str, Any]]
+) -> List[str]:
+    """仅登记规则的展示域名：优先保留自定义域名，否则展开子域名。"""
+    custom = frpguard.normalise_domains(rule.get("custom_domains"))
+    if custom:
+        return custom
+    sub = frpguard.normalise_subdomain(rule.get("subdomain"))
+    if not sub:
+        return []
+    host = frpguard.normalise_domain((server or {}).get("subdomain_host"))
+    return [f"{sub}.{host}" if host else sub]
+
+
+def _prepare_takeover_domains(
+    *,
+    custom_domains: Optional[List[str]],
+    subdomain: Optional[str],
+    rule_type: str,
+    is_admin: bool,
+    server: Optional[Dict[str, Any]],
+    rules: List[Dict[str, Any]],
+    server_id: str,
+    exclude_id: str = "",
+    old_rule: Optional[Dict[str, Any]] = None,
+) -> Tuple[List[str], str]:
+    """校验并返回接管规则要落库的 ``(custom_domains, subdomain)``。
+
+    - 域名权限：普通用户只能填服务端 ``subdomain_host`` 下的子域名；自定义域名
+      仅管理员可用（普通用户编辑管理员设了自定义域名的规则时，域名不变允许保存，
+      改动则拒绝）。
+    - 唯一性：同一服务端、同一代理类型下域名唯一（``(server, type, domain)``）；
+      子域名先展开成 ``subdomain.subdomain_host`` 再比较，暂停的接管规则同样占着
+      域名，仅登记规则不占。
+    """
+    rtype = str(rule_type or "tcp").strip().lower()
+    if rtype not in ("http", "https"):
+        return [], ""
+    custom = frpguard.normalise_domains(custom_domains)
+    sub = frpguard.normalise_subdomain(subdomain)
+    if custom and sub:
+        raise HTTPException(status_code=422, detail="子域名与自定义域名只能二选一")
+    if not custom and not sub:
+        raise HTTPException(status_code=422, detail="请填写子域名或自定义域名")
+
+    if custom:
+        if not is_admin:
+            old_custom: List[str] = []
+            if (
+                old_rule
+                and frp.normalise_rule_mode(old_rule.get("mode")) != "record"
+                and str(old_rule.get("type") or "").strip().lower() in ("http", "https")
+            ):
+                old_custom = frpguard.normalise_domains(old_rule.get("custom_domains"))
+            if custom != old_custom:
+                raise HTTPException(
+                    status_code=403,
+                    detail="自定义域名仅管理员可用，普通用户只能填写服务端子域名下的子域名",
+                )
+    else:
+        host = frpguard.normalise_domain((server or {}).get("subdomain_host"))
+        if not host:
+            raise HTTPException(
+                status_code=400,
+                detail="该服务端尚未配置子域名后缀（subdomain_host），无法创建 HTTP/HTTPS 子域名规则；请联系管理员在服务端配置中填写",
+            )
+
+    domains = list(custom)
+    if sub:
+        host = frpguard.normalise_domain((server or {}).get("subdomain_host")) or ""
+        domains = [f"{sub}.{host}"] if host else []
+
+    for other in rules:
+        if exclude_id and str(other.get("id") or "") == exclude_id:
+            continue
+        if frp.normalise_rule_mode(other.get("mode")) == "record":
+            continue
+        other_type = str(other.get("type") or "tcp").strip().lower()
+        if other_type != rtype:
+            continue
+        other_domains = frp.rule_domains(other, server)
+        for domain in domains:
+            if domain in other_domains:
+                raise HTTPException(
+                    status_code=409,
+                    detail=f"域名 {domain} 已被占用，请换一个",
+                )
+    return custom, sub
+
+
 def _public_rule(
     rule: Dict[str, Any],
     proxy_name: str = "",
     server: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
+    mode = frp.normalise_rule_mode(rule.get("mode"))
+    rule_type = str(rule.get("type") or "tcp").strip().lower()
+    custom_domains = frpguard.normalise_domains(rule.get("custom_domains"))
+    subdomain = frpguard.normalise_subdomain(rule.get("subdomain"))
+    if mode == "record":
+        domains = _record_domains(rule, server)
+        public_url = ""
+    else:
+        domains = frp.rule_domains(rule, server) if rule_type in ("http", "https") else []
+        public_url = _public_url(rule, server, domains)
     return {
         "id": rule.get("id"),
         "username": rule.get("username", ""),
@@ -234,10 +362,22 @@ def _public_rule(
         # 界面用它判断「已生效 / 未应用」：合并后的代理名与规则名不再相等，
         # 少了这个字段每条规则都会显示成「未应用」。
         "proxy_name": proxy_name or rule.get("name", ""),
+        # takeover = 面板 frpc 接管（进入 frpc 配置）；record = 仅登记
+        # （只用于和 frps 上的代理对照，不进 frpc 配置也不触发重载）。
+        "mode": mode,
+        # 仅登记规则保存的原始代理名（frps 上的实际名称）；接管规则为空串。
+        "source_proxy": rule.get("source_proxy", "") if mode == "record" else "",
         "type": rule.get("type", "tcp"),
-        "local_ip": rule.get("local_ip", "127.0.0.1"),
-        "local_port": rule.get("local_port", 80),
-        "remote_port": rule.get("remote_port", 10000),
+        "local_ip": rule.get("local_ip", "127.0.0.1") if mode != "record" else rule.get("local_ip", ""),
+        "local_port": rule.get("local_port", 80) if mode != "record" else rule.get("local_port", 0),
+        "remote_port": rule.get("remote_port", 10000) if mode != "record" else rule.get("remote_port", 0),
+        # HTTP / HTTPS 规则使用域名路由；custom_domains 与 subdomain 二选一。
+        "custom_domains": custom_domains,
+        "subdomain": subdomain,
+        # 实际占用的完整域名（subdomain 已展开为完整域名；TCP / 仅登记为空或记录值）。
+        "domains": domains,
+        # 完整的公网访问地址（http(s)://域名[:端口]）；端口未配置时为空串。
+        "public_url": public_url,
         # 这条规则挂在哪台 frps 上：客户端页面按它显示服务端名称，新建 / 编辑
         # 时用它预选下拉项。
         "server_id": rule.get("server_id", frp.DEFAULT_SERVER_ID),
@@ -436,6 +576,37 @@ async def list_servers(
     }
 
 
+def _check_server_domain_fields(
+    payload: Dict[str, Any], cleaned: Dict[str, Any]
+) -> None:
+    """校验服务端 HTTP/HTTPS 虚拟主机字段的格式（空值表示未配置）。"""
+    if "subdomain_host" in payload:
+        raw = str(payload.get("subdomain_host") or "").strip()
+        if raw and not cleaned.get("subdomain_host"):
+            raise HTTPException(
+                status_code=400,
+                detail="子域名后缀格式不对：只填域名（例如 frp.example.com），不要带协议、端口、路径或通配符",
+            )
+    for key, label in (
+        ("vhost_http_port", "HTTP"),
+        ("vhost_https_port", "HTTPS"),
+    ):
+        if key not in payload:
+            continue
+        raw = payload.get(key)
+        if raw in (None, ""):
+            continue
+        try:
+            port = int(raw)
+        except (TypeError, ValueError):
+            port = -1
+        if not 0 <= port <= 65535:
+            raise HTTPException(
+                status_code=400,
+                detail=f"{label} 访问端口必须是 0–65535 之间的数字（0 表示未启用）",
+            )
+
+
 @router.post("/servers")
 async def create_server(
     payload: Dict[str, Any],
@@ -445,6 +616,7 @@ async def create_server(
     """新增一台 frps 服务端（admin only）。"""
     raw = {key: value for key, value in payload.items() if key != "id"}
     cleaned = frp.normalise_server(raw, fallback_id="")
+    _check_server_domain_fields(payload, cleaned)
     # 添加时间由服务端写：不信任请求里的创稿时间，改配置时也不会被刷新
     cleaned["created_at"] = int(time.time())
     if not cleaned.get("server_addr"):
@@ -484,6 +656,7 @@ async def update_server(
     current = servers[index]
     merged = {**current, **payload, "id": current["id"]}
     cleaned = frp.normalise_server(merged, fallback_id=current["id"])
+    _check_server_domain_fields(payload, cleaned)
     if not cleaned.get("server_addr"):
         raise HTTPException(status_code=400, detail="请填写 frps 服务端地址")
     if str(payload.get("public_addr") or "").strip() and not cleaned.get("public_addr"):
@@ -975,6 +1148,8 @@ async def gateway_detail(
     与 ``/gateway/monitors`` 的分工：那边是总览（10 秒缓存、只读一个接口），
     这里给单机页用，连 2～3 个接口。漂移只报「面板登记了、frps 上没生效」的
     方向 —— frps 上还可能有别人直连的 frpc，反过来报「多出来的代理」会天天误报。
+    暂停的规则（``enabled``）与失效的规则（``stale``，目标机器已改派 / 已删除 /
+    节点未开放）都不进 frpc 配置，不算漂移，口径与配置漂移告警一致。
     """
     sid = str(server_id or "").strip()
     server = await frp.find_server(sid) if sid else None
@@ -988,30 +1163,40 @@ async def gateway_detail(
         metrics["cpu_percent"] = health.get("cpu_percent") or 0
         metrics["sampled_at"] = health.get("ts") or 0
 
-    rules = await frp.load_rules()
+    rules = await frp.annotate_rules(await frp.load_rules())
     names = frp.proxy_names(rules)
     server_rules = frp.rules_for_server(rules, sid)
     proxies = data.get("proxies") or []
-    online = {str(item.get("name") or "") for item in proxies if item.get("online")}
     known = {str(item.get("name") or "") for item in proxies}
+    # 与配置漂移告警同一口径（见 frp.rule_renders）：暂停的规则、目标机器已改派
+    # 或已删除的规则都不进 frpc 配置，不算漂移；列表里有专门的状态提示。
+    eligible = [rule for rule in server_rules if frp.rule_renders(rule)]
     expected = {
         names[str(rule.get("id") or "")]
-        for rule in server_rules
+        for rule in eligible
         if str(rule.get("id") or "") in names
     }
     missing: List[Dict[str, Any]] = []
-    for rule in server_rules:
+    for rule in eligible:
         proxy = names.get(str(rule.get("id") or ""), "")
-        if not proxy or proxy in online:
+        if not proxy:
             continue
-        phase = next(
-            (
-                str(item.get("phase") or "")
-                for item in proxies
-                if str(item.get("name") or "") == proxy
-            ),
-            "",
-        )
+        candidates = [
+            item for item in proxies if str(item.get("name") or "") == proxy
+        ]
+        # 同名代理还要对得上类型与目标（TCP 端口 / HTTP(S) 域名），否则也算漂移
+        matched = [
+            item
+            for item in candidates
+            if frp.rule_matches_proxy(rule, server, item)
+        ]
+        if any(item.get("online") for item in matched):
+            continue
+        phase = ""
+        for item in matched or candidates:
+            phase = str(item.get("phase") or "")
+            if phase:
+                break
         missing.append(
             {
                 "rule_id": str(rule.get("id") or ""),
@@ -1023,10 +1208,27 @@ async def gateway_detail(
             }
         )
 
+    # 「未登记」= frps 上有、但面板里没有这条规则。暂停 / 失效的规则仍算
+    # 已登记（只是不参与渲染），不能因为它们被排除出 expected 就标成未登记。
+    # 同时给每个已登记代理标出对应规则是面板接管还是仅登记，监控页据此显示
+    # 「面板规则」/「已登记」标签；仅登记规则不会出现在穿透规则列表里。
+    registered: Dict[str, Dict[str, str]] = {}
+    for rule in server_rules:
+        rule_id = str(rule.get("id") or "")
+        proxy_name = names.get(rule_id, "")
+        if not proxy_name:
+            continue
+        registered[proxy_name] = {
+            "rule_id": rule_id,
+            "mode": frp.normalise_rule_mode(rule.get("mode")),
+        }
     data["drift"] = {
         "expected": len(expected),
         "missing": missing[:50],
-        "unknown": sorted(known - expected)[:20],
+        "unknown": sorted(known - set(registered))[:20],
+        "registered": {
+            name: registered[name] for name in known if name in registered
+        },
     }
     # 突增按「近 15 分钟 vs 昨日同时段」算，和告警共用同一份判定；
     # 单机页只展示这台服务端的条目。
@@ -1246,6 +1448,10 @@ async def get_policy(
         default=None,
         description="按某台服务端计算端口占用；不传时沿用第一台",
     ),
+    exclude_rule_id: Optional[str] = Query(
+        default=None,
+        description="编辑规则时排除该规则自身占用的公网端口，避免自冲突误报",
+    ),
     user: Dict[str, Any] = Depends(security.require_permission(_PERM_VIEW)),
 ) -> Dict[str, Any]:
     """规则策略快照：端口区间 / 关键端口黑名单 / 目标白名单。
@@ -1283,6 +1489,15 @@ async def get_policy(
         if server is not None
         else rules
     )
+    # 端口占用只看由面板 frpc 接管的规则：仅登记规则不进入 frpc 配置、不占端口。
+    # 编辑已有规则时把这条规则自己排除：它原本占用的端口当然在列表里，
+    # 不排除的话前端会把自己的端口当成撞车，连改名都保存不了。
+    exclude = str(exclude_rule_id or "").strip()
+    scoped_port_rules = [
+        r
+        for r in frp.takeover_rules(scoped_rules)
+        if not (exclude and str(r.get("id") or "") == exclude)
+    ]
     is_admin = _is_admin(user)
     username = str(user.get("username") or "")
     data: Dict[str, Any] = await frpguard.policy()
@@ -1310,7 +1525,7 @@ async def get_policy(
     port_usage = {"servers": 0, "used": 0, "capacity": 0}
     for item in servers:
         ports = frpguard.used_remote_ports(
-            frp.rules_for_server(rules, str(item.get("id")))
+            frp.takeover_rules(frp.rules_for_server(rules, str(item.get("id"))))
         )
         port_usage["servers"] += 1
         port_usage["used"] += len(ports)
@@ -1320,14 +1535,17 @@ async def get_policy(
             "restricted": not is_admin,
             "granted": grants.get(username, []),
             "public_host": _public_host(server) if server else "",
+            "subdomain_host": str((server or {}).get("subdomain_host") or ""),
+            "vhost_http_port": int((server or {}).get("vhost_http_port") or 0),
+            "vhost_https_port": int((server or {}).get("vhost_https_port") or 0),
             "server_id": str(server.get("id")) if server else "",
             "targets": targets,
             "own_ips": [item["ip"] for item in targets],
             "own_ips_error": own_ips_error,
-            "used_remote_ports": frpguard.used_remote_ports(scoped_rules),
+            "used_remote_ports": frpguard.used_remote_ports(scoped_port_rules),
             "port_usage": port_usage,
             "default_remote_port": frpguard.first_free_port(
-                scoped_rules, (data["remote_port_min"], data["remote_port_max"])
+                scoped_port_rules, (data["remote_port_min"], data["remote_port_max"])
             ),
         }
     )
@@ -1437,12 +1655,19 @@ async def create_rule(
     # 没传（旧前端 / 旧测试）则用第一台；一台都没配时保留 default 占位，
     # 规则仍可先建好，等管理员配上服务端后再生效。
     server_id = _resolve_server_id(payload.server_id, servers)
-    # 节点授权：规则归属的用户必须在该 frps 的开放名单里，否则建了也不会生效
+    mode = payload.mode
+    record_only = mode == "record"
+    # 节点授权：接管模式规则归属的用户必须在该 frps 的开放名单里，否则建了也
+    # 不会生效；仅登记不产生暴露，只做记录，不要求节点对归属用户开放。
     target_server = next(
         (s for s in servers if str(s.get("id")) == server_id), None
     )
-    if target_server is not None and not frp.server_allows(
-        target_server, target_user, await _tenant_of(target_user, user)
+    if (
+        not record_only
+        and target_server is not None
+        and not frp.server_allows(
+            target_server, target_user, await _tenant_of(target_user, user)
+        )
     ):
         message = (
             f"服务端「{frp.server_label(target_server)}」未对用户 {target_user} 开放，"
@@ -1453,40 +1678,83 @@ async def create_rule(
             f"username={target_user} server={server_id}：节点未开放",
         )
         raise HTTPException(status_code=403, detail=message)
-    siblings = frp.rules_for_server(rules, server_id)
+    siblings = frp.takeover_rules(frp.rules_for_server(rules, server_id))
 
-    grants = await frp.load_grants()
-    port_range = await frpguard.remote_port_range()
-    try:
-        local_ip = await frpguard.check_target(
-            payload.local_ip,
-            username=target_user,
-            is_admin=_is_admin(user),
-            granted=grants.get(target_user, []),
-        )
-        # 端口冲突只在**同一台** frps 上成立：不同服务端各自有独立的公网端口空间
-        remote_port = frpguard.check_remote_port(
-            payload.remote_port, siblings, port_range=port_range
-        )
-    except frpguard.PolicyError as exc:
-        await security.audit(
-            request, user, "frp.rule.create", "frp/rule", "denied",
-            f"username={target_user} name={payload.name} server={server_id} "
-            f"local_ip={payload.local_ip} remote_port={payload.remote_port}：{exc.message}",
-        )
-        raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
+    rule_type = str(payload.type or "tcp").strip().lower() or "tcp"
+    local_ip = ""
+    remote_port = 0
+    local_port = 0
+    guest_ref = ""
+    custom_domains: List[str] = []
+    subdomain = ""
+    if record_only:
+        # 仅登记：不强加接管模式的目标白名单 / 端口区间约束，字段按原样记录。
+        local_ip = str(payload.local_ip or "").strip()
+        local_port = int(payload.local_port or 0)
+        remote_port = int(payload.remote_port or 0)
+        custom_domains = frpguard.normalise_domains(payload.custom_domains)
+        subdomain = frpguard.normalise_subdomain(payload.subdomain)
+    else:
+        grants = await frp.load_grants()
+        port_range = await frpguard.remote_port_range()
+        try:
+            local_ip = await frpguard.check_target(
+                payload.local_ip,
+                username=target_user,
+                is_admin=_is_admin(user),
+                granted=grants.get(target_user, []),
+            )
+            if rule_type == "tcp":
+                # 端口冲突只在**同一台** frps 上成立：不同服务端各自有独立的公网端口空间
+                remote_port = frpguard.check_remote_port(
+                    payload.remote_port, siblings, port_range=port_range
+                )
+            else:
+                # HTTP / HTTPS 不占公网端口；域名权限与冲突单独校验
+                remote_port = 0
+        except frpguard.PolicyError as exc:
+            await security.audit(
+                request, user, "frp.rule.create", "frp/rule", "denied",
+                f"username={target_user} name={payload.name} server={server_id} "
+                f"local_ip={payload.local_ip} remote_port={payload.remote_port}：{exc.message}",
+            )
+            raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
+        if rule_type in ("http", "https"):
+            try:
+                custom_domains, subdomain = _prepare_takeover_domains(
+                    custom_domains=payload.custom_domains,
+                    subdomain=payload.subdomain,
+                    rule_type=rule_type,
+                    is_admin=_is_admin(user),
+                    server=target_server,
+                    rules=siblings,
+                    server_id=server_id,
+                )
+            except HTTPException as exc:
+                await security.audit(
+                    request, user, "frp.rule.create", "frp/rule", "denied",
+                    f"username={target_user} name={payload.name} server={server_id} "
+                    f"type={rule_type}：{exc.detail}",
+                )
+                raise
+        local_port = int(payload.local_port or 0)
+        # 记下这条隧道指向哪台机器：改派之后要靠它判断该不该继续生效
+        guest_ref = await frpguard.guest_ref_for_ip(target_user, local_ip)
 
     rule = frp.normalise_rule(
         {
             "name": payload.name,
-            "type": payload.type,
+            "mode": mode,
+            "type": rule_type,
+            "source_proxy": payload.source_proxy,
             "local_ip": local_ip,
-            "local_port": payload.local_port,
+            "local_port": local_port,
             "remote_port": remote_port,
+            "custom_domains": custom_domains,
+            "subdomain": subdomain,
             "username": target_user,
             "server_id": server_id,
-            # 记下这条隧道指向哪台机器：改派之后要靠它判断该不该继续生效
-            "guest_ref": await frpguard.guest_ref_for_ip(target_user, local_ip),
+            "guest_ref": guest_ref,
             # 创建时间只在这里写一次；之后的每次保存都原样带回去
             "created_at": time.time(),
         },
@@ -1504,12 +1772,28 @@ async def create_rule(
             status_code=400,
             detail=f"该服务端下用户 {rule['username']} 已存在同名规则 {rule['name']}",
         )
+    # 仅登记规则按代理名对齐 frps 上的代理：同服务端下不让两条规则登记同一个
+    # 代理（否则漂移对照会把两条规则都算到同一个代理上）。
+    if record_only:
+        target_proxy = frp.rule_proxy_base(rule)
+        if any(
+            frp.normalise_server_id(r.get("server_id")) == server_id
+            and frp.rule_proxy_base(r) == target_proxy
+            for r in rules
+        ):
+            raise HTTPException(
+                status_code=400,
+                detail=f"该服务端下的代理 {target_proxy} 已被另一条规则登记",
+            )
     rules.append(rule)
     await frp.save_rules(rules)
-    await _restart_if_running()
+    # 仅登记不改 frpc 配置，不必触发重载
+    if not record_only:
+        await _restart_if_running()
     await security.audit(
         request, user, "frp.rule.create", f"frp/rule/{rule['id']}",
-        "success", f"username={rule['username']} name={rule['name']} server={server_id}",
+        "success",
+        f"username={rule['username']} name={rule['name']} server={server_id} mode={mode}",
     )
     return _public_rule(
         rule,
@@ -1573,11 +1857,23 @@ async def update_rule(
     # 目标是否允许按**规则归属者**判定：管理员替别人改规则时也不该把一条
     # 指向某人无权访问的机器的规则塞给他（管理员自身仍走 bypass）。
     owner = str(target.get("username") or "")
+    # 未显式传 mode 时沿用原模式，避免一次普通改名把仅登记规则悄悄变成接管。
+    mode = (
+        frp.normalise_rule_mode(payload.mode)
+        if "mode" in payload.model_fields_set and payload.mode
+        else frp.normalise_rule_mode(target.get("mode"))
+    )
+    record_only = mode == "record"
+    siblings = frp.takeover_rules(siblings)
     target_server = next(
         (s for s in servers if str(s.get("id")) == server_id), None
     )
-    if target_server is not None and not frp.server_allows(
-        target_server, owner, await _tenant_of(owner, user)
+    if (
+        not record_only
+        and target_server is not None
+        and not frp.server_allows(
+            target_server, owner, await _tenant_of(owner, user)
+        )
     ):
         message = (
             f"服务端「{frp.server_label(target_server)}」未对用户 {owner} 开放，"
@@ -1588,26 +1884,125 @@ async def update_rule(
             f"owner={owner} server={server_id}：节点未开放",
         )
         raise HTTPException(status_code=403, detail=message)
-    grants = await frp.load_grants()
-    port_range = await frpguard.remote_port_range()
-    try:
-        local_ip = await frpguard.check_target(
-            payload.local_ip,
-            username=owner,
-            is_admin=_is_admin(user),
-            granted=grants.get(owner, []),
+    fields = payload.model_fields_set
+    old_was_takeover = frp.normalise_rule_mode(target.get("mode")) != "record"
+    old_type = str(target.get("type") or "tcp").strip().lower()
+    if "type" in fields:
+        rule_type = str(payload.type or "tcp").strip().lower() or "tcp"
+    elif record_only:
+        rule_type = str(target.get("type") or "tcp").strip().lower() or "tcp"
+    else:
+        rule_type = old_type if old_type in ("tcp", "http", "https") else "tcp"
+    local_ip = ""
+    local_port = 0
+    remote_port = 0
+    guest_ref = ""
+    custom_domains: List[str] = []
+    subdomain = ""
+    if record_only:
+        # 仅登记：请求里传了的字段按传来的值（留空即清空），没传的沿用原值；
+        # 不做目标与端口策略校验。
+        local_ip = (
+            str(payload.local_ip or "").strip()
+            if "local_ip" in fields
+            else str(target.get("local_ip") or "").strip()
         )
-        # 只看同一台服务端上的端口占用：换台 frps 后端口可以重复
-        remote_port = frpguard.check_remote_port(
-            payload.remote_port, siblings, exclude_id=rule_id, port_range=port_range
+        local_port = (
+            int(payload.local_port or 0)
+            if "local_port" in fields
+            else int(target.get("local_port") or 0)
         )
-    except frpguard.PolicyError as exc:
-        await security.audit(
-            request, user, "frp.rule.update", f"frp/rule/{rule_id}", "denied",
-            f"name={payload.name} local_ip={payload.local_ip} "
-            f"remote_port={payload.remote_port}：{exc.message}",
+        remote_port = (
+            int(payload.remote_port or 0)
+            if "remote_port" in fields
+            else int(target.get("remote_port") or 0)
         )
-        raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
+        custom_domains = (
+            frpguard.normalise_domains(payload.custom_domains)
+            if "custom_domains" in fields
+            else frpguard.normalise_domains(target.get("custom_domains"))
+        )
+        subdomain = (
+            frpguard.normalise_subdomain(payload.subdomain)
+            if "subdomain" in fields
+            else frpguard.normalise_subdomain(target.get("subdomain"))
+        )
+    else:
+        # 从仅登记切换到接管：必须补齐内网目标与公网端口（HTTP/HTTPS 填域名），
+        # 否则按 422 拒绝，避免把一条没有目标的记录直接塞进 frpc 配置。
+        if payload.local_port is None or not str(payload.local_ip or "").strip():
+            raise HTTPException(
+                status_code=422,
+                detail="切换为面板接管时必须填写目标 IP 与本地端口",
+            )
+        if rule_type == "tcp" and payload.remote_port is None:
+            raise HTTPException(
+                status_code=422,
+                detail="切换为面板接管时必须填写公网端口",
+            )
+        grants = await frp.load_grants()
+        port_range = await frpguard.remote_port_range()
+        try:
+            local_ip = await frpguard.check_target(
+                payload.local_ip,
+                username=owner,
+                is_admin=_is_admin(user),
+                granted=grants.get(owner, []),
+            )
+            if rule_type == "tcp":
+                # 只看同一台服务端上的端口占用：换台 frps 后端口可以重复
+                remote_port = frpguard.check_remote_port(
+                    payload.remote_port, siblings, exclude_id=rule_id, port_range=port_range
+                )
+            else:
+                remote_port = 0
+        except frpguard.PolicyError as exc:
+            await security.audit(
+                request, user, "frp.rule.update", f"frp/rule/{rule_id}", "denied",
+                f"name={payload.name} local_ip={payload.local_ip} "
+                f"remote_port={payload.remote_port}：{exc.message}",
+            )
+            raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
+        if rule_type in ("http", "https"):
+            raw_custom = (
+                payload.custom_domains
+                if "custom_domains" in fields
+                else (
+                    target.get("custom_domains")
+                    if old_was_takeover and old_type == rule_type
+                    else []
+                )
+            )
+            raw_sub = (
+                payload.subdomain
+                if "subdomain" in fields
+                else (
+                    target.get("subdomain")
+                    if old_was_takeover and old_type == rule_type
+                    else ""
+                )
+            )
+            try:
+                custom_domains, subdomain = _prepare_takeover_domains(
+                    custom_domains=raw_custom,
+                    subdomain=raw_sub,
+                    rule_type=rule_type,
+                    is_admin=_is_admin(user),
+                    server=target_server,
+                    rules=siblings,
+                    server_id=server_id,
+                    exclude_id=rule_id,
+                    old_rule=target,
+                )
+            except HTTPException as exc:
+                await security.audit(
+                    request, user, "frp.rule.update", f"frp/rule/{rule_id}", "denied",
+                    f"name={payload.name} server={server_id} type={rule_type}：{exc.detail}",
+                )
+                raise
+        local_port = int(payload.local_port)
+        # 目标地址换了就重新关联（改到别台机器上时 ref 必须跟着变）
+        guest_ref = await frpguard.guest_ref_for_ip(owner, local_ip)
 
     new_rule = frp.normalise_rule(
         {
@@ -1615,12 +2010,20 @@ async def update_rule(
             "id": rule_id,
             "username": target.get("username", ""),
             "name": payload.name,
+            "mode": mode,
+            "type": rule_type,
+            "source_proxy": (
+                payload.source_proxy
+                if ("source_proxy" in fields or not record_only)
+                else target.get("source_proxy") or ""
+            ),
             "server_id": server_id,
             "local_ip": local_ip,
-            "local_port": payload.local_port,
+            "local_port": local_port,
             "remote_port": remote_port,
-            # 目标地址换了就重新关联（改到别台机器上时 ref 必须跟着变）
-            "guest_ref": await frpguard.guest_ref_for_ip(owner, local_ip),
+            "custom_domains": custom_domains,
+            "subdomain": subdomain,
+            "guest_ref": guest_ref,
         },
         username=target.get("username", ""),
     )
@@ -1636,12 +2039,38 @@ async def update_rule(
             status_code=400,
             detail=f"该服务端下用户 {new_rule['username']} 已存在同名规则 {new_rule['name']}",
         )
+    # 仅登记改为接管时，也要防止把公网端口撞到同一台已有的接管规则上
+    # （HTTP / HTTPS 没有公网端口，域名冲突已在上方校验）
+    if not record_only and rule_type == "tcp":
+        for other in siblings:
+            if str(other.get("id") or "") == rule_id:
+                continue
+            if int(other.get("remote_port") or 0) == remote_port:
+                raise HTTPException(
+                    status_code=409,
+                    detail=f"公网端口 {remote_port} 已被占用，请换一个",
+                )
+    if record_only:
+        target_proxy = frp.rule_proxy_base(new_rule)
+        if any(
+            i != idx
+            and frp.normalise_server_id(r.get("server_id")) == server_id
+            and frp.rule_proxy_base(r) == target_proxy
+            for i, r in enumerate(rules)
+        ):
+            raise HTTPException(
+                status_code=400,
+                detail=f"该服务端下的代理 {target_proxy} 已被另一条规则登记",
+            )
+    old_record_only = frp.normalise_rule_mode(target.get("mode")) == "record"
     rules[idx] = new_rule
     await frp.save_rules(rules)
-    await _restart_if_running()
+    # 只有接管侧（改动前或改动后）会影响 frpc 配置时才重载
+    if not (old_record_only and record_only):
+        await _restart_if_running()
     await security.audit(
         request, user, "frp.rule.update", f"frp/rule/{rule_id}",
-        "success", f"name={new_rule['name']} server={server_id}",
+        "success", f"name={new_rule['name']} server={server_id} mode={mode}",
     )
     return _public_rule(
         new_rule,
@@ -1702,8 +2131,10 @@ async def set_rule_enabled(
     )
     rules[idx] = updated
     await frp.save_rules(rules)
-    # 只重启这条规则所属的服务端：改一条规则不该抖所有节点
-    restart_error = await frp.restart_if_running(server_id)
+    # 只重启这条规则所属的服务端：改一条规则不该抖所有节点。
+    # 仅登记规则不参与 frpc 渲染，启停它不需要（也不应该）重载进程。
+    record_only = frp.normalise_rule_mode(updated.get("mode")) == "record"
+    restart_error = "" if record_only else await frp.restart_if_running(server_id)
     await security.audit(
         request,
         user,
@@ -1738,10 +2169,12 @@ async def delete_rule(
         raise HTTPException(status_code=403, detail="只能删除自己的规则")
     rules = [r for r in rules if r.get("id") != rule_id]
     await frp.save_rules(rules)
-    await _restart_if_running()
+    # 仅登记规则不在 frpc 配置里，删除它不需要重载进程
+    if frp.normalise_rule_mode(target.get("mode")) != "record":
+        await _restart_if_running()
     await security.audit(
         request, user, "frp.rule.delete", f"frp/rule/{rule_id}",
-        "success", f"name={target.get('name')}",
+        "success", f"name={target.get('name')} mode={frp.normalise_rule_mode(target.get('mode'))}",
     )
     return {"deleted": rule_id}
 

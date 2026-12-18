@@ -465,10 +465,22 @@ export const zhMonitor = {
   'frp.monitorProxiesEmpty': 'frps 上还没有代理',
   'frp.monitorProxyName': '名称',
   'frp.monitorProxyType': '类型',
+  'frp.monitorProxyLocalPort': '本地端口',
+  'frp.monitorProxyRemotePort': '远程端口',
   'frp.monitorProxyStatus': '状态',
   'frp.monitorProxyConns': '连接',
   'frp.monitorProxyToday': '今日流量',
   'frp.monitorProxyUnknown': '未登记',
+  'frp.monitorProxyUnknownCount': '未登记 {n} 条',
+  'frp.monitorProxyRegistered': '已登记',
+  'frp.monitorProxyRegisteredTitle':
+    '已登记：仅在面板留下记录，不由面板 frpc 接管；需要接管时点「改为面板接管」',
+  'frp.monitorProxyPanelRule': '面板规则',
+  'frp.monitorProxyPanelRuleTitle':
+    '面板规则：由面板 frpc 配置接管，同时显示在穿透规则列表里',
+  'frp.monitorRegisterAction': '登记代理',
+  'frp.monitorRegisterInline': '登记',
+  'frp.monitorRegisterProxyAria': '登记代理 {name}',
   'frp.monitorStatusOnline': '在线',
   'frp.monitorStatusOffline': '离线',
   'frp.monitorStatusWaiting': '等待中',
@@ -687,10 +699,23 @@ export const zhMonitor = {
   'frp.publicAddrPlaceholder': 'frp.example.com 或公网 IP',
   'frp.publicAddrHint':
     'frps 在 NAT 后面或走域名时填这里；留空则沿用服务端地址。',
+  'frp.fieldSubdomainHost': '子域名后缀',
+  'frp.subdomainHostPlaceholder': '例如 frp.example.com',
+  'frp.subdomainHostHint':
+    '对应 frps 的 subdomainHost；普通用户的 HTTP / HTTPS 规则只能使用该后缀下的子域名。',
+  'frp.fieldVhostHttpPort': 'HTTP 访问端口',
+  'frp.vhostPortPlaceholder': '留空 = 未启用',
+  'frp.vhostHttpPortHint':
+    '对应 frps 的 vhostHTTPPort（如 80）；留空或 0 表示未启用，HTTP 规则无法拼出公网地址。',
+  'frp.fieldVhostHttpsPort': 'HTTPS 访问端口',
+  'frp.vhostHttpsPortHint':
+    '对应 frps 的 vhostHTTPSPort（如 443）；留空或 0 表示未启用，HTTPS 规则无法拼出公网地址。',
   'frp.restartNote': '修改服务端配置后，若 frpc 正在运行会自动重启使新配置生效。',
   /* 校验：只在碰过字段或点过保存之后才显示 */
   'frp.errAddrRequired': '请填写服务端地址',
   'frp.errAddrShape': '只填域名或 IP，不要带 http:// 、端口或路径',
+  'frp.errDomainShape': '只填域名，不要带协议、端口、路径或通配符',
+  'frp.errVhostPortRange': '端口需为 0–65535 之间的整数（留空或 0 表示未启用）',
   'frp.errPortRequired': '请填写端口',
   'frp.errPortRange': '端口需为 1–65535 之间的整数',
   'frp.fixErrorsFirst': '请先修正标红的字段',
@@ -757,6 +782,133 @@ export const zhMonitor = {
   'frp.deleteFailed': '删除失败',
   'frp.dialogTitle': '新建穿透规则',
   'frp.dialogDesc': '把内网服务映射到公网端口，保存后 frpc 会自动重启使其生效。',
+  'frp.registerDialogTitle': '登记代理规则',
+  'frp.registerDialogDesc':
+    '根据 frps 上的代理「{name}」选择接管方式并补全规则信息，保存后生成面板规则。',
+  'frp.registerDialogDescGeneric':
+    '把 frps 上尚未登记的代理登记为面板规则；可选择由本面板 frpc 接管，或仅做简单登记。',
+  'frp.registerServerFixed':
+    '服务端已固定为当前监控节点，规则只属于这台服务端。',
+  'frp.registerSubmit': '登记',
+  'frp.registerSuccess': '代理已登记',
+  'frp.registerSuccessDetail': '规则已创建，frpc 正在按新配置重载',
+  'frp.registerServerUnavailable': '当前服务端未对你开放，无法登记规则',
+  'frp.registerLoading': '正在读取穿透规则…',
+  'frp.registerProxyNotice':
+    'frps 只返回代理名称、类型与公网端口 / 域名；交由面板 frpc 接管时需按实际服务补全内网 IP 与本地端口，仅做登记则只保留名称、类型与端口记录。如原 frpc 仍在运行，请先停用，避免端口或名称冲突。',
+  'frp.registerNonTcp':
+    '这条代理在 frps 上的类型是 {type}，面板 frpc 只支持接管 TCP / HTTP / HTTPS 规则；已默认选择「仅登记」保留记录，不会改动 frpc 配置。',
+  'frp.registerNonTcpRecordOnly':
+    '面板 frpc 只支持接管 TCP / HTTP / HTTPS 代理，当前代理类型为 {type}，已切换为「仅登记」；保存后不会改动 frpc 配置。',
+  'frp.registerHttpNoHost':
+    '服务端未配置子域名后缀，普通用户无法接管 HTTP / HTTPS 代理；已切换为「仅登记」并保留观测到的域名。',
+  'frp.registerHttpDomainOutside':
+    '域名 {domain} 不在服务端子域名后缀 {host} 下，普通用户无法接管；已切换为「仅登记」并保留观测到的域名。',
+  'frp.registerNameMatched':
+    '已按代理名称「{proxy}」预填归属用户 {owner} 与规则名 {name}。',
+  'frp.registerNameUnmatched':
+    '未能从代理名称「{proxy}」解析出「用户名_规则名」；请填写归属用户（留空则归属当前账号）。',
+  'frp.registerTargetUnknown':
+    '代理标识「{target}」不是公网端口（可能是域名）；请手动填写公网端口。',
+  'frp.registerGenericNotice':
+    '可在未登记代理旁直接点「登记」自动带入信息；也可以在这里手动填写一条新规则。',
+  /* ---- 接管方式（新建 / 编辑规则与登记代理共用） ---- */
+  'frp.fieldMode': '接管方式',
+  'frp.modeTakeover': '面板 frpc 接管',
+  'frp.modeTakeoverHint':
+    '把这条规则写进面板 frpc 配置并自动重载；TCP 需要填写内网目标与公网端口，HTTP / HTTPS 需要填写内网目标与域名。',
+  'frp.modeRecord': '仅做登记',
+  'frp.modeRecordHint':
+    '只在面板记录这条规则，不改动 frpc 配置，也不会重启 frpc；内网目标与端口可留空。',
+  'frp.modeTakeoverBadge': '面板接管',
+  'frp.modeRecordBadge': '仅登记',
+  'frp.modeRecordNote':
+    '仅登记规则，不由面板 frpc 接管；不会写入 frpc 配置，只在监控里标记为已登记。',
+  'frp.modeStatusTakeover': '保存后写入面板 frpc 配置并自动重载该服务端。',
+  'frp.modeStatusRecord': '仅做登记：不会改动 frpc 配置，也不会重启 frpc；监控中会显示为已登记。',
+  'frp.recordProxyNameInvalid': '代理名称只能含字母、数字、下划线、短横线与点号（最多 128 位）',
+  'frp.switchToTakeover': '改为面板接管',
+  'frp.switchToTakeoverAria': '把规则 {name} 改为由面板 frpc 接管',
+  'frp.switchToTakeoverDesc':
+    '把已登记的代理「{name}」改为由面板 frpc 接管；补全内网目标等信息后保存，规则会进入穿透规则列表。',
+  'frp.modeRecordSuccessDetail': '已按仅登记保存，不会改动 frpc 配置',
+  'frp.recordProxyName': 'frps 代理名称',
+  'frp.recordProxyNameHint':
+    '与 frps 上实际显示的代理名一致；留空时默认按「归属用户_规则名」匹配，避免监控里继续标为未登记。',
+  'frp.recordProxyNamePlaceholder': '留空 = 归属用户_规则名',
+  'frp.recordProxyType': '代理类型',
+  'frp.recordProxyTypeHint': '记录 frps 上的实际代理类型（如 tcp / http / https）',
+  'frp.recordProxyTypeInvalid': '代理类型只能包含字母、数字、下划线或短横线（最多 16 位）',
+  'frp.recordLocalTargetOptional': '内网目标（可选）',
+  'frp.recordLocalTargetHint': '仅供记录，可留空；仅登记不会参与目标白名单校验',
+  'frp.recordPortOptional': '公网端口（可选）',
+  'frp.recordPortHint': '仅供记录，可留空；仅登记不占用公网端口，也不受端口区间限制',
+  'frp.recordPortInvalid': '端口范围 1-65535，或留空',
+  'frp.recordTypeUnsupportedTakeover':
+    '面板 frpc 只支持接管 TCP / HTTP / HTTPS 代理，当前类型为 {type}',
+  'frp.fieldProxyType': '代理类型',
+  'frp.proxyTypeHint':
+    'TCP 通过公网端口转发；HTTP / HTTPS 通过域名访问（不占用公网端口）。',
+  'frp.fieldDomainMode': '域名方式',
+  'frp.domainModeSubdomain': '使用子域名',
+  'frp.domainModeCustom': '使用自定义域名',
+  'frp.domainModeHint':
+    '子域名自动拼在服务端后缀下；自定义域名可指向任意已解析到 frps 的域名。',
+  'frp.fieldCustomDomains': '自定义域名',
+  'frp.customDomainsHint':
+    '多个域名用逗号分隔；须已解析到 frps 并配置了对应证书。',
+  'frp.customDomainsRequired': '请填写自定义域名',
+  'frp.customDomainsTooMany': '最多填写 20 个域名',
+  'frp.customDomainsInvalid':
+    '域名格式不对：只填域名（如 app.example.com），多个用逗号分隔',
+  'frp.customDomainsLockedHint':
+    '这是管理员配置的自定义域名，普通用户不能修改；保持不变可以正常保存。',
+  'frp.fieldSubdomain': '子域名',
+  'frp.subdomainPlaceholder': '例如 app',
+  'frp.subdomainHint':
+    '只需填前缀，完整域名会自动加上服务端后缀；只能含字母、数字与短横线，不能以短横线开头或结尾。',
+  'frp.subdomainRequired': '请填写子域名',
+  'frp.subdomainInvalid':
+    '子域名只能填一个前缀标签（字母、数字、短横线，不能以短横线开头或结尾）',
+  'frp.serverNoSubdomainHost': '服务端未配置子域名后缀，无法使用子域名',
+  'frp.serverNoSubdomainHostHint':
+    '服务端尚未配置子域名后缀，无法使用子域名；可改用自定义域名或联系管理员配置。',
+  'frp.httpsSniHint':
+    'HTTPS 规则由 frps 按 SNI 域名路由到内网服务；内网服务自身仍需提供 TLS 证书。',
+  'frp.httpBrowserHint':
+    'HTTP 规则仅监听公网的 HTTP 端口；浏览器可能自动把域名升级为 HTTPS 访问，此时会 TLS 握手失败。请显式使用 http:// 打开，或改建成 HTTPS 规则（内网服务需提供 TLS）。',
+  'frp.recordCustomDomainsOptional': '域名（可选）',
+  'frp.recordDomainsHint':
+    '仅供记录，可留空；多个域名用逗号分隔，仅登记不占用域名',
+  'frp.recordSubdomainOptional': '子域名（可选）',
+  'frp.recordSubdomainHint': '仅供记录，可留空；仅登记不占用域名',
+  'frp.httpVhostMissingTitle': 'HTTP / HTTPS 访问端口未配置',
+  'frp.httpVhostMissingAdmin':
+    '服务端未填写 HTTP / HTTPS 访问端口，HTTP / HTTPS 规则暂时生成不了公网访问地址；请在上方「frps 服务端」的高级选项里补全。',
+  'frp.httpVhostMissingUser':
+    '管理员尚未配置 HTTP / HTTPS 访问端口，暂时生成不了完整访问地址；规则仍会正常生效。',
+  'frp.publicUrlUnconfigured': '未配置访问端口',
+  'frp.httpNoRemotePort': 'HTTP / HTTPS 规则使用域名访问，不占用公网端口',
+  'frp.modeTakenOverSuccess': '已切换为面板接管',
+  'frp.modeRecordedSuccess': '已切换为仅登记',
+  'frp.recordBadgeTitle': '仅登记：不写入 frpc 配置，也不占用公网端口 / 域名',
+  'frp.recordPublicNotManaged': '不由面板转发',
+  'frp.recordNoteAdmin':
+    '这条规则仅做登记（frps 代理 {proxy}），不会写入 frpc 配置；如需由面板接管，请编辑并切换为「面板 frpc 接管」。',
+  'frp.recordNoteUser':
+    '这条规则仅做登记（frps 代理 {proxy}），不会写入 frpc 配置；如需由面板接管，请编辑并切换为「面板 frpc 接管」。',
+  'frp.editRuleTitle': '编辑穿透规则',
+  'frp.editSubmit': '保存修改',
+  'frp.editSuccess': '规则已更新',
+  'frp.editSuccessDetail': '规则已保存，frpc 正在按新配置重载',
+  'frp.editRuleAction': '编辑',
+  'frp.editRuleAria': '编辑规则 {name}',
+  'frp.recordRuleReadonlyHint': '仅登记规则请在编辑弹窗里修改，或切换为「面板 frpc 接管」。',
+  'frp.fieldOwner': '归属用户',
+  'frp.ownerHint':
+    '留空则归属当前账号；frps 上的代理名为「用户_规则名」，填写原用户名可保持同名。',
+  'frp.ownerPlaceholder': '留空 = 当前账号',
+  'frp.ownerTooLong': '归属用户名最多 64 位',
   'frp.fieldRuleName': '规则名称',
   'frp.ruleNameHint': 'frpc 内的唯一标识，只能用字母 / 数字 / 下划线 / 短横线',
   'frp.ruleNameRequired': '请填写规则名称',

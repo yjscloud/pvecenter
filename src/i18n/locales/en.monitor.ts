@@ -460,10 +460,22 @@ export const enMonitor: Partial<Record<MessageKey, string>> = {
   'frp.monitorProxiesEmpty': 'No proxies on frps yet',
   'frp.monitorProxyName': 'Name',
   'frp.monitorProxyType': 'Type',
+  'frp.monitorProxyLocalPort': 'Local port',
+  'frp.monitorProxyRemotePort': 'Remote port',
   'frp.monitorProxyStatus': 'Status',
   'frp.monitorProxyConns': 'Conns',
   'frp.monitorProxyToday': 'Today',
   'frp.monitorProxyUnknown': 'unregistered',
+  'frp.monitorProxyUnknownCount': '{n} unregistered',
+  'frp.monitorProxyRegistered': 'registered',
+  'frp.monitorProxyRegisteredTitle':
+    'Registered: only recorded in the panel, not taken over by the panel frpc; click "Switch to panel takeover" to manage it',
+  'frp.monitorProxyPanelRule': 'panel rule',
+  'frp.monitorProxyPanelRuleTitle':
+    'Panel rule: taken over by the panel frpc configuration and also shown in the tunnel rules list',
+  'frp.monitorRegisterAction': 'Register proxy',
+  'frp.monitorRegisterInline': 'Register',
+  'frp.monitorRegisterProxyAria': 'Register proxy {name}',
   'frp.monitorStatusOnline': 'Online',
   'frp.monitorStatusOffline': 'Offline',
   'frp.monitorStatusWaiting': 'Waiting',
@@ -690,10 +702,24 @@ export const enMonitor: Partial<Record<MessageKey, string>> = {
   'frp.publicAddrPlaceholder': 'frp.example.com or a public IP',
   'frp.publicAddrHint':
     'Set it when frps sits behind NAT or is reached by a domain; leave it empty to reuse the server address.',
+  'frp.fieldSubdomainHost': 'Subdomain suffix',
+  'frp.subdomainHostPlaceholder': 'e.g. frp.example.com',
+  'frp.subdomainHostHint':
+    'Matches frps subdomainHost; ordinary users can only use subdomains under this suffix for HTTP / HTTPS rules.',
+  'frp.fieldVhostHttpPort': 'HTTP port',
+  'frp.vhostPortPlaceholder': 'Blank = disabled',
+  'frp.vhostHttpPortHint':
+    'Matches frps vhostHTTPPort (e.g. 80); blank or 0 means disabled and HTTP rules get no public URL.',
+  'frp.fieldVhostHttpsPort': 'HTTPS port',
+  'frp.vhostHttpsPortHint':
+    'Matches frps vhostHTTPSPort (e.g. 443); blank or 0 means disabled and HTTPS rules get no public URL.',
   'frp.restartNote':
     'After changing the server settings, frpc is restarted automatically if it is running, so the new configuration takes effect.',
   'frp.errAddrRequired': 'Enter the server address',
   'frp.errAddrShape': 'Host or IP only — no http://, port or path',
+  'frp.errDomainShape': 'Domain only — no scheme, port, path or wildcard',
+  'frp.errVhostPortRange':
+    'Port must be an integer between 0 and 65535 (blank or 0 disables it)',
   'frp.errPortRequired': 'Enter the port',
   'frp.errPortRange': 'Port must be an integer between 1 and 65535',
   'frp.fixErrorsFirst': 'Fix the highlighted fields first',
@@ -762,6 +788,137 @@ export const enMonitor: Partial<Record<MessageKey, string>> = {
   'frp.dialogTitle': 'New tunnel rule',
   'frp.dialogDesc':
     'Map an internal service to a public port; frpc restarts automatically once saved.',
+  'frp.registerDialogTitle': 'Register proxy rule',
+  'frp.registerDialogDesc':
+    'Choose how to register proxy "{name}" from frps and complete the rule; saving creates a panel rule.',
+  'frp.registerDialogDescGeneric':
+    'Register an unregistered proxy from frps as a panel rule: either let this panel frpc take it over, or just record it.',
+  'frp.registerServerFixed':
+    'The server is fixed to the monitored node; the rule belongs to this server only.',
+  'frp.registerSubmit': 'Register',
+  'frp.registerSuccess': 'Proxy registered',
+  'frp.registerSuccessDetail': 'Rule created; frpc is reloading with the new configuration',
+  'frp.registerServerUnavailable':
+    'This server is not open to you, so rules cannot be registered here',
+  'frp.registerLoading': 'Loading tunnel rules…',
+  'frp.registerProxyNotice':
+    'frps only exposes the proxy name, type and public port / domain; fill in the internal IP and local port when letting the panel frpc take it over, or keep a record-only entry with just the name, type and port. If the original frpc is still running, stop it first to avoid port or name conflicts.',
+  'frp.registerNonTcp':
+    'This proxy is of type {type} on frps, while the panel frpc can only take over TCP / HTTP / HTTPS rules; "Record only" was selected by default and the frpc configuration stays untouched.',
+  'frp.registerNonTcpRecordOnly':
+    'The panel frpc can only take over TCP / HTTP / HTTPS proxies; this proxy is {type}, so it was switched to "Record only" — saving will not change the frpc configuration.',
+  'frp.registerHttpNoHost':
+    'The server has no subdomain suffix configured, so an ordinary user cannot take over HTTP / HTTPS proxies; switched to "Record only" and kept the observed domain.',
+  'frp.registerHttpDomainOutside':
+    'Domain {domain} is not under the server subdomain suffix {host}, so an ordinary user cannot take it over; switched to "Record only" and kept the observed domain.',
+  'frp.registerNameMatched':
+    'Prefilled owner {owner} and rule name {name} from proxy name "{proxy}".',
+  'frp.registerNameUnmatched':
+    'Could not parse "{proxy}" as "user_rule"; set the owner (blank means your account).',
+  'frp.registerTargetUnknown':
+    'Proxy target "{target}" is not a public port (probably a domain); enter the public port manually.',
+  'frp.registerGenericNotice':
+    'Click "Register" next to an unregistered proxy to prefill its info, or fill in a new rule manually here.',
+  /* ---- Takeover mode (shared by rule create / edit and proxy registration) ---- */
+  'frp.fieldMode': 'Takeover mode',
+  'frp.modeTakeover': 'Panel frpc takeover',
+  'frp.modeTakeoverHint':
+    'Write this rule into the panel frpc configuration and reload automatically; TCP needs an internal target and public port, HTTP / HTTPS need an internal target and domain.',
+  'frp.modeRecord': 'Record only',
+  'frp.modeRecordHint':
+    'Only keep a record in the panel without touching the frpc configuration or restarting it; the internal target and ports may be left blank.',
+  'frp.modeTakeoverBadge': 'Panel takeover',
+  'frp.modeRecordBadge': 'Record only',
+  'frp.modeRecordNote':
+    'Record-only rule: this panel frpc does not take it over, it is never written into the frpc configuration and is only marked as registered in monitoring.',
+  'frp.modeStatusTakeover': 'Saving writes the rule into the panel frpc configuration and reloads that server.',
+  'frp.modeStatusRecord': 'Record only: the frpc configuration is untouched and frpc is not restarted; monitoring shows it as registered.',
+  'frp.recordProxyNameInvalid': 'Proxy name may only contain letters, digits, underscores, hyphens or dots (max 128)',
+  'frp.switchToTakeover': 'Switch to panel takeover',
+  'frp.switchToTakeoverAria': 'Switch rule {name} to panel frpc takeover',
+  'frp.switchToTakeoverDesc':
+    'Switch the registered proxy "{name}" to panel frpc takeover; fill in the internal target and save, and the rule moves into the tunnel rules list.',
+  'frp.modeRecordSuccessDetail': 'Saved as record only; the frpc configuration is unchanged',
+  'frp.recordProxyName': 'frps proxy name',
+  'frp.recordProxyNameHint':
+    'Match the proxy name shown on frps; leave blank to use "owner_rule" so monitoring recognizes it as registered.',
+  'frp.recordProxyNamePlaceholder': 'Blank = owner_rule',
+  'frp.recordProxyType': 'Proxy type',
+  'frp.recordProxyTypeHint': 'Record the actual proxy type on frps (e.g. tcp / http / https)',
+  'frp.recordProxyTypeInvalid': 'Proxy type may only contain letters, digits, underscores or hyphens (max 16)',
+  'frp.recordLocalTargetOptional': 'Internal target (optional)',
+  'frp.recordLocalTargetHint': 'For record only and may be blank; not subject to target allowlist checks',
+  'frp.recordPortOptional': 'Public port (optional)',
+  'frp.recordPortHint': 'For record only and may be blank; does not reserve the public port or follow the port range',
+  'frp.recordPortInvalid': 'Port must be 1-65535 or blank',
+  'frp.recordTypeUnsupportedTakeover':
+    'The panel frpc can only take over TCP / HTTP / HTTPS proxies; this proxy is {type}',
+  'frp.fieldProxyType': 'Proxy type',
+  'frp.proxyTypeHint':
+    'TCP forwards through a public port; HTTP / HTTPS are reached by domain and do not consume a public port.',
+  'frp.fieldDomainMode': 'Domain mode',
+  'frp.domainModeSubdomain': 'Use a subdomain',
+  'frp.domainModeCustom': 'Use custom domains',
+  'frp.domainModeHint':
+    'Subdomains are appended to the server suffix; custom domains can be any domain pointing at frps.',
+  'frp.fieldCustomDomains': 'Custom domains',
+  'frp.customDomainsHint':
+    'Separate multiple domains with commas; they must resolve to frps and have matching certificates.',
+  'frp.customDomainsRequired': 'Enter at least one custom domain',
+  'frp.customDomainsTooMany': 'At most 20 domains are allowed',
+  'frp.customDomainsInvalid':
+    'Invalid domain format: enter domains only (e.g. app.example.com), separated by commas',
+  'frp.customDomainsLockedHint':
+    'These custom domains were set by an administrator and cannot be changed here; saving with them unchanged is allowed.',
+  'frp.fieldSubdomain': 'Subdomain',
+  'frp.subdomainPlaceholder': 'e.g. app',
+  'frp.subdomainHint':
+    'Enter the prefix only; the server suffix is appended automatically. Letters, digits and hyphens; cannot start or end with a hyphen.',
+  'frp.subdomainRequired': 'Enter a subdomain',
+  'frp.subdomainInvalid':
+    'Subdomain must be a single label (letters, digits, hyphens; cannot start or end with a hyphen)',
+  'frp.serverNoSubdomainHost': 'The server has no subdomain suffix configured, so a subdomain cannot be used',
+  'frp.serverNoSubdomainHostHint':
+    'No subdomain suffix is configured on the server; ask an administrator to set it, or use a custom domain (administrators only).',
+  'frp.httpsSniHint':
+    'HTTPS rules are routed by frps using the SNI hostname; the internal service must still serve TLS itself.',
+  'frp.httpBrowserHint':
+    'HTTP rules only listen on the public HTTP port. Browsers may auto-upgrade the domain to HTTPS, which then fails the TLS handshake. Open it with an explicit http:// URL, or switch the rule to HTTPS (the internal service must serve TLS).',
+  'frp.recordCustomDomainsOptional': 'Domains (optional)',
+  'frp.recordDomainsHint':
+    'For record only and may be blank; separate multiple domains with commas; record-only entries do not reserve domains',
+  'frp.recordSubdomainOptional': 'Subdomain (optional)',
+  'frp.recordSubdomainHint':
+    'For record only and may be blank; record-only entries do not reserve the subdomain',
+  'frp.httpVhostMissingTitle': 'HTTP / HTTPS ports are not configured',
+  'frp.httpVhostMissingAdmin':
+    'No HTTP / HTTPS port is configured on the server, so HTTP / HTTPS rules cannot produce a public URL yet; fill them in under the server advanced options.',
+  'frp.httpVhostMissingUser':
+    'An administrator has not configured an HTTP / HTTPS port yet, so full URLs cannot be generated; the rules still work.',
+  'frp.publicUrlUnconfigured': 'Port not configured',
+  'frp.httpNoRemotePort':
+    'HTTP / HTTPS rules use a domain and do not consume a public port',
+  'frp.modeTakenOverSuccess': 'Switched to panel takeover',
+  'frp.modeRecordedSuccess': 'Switched to record only',
+  'frp.recordBadgeTitle':
+    'Record only: not written to frpc and does not reserve a public port or domain',
+  'frp.recordPublicNotManaged': 'Not forwarded by panel',
+  'frp.recordNoteAdmin':
+    'This rule is record only (frps proxy {proxy}) and is not written into the frpc configuration; edit it and switch to "Panel frpc takeover" to manage it here.',
+  'frp.recordNoteUser':
+    'This rule is record only (frps proxy {proxy}) and is not written into the frpc configuration; edit it and switch to "Panel frpc takeover" to manage it here.',
+  'frp.editRuleTitle': 'Edit tunnel rule',
+  'frp.editSubmit': 'Save changes',
+  'frp.editSuccess': 'Rule updated',
+  'frp.editSuccessDetail': 'Rule saved; frpc is reloading with the new configuration',
+  'frp.editRuleAction': 'Edit',
+  'frp.editRuleAria': 'Edit rule {name}',
+  'frp.recordRuleReadonlyHint': 'Edit record-only rules in the edit dialog, or switch them to "Panel frpc takeover".',
+  'frp.fieldOwner': 'Owner',
+  'frp.ownerHint':
+    'Leave blank to own it yourself; frps proxy names are "user_rule" — enter the original username to keep the same name.',
+  'frp.ownerPlaceholder': 'Blank = current account',
+  'frp.ownerTooLong': 'Username can be at most 64 characters',
   'frp.fieldRuleName': 'Rule name',
   'frp.ruleNameHint':
     'The unique identifier inside frpc; letters / digits / underscores / hyphens only',

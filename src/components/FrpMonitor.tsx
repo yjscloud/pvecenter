@@ -33,7 +33,10 @@ import type {
   FrpGatewayHistory,
   FrpGatewayMonitor,
   FrpGatewayPoint,
+  FrpGatewayProxy,
   FrpGatewaySummary,
+  FrpRule,
+  FrpRuleMode,
   FrpServer,
 } from '../api/types';
 import { ChartCard, CHART_COLORS, DonutChart } from './MetricChart';
@@ -41,6 +44,8 @@ import type { DonutDatum } from './MetricChart';
 import { Button } from './ui/Button';
 import { Notice } from './ui/EmptyState';
 import { TabBar } from './ui/TabBar';
+import { FrpRuleDialog } from './FrpRuleDialog';
+import { useAuth } from '../hooks/useAuth';
 import { useRefreshInterval } from '../hooks/useRefreshInterval';
 import { useT } from '../i18n';
 import type { MessageKey } from '../i18n';
@@ -50,6 +55,7 @@ import {
   formatTimeLabel,
   formatUptimeShort,
 } from '../utils/format';
+import { DOMAIN_TAKEOVER_TYPES, splitSubdomain } from '../utils/frpDomain';
 import {
   IconActivity,
   IconAlert,
@@ -59,6 +65,7 @@ import {
   IconGlobe,
   IconInfo,
   IconNetwork,
+  IconPlus,
   IconRefresh,
   IconServer,
   IconUsers,
@@ -66,6 +73,100 @@ import {
 
 const RANGES = [1, 6, 24, 168] as const;
 type RangeHours = (typeof RANGES)[number];
+
+const RULE_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
+
+/** 与后端 frp._owner_slug 同口径，用来从代理名里还原当前用户自己的规则名。 */
+function ownerSlug(username: string): string {
+  return username
+    .trim()
+    .replace(/[^A-Za-z0-9_-]+/g, '_')
+    .replace(/^_+|_+$/g, '')
+    .slice(0, 32);
+}
+
+/** frps 代理名（通常是「用户_规则名」）→ 候选规则名（始终满足前端 / 后端校验）。 */
+function ruleNameFromProxy(proxyName: string, ownUsername: string): string {
+  const raw = proxyName.trim();
+  if (!raw) return '';
+  const slug = ownerSlug(ownUsername);
+  let candidate = raw;
+  if (slug && raw.startsWith(`${slug}_`)) candidate = raw.slice(slug.length + 1);
+  if (RULE_NAME_RE.test(candidate)) return candidate;
+  let clean = candidate
+    .replace(/[^A-Za-z0-9_-]+/g, '_')
+    .replace(/^[_-]+/, '')
+    .replace(/_+$/, '')
+    .slice(0, 64);
+  if (!clean) return '';
+  if (!/^[A-Za-z0-9]/.test(clean)) clean = `p_${clean}`.slice(0, 64);
+  return RULE_NAME_RE.test(clean) ? clean : '';
+}
+
+/** frps 代理的 target：端口型是纯数字，域名型返回 null。 */
+function parseProxyPort(target: string): number | null {
+  const text = target.trim();
+  if (!/^\d+$/.test(text)) return null;
+  const port = Number(text);
+  return port >= 1 && port <= 65535 ? port : null;
+}
+
+function nextRuleName(rules: Array<{ name: string }> | undefined): string {
+  const used = new Set((rules ?? []).map((rule) => rule.name));
+  for (let i = 1; i <= 999; i += 1) {
+    const candidate = `tunnel-${i}`;
+    if (!used.has(candidate)) return candidate;
+  }
+  return `tunnel-${Date.now()}`;
+}
+
+interface RegisterSeed {
+  /** 把已登记（仅登记）规则改为面板接管时，对应要更新的规则 id */
+  ruleId?: string;
+  proxyName: string;
+  proxyType: string;
+  target: string;
+  ruleName: string;
+  localIp?: string;
+  localPort?: number;
+  remotePort?: number;
+  owner: string;
+  ownerMatched: boolean;
+  /** 预选接管方式；登记未登记代理默认仅做登记，可切换为面板接管 */
+  mode: FrpRuleMode;
+  customDomains?: string[];
+  subdomain?: string;
+  /** 接管被锁定时说明原因（HTTP / HTTPS 普通用户域名不在服务端子域名后缀下等） */
+  takeoverBlocked: boolean;
+  takeoverBlockedHint?: string;
+}
+
+/** 从代理名里找已知归属用户（按渲染名 `<用户>_<规则名>` 反查）。 */
+function inferProxyOwner(
+  proxyName: string,
+  ownUsername: string,
+  knownOwners: string[],
+): { owner: string; ruleName: string; matched: boolean } {
+  const raw = proxyName.trim();
+  if (!raw) return { owner: '', ruleName: '', matched: false };
+  /* 长 slug 优先：alice_2 应匹配 alice_2_tunnel，而不是被前缀更短的 alice 抢先 */
+  const candidates = [
+    ...new Set([ownUsername, ...knownOwners].filter(Boolean)),
+  ].sort((a, b) => ownerSlug(b).length - ownerSlug(a).length);
+  for (const owner of candidates) {
+    const slug = ownerSlug(owner);
+    if (!slug || !raw.startsWith(`${slug}_`)) continue;
+    const rest = raw.slice(slug.length + 1);
+    if (RULE_NAME_RE.test(rest)) {
+      return { owner, ruleName: rest, matched: true };
+    }
+  }
+  return {
+    owner: '',
+    ruleName: ruleNameFromProxy(raw, ownUsername),
+    matched: false,
+  };
+}
 
 /** 代理类型的固定配色：同一类型在总览与单节点里颜色一致 */
 const TYPE_COLORS = [
@@ -293,10 +394,14 @@ export function FrpMonitor({
   const t = useT();
   const qc = useQueryClient();
   const refresh = useRefreshInterval();
+  const { hasPermission } = useAuth();
+  const canManageRules = hasPermission('frp.manage');
   const [hours, setHours] = useState<RangeHours>(24);
   const [selected, setSelected] = useState<string>(lockedServerId ?? 'overview');
   /* 页签是真实路由，但组件也可能被内嵌使用（没有路由段），留一个本地状态兜底 */
   const [inlineTab, setInlineTab] = useState<MonitorTabKey>('traffic');
+  /** 打开「登记代理」弹窗时的预填信息；null = 弹窗关闭 */
+  const [registerSeed, setRegisterSeed] = useState<RegisterSeed | null>(null);
 
   /* 锁定节点随路由变化：从一台机器的监控页直接跳到另一台时，视图要跟过去，
      而不是停在上一台的读数上 */
@@ -355,11 +460,179 @@ export function FrpMonitor({
       servers.some((server) => server.id === activeId && server.gateway_set),
   });
 
+  /* 代理登记：只在单节点的「代理」页按需取规则清单（含可用服务端与归属用户），
+     以及当前服务端的端口策略，用于校验与预填。规则清单同时给「代理（规则）」
+     表格补本地 / 远程端口，所以只要进代理页就读（接口本身只需查看权限）。 */
+  const activeServer = servers.find((server) => server.id === activeId);
+  const registerRulesQuery = useQuery({
+    queryKey: ['frp', 'rules'],
+    queryFn: frpApi.rules.list,
+    enabled: activeId !== 'overview' && activeTab === 'proxies',
+    staleTime: 30_000,
+  });
+  const registerPolicyQuery = useQuery({
+    queryKey: ['frp', 'policy', 'server', activeId],
+    queryFn: () => frpApi.policy({ serverId: activeId }),
+    enabled: canManageRules && activeId !== 'overview' && activeTab === 'proxies',
+    staleTime: 60_000,
+  });
+  /* 管理员反查代理名归属用户：服务端列表接口带全平台用户名（仅管理员），
+     与监控页父组件同一 queryKey，通常直接命中缓存。 */
+  const registerUsersQuery = useQuery({
+    queryKey: ['frp', 'servers'],
+    queryFn: frpApi.servers.list,
+    enabled:
+      canManageRules &&
+      activeId !== 'overview' &&
+      activeTab === 'proxies' &&
+      registerRulesQuery.data?.is_admin === true,
+    staleTime: 60_000,
+  });
+  const registerRules = registerRulesQuery.data?.rules ?? [];
+  const registerRuleById = useMemo(() => {
+    const map = new Map<string, FrpRule>();
+    for (const rule of registerRules) map.set(rule.id, rule);
+    return map;
+  }, [registerRules]);
+  const registerServerList = registerRulesQuery.data?.servers ?? [];
+  const registerRulesReady = registerRulesQuery.isSuccess;
+  const activeServerAllowed = Boolean(
+    activeId !== 'overview' &&
+      registerServerList.some((server) => server.id === activeId),
+  );
+  const canOpenRegister = Boolean(
+    canManageRules &&
+      activeServer &&
+      activeServer.gateway_set &&
+      registerRulesReady &&
+      activeServerAllowed,
+  );
+  const registerBlockedReason = !canManageRules
+    ? ''
+    : !registerRulesReady
+      ? t('frp.registerLoading')
+      : !activeServerAllowed
+        ? t('frp.registerServerUnavailable')
+        : '';
+
+  function openRegister(proxy?: FrpGatewayProxy) {
+    if (!canOpenRegister) return;
+    const ownUsername = registerRulesQuery.data?.own_username ?? '';
+    const knownOwners = [
+      ...new Set([
+        ...(registerUsersQuery.data?.users ?? []),
+        ...registerRules
+          .map((rule) => rule.username)
+          .filter((name): name is string => Boolean(name)),
+      ]),
+    ];
+    if (proxy) {
+      const inferred = inferProxyOwner(proxy.name, ownUsername, knownOwners);
+      const port = parseProxyPort(proxy.target);
+      const proxyType = proxy.type.toLowerCase();
+      const supported = DOMAIN_TAKEOVER_TYPES.includes(proxyType);
+      const isAdmin = registerRulesQuery.data?.is_admin ?? false;
+      /* 登记未登记代理默认只打「已登记」标签；需要面板接管时在弹窗里切换 */
+      let mode: FrpRuleMode = 'record';
+      let customDomains: string[] | undefined;
+      let subdomain: string | undefined;
+      let takeoverBlocked = !supported;
+      let takeoverBlockedHint = '';
+      if (supported && (proxyType === 'http' || proxyType === 'https')) {
+        const domain = proxy.target.trim().toLowerCase();
+        const host = (activeServer?.subdomain_host || '').trim().toLowerCase();
+        const split = domain ? splitSubdomain(domain, host) : null;
+        if (split) {
+          subdomain = split;
+        } else if (isAdmin) {
+          if (domain) customDomains = [domain];
+        } else if (!host) {
+          /* 普通用户：服务端没配子域名后缀，无法接管 HTTP / HTTPS */
+          takeoverBlocked = true;
+          takeoverBlockedHint = t('frp.registerHttpNoHost');
+          if (domain) customDomains = [domain];
+        } else if (domain) {
+          /* 普通用户：域名不在 subdomain_host 下，只能仅登记并保留观测域名 */
+          takeoverBlocked = true;
+          takeoverBlockedHint = t('frp.registerHttpDomainOutside', {
+            domain,
+            host,
+          });
+          customDomains = [domain];
+        }
+      }
+      setRegisterSeed({
+        proxyName: proxy.name,
+        proxyType,
+        target: proxy.target,
+        ruleName: inferred.ruleName || nextRuleName(registerRules),
+        remotePort: port ?? undefined,
+        owner: inferred.owner,
+        ownerMatched: inferred.matched,
+        mode,
+        customDomains,
+        subdomain,
+        takeoverBlocked,
+        takeoverBlockedHint,
+      });
+      return;
+    }
+    setRegisterSeed({
+      proxyName: '',
+      proxyType: '',
+      target: '',
+      ruleName: nextRuleName(registerRules),
+      owner: '',
+      ownerMatched: false,
+      mode: 'record',
+      takeoverBlocked: false,
+    });
+  }
+
+  /** 把已登记的仅登记代理改为由面板 frpc 接管（更新原规则，保存后进入穿透规则列表） */
+  function openUpgrade(proxy: FrpGatewayProxy, rule: FrpRule) {
+    if (!canOpenRegister) return;
+    const proxyType = (rule.type || proxy.type || 'tcp').toLowerCase();
+    const supported = DOMAIN_TAKEOVER_TYPES.includes(proxyType);
+    const port = parseProxyPort(proxy.target);
+    const host = (activeServer?.subdomain_host || '').trim().toLowerCase();
+    const subdomain =
+      (rule.subdomain || '').trim() ||
+      (supported && (proxyType === 'http' || proxyType === 'https')
+        ? splitSubdomain(proxy.target, host) || ''
+        : '');
+    setRegisterSeed({
+      ruleId: rule.id,
+      proxyName: proxy.name,
+      proxyType,
+      target: proxy.target,
+      ruleName: rule.name,
+      localIp: rule.local_ip || '',
+      localPort: rule.local_port || undefined,
+      remotePort: port ?? (rule.remote_port || undefined),
+      owner: rule.username || '',
+      ownerMatched: true,
+      mode: 'takeover',
+      customDomains:
+        rule.custom_domains && rule.custom_domains.length > 0
+          ? rule.custom_domains
+          : undefined,
+      subdomain: subdomain || undefined,
+      takeoverBlocked: !supported,
+      takeoverBlockedHint: !supported
+        ? t('frp.recordTypeUnsupportedTakeover', {
+            type: proxyType.toUpperCase(),
+          })
+        : '',
+    });
+  }
+
   /* 客户端 / 代理列表都可能上百条：默认只露前几条，展开后放进固定高度的内滚动
      区，页面高度不随列表长度增长；换节点时收回，避免把上一台的展开状态带过去。 */
   const [expandedLists, setExpandedLists] = useState<Record<string, boolean>>({});
   useEffect(() => {
     setExpandedLists({});
+    setRegisterSeed(null);
   }, [activeId]);
   const listOpen = (key: 'clients' | 'proxies') => Boolean(expandedLists[key]);
   const toggleList = (key: 'clients' | 'proxies') =>
@@ -414,7 +687,6 @@ export function FrpMonitor({
   const hasLive = liveRates.some((point) => point !== null);
   const liveTotal = liveIn + liveOut;
 
-  const activeServer = servers.find((server) => server.id === activeId);
   const activeMonitor = activeId === 'overview' ? undefined : monitors[activeId];
   const activePoints = activeId === 'overview' ? [] : history?.points?.[activeId] ?? [];
   const activeTraffic = activePoints.map((point) => ({
@@ -735,6 +1007,95 @@ export function FrpMonitor({
     <Notice tone="warning" title={t('frp.monitorDetailErrorTitle')}>
       <div>{detailError}</div>
     </Notice>
+  ) : null;
+
+  const registerIsAdmin = registerRulesQuery.data?.is_admin ?? false;
+  const registerInitialValues = registerSeed
+    ? {
+        server_id: activeId,
+        ...(registerSeed.ruleName ? { name: registerSeed.ruleName } : {}),
+        ...(registerSeed.localIp !== undefined
+          ? { local_ip: registerSeed.localIp }
+          : {}),
+        ...(registerSeed.localPort !== undefined
+          ? { local_port: registerSeed.localPort }
+          : {}),
+        ...(registerSeed.remotePort !== undefined
+          ? { remote_port: registerSeed.remotePort }
+          : {}),
+        ...(registerSeed.proxyType ? { type: registerSeed.proxyType } : {}),
+        ...(registerSeed.proxyName
+          ? { source_proxy: registerSeed.proxyName }
+          : {}),
+        ...(registerSeed.customDomains && registerSeed.customDomains.length > 0
+          ? { custom_domains: registerSeed.customDomains }
+          : {}),
+        ...(registerSeed.subdomain
+          ? { subdomain: registerSeed.subdomain }
+          : {}),
+        mode: registerSeed.mode,
+      }
+    : undefined;
+  const registerNotice = registerSeed ? (
+    <div className="frp-register-notice">
+      <Notice tone="info">
+        {registerSeed.proxyName ? (
+          <>
+            <div className="frp-register-proxy-line">
+              <code>{registerSeed.proxyName}</code>
+              {registerSeed.proxyType ? (
+                <span className="frp-pill">
+                  {registerSeed.proxyType.toUpperCase()}
+                </span>
+              ) : null}
+              {registerSeed.target ? (
+                <span className="frp-detail-sub">{registerSeed.target}</span>
+              ) : null}
+            </div>
+            {registerSeed.ruleId ? (
+              <div>{t('frp.switchToTakeoverDesc', { name: registerSeed.proxyName })}</div>
+            ) : (
+              <div>{t('frp.registerProxyNotice')}</div>
+            )}
+          </>
+        ) : (
+          <div>{t('frp.registerGenericNotice')}</div>
+        )}
+      </Notice>
+      {registerSeed.proxyType &&
+      !DOMAIN_TAKEOVER_TYPES.includes(registerSeed.proxyType.toLowerCase()) ? (
+        <Notice tone="warning">
+          {t('frp.registerNonTcp', { type: registerSeed.proxyType.toUpperCase() })}
+        </Notice>
+      ) : null}
+      {registerSeed.takeoverBlocked && registerSeed.takeoverBlockedHint ? (
+        <Notice tone="warning">{registerSeed.takeoverBlockedHint}</Notice>
+      ) : null}
+      {registerSeed.proxyName ? (
+        registerSeed.ownerMatched ? (
+          <Notice tone="success">
+            {t('frp.registerNameMatched', {
+              proxy: registerSeed.proxyName,
+              owner: registerSeed.owner,
+              name: registerSeed.ruleName,
+            })}
+          </Notice>
+        ) : (
+          <Notice tone="warning">
+            {t('frp.registerNameUnmatched', { proxy: registerSeed.proxyName })}
+          </Notice>
+        )
+      ) : null}
+      {registerSeed.target &&
+      registerSeed.remotePort === undefined &&
+      !['http', 'https'].includes(
+        registerSeed.proxyType.toLowerCase(),
+      ) ? (
+        <Notice tone="warning">
+          {t('frp.registerTargetUnknown', { target: registerSeed.target })}
+        </Notice>
+      ) : null}
+    </div>
   ) : null;
 
   return (
@@ -1569,9 +1930,38 @@ export function FrpMonitor({
                 ) : null}
 
                 <div className="frp-monitor-panel">
-                  <div className="frp-monitor-panel-head">
+                  <div className="frp-monitor-panel-head is-actions">
                     <h3>{t('frp.monitorProxiesTitle')}</h3>
-                    <span>{t('frp.monitorProxiesHint')}</span>
+                    <div className="frp-monitor-panel-side">
+                      <span>{t('frp.monitorProxiesHint')}</span>
+                      {canManageRules && activeId !== 'overview' ? (
+                        <div className="frp-register-actions">
+                          {!canOpenRegister && registerBlockedReason ? (
+                            <span
+                              className="frp-register-blocked"
+                              role="status"
+                            >
+                              {registerBlockedReason}
+                            </span>
+                          ) : driftUnknown.size > 0 ? (
+                            <span className="frp-register-count">
+                              {t('frp.monitorProxyUnknownCount', {
+                                n: driftUnknown.size,
+                              })}
+                            </span>
+                          ) : null}
+                          <Button
+                            variant="primary"
+                            size="sm"
+                            icon={<IconPlus size={13} />}
+                            disabled={!canOpenRegister}
+                            onClick={() => openRegister()}
+                          >
+                            {t('frp.monitorRegisterAction')}
+                          </Button>
+                        </div>
+                      ) : null}
+                    </div>
                   </div>
 
                   {spikes.length > 0 ? (
@@ -1614,26 +2004,117 @@ export function FrpMonitor({
                           listOpen('proxies') ? ' is-scroll' : ''
                         }`}
                       >
-                        <table className="frp-detail-table">
+                        <table className="frp-detail-table is-proxies">
+                          <colgroup>
+                            <col />
+                            <col className="col-type" />
+                            <col className="col-port" />
+                            <col className="col-port" />
+                            <col className="col-status" />
+                            <col className="col-conns" />
+                            <col className="col-today" />
+                          </colgroup>
                           <thead>
                             <tr>
                               <th>{t('frp.monitorProxyName')}</th>
                               <th>{t('frp.monitorProxyType')}</th>
+                              <th className="is-num">
+                                {t('frp.monitorProxyLocalPort')}
+                              </th>
+                              <th className="is-num">
+                                {t('frp.monitorProxyRemotePort')}
+                              </th>
                               <th>{t('frp.monitorProxyStatus')}</th>
                               <th className="is-num">{t('frp.monitorProxyConns')}</th>
                               <th className="is-num">{t('frp.monitorProxyToday')}</th>
                             </tr>
                           </thead>
                           <tbody>
-                            {shownProxies.map((proxy) => (
-                              <tr key={proxy.name}>
+                            {shownProxies.map((proxy) => {
+                              const reg = drift?.registered?.[proxy.name];
+                              const isUnknown = driftUnknown.has(proxy.name);
+                              const regRule = reg
+                                ? registerRuleById.get(reg.rule_id)
+                                : undefined;
+                              /* 本地端口只有面板规则里才有；远程端口优先取
+                                 frps 实际目标里的端口，其次才是规则记录值 */
+                              const localPort = regRule?.local_port || null;
+                              const remotePort =
+                                parseProxyPort(proxy.target) ??
+                                (regRule?.remote_port || null);
+                              return (
+                              <tr
+                                key={proxy.name}
+                                className={isUnknown ? 'is-unregistered' : undefined}
+                              >
                                 <td className="frp-detail-name">
                                   <span className="frp-detail-name-main">
                                     <code>{proxy.name}</code>
-                                    {driftUnknown.has(proxy.name) ? (
+                                    {isUnknown ? (
                                       <span className="frp-tag is-muted">
                                         {t('frp.monitorProxyUnknown')}
                                       </span>
+                                    ) : reg?.mode === 'record' ? (
+                                      <span
+                                        className="frp-tag is-record"
+                                        title={t(
+                                          'frp.monitorProxyRegisteredTitle',
+                                        )}
+                                      >
+                                        {t('frp.monitorProxyRegistered')}
+                                      </span>
+                                    ) : reg?.mode === 'takeover' ? (
+                                      <span
+                                        className="frp-tag is-success"
+                                        title={t('frp.monitorProxyPanelRuleTitle')}
+                                      >
+                                        {t('frp.monitorProxyPanelRule')}
+                                      </span>
+                                    ) : null}
+                                    {isUnknown &&
+                                    canManageRules &&
+                                    activeId !== 'overview' &&
+                                    canOpenRegister ? (
+                                      <button
+                                        type="button"
+                                        className="frp-register-inline"
+                                        title={t('frp.monitorRegisterProxyAria', {
+                                          name: proxy.name,
+                                        })}
+                                        aria-label={t(
+                                          'frp.monitorRegisterProxyAria',
+                                          { name: proxy.name },
+                                        )}
+                                        onClick={() => openRegister(proxy)}
+                                      >
+                                        <IconPlus
+                                          size={11}
+                                          aria-hidden="true"
+                                        />
+                                        {t('frp.monitorRegisterInline')}
+                                      </button>
+                                    ) : null}
+                                    {reg?.mode === 'record' &&
+                                    regRule &&
+                                    canManageRules &&
+                                    activeId !== 'overview' &&
+                                    canOpenRegister ? (
+                                      <button
+                                        type="button"
+                                        className="frp-register-inline"
+                                        title={t('frp.switchToTakeoverAria', {
+                                          name: proxy.name,
+                                        })}
+                                        aria-label={t(
+                                          'frp.switchToTakeoverAria',
+                                          { name: proxy.name },
+                                        )}
+                                        onClick={() =>
+                                          openUpgrade(proxy, regRule)
+                                        }
+                                      >
+                                        {t('frp.switchToTakeover')}
+                                      </button>
                                     ) : null}
                                   </span>
                                   {proxy.target ? (
@@ -1646,6 +2127,12 @@ export function FrpMonitor({
                                   <span className="frp-pill">
                                     {proxy.type.toUpperCase()}
                                   </span>
+                                </td>
+                                <td className="is-num mono">
+                                  {localPort ?? '—'}
+                                </td>
+                                <td className="is-num mono">
+                                  {remotePort ?? '—'}
                                 </td>
                                 <td>
                                   <span
@@ -1667,7 +2154,8 @@ export function FrpMonitor({
                                   <span>{formatBytes(proxy.traffic_out)} ↑</span>
                                 </td>
                               </tr>
-                            ))}
+                              );
+                            })}
                           </tbody>
                         </table>
                       </div>
@@ -1707,6 +2195,69 @@ export function FrpMonitor({
           </>
         )}
       </div>
+      <FrpRuleDialog
+        open={registerSeed !== null}
+        initialValues={registerInitialValues}
+        initialMode={registerSeed?.mode}
+        excludeRuleId={registerSeed?.ruleId}
+        servers={registerServerList}
+        initialServerId={activeId}
+        policy={registerPolicyQuery.data}
+        title={
+          registerSeed?.ruleId
+            ? t('frp.switchToTakeover')
+            : t('frp.registerDialogTitle')
+        }
+        description={
+          registerSeed?.ruleId
+            ? t('frp.switchToTakeoverDesc', { name: registerSeed.proxyName })
+            : registerSeed?.proxyName
+              ? t('frp.registerDialogDesc', { name: registerSeed.proxyName })
+              : t('frp.registerDialogDescGeneric')
+        }
+        submitLabel={
+          registerSeed?.ruleId
+            ? t('frp.switchToTakeover')
+            : t('frp.registerSubmit')
+        }
+        successTitle={
+          registerSeed?.ruleId
+            ? t('frp.modeTakenOverSuccess')
+            : t('frp.registerSuccess')
+        }
+        successDetail={
+          registerSeed?.ruleId
+            ? t('frp.editSuccessDetail')
+            : t('frp.registerSuccessDetail')
+        }
+        notice={registerNotice}
+        allowOwner={registerIsAdmin && !registerSeed?.ruleId}
+        initialOwner={registerSeed?.owner ?? ''}
+        allowRecordOnly={!registerSeed?.ruleId}
+        lockServer
+        takeoverDisabled={Boolean(registerSeed?.takeoverBlocked)}
+        takeoverDisabledHint={registerSeed?.takeoverBlockedHint || undefined}
+        onClose={() => setRegisterSeed(null)}
+        onSave={async (payload) => {
+          if (registerSeed?.ruleId) {
+            await frpApi.rules.update(registerSeed.ruleId, {
+              name: payload.name,
+              mode: payload.mode,
+              type: payload.type,
+              source_proxy: payload.source_proxy,
+              local_ip: payload.local_ip,
+              local_port: payload.local_port ?? null,
+              remote_port: payload.remote_port ?? null,
+              custom_domains: payload.custom_domains ?? [],
+              subdomain: payload.subdomain ?? null,
+              server_id: payload.server_id || activeId,
+            });
+          } else {
+            await frpApi.rules.create(payload);
+          }
+          void qc.invalidateQueries({ queryKey: ['frp'] });
+        }}
+      />
     </section>
   );
 }

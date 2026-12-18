@@ -10,8 +10,9 @@
    .modal-body 是 overflow-y:auto —— 浮层会被裁掉一半。内联展开顶多把弹窗
    撑高，交给 Modal 自己滚动。
 
-   「自定义 IP」放在列表末尾单独一行（有分隔线）：预设与手填是两种意图，
-   混在同一个视觉层级里，用户会以为手填的地址也要先被搜出来。
+   「自定义 IP」放在列表最上方单独一行（有分隔线）：预设与手填是两种意图，
+   混在同一个视觉层级里，用户会以为手填的地址也要先被搜出来；放在最上面也
+   省得在长列表里翻到底才能切到手动填写。
    ========================================================================== */
 
 import { useEffect, useId, useMemo, useRef, useState } from 'react';
@@ -89,9 +90,10 @@ export function TargetSelect({
     [choices, value],
   );
 
-  /* 自定义行占一个位置：键盘上下键要能走到它上面 */
-  const customIndex = onManual ? shown.length : -1;
-  const itemCount = shown.length + (onManual ? 1 : 0);
+  /* 自定义行放在最前面：键盘索引 0 是它，预设选项从 1 开始（没有该入口时从 0 开始） */
+  const customIndex = onManual ? 0 : -1;
+  const shownOffset = onManual ? 1 : 0;
+  const itemCount = shown.length + shownOffset;
 
   const committed = manual
     ? manualLabel ?? ''
@@ -109,7 +111,7 @@ export function TargetSelect({
     setOpen(true);
     setKeyword(null);
     const index = shown.findIndex((item) => item.ip === value);
-    setActive(index >= 0 ? index : 0);
+    setActive(index >= 0 ? index + shownOffset : 0);
   };
 
   const choose = (choice: TargetChoice) => {
@@ -157,7 +159,7 @@ export function TargetSelect({
         chooseManual();
         return;
       }
-      const item = shown[active];
+      const item = shown[active - shownOffset];
       if (item) choose(item);
       /* 一个都没匹配上时回车 = 「就按我敲的这个地址手填」 */
       else if (onManual && (keyword ?? '').trim()) chooseManual();
@@ -196,9 +198,12 @@ export function TargetSelect({
               window.setTimeout(() => inputRef.current?.select(), 0);
             }}
             onChange={(event) => {
-              setKeyword(event.target.value);
+              const nextKeyword = event.target.value;
+              setKeyword(nextKeyword);
               setOpen(true);
-              setActive(0);
+              /* 输入后高亮第一个匹配到的预设选项；一个都没匹配上才落到自定义行 */
+              const nextMatched = searchTargets(choices, nextKeyword);
+              setActive(nextMatched.length > 0 ? shownOffset : 0);
             }}
             onKeyDown={onKeyDown}
           />
@@ -238,15 +243,40 @@ export function TargetSelect({
               </div>
             ) : null}
 
+            {onManual ? (
+              <>
+                <div
+                  id={`${listId}-${customIndex}`}
+                  role="option"
+                  aria-selected={manual}
+                  className={`target-select-option target-select-custom ${
+                    active === customIndex ? 'is-active' : ''
+                  } ${manual ? 'is-selected' : ''}`}
+                  onMouseDown={(event) => {
+                    event.preventDefault();
+                    chooseManual();
+                  }}
+                  onMouseEnter={() => setActive(customIndex)}
+                >
+                  <span className="target-select-name">{manualLabel}</span>
+                  {(keyword ?? '').trim() ? (
+                    <span className="target-select-ip mono">{(keyword ?? '').trim()}</span>
+                  ) : null}
+                </div>
+                <div className="target-select-sep" />
+              </>
+            ) : null}
+
             {shown.map((choice, index) => {
+              const itemIndex = index + shownOffset;
               const isSelected = choice.ip === value && !manual;
               return (
                 <div
                   key={choice.ip}
-                  id={`${listId}-${index}`}
+                  id={`${listId}-${itemIndex}`}
                   role="option"
                   aria-selected={isSelected}
-                  className={`target-select-option ${index === active ? 'is-active' : ''} ${
+                  className={`target-select-option ${itemIndex === active ? 'is-active' : ''} ${
                     isSelected ? 'is-selected' : ''
                   }`}
                   /* mousedown 而不是 click：click 之前输入框会先失焦，
@@ -255,7 +285,7 @@ export function TargetSelect({
                     event.preventDefault();
                     choose(choice);
                   }}
-                  onMouseEnter={() => setActive(index)}
+                  onMouseEnter={() => setActive(itemIndex)}
                 >
                   <span className="target-select-name">
                     {choice.name || choice.note || choice.ip}
@@ -277,30 +307,6 @@ export function TargetSelect({
               <div className="target-select-more">
                 {t('frp.targetSearchMore', { n: hidden })}
               </div>
-            ) : null}
-
-            {onManual ? (
-              <>
-                <div className="target-select-sep" />
-                <div
-                  id={`${listId}-${customIndex}`}
-                  role="option"
-                  aria-selected={manual}
-                  className={`target-select-option target-select-custom ${
-                    active === customIndex ? 'is-active' : ''
-                  } ${manual ? 'is-selected' : ''}`}
-                  onMouseDown={(event) => {
-                    event.preventDefault();
-                    chooseManual();
-                  }}
-                  onMouseEnter={() => setActive(customIndex)}
-                >
-                  <span className="target-select-name">{manualLabel}</span>
-                  {(keyword ?? '').trim() ? (
-                    <span className="target-select-ip mono">{(keyword ?? '').trim()}</span>
-                  ) : null}
-                </div>
-              </>
             ) : null}
           </div>
         ) : null}

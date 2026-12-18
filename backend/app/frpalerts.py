@@ -373,7 +373,7 @@ async def evaluate(owner: Optional[str] = None) -> List[Dict[str, Any]]:
     webhook_cfg = await alerting.load_webhook(target_owner)
     channels = alerting.channel_ids(feishu, email_cfg, webhook_cfg)
 
-    rules = await frp.load_rules()
+    rules = await frp.annotate_rules(await frp.load_rules())
     names = frp.proxy_names(rules)
     probes = await frpmon.probe_many(servers)
     drops = {item["server_id"]: item for item in await frpmon.client_drops()}
@@ -608,25 +608,43 @@ async def evaluate(owner: Optional[str] = None) -> List[Dict[str, Any]]:
         if not data.get("connected"):
             continue
 
-        expected = {
-            names[str(rule.get("id") or "")]
+        eligible_drift = [
+            rule
             for rule in frp.rules_for_server(rules, sid)
             if str(rule.get("id") or "") in names
-            # 用户暂停的规则本来就不该出现在 frps 上，算成漂移会每轮误报一次。
-            # stale（归属 / 授权失效）是另一回事：它同样不进配置，但这里是
-            # 现存的判定口径，不随暂停一起改 —— 要调整应单独决定。
-            and rule.get("enabled", True)
-        }
-        if expected:
-            actual = {
-                str(proxy.get("name") or "")
-                for proxy in data.get("proxies") or []
-                if proxy.get("online")
-            }
-            missing = sorted(expected - actual)
+            # 只有真正会进 frpc 配置的规则才算「应有」（见 frp.rule_renders）：
+            #   * 用户暂停（enabled=False）的规则本来就不该出现在 frps 上；
+            #   * stale（目标机器改派 / 已删除 / 节点未开放）的规则同样不进配置，
+            #     列表里已单独提示，不该再触发配置漂移告警。
+            and frp.rule_renders(rule)
+        ]
+        if eligible_drift:
+            proxies = data.get("proxies") or []
+            expected_names = [
+                names[str(rule.get("id") or "")] for rule in eligible_drift
+            ]
+            expected_total = len(expected_names)
+            missing: List[str] = []
+            for rule, proxy_name in zip(eligible_drift, expected_names):
+                candidates = [
+                    proxy
+                    for proxy in proxies
+                    if str(proxy.get("name") or "") == proxy_name
+                ]
+                # 同名代理还要对得上类型与目标（TCP 端口 / HTTP(S) 域名）
+                if any(
+                    proxy.get("online")
+                    and frp.rule_matches_proxy(rule, server, proxy)
+                    for proxy in candidates
+                ):
+                    continue
+                missing.append(proxy_name)
+            missing.sort()
             # 只报「面板有、frps 没有」：frps 上还可能有别人直连的 frpc，
             # 反过来报「多出来的代理」会天天误报。
-            if missing and (len(missing) >= 3 or len(missing) * 4 >= len(expected)):
+            if missing and (
+                len(missing) >= 3 or len(missing) * 4 >= expected_total
+            ):
                 preview = i18n.pick("、", ", ").join(missing[:3])
                 if len(missing) > 3:
                     preview += i18n.pick(
@@ -637,15 +655,15 @@ async def evaluate(owner: Optional[str] = None) -> List[Dict[str, Any]]:
                     metric=METRIC_DRIFT,
                     target=name,
                     value=float(len(missing)),
-                    threshold=float(len(expected)),
+                    threshold=float(expected_total),
                     title=i18n.tr("frps 配置漂移：") + name,
                     # 正文只陈述事实：原因那句由模板的 {advice} 承担，
                     # 两边都写会变成「常见原因：…／建议：常见原因：…」。
                     # 示例另起一行：代理名可能很长，跟在句尾会把整段挤成一坨。
                     text=i18n.pick(
-                        f"{name} 上有 {len(missing)}/{len(expected)} 条面板登记的规则"
+                        f"{name} 上有 {len(missing)}/{expected_total} 条面板登记的规则"
                         f"没有在 frps 上生效。\n示例：{preview}",
-                        f"{len(missing)} of {len(expected)} panel rules are not active on "
+                        f"{len(missing)} of {expected_total} panel rules are not active on "
                         f"{name}.\nExamples: {preview}",
                     ),
                     card=build_frp_card(
@@ -664,8 +682,8 @@ async def evaluate(owner: Optional[str] = None) -> List[Dict[str, Any]]:
                     node=name,
                     # 单说「3 条」没意义，要带上分母：3/12 才看得出严重程度。
                     headline=i18n.pick(
-                        f"{len(missing)}/{len(expected)} 条规则未生效",
-                        f"{len(missing)}/{len(expected)} rules not active",
+                        f"{len(missing)}/{expected_total} 条规则未生效",
+                        f"{len(missing)}/{expected_total} rules not active",
                     ),
                 )
 

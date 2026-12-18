@@ -2537,23 +2537,95 @@ class PortPolicyIn(BaseModel):
 _FRP_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
 
 
+#: 仅登记规则允许的代理类型（frps 上实际存在的类型；接管规则支持 tcp / http / https）。
+_FRP_PROXY_TYPE_RE = re.compile(r"^[a-z][a-z0-9_-]{0,15}$")
+#: frps 代理名：比规则名略宽松，可带点号；用于仅登记时与监控里的代理名对齐。
+_FRP_SOURCE_PROXY_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
+
+
+def _parse_domain_list(raw: Any) -> List[str]:
+    if raw is None:
+        return []
+    if not isinstance(raw, (list, tuple)):
+        raise ValueError("自定义域名必须是域名数组")
+    out: List[str] = []
+    seen: set = set()
+    for item in raw:
+        text = str(item or "").strip()
+        if not text:
+            continue
+        try:
+            domain = frpguard.parse_domain(text)
+        except frpguard.PolicyError as exc:
+            raise ValueError(exc.message) from exc
+        if domain not in seen:
+            seen.add(domain)
+            out.append(domain)
+    if len(out) > 20:
+        raise ValueError("自定义域名最多 20 个")
+    return out
+
+
+def _parse_subdomain(raw: Any) -> str:
+    text = str(raw or "").strip()
+    if not text:
+        return ""
+    try:
+        return frpguard.parse_subdomain(text)
+    except frpguard.PolicyError as exc:
+        raise ValueError(exc.message) from exc
+
+
 class _FrpRuleTarget(BaseModel):
     """穿透规则里与「暴露什么」有关的字段。
 
-    **全部必填、没有默认值** —— 这正是修复的问题之一：原先接口收的是裸 dict，
-    一个 ``{}`` 会被 :func:`app.frp.normalise_rule` 填成
+    **接管模式（默认）全部必填、没有默认值** —— 这正是修复的问题之一：原先接口
+    收的是裸 dict，一个 ``{}`` 会被 :func:`app.frp.normalise_rule` 填成
     ``127.0.0.1:80 -> 10000`` 并直接落库，等于「什么都不填」也能开一条隧道。
     现在缺字段直接 422。
+
+    接管模式支持 TCP / HTTP / HTTPS：TCP 填 ``remote_port``；HTTP / HTTPS 改用
+    ``subdomain`` 或 ``custom_domains``（二选一，不占公网端口）。
+
+    ``mode = "record"`` 是「仅登记」：面板不改 frpc 配置、也不接管这个代理，
+    所以内网目标与公网端口都可以留空（留空即 0 / 空串），代理类型也不限于
+    tcp —— frps 上原本是什么类型就记什么类型。校验放在 model_validator 里按
+    模式区分，避免给仅登记强加接管模式的目标白名单 / 端口区间限制。
     """
 
-    name: str = Field(..., min_length=1, max_length=64, description="规则名（frpc 内唯一）")
-    local_ip: str = Field(..., description="要暴露的内网服务 IP")
-    local_port: int = Field(..., ge=1, le=65535, description="要暴露的内网服务端口")
-    remote_port: int = Field(
-        ...,
-        ge=frpguard.PORT_LIMIT_MIN,
-        le=frpguard.PORT_LIMIT_MAX,
-        description="公网端口（区间由管理员设定，写入前由 frpguard 判定）",
+    mode: Optional[Literal["takeover", "record"]] = Field(
+        default="takeover",
+        description="takeover = 面板 frpc 接管；record = 仅登记，不由面板 frpc 接管",
+    )
+    name: str = Field(..., min_length=1, max_length=64, description="规则名（同用户 / 服务端内唯一）")
+    type: str = Field(
+        default="tcp",
+        max_length=16,
+        description="代理类型；接管模式支持 tcp / http / https，仅登记记录实际类型",
+    )
+    local_ip: str = Field(default="", description="要暴露的内网服务 IP（仅登记模式可留空）")
+    local_port: Optional[int] = Field(
+        default=None,
+        description="要暴露的内网服务端口（接管模式必填；仅登记模式可留空）",
+    )
+    remote_port: Optional[int] = Field(
+        default=None,
+        description="公网端口（TCP 接管模式必填并由 frpguard 判定；HTTP(S) 与仅登记可留空）",
+    )
+    custom_domains: Optional[List[str]] = Field(
+        default=None,
+        max_length=20,
+        description="HTTP(S) 自定义域名列表（仅管理员可用于接管；与 subdomain 互斥）",
+    )
+    subdomain: Optional[str] = Field(
+        default=None,
+        max_length=128,
+        description="HTTP(S) 子域名（单个 DNS 标签，拼在服务端 subdomain_host 前）",
+    )
+    source_proxy: Optional[str] = Field(
+        default=None,
+        max_length=128,
+        description="仅登记：frps 上实际显示的代理名；留空时按「归属用户_规则名」匹配",
     )
     server_id: Optional[str] = Field(
         default=None,
@@ -2571,28 +2643,128 @@ class _FrpRuleTarget(BaseModel):
             raise ValueError("规则名只能以字母或数字开头，且只含字母、数字、下划线、短横线（最多 64 位）")
         return text
 
-    @field_validator("local_ip")
+    @field_validator("source_proxy")
     @classmethod
-    def _local_ip(cls, v: str) -> str:
-        # 语法层面的校验放在这里（能否指向取决于归属 / 白名单，由路由层判定）
+    def _source_proxy(cls, v: Optional[str]) -> Optional[str]:
+        text = str(v or "").strip()
+        if not text:
+            return None
+        if not _FRP_SOURCE_PROXY_RE.match(text):
+            raise ValueError("代理名称只能含字母、数字、下划线、短横线与点号（最多 128 位）")
+        return text
+
+    def _normalise_optional_address(self) -> None:
+        text = str(self.local_ip or "").strip()
+        if text:
+            try:
+                self.local_ip = str(frpguard.parse_ip(text))
+            except frpguard.PolicyError as exc:
+                raise ValueError(exc.message) from exc
+        else:
+            self.local_ip = ""
+
+    @model_validator(mode="after")
+    def _validate_by_mode(self) -> "_FrpRuleTarget":
+        # 记住请求里真正显式传了的字段：下面的归一化赋值会改动模型字段，
+        # 路由层要靠这个集合区分「没传，沿用原值」与「显式传空，清空」。
+        provided = set(self.model_fields_set)
+
+        # mode 缺省只可能出现在修改请求里（路由会按原规则模式决定怎么校验），
+        # 这里只做语法规整，避免把仅登记规则的一次改名误判成接管模式。
+        if self.mode is None:
+            if "type" in provided:
+                self.type = str(self.type or "tcp").strip().lower()[:16] or "tcp"
+            self._normalise_optional_address()
+            self.custom_domains = _parse_domain_list(self.custom_domains)
+            self.subdomain = _parse_subdomain(self.subdomain) or None
+            self.__pydantic_fields_set__ = provided
+            return self
+
+        if self.mode == "record":
+            proxy_type = str(self.type or "tcp").strip().lower() or "tcp"
+            if not _FRP_PROXY_TYPE_RE.match(proxy_type):
+                raise ValueError("代理类型不合法（例如 tcp / http / https）")
+            self.type = proxy_type
+            # 仅登记不接管、也不验证白名单；只做地址语法层面的规整（允许留空）
+            self._normalise_optional_address()
+            if self.local_port is not None and not (0 <= int(self.local_port) <= 65535):
+                raise ValueError("本地端口范围 1–65535，或留空")
+            if self.remote_port is not None and not (0 <= int(self.remote_port) <= 65535):
+                raise ValueError("公网端口范围 1–65535，或留空")
+            # 保留已观测到的域名信息（不占域名、不校验权限；两者可同时存在）
+            self.custom_domains = _parse_domain_list(self.custom_domains)
+            self.subdomain = _parse_subdomain(self.subdomain) or None
+            self.__pydantic_fields_set__ = provided
+            return self
+
+        proxy_type = str(self.type or "tcp").strip().lower() or "tcp"
+        if proxy_type not in ("tcp", "http", "https"):
+            raise ValueError("面板 frpc 接管只支持 TCP / HTTP / HTTPS 代理；其他类型请选择「仅登记」")
+        self.type = proxy_type
+        self.source_proxy = None
+        if not str(self.local_ip or "").strip():
+            raise ValueError("请填写目标 IP")
         try:
-            addr = frpguard.parse_ip(v)
+            addr = frpguard.parse_ip(self.local_ip)
         except frpguard.PolicyError as exc:
             raise ValueError(exc.message) from exc
         if addr.is_unspecified:
             raise ValueError("目标 IP 不能是未指定地址（0.0.0.0 / ::）")
-        return str(addr)
+        self.local_ip = str(addr)
+        if self.local_port is None:
+            raise ValueError("请填写本地端口")
+        try:
+            local_port = int(self.local_port)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("本地端口必须是 1–65535 之间的数字") from exc
+        if not 1 <= local_port <= 65535:
+            raise ValueError("本地端口必须是 1–65535 之间的数字")
+        self.local_port = local_port
+
+        if proxy_type == "tcp":
+            if self.remote_port is None:
+                raise ValueError("请填写公网端口")
+            try:
+                remote_port = int(self.remote_port)
+            except (TypeError, ValueError) as exc:
+                raise ValueError("公网端口必须是 1–65535 之间的数字") from exc
+            if not 1 <= remote_port <= 65535:
+                raise ValueError("公网端口必须是 1–65535 之间的数字")
+            self.remote_port = remote_port
+            if _parse_domain_list(self.custom_domains) or _parse_subdomain(self.subdomain):
+                raise ValueError("TCP 代理不使用域名：请清空自定义域名与子域名")
+            self.custom_domains = []
+            self.subdomain = None
+            self.__pydantic_fields_set__ = provided
+            return self
+
+        # HTTP / HTTPS：不占公网端口，域名二选一
+        self.remote_port = None
+        self.custom_domains = _parse_domain_list(self.custom_domains)
+        self.subdomain = _parse_subdomain(self.subdomain) or None
+        if self.custom_domains and self.subdomain:
+            raise ValueError("子域名与自定义域名只能二选一")
+        if not self.custom_domains and not self.subdomain:
+            raise ValueError("请填写子域名或自定义域名")
+        self.__pydantic_fields_set__ = provided
+        return self
 
 
 class FrpRuleIn(_FrpRuleTarget):
-    """新建规则。``type`` 目前只有 tcp；``username`` 仅管理员可用来代建。"""
+    """新建规则。``username`` 仅管理员可用来代建。"""
 
-    type: Literal["tcp"] = "tcp"
     username: Optional[str] = Field(default=None, max_length=64)
 
 
 class FrpRuleUpdateIn(_FrpRuleTarget):
-    """修改规则：与新建同样「全部必填」，避免「没传的字段沿用旧值」这种隐式行为。"""
+    """修改规则：与新建同样校验；仅登记规则可以只传需要改的字段（名称 / 归属等）。"""
+
+    # 修改时允许不传 mode：缺省沿用规则原值（见路由 update_rule），
+    # 而不是把一条仅登记规则悄悄切回接管模式。
+    mode: Optional[Literal["takeover", "record"]] = Field(
+        default=None,
+        description="不传时沿用原值；takeover = 面板接管，record = 仅登记",
+    )
 
 
 class FrpRuleEnabledIn(BaseModel):

@@ -972,3 +972,143 @@ def test_gateway_detail_is_admin_only_and_404s(api) -> None:
     assert api.get("/api/frp/gateway/detail", headers=viewer).status_code == 403
     admin = auth_headers(api)
     assert api.get("/api/frp/gateway/detail?server_id=nope", headers=admin).status_code == 404
+
+
+def test_gateway_detail_drift_skips_paused_and_stale_rules(api, monkeypatch) -> None:
+    """暂停的规则、目标机器已被删除（无归属）的规则都不算配置漂移。
+
+    这两类规则都不会进 frpc 配置，列表里另有状态提示；单机监控的漂移明细
+    若仍把它们算作「应有」，就会和配置漂移告警一样每轮误报。暂停 / 失效的
+    规则也不应因为不在 expected 里就被标成「未登记」。
+    """
+    from app import ownership
+
+    admin, sid = _server(api, "203.0.113.10")
+    stale_ref = ownership.vm_ref("c1", "pve1", 404)
+
+    async def fake_detail(server, *, timeout=6.0, force=False):
+        return {
+            "configured": True,
+            "connected": True,
+            "url": "https://203.0.113.10:9443",
+            "version": "0.72.0",
+            "clients": [],
+            "proxies": [
+                {"name": "alice_tunnel-1", "online": True, "phase": "online"},
+                {"name": "alice_paused", "online": False, "phase": "waiting"},
+                {"name": "alice_stale", "online": True, "phase": "online"},
+            ],
+            "metrics": {},
+            "gateway": {},
+            "errors": {},
+            "fetched_at": 0,
+            "error": "",
+        }
+
+    async def fake_health(server_id):
+        return {}
+
+    async def fake_rules():
+        return [
+            {
+                "id": "r1",
+                "name": "tunnel-1",
+                "username": "alice",
+                "server_id": sid,
+                "type": "tcp",
+            },
+            {
+                "id": "r2",
+                "name": "paused",
+                "username": "alice",
+                "server_id": sid,
+                "type": "tcp",
+                "enabled": False,
+            },
+            {
+                "id": "r3",
+                "name": "stale",
+                "username": "alice",
+                "server_id": sid,
+                "type": "tcp",
+                "guest_ref": stale_ref,
+            },
+        ]
+
+    async def no_owners():
+        return {}
+
+    monkeypatch.setattr(frpmon, "detail", fake_detail)
+    monkeypatch.setattr(frpmon, "latest_health", fake_health)
+    monkeypatch.setattr(frp, "load_rules", fake_rules)
+    monkeypatch.setattr(ownership, "guest_owners_map", no_owners)
+
+    resp = api.get(f"/api/frp/gateway/detail?server_id={sid}", headers=admin)
+    assert resp.status_code == 200, resp.text
+    drift = resp.json()["drift"]
+    # 只有启用且未失效的 r1 算「应有」，且它已在线 → 没有漂移
+    assert drift["expected"] == 1
+    assert drift["missing"] == []
+    # 暂停 / 失效规则仍是已登记的，不能被当成 frps 上的「未登记」代理
+    assert drift["unknown"] == []
+    # 登记明细标出每条代理对应规则是面板接管还是仅登记
+    assert drift["registered"]["alice_tunnel-1"] == {
+        "rule_id": "r1",
+        "mode": "takeover",
+    }
+    assert drift["registered"]["alice_paused"]["mode"] == "takeover"
+    assert drift["registered"]["alice_stale"]["mode"] == "takeover"
+
+
+
+def test_gateway_detail_treats_record_rules_as_registered(api, monkeypatch) -> None:
+    """仅登记规则不进 frpc 配置，但对应的 frps 代理仍算「已登记」。"""
+    admin, sid = _server(api, "203.0.113.30")
+
+    async def fake_detail(server, *, timeout=6.0, force=False):
+        return {
+            "configured": True,
+            "connected": True,
+            "url": "https://203.0.113.30:9443",
+            "version": "0.72.0",
+            "clients": [],
+            "proxies": [
+                {"name": "direct-http", "online": True, "phase": "online"},
+                {"name": "direct-extra", "online": True, "phase": "online"},
+            ],
+            "metrics": {},
+            "gateway": {},
+            "errors": {},
+            "fetched_at": 0,
+            "error": "",
+        }
+
+    async def fake_health(server_id):
+        return {}
+
+    async def fake_rules():
+        return [
+            {
+                "id": "rec1",
+                "mode": "record",
+                "name": "direct-http",
+                "username": "alice",
+                "server_id": sid,
+                "type": "http",
+                "source_proxy": "direct-http",
+            }
+        ]
+
+    monkeypatch.setattr(frpmon, "detail", fake_detail)
+    monkeypatch.setattr(frpmon, "latest_health", fake_health)
+    monkeypatch.setattr(frp, "load_rules", fake_rules)
+
+    resp = api.get(f"/api/frp/gateway/detail?server_id={sid}", headers=admin)
+    assert resp.status_code == 200, resp.text
+    drift = resp.json()["drift"]
+    assert drift["expected"] == 0
+    assert drift["missing"] == []
+    assert drift["unknown"] == ["direct-extra"]
+    assert drift["registered"] == {
+        "direct-http": {"rule_id": "rec1", "mode": "record"}
+    }

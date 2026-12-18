@@ -1158,12 +1158,237 @@
   display: flex;
   align-items: center;
   justify-content: flex-end;
+  flex-wrap: nowrap;
   gap: 6px;
 }
 
+/* 行内操作按钮（编辑 / 暂停·恢复 / 删除 / 改为面板接管）与相邻的行内字段
+   共用同一套紧凑控件语言：28px 高、radius-sm、12px / 500 字重、14px 图标。
+   默认全部是中性描边按钮，只在图标上保留一点语义色（编辑主色 / 暂停警告色 /
+   恢复成功色 / 删除危险色），悬停或聚焦时才露出对应的极浅底色，整体保持安静。 */
+.frp-rule-actions .frp-action-btn {
+  --frp-action-icon: var(--text-muted);
+  --frp-action-hover-color: var(--text-primary);
+  --frp-action-hover-bg: color-mix(in srgb, var(--text-primary) 6%, transparent);
+  --frp-action-hover-border: var(--border);
+  --frp-action-active-bg: color-mix(in srgb, var(--text-primary) 10%, transparent);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  height: 28px;
+  min-width: 60px;
+  padding: 0 9px;
+  gap: 5px;
+  border: 1px solid var(--border-muted);
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text-secondary);
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1;
+  letter-spacing: 0.01em;
+  white-space: nowrap;
+  box-shadow: none;
+  transition:
+    color var(--transition-fast),
+    background var(--transition-fast),
+    border-color var(--transition-fast),
+    box-shadow var(--transition-fast);
+}
+
+.frp-rule-actions .frp-action-btn .btn-icon,
+.frp-rule-actions .frp-action-btn .frp-toggle-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  line-height: 0;
+  color: var(--frp-action-icon);
+  transition: color var(--transition-fast);
+}
+
+.frp-rule-actions .frp-action-btn .btn-icon svg,
+.frp-rule-actions .frp-action-btn .frp-toggle-icon svg {
+  display: block;
+  flex: none;
+}
+
+.frp-rule-actions .frp-action-btn .btn-label {
+  display: inline-flex;
+  align-items: center;
+  line-height: 1.4;
+}
+
+/* 编辑：主色只在图标和悬停反馈里出现 */
+.frp-rule-actions .frp-action-btn.is-edit {
+  --frp-action-icon: color-mix(in srgb, var(--accent) 72%, var(--text-secondary));
+  --frp-action-hover-color: var(--accent);
+  --frp-action-hover-bg: color-mix(in srgb, var(--accent) 7%, transparent);
+  --frp-action-hover-border: color-mix(in srgb, var(--accent) 34%, var(--border-muted));
+  --frp-action-active-bg: color-mix(in srgb, var(--accent) 12%, transparent);
+}
+
+/* 暂停：警告色，提醒这是会影响隧道连通性的操作 */
+.frp-rule-actions .frp-toggle-btn.is-pause {
+  --frp-action-icon: color-mix(in srgb, var(--warning) 74%, var(--text-secondary));
+  --frp-action-hover-color: color-mix(in srgb, var(--warning) 76%, var(--text-primary));
+  --frp-action-hover-bg: color-mix(in srgb, var(--warning) 7%, transparent);
+  --frp-action-hover-border: color-mix(in srgb, var(--warning) 34%, var(--border-muted));
+  --frp-action-active-bg: color-mix(in srgb, var(--warning) 12%, transparent);
+}
+
+/* 恢复：成功色，已暂停行里最值得点的正向操作 */
+.frp-rule-actions .frp-toggle-btn.is-resume {
+  --frp-action-icon: color-mix(in srgb, var(--success) 74%, var(--text-secondary));
+  --frp-action-hover-color: color-mix(in srgb, var(--success) 74%, var(--text-primary));
+  --frp-action-hover-bg: color-mix(in srgb, var(--success) 7%, transparent);
+  --frp-action-hover-border: color-mix(in srgb, var(--success) 34%, var(--border-muted));
+  --frp-action-active-bg: color-mix(in srgb, var(--success) 12%, transparent);
+}
+
+/* 删除：危险色，与普通操作明确区隔 */
+.frp-rule-actions .frp-action-btn.is-danger {
+  --frp-action-icon: color-mix(in srgb, var(--danger) 78%, var(--text-secondary));
+  --frp-action-hover-color: color-mix(in srgb, var(--danger) 84%, var(--text-primary));
+  --frp-action-hover-bg: color-mix(in srgb, var(--danger) 7%, transparent);
+  --frp-action-hover-border: color-mix(in srgb, var(--danger) 34%, var(--border-muted));
+  --frp-action-active-bg: color-mix(in srgb, var(--danger) 12%, transparent);
+}
+
+/* 悬停 / 键盘聚焦：只换很浅的底色和描边，文字与图标同步露出语义色 */
+.frp-rule-actions .frp-action-btn:hover:not(:disabled),
+.frp-rule-actions .frp-action-btn:focus-visible:not(:disabled) {
+  color: var(--frp-action-hover-color);
+  background: var(--frp-action-hover-bg);
+  border-color: var(--frp-action-hover-border);
+}
+
+.frp-rule-actions .frp-action-btn:hover:not(:disabled) .btn-icon,
+.frp-rule-actions .frp-action-btn:hover:not(:disabled) .frp-toggle-icon,
+.frp-rule-actions .frp-action-btn:focus-visible:not(:disabled) .btn-icon,
+.frp-rule-actions .frp-action-btn:focus-visible:not(:disabled) .frp-toggle-icon {
+  color: inherit;
+}
+
+/* 按下：底色略微加深，不用缩放或投影，保持克制 */
+.frp-rule-actions .frp-action-btn:active:not(:disabled) {
+  background: var(--frp-action-active-bg);
+  border-color: var(--frp-action-hover-border);
+  transition-duration: 60ms;
+}
+
+/* 聚焦环放在悬停规则之后，保证键盘聚焦时始终可见 */
+.frp-rule-actions .frp-action-btn:focus-visible:not(:disabled) {
+  outline: none;
+  box-shadow: 0 0 0 3px var(--focus-ring);
+}
+
+/* 禁用态（未保存草稿 / 其它操作进行中）：统一压灰成中性态，不响应悬停与按下 */
+.frp-rule-actions .frp-action-btn:disabled {
+  opacity: 0.55;
+  color: var(--text-muted);
+  background: transparent;
+  border-color: var(--border-muted);
+  box-shadow: none;
+  cursor: not-allowed;
+}
+
+.frp-rule-actions .frp-action-btn:disabled .btn-icon,
+.frp-rule-actions .frp-action-btn:disabled .frp-toggle-icon {
+  color: var(--text-muted);
+}
+
+.frp-toggle-wrap {
+  display: inline-flex;
+}
+
+/* 请求进行中：保留该动作的语义色与转圈，禁止状态不压暗，整行进入等待脉冲 */
+.frp-rule-actions .frp-toggle-btn.is-pending:disabled {
+  opacity: 1;
+  cursor: progress;
+  color: var(--frp-action-hover-color);
+  background: var(--frp-action-hover-bg);
+  border-color: var(--frp-action-hover-border);
+  box-shadow: none;
+}
+
+/* 仅登记规则行内的「改为面板接管」：与其他操作按钮同一套中性底，图标带主色，
+   悬停才出现浅主色底 */
+.frp-rule-actions .frp-switch-btn {
+  height: 28px;
+  min-width: 0;
+  padding: 0 9px;
+  gap: 5px;
+  border: 1px solid var(--border-muted);
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text-secondary);
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1;
+  white-space: nowrap;
+  box-shadow: none;
+  transition:
+    color var(--transition-fast),
+    background var(--transition-fast),
+    border-color var(--transition-fast),
+    box-shadow var(--transition-fast);
+}
+
+.frp-rule-actions .frp-switch-btn .btn-icon {
+  color: color-mix(in srgb, var(--accent) 72%, var(--text-secondary));
+  transition: color var(--transition-fast);
+}
+
+.frp-rule-actions .frp-switch-btn:hover:not(:disabled),
+.frp-rule-actions .frp-switch-btn:focus-visible:not(:disabled) {
+  border-color: color-mix(in srgb, var(--accent) 34%, var(--border-muted));
+  background: color-mix(in srgb, var(--accent) 7%, transparent);
+  color: var(--accent);
+}
+
+.frp-rule-actions .frp-switch-btn:hover:not(:disabled) .btn-icon,
+.frp-rule-actions .frp-switch-btn:focus-visible:not(:disabled) .btn-icon {
+  color: inherit;
+}
+
+.frp-rule-actions .frp-switch-btn:active:not(:disabled) {
+  background: color-mix(in srgb, var(--accent) 12%, transparent);
+  border-color: color-mix(in srgb, var(--accent) 34%, var(--border-muted));
+  transition-duration: 60ms;
+}
+
+.frp-rule-actions .frp-switch-btn:focus-visible:not(:disabled) {
+  outline: none;
+  box-shadow: 0 0 0 3px var(--focus-ring);
+}
+
+.frp-rule-actions .frp-switch-btn:disabled {
+  opacity: 0.55;
+  color: var(--text-muted);
+  background: transparent;
+  border-color: var(--border-muted);
+  box-shadow: none;
+  cursor: not-allowed;
+}
+
+.frp-rule-actions .frp-switch-btn:disabled .btn-icon {
+  color: var(--text-muted);
+}
+
+/* 行内保存 / 撤销（草稿态）与操作按钮同高，沿用低对比、悬停提亮的图标按钮 */
 .frp-rule-actions .btn-icon-only {
-  opacity: 0.6;
-  transition: opacity var(--transition-fast);
+  width: 28px;
+  height: 28px;
+  opacity: 0.75;
+  transition:
+    opacity var(--transition-fast),
+    background var(--transition-fast),
+    color var(--transition-fast),
+    border-color var(--transition-fast);
 }
 
 .frp-rule:hover .frp-rule-actions .btn-icon-only,
@@ -1172,121 +1397,30 @@
   opacity: 1;
 }
 
-/* 暂停 / 恢复按钮：沿用面板按钮的圆角矩形与面板输入框一致，不用胶囊 ——
-   状态标签才是胶囊，操作按钮自成一类。启用行里的「暂停」是低对比描边按钮，
-   已暂停行里的「恢复」换成品牌浅底，让当前最该做的操作一眼可见；
-   悬停浮起、按下回弹、禁用压灰，图标随动作轻微位移。 */
-.frp-toggle-wrap {
-  display: inline-flex;
-}
+/* 触屏 / 窄屏：按钮抬到 40px 高、间距 8px，避免误触且更容易点中；
+   规则操作区放不下时换行铺满，不裁掉任何按钮。 */
+@media (max-width: 767px) {
+  .frp-rule-actions {
+    gap: 8px;
+  }
 
-.frp-rule-actions .frp-toggle-btn {
-  --frp-toggle-bg: color-mix(in srgb, var(--text-primary) 3.5%, transparent);
-  --frp-toggle-border: color-mix(in srgb, var(--text-primary) 14%, transparent);
-  --frp-toggle-hover-bg: color-mix(in srgb, var(--text-primary) 8%, transparent);
-  --frp-toggle-hover-border: color-mix(in srgb, var(--text-primary) 26%, transparent);
-  height: 30px;
-  min-width: 62px;
-  padding: 0 10px;
-  gap: 5px;
-  border-radius: var(--radius-sm);
-  border: 1px solid var(--frp-toggle-border);
-  background: var(--frp-toggle-bg);
-  color: var(--text-secondary);
-  font-size: 12px;
-  font-weight: 600;
-  letter-spacing: 0.01em;
-  opacity: 0.9;
-  box-shadow: 0 1px 1px color-mix(in srgb, var(--text-primary) 4%, transparent);
-  transition:
-    opacity var(--transition-fast),
-    color var(--transition-fast),
-    background var(--transition-fast),
-    border-color var(--transition-fast),
-    box-shadow 160ms ease,
-    transform 120ms cubic-bezier(0.2, 0.8, 0.2, 1);
-}
+  .frp-rule-actions .frp-action-btn,
+  .frp-rule-actions .frp-switch-btn {
+    height: 40px;
+    min-width: 72px;
+    padding: 0 12px;
+    gap: 6px;
+    font-size: 13px;
+  }
 
-.frp-rule-actions .frp-toggle-btn.is-resume {
-  --frp-toggle-bg: color-mix(in srgb, var(--accent) 9%, transparent);
-  --frp-toggle-border: color-mix(in srgb, var(--accent) 30%, transparent);
-  --frp-toggle-hover-bg: color-mix(in srgb, var(--accent) 15%, transparent);
-  --frp-toggle-hover-border: color-mix(in srgb, var(--accent) 50%, transparent);
-  color: var(--accent);
-  opacity: 1;
-  box-shadow:
-    0 1px 1px color-mix(in srgb, var(--accent) 8%, transparent),
-    inset 0 1px 0 color-mix(in srgb, #ffffff 22%, transparent);
-}
+  .frp-rule-actions .frp-switch-btn {
+    min-width: 0;
+  }
 
-.frp-rule:hover .frp-rule-actions .frp-toggle-btn:not(:disabled),
-.frp-rule-actions .frp-toggle-btn:focus-visible {
-  opacity: 1;
-}
-
-.frp-rule-actions .frp-toggle-btn:hover:not(:disabled) {
-  background: var(--frp-toggle-hover-bg);
-  border-color: var(--frp-toggle-hover-border);
-  color: var(--text-primary);
-  transform: translateY(-1px);
-  box-shadow: 0 3px 8px color-mix(in srgb, var(--text-primary) 10%, transparent);
-}
-
-.frp-rule-actions .frp-toggle-btn.is-resume:hover:not(:disabled) {
-  color: var(--accent-hover);
-  box-shadow:
-    0 3px 10px color-mix(in srgb, var(--accent) 22%, transparent),
-    inset 0 1px 0 color-mix(in srgb, #ffffff 28%, transparent);
-}
-
-.frp-rule-actions .frp-toggle-btn:active:not(:disabled) {
-  background: color-mix(in srgb, currentColor 10%, transparent);
-  transform: translateY(0) scale(0.97);
-  box-shadow: inset 0 1px 2px color-mix(in srgb, var(--text-primary) 12%, transparent);
-  transition-duration: 60ms;
-}
-
-.frp-rule-actions .frp-toggle-btn:focus-visible {
-  outline: 2px solid var(--accent);
-  outline-offset: 2px;
-}
-
-.frp-toggle-btn .frp-toggle-icon svg {
-  transition: transform 160ms cubic-bezier(0.2, 0.8, 0.2, 1);
-}
-
-.frp-toggle-btn.is-resume:hover:not(:disabled) .frp-toggle-icon svg {
-  transform: translateX(1px);
-}
-
-.frp-toggle-btn.is-pause:hover:not(:disabled) .frp-toggle-icon svg {
-  transform: scale(0.92);
-}
-
-/* 禁用态（未保存草稿 / 其它操作进行中）：压灰、虚线感描边、不可点 */
-.frp-rule-actions .frp-toggle-btn:disabled {
-  opacity: 0.36;
-  color: var(--text-muted);
-  background: transparent;
-  border-color: var(--border-muted);
-  box-shadow: none;
-  transform: none;
-  cursor: not-allowed;
-}
-
-/* 请求进行中：保持高亮与转圈，禁止状态不压暗，整行进入等待脉冲 */
-.frp-rule-actions .frp-toggle-btn.is-pending:disabled {
-  opacity: 1;
-  cursor: progress;
-  color: var(--text-secondary);
-  background: color-mix(in srgb, var(--text-primary) 5%, transparent);
-  border-color: color-mix(in srgb, var(--text-primary) 16%, transparent);
-}
-
-.frp-rule-actions .frp-toggle-btn.is-pending.is-resume:disabled {
-  color: var(--accent);
-  background: var(--frp-toggle-bg);
-  border-color: var(--frp-toggle-border);
+  .frp-rule-actions .btn-icon-only {
+    width: 40px;
+    height: 40px;
+  }
 }
 
 .frp-rule.is-toggling .frp-rule-status .frp-tag {
@@ -2994,6 +3128,28 @@
   }
 }
 
+/* 中等宽度（700–880px）：一行四列会把端口映射区挤成一条窄缝，改为身份与
+   操作占第一行、字段映射独占第二行，操作按钮始终完整显示且不挤压列表 */
+@container (min-width: 700px) and (max-width: 880px) {
+  .frp-rule {
+    grid-template-columns: 8px minmax(0, 1fr) auto;
+  }
+
+  .frp-rule-actions {
+    grid-column: 3;
+    grid-row: 1;
+  }
+
+  .frp-rule-flow {
+    grid-column: 2 / -1;
+    grid-row: 2;
+  }
+
+  .frp-rule-note {
+    grid-column: 2 / -1;
+  }
+}
+
 @container (min-width: 1100px) {
   /* 宽屏下规则列表就是一张表。列轨道只定义一次（在 .frp-ruleboard 的
      --frp-cols 上），表头与每条规则用 subgrid 继承下来 —— 列宽按内容取，
@@ -3078,6 +3234,15 @@
   .frp-rule-indicator,
   .frp-rule-sep,
   .frp-flow-colon {
+    display: none;
+  }
+
+  /* 宽度拆成表格后，名称区里的类型胶囊与域名/代理名也会参与网格布局；
+     它们没有显式列轨道，会被自动塞进列间的弹性间隔轨道，看起来像挂在
+     「服务端」列前面。宽屏下域名已由「公网访问地址」列展示，仅登记规则
+     的代理名在行下说明里也有，这里直接隐去，只保留名称 / 归属 / 状态 */
+  .frp-rule-sub > .frp-pill,
+  .frp-rule-sub > .frp-record-proxy {
     display: none;
   }
 
@@ -3509,10 +3674,103 @@
   line-height: 1.5;
 }
 
-.frp-monitor-panel-head span {
+.frp-monitor-panel-head > span {
   color: var(--text-muted);
   font-size: 10.5px;
   line-height: 1.5;
+}
+
+/* 代理面板右侧：提示文字与「登记代理」按钮放在一起，窄屏自动换行 */
+.frp-monitor-panel-side {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px 12px;
+  min-width: 0;
+}
+
+.frp-monitor-panel-side > span {
+  color: var(--text-muted);
+  font-size: 10.5px;
+  line-height: 1.5;
+}
+
+/* 面板头里放按钮时按中线对齐：文字基线和按钮中线差半个行高 */
+.frp-monitor-panel-head.is-actions {
+  align-items: center;
+}
+
+.frp-register-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.frp-monitor-panel-side .frp-register-count {
+  color: var(--warning);
+  font-size: 11px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+.frp-monitor-panel-side .frp-register-blocked {
+  color: var(--text-muted);
+  font-size: 11px;
+  line-height: 1.5;
+}
+
+/* 未登记代理行内的「登记」快捷入口 */
+.frp-register-inline {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 1px 7px 2px;
+  border: 1px solid color-mix(in srgb, var(--accent) 38%, transparent);
+  border-radius: 999px;
+  background: var(--accent-dim);
+  color: var(--accent);
+  font-size: 10.5px;
+  line-height: 1.5;
+  white-space: nowrap;
+  cursor: pointer;
+  transition:
+    background var(--transition-fast),
+    border-color var(--transition-fast),
+    color var(--transition-fast),
+    opacity var(--transition-fast);
+}
+
+.frp-register-inline:hover:not(:disabled) {
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 20%, transparent);
+}
+
+.frp-register-inline:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+/* 登记弹窗顶部的来源说明：代理标识 + 多条提示之间留出间距 */
+.frp-register-notice {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.frp-register-proxy-line {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 4px;
+}
+
+.frp-register-proxy-line code {
+  color: var(--text-primary);
+  font-family: var(--font-mono);
+  font-size: 11.5px;
 }
 
 /* 环形图下方的类型明细：颜色块 + 类型名 + 数量 + 占比，一眼读完 */
@@ -4353,9 +4611,88 @@
   background: var(--surface-muted);
 }
 
+/* 未登记的代理：整行文字标红并铺一层很浅的红底，在「代理（规则）」表格里
+   一眼能挑出来；登记按钮仍保留主色，避免和危险操作混淆 */
+.frp-detail-table tr.is-unregistered td {
+  color: color-mix(in srgb, var(--danger) 86%, var(--text-primary));
+  background: color-mix(in srgb, var(--danger) 3%, transparent);
+  font-weight: 500;
+}
+
+.frp-detail-table tr.is-unregistered:hover td {
+  background: color-mix(in srgb, var(--danger) 6%, transparent);
+}
+
+.frp-detail-table tr.is-unregistered .frp-detail-name-main code {
+  color: inherit;
+  font-weight: 600;
+}
+
+.frp-detail-table tr.is-unregistered .frp-pill {
+  color: inherit;
+  background: color-mix(in srgb, var(--danger) 10%, transparent);
+}
+
+.frp-detail-table tr.is-unregistered .frp-tag.is-muted {
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--danger) 12%, transparent);
+  color: inherit;
+  font-weight: 600;
+}
+
 .frp-detail-table .is-num {
   font-variant-numeric: tabular-nums;
   text-align: right;
+}
+
+/* 代理（规则）表列较多：名称列占 1/4，其余六列等分剩下的 3/4，
+   使每个字段到相邻字段的间距保持一致；名称列足够放名称与标签，其余列
+   宽度接近，视觉上不会一边挤一边空。窄屏时表格自身横向滚动，列间距不变 */
+.frp-detail-table.is-proxies {
+  table-layout: fixed;
+  min-width: 840px;
+}
+
+.frp-detail-table.is-proxies col {
+  width: 12.5%;
+}
+
+.frp-detail-table.is-proxies col:first-child {
+  width: 25%;
+}
+
+.frp-detail-table.is-proxies th,
+.frp-detail-table.is-proxies td {
+  padding: 8px 12px;
+  text-align: center;
+}
+
+.frp-detail-table.is-proxies .is-num {
+  text-align: center;
+}
+
+.frp-detail-table.is-proxies th:first-child,
+.frp-detail-table.is-proxies td:first-child {
+  padding-left: 14px;
+  text-align: left;
+}
+
+.frp-detail-table.is-proxies th:last-child,
+.frp-detail-table.is-proxies td:last-child {
+  padding-right: 14px;
+}
+
+.frp-detail-table.is-proxies .frp-detail-name-main {
+  flex-wrap: wrap;
+  row-gap: 2px;
+}
+
+.frp-detail-table.is-proxies .frp-detail-name-main code {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 /* 名称列承载「名字 + 入口」两行：窄屏下省掉独立列，表格才放得下 */
@@ -4569,4 +4906,234 @@
 .frp-list-toggle:hover {
   background: var(--surface-muted);
   color: var(--text-primary);
+}
+
+/* ------------------------------------------------ 接管方式（新建 / 编辑 / 登记） */
+/* 两张可点的卡片 + 一条实时状态说明：选「面板 frpc 接管」会改 frpc 配置并重载，
+   选「仅做登记」只记录不改配置。卡片整块可点（触屏 / 键盘均可通过 radio 操作），
+   选中态用品牌色描边 + 浅底，禁用态压灰并说明原因。 */
+.frp-mode-section {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+
+.frp-mode-picker {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+  min-width: 0;
+}
+
+.frp-mode-option {
+  position: relative;
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+  min-width: 0;
+  padding: 11px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--bg-surface);
+  cursor: pointer;
+  transition:
+    border-color var(--transition-fast),
+    background var(--transition-fast),
+    box-shadow var(--transition-fast);
+}
+
+.frp-mode-option:hover:not(.is-disabled) {
+  border-color: color-mix(in srgb, var(--accent) 45%, var(--border));
+  background: color-mix(in srgb, var(--accent) 3%, var(--bg-surface));
+}
+
+.frp-mode-option.is-active {
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 6%, var(--bg-surface));
+  box-shadow: 0 0 0 3px var(--focus-ring);
+}
+
+.frp-mode-option.is-disabled {
+  cursor: not-allowed;
+  opacity: 0.62;
+  background: var(--bg-base);
+}
+
+/* 原生 radio 只留给读屏与键盘焦点：视觉用旁边的圆点承载，避免浏览器默认样式 */
+.frp-mode-option input[type='radio'] {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: 0;
+  opacity: 0;
+  pointer-events: none;
+}
+
+.frp-mode-option:has(input:focus-visible) {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.frp-mode-radio {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  width: 16px;
+  height: 16px;
+  margin-top: 1px;
+  border: 1.5px solid var(--border-strong, var(--border));
+  border-radius: 50%;
+  background: var(--bg-surface);
+  color: #fff;
+  transition:
+    border-color var(--transition-fast),
+    background var(--transition-fast);
+}
+
+.frp-mode-option.is-active .frp-mode-radio {
+  border-color: var(--accent);
+  background: var(--accent);
+}
+
+.frp-mode-body {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.frp-mode-title {
+  color: var(--text-primary);
+  font-size: var(--font-size-sm);
+  font-weight: 600;
+  line-height: 1.5;
+}
+
+.frp-mode-hint {
+  color: var(--text-secondary);
+  font-size: 11px;
+  line-height: 1.6;
+  text-wrap: pretty;
+}
+
+.frp-mode-option.is-active .frp-mode-title {
+  color: var(--accent);
+}
+
+/* 当前选择的后果提示：左侧圆点示意「接管 = 生效 / 登记 = 只记一笔」 */
+.frp-mode-status {
+  display: flex;
+  align-items: flex-start;
+  gap: 7px;
+  padding: 8px 11px;
+  border: 1px solid var(--border-muted);
+  border-radius: var(--radius-sm);
+  background: var(--bg-elevated);
+  color: var(--text-secondary);
+  font-size: 11.5px;
+  line-height: 1.6;
+  text-wrap: pretty;
+}
+
+.frp-mode-status-dot {
+  flex: none;
+  width: 6px;
+  height: 6px;
+  margin-top: 5px;
+  border-radius: 50%;
+  background: var(--text-muted);
+}
+
+.frp-mode-status.is-takeover {
+  border-color: color-mix(in srgb, var(--accent) 30%, var(--border-muted));
+  background: color-mix(in srgb, var(--accent) 6%, var(--bg-surface));
+  color: var(--text-secondary);
+}
+
+.frp-mode-status.is-takeover .frp-mode-status-dot {
+  background: var(--accent);
+}
+
+.frp-mode-status.is-record {
+  border-color: var(--border-muted);
+}
+
+.frp-mode-status.is-record .frp-mode-status-dot {
+  background: var(--text-muted);
+}
+
+/* 仅登记模式下的可选目标 / 端口：一行三列，窄屏自动折成一列 */
+.frp-mode-fields {
+  display: grid;
+  grid-template-columns: minmax(0, 1.4fr) minmax(0, 1fr) minmax(0, 1fr);
+  gap: 12px 16px;
+  min-width: 0;
+  padding: 12px;
+  border: 1px dashed var(--border);
+  border-radius: var(--radius-md);
+  background: var(--bg-base);
+}
+
+@media (max-width: 640px) {
+  .frp-mode-picker {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .frp-mode-fields {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+/* ------------------------------------------------ 规则页：仅登记状态 */
+.frp-rule.is-record {
+  background: color-mix(in srgb, var(--text-muted) 2.5%, transparent);
+}
+
+.frp-rule.is-record:hover {
+  background: color-mix(in srgb, var(--text-muted) 5%, transparent);
+}
+
+.frp-rule-indicator.is-record {
+  color: var(--text-secondary);
+  background: var(--text-secondary);
+}
+
+.frp-tag.is-record {
+  color: var(--accent);
+}
+
+.frp-record-proxy {
+  max-width: 180px;
+  overflow: hidden;
+  color: var(--text-secondary);
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.frp-rule-note.is-record {
+  color: var(--text-secondary);
+}
+
+/* 仅登记规则行内的「改为面板接管」在哪？已前移到「规则行操作按钮」一节，
+   和其他行内按钮共用同一套尺寸、字级与禁用态；这里不再重复定义，
+   否则会覆盖窄屏下的 40px 触控高度。 */
+
+/* 窄屏：规则身份与操作按钮分两行，操作区独占整行并允许换行，不挤压名称；
+   按钮此时已是 40px 触控高度，横向放不下会自动折到下一行 */
+@container (max-width: 600px) {
+  .frp-rule-head {
+    grid-template-columns: 8px minmax(0, 1fr);
+    row-gap: 8px;
+  }
+
+  .frp-rule .frp-rule-actions {
+    grid-column: 1 / -1;
+    grid-row: 2;
+    justify-content: flex-start;
+    flex-wrap: wrap;
+  }
 }

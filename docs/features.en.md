@@ -75,7 +75,10 @@ processes and rules.
 The servers tab holds any number of frps entries (name, address, port, public address, token). The list
 shows each server's running state and rule count, and each can be started, stopped, edited or removed
 on its own — every server gets its own frpc process with separate config, log and PID. Tokens are never
-echoed back; leaving the field empty keeps the stored one.
+echoed back; leaving the field empty keeps the stored one. Advanced options hold the subdomain suffix
+(`subdomainHost` on frps) and the HTTP / HTTPS ports (`vhostHTTPPort` / `vhostHTTPSPort`; blank or 0
+disables them), used for subdomain rules and for building public URLs of HTTP / HTTPS rules; the list
+and dialog warn when the ports are missing.
 
 The client tab maps a guest `IP:port` to a public port on one of those servers, and every rule picks
 its server, so the same port may be used on two different servers. The range defaults to 40000-50000
@@ -87,6 +90,43 @@ intent — only the owner or an administrator can change it back — and is show
 automatic stale state. Both directions are audited. Users can only map their own
 guests, targets must pass a CIDR allowlist, and loopback, reserved and panel addresses are always
 refused. Rules left behind after a guest changes owner are marked stale.
+
+The per-server frps monitor compares panel rules with proxies actually online: proxies present on
+frps but absent from the panel are marked unregistered. The "Register proxy" button in the proxies
+panel header and inline "Register" entries on unregistered rows open the registration dialog (same
+validation as creating a rule), pinned to the monitored server with owner / rule name / public port
+prefilled where derivable; fill in the internal IP and local port for the real service. Administrators
+can create the rule under the owner parsed from the proxy name, and rules plus monitor details refresh
+after saving.
+
+Registering a proxy from the frps monitor lets you choose a takeover mode; the new / edit rule dialog
+on the client rules page is always panel takeover and offers no "Record only". **Panel frpc
+takeover** writes the rule into the frpc configuration and reloads that server automatically: TCP
+requires the internal target, local port and public port, and reserves the public port; HTTP / HTTPS
+require the internal target, local port and a domain (no public port is reserved) and render as frpc's
+`customDomains` or `subdomain`, with HTTPS routed by SNI through frps while the internal service must
+still serve TLS itself. **Record only** just keeps the rule in the panel (proxy type, the proxy name
+shown on frps, optional target and port / domain): it never touches the frpc configuration, does not
+restart frpc, does not reserve a public port or domain, bypasses the target allowlist and port range.
+Proxy types other than TCP / HTTP / HTTPS default to and lock "Record only" during registration with an
+explanation. Record-only rules only serve to tag proxies in the frps monitoring page as "registered" and do not appear in the tunnel rules list. Monitoring labels record-only proxies "registered" and panel-takeover proxies "panel rule". A record-only row offers "Switch to panel takeover", which opens an upgrade dialog; after filling in the target and port (or domain for HTTP / HTTPS, 422 otherwise) and saving, the rule moves into the tunnel rules list. Pausing, resuming or deleting a record-only rule does not reload frpc, but the rule still maps to its frps proxy name and stays shown as registered in monitoring.
+
+HTTP / HTTPS domain permissions and uniqueness: ordinary users can only enter a single subdomain under
+the server's `subdomainHost` (without that suffix subdomains cannot be used), while `customDomains` is
+administrators-only and the two are mutually exclusive within one rule. Uniqueness is judged by
+"server + type + domain", so the same domain may serve both HTTP and HTTPS; paused takeover rules keep
+their domain reserved while record-only rules do not; ordinary users cannot change custom domains set
+by an administrator but may save the rule with them unchanged. Configuration drift checks and alerts
+match same-named online proxies on frps by type and target (TCP port / HTTP(S) domain).
+
+Every takeover rule in the list has an edit entry opening a dialog where the name, proxy type (TCP /
+HTTP / HTTPS in any direction), internal target and port, domain and server can be changed. Switching
+the type drops fields that no longer apply (TCP → HTTP / HTTPS clears the public port; HTTP / HTTPS →
+TCP requires a public port again) and saving re-renders and reloads the affected frpc with the new
+type. While editing, the policy snapshot excludes the rule's own reserved public port so it is not
+reported as a conflict with itself. HTTP rules only listen on the public HTTP port: if a browser
+auto-upgrades the domain to HTTPS the TLS handshake fails, and the dialog hints to open an explicit
+`http://` URL or switch the rule to HTTPS (the internal service must serve TLS).
 
 ## SSH login security and fail2ban
 

@@ -37,6 +37,7 @@ from __future__ import annotations
 
 import ipaddress
 import logging
+import re
 import socket
 import struct
 import sys
@@ -187,6 +188,100 @@ def parse_ip(value: Any) -> Address:
         return ipaddress.ip_address(text)
     except ValueError as exc:
         raise PolicyError(f"目标 IP 不是合法的地址：{text}") from exc
+
+
+# ------------------------------------------------------------ HTTP(S) 域名
+#: 单个 DNS 标签（子域名）：小写字母 / 数字 / 短横线，不能以短横线开头或结尾。
+_DOMAIN_LABEL_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
+#: 域名里不能出现的字符：空白、协议分隔符、端口冒号、路径、通配符等。
+_DOMAIN_BAD_RE = re.compile(r"[\s/:*?\[\]@\\]")
+
+
+def normalise_domain(raw: Any) -> str:
+    """把域名规整成小写、去首尾点；非法（含协议 / 端口 / 路径 / 通配符 / IP）返回空串。
+
+    这是**存储层**的宽容归一化：读旧数据或仅登记的信息时，认不出来就丢弃，
+    不抛异常。请求校验走 :func:`parse_domain`，那里会给出可读的中文原因。
+    """
+    text = str(raw or "").strip().lower()
+    if not text:
+        return ""
+    text = text.strip(".")
+    if not text or len(text) > 253:
+        return ""
+    if _DOMAIN_BAD_RE.search(text):
+        return ""
+    try:
+        ipaddress.ip_address(text)
+        return ""
+    except ValueError:
+        pass
+    labels = text.split(".")
+    if any(not _DOMAIN_LABEL_RE.match(label) for label in labels):
+        return ""
+    return text
+
+
+def parse_domain(raw: Any) -> str:
+    """校验并归一化一个域名（不合规抛 :class:`PolicyError`）。"""
+    text = str(raw or "").strip()
+    if not text:
+        raise PolicyError("请填写域名")
+    clean = normalise_domain(text)
+    if not clean:
+        raise PolicyError(
+            "域名格式不对：只填域名（例如 app.example.com），"
+            "不要带协议、端口、路径、空格、通配符或 IP 地址"
+        )
+    return clean
+
+
+def normalise_subdomain(raw: Any) -> str:
+    """把子域名规整成单个 DNS 标签；非法返回空串（存储层宽容归一化）。"""
+    text = str(raw or "").strip().lower().strip(".")
+    if not text or not _DOMAIN_LABEL_RE.match(text):
+        return ""
+    return text
+
+
+def parse_subdomain(raw: Any) -> str:
+    """校验子域名（只允许单个 DNS 标签，不合规抛 :class:`PolicyError`）。"""
+    text = str(raw or "").strip()
+    if not text:
+        raise PolicyError("请填写子域名")
+    clean = normalise_subdomain(text)
+    if not clean:
+        raise PolicyError(
+            "子域名只能是一个 DNS 标签：小写字母、数字与短横线，"
+            "且不能以短横线开头或结尾（最多 63 位）"
+        )
+    return clean
+
+
+def normalise_domains(raw: Any, limit: int = 20) -> List[str]:
+    """自定义域名列表：逐项归一化、去重、限长；非列表按空处理。"""
+    if not isinstance(raw, (list, tuple)):
+        return []
+    out: List[str] = []
+    seen: Set[str] = set()
+    for item in raw:
+        domain = normalise_domain(item)
+        if not domain or domain in seen:
+            continue
+        seen.add(domain)
+        out.append(domain)
+        if len(out) >= limit:
+            break
+    return out
+
+
+def subdomain_fqdn(subdomain: Any, subdomain_host: Any) -> str:
+    """``subdomain`` 展开成完整域名；任一项缺失 / 非法返回空串。"""
+    sub = normalise_subdomain(subdomain)
+    host = normalise_domain(subdomain_host)
+    if not sub or not host:
+        return ""
+    return f"{sub}.{host}"
 
 
 def _forbidden_reason(addr: Address) -> str:

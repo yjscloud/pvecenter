@@ -4214,6 +4214,15 @@ export interface FrpServer {
    * frps 在 NAT 后面或走域名时与 ``server_addr`` 不同；空串 = 未配置。
    */
   public_addr: string;
+  /**
+   * HTTP / HTTPS 子域名后缀（对应 frps 的 subdomainHost，如 ``frp.example.com``）。
+   * 空串 = 未配置，普通用户无法创建基于子域名的 HTTP/HTTPS 规则。
+   */
+  subdomain_host?: string;
+  /** frps 的 vhostHTTPPort；0 = 未配置（HTTP 规则无法拼出完整公网地址） */
+  vhost_http_port?: number;
+  /** frps 的 vhostHTTPSPort；0 = 未配置（HTTPS 规则无法拼出完整公网地址） */
+  vhost_https_port?: number;
   /** 服务端 token 是否已设置（前端永远拿不到明文） */
   token_set: boolean;
   /**
@@ -4466,7 +4475,7 @@ export interface FrpGatewayProxy {
 
 /** 面板登记的规则与 frps 实际代理的差异 */
 export interface FrpGatewayDrift {
-  /** 面板登记给这台服务端的规则数 */
+  /** 面板接管并应生效的规则数 */
   expected: number;
   /** 登记了但 frps 上没在线的规则 */
   missing: Array<{
@@ -4479,6 +4488,14 @@ export interface FrpGatewayDrift {
   }>;
   /** frps 上有、但不在本面板登记里的代理（可能是别人直连） */
   unknown: string[];
+  /**
+   * frps 上已有对应面板规则的代理：key 是代理名。
+   * takeover = 面板 frpc 接管（穿透规则列表里可见），record = 仅登记（只打标签）。
+   */
+  registered?: Record<
+    string,
+    { rule_id: string; mode: 'takeover' | 'record' }
+  >;
 }
 
 /** 代理流量突增（近 15 分钟 vs 昨日同一时段） */
@@ -4627,10 +4644,17 @@ export interface BackupOwnerDriftReport {
   drift: BackupOwnerDrift[];
 }
 
+/** 规则的接管方式：takeover = 由面板 frpc 接管；record = 仅做登记 */
+export type FrpRuleMode = 'takeover' | 'record';
+
 export interface FrpRule {
   id: string;
   username: string;
   name: string;
+  /** 接管方式；旧后端可能不返回，按 takeover 处理 */
+  mode?: FrpRuleMode;
+  /** 仅登记规则对应的 frps 原始代理名（接管规则为空串） */
+  source_proxy?: string;
   /**
    * 这条规则在 frpc 里的**实际代理名**（`<归属用户>_<规则名>`）。
    *
@@ -4643,6 +4667,14 @@ export interface FrpRule {
   local_ip: string;
   local_port: number;
   remote_port: number;
+  /** HTTP / HTTPS 自定义域名（与 subdomain 二选一；仅登记时保留已观测值） */
+  custom_domains?: string[];
+  /** HTTP / HTTPS 子域名（单个 DNS 标签；与 custom_domains 二选一） */
+  subdomain?: string;
+  /** 实际占用的完整域名（子域名已按服务端 subdomain_host 展开） */
+  domains?: string[];
+  /** HTTP / HTTPS 的完整公网地址 http(s)://...；端口未配置时为空串 */
+  public_url?: string;
   /** 这条规则连往哪台 frps（对应 FrpServer.id） */
   server_id?: string;
   /** 服务端显示名（后端按 name 回落 server_addr 给出） */
@@ -4692,11 +4724,21 @@ export interface FrpRule {
 }
 
 export interface FrpRuleInput {
+  /** 接管方式；缺省 = takeover（兼容旧调用方） */
+  mode?: FrpRuleMode;
   name: string;
-  type: 'tcp';
-  local_ip: string;
-  local_port: number;
-  remote_port: number;
+  /** 代理类型；接管模式支持 tcp / http / https，仅登记模式记录 frps 上的实际类型 */
+  type?: string;
+  /** 仅登记规则对应的 frps 代理名；留空按「归属用户_规则名」匹配 */
+  source_proxy?: string;
+  /** HTTP / HTTPS 自定义域名（仅管理员接管可用；与 subdomain 互斥） */
+  custom_domains?: string[];
+  /** HTTP / HTTPS 子域名（单个 DNS 标签；普通用户唯一可选项） */
+  subdomain?: string | null;
+  /** 仅登记模式可留空（端口传 null 表示留空） */
+  local_ip?: string;
+  local_port?: number | null;
+  remote_port?: number | null;
   /** 创建时选中的 frps 服务端；不传时后端落到第一台 */
   server_id?: string;
 }
@@ -4710,9 +4752,17 @@ export interface FrpRuleInput {
  */
 export interface FrpRulePatch {
   name: string;
-  local_ip: string;
-  local_port: number;
-  remote_port: number;
+  /** 接管方式；不传时后端沿用原值 */
+  mode?: FrpRuleMode;
+  type?: string;
+  source_proxy?: string;
+  /** HTTP / HTTPS 域名（与创建接口同口径） */
+  custom_domains?: string[];
+  subdomain?: string | null;
+  /** 仅登记规则可以只传需要改的字段；接管规则仍按后端要求必填 */
+  local_ip?: string;
+  local_port?: number | null;
+  remote_port?: number | null;
   /** 可把一条规则迁到另一台服务端；不传时保持原值 */
   server_id?: string;
 }
@@ -4754,6 +4804,10 @@ export interface FrpPolicy {
   granted: string[];
   /** 规则列表里展示的对外访问地址（public_addr 回落 server_addr，空串 = 未配置） */
   public_host?: string;
+  /** 选中服务端的 HTTP / HTTPS 子域名后缀与虚拟主机端口 */
+  subdomain_host?: string;
+  vhost_http_port?: number;
+  vhost_https_port?: number;
   /** 端口占用按哪台服务端计算（新建弹窗按选中的服务端重新取） */
   server_id?: string;
   /** 可指向的目标（仅普通用户有；管理员为空数组） */

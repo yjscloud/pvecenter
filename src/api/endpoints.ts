@@ -2538,6 +2538,10 @@ export interface FrpServerInput {
   server_addr: string;
   server_port: number;
   public_addr?: string;
+  /** HTTP / HTTPS 子域名后缀与虚拟主机端口（0 = 未启用） */
+  subdomain_host?: string;
+  vhost_http_port?: number;
+  vhost_https_port?: number;
   token?: string;
   token_clear?: boolean;
   /** 节点开放范围；不传 = 保持原值（新建默认全部用户） */
@@ -2664,11 +2668,16 @@ export const frpApi = {
    * 策略快照。`withTargets` 只对管理员有意义：带上它才会计算「全平台目标清单」
    * （逐连接读 PVE，离线连接会拖到超时），所以只在新建规则弹窗打开时按需取。
    */
-  policy: (opts?: { withTargets?: boolean; serverId?: string }) =>
+  policy: (opts?: {
+    withTargets?: boolean;
+    serverId?: string;
+    excludeRuleId?: string;
+  }) =>
     get<FrpPolicy>("/frp/policy", {
       params: {
         ...(opts?.withTargets ? { with_targets: true } : {}),
         ...(opts?.serverId ? { server_id: opts.serverId } : {}),
+        ...(opts?.excludeRuleId ? { exclude_rule_id: opts.excludeRuleId } : {}),
       },
     }),
   /** 开关「阻止把穿透目标指向面板所在网段」（admin only，需二次确认） */

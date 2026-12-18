@@ -1316,3 +1316,750 @@ class TestFrpRulePause:
             "/api/audit?action=frp.rule.resume", headers=admin
         ).json()["items"]
         assert any(row["target"] == f"frp/rule/{rule_id}" for row in resumed)
+
+
+
+class TestFrpRuleModes:
+    """接管（takeover）与仅登记（record）两种登记方式。
+
+    仅登记规则只用来把 frps 上已有的代理标记成「面板已登记」，不进入 frpc
+    配置、不占用公网端口、也不触发进程重载；接管规则保持原有全部校验。
+    """
+
+    def test_record_rule_skips_rendering_and_port_usage(self, api) -> None:
+        headers = auth_headers(api)
+        created = api.post(
+            "/api/frp/rules",
+            headers=headers,
+            json={
+                "mode": "record",
+                "name": "legacy-web",
+                "type": "http",
+                "local_ip": "",
+                "local_port": None,
+                "remote_port": 40000,
+                "source_proxy": "legacy-web",
+            },
+        )
+        assert created.status_code == 200, created.text
+        body = created.json()
+        assert body["mode"] == "record"
+        assert body["type"] == "http"
+        assert body["source_proxy"] == "legacy-web"
+        assert body["proxy_name"] == "legacy-web"
+        assert body["enabled"] is True
+
+        # 仅登记不进合并配置，但规则列表里仍在，且不算失效
+        effective = api.get("/api/frp/effective", headers=headers).json()
+        assert effective["config"]["proxies"] == []
+        listed = api.get("/api/frp/rules", headers=headers).json()["rules"]
+        target = next(r for r in listed if r["id"] == body["id"])
+        assert target["mode"] == "record"
+        assert target["stale"] is False
+
+        # 不占公网端口：同端口还能建一条接管规则，默认空闲端口也跳过它
+        takeover = api.post(
+            "/api/frp/rules",
+            headers=headers,
+            json={**RULE, "remote_port": 40000},
+        )
+        assert takeover.status_code == 200, takeover.text
+        policy = api.get("/api/frp/policy", headers=headers).json()
+        assert 40000 in policy["used_remote_ports"]
+
+    def test_record_rule_does_not_restart_frpc(self, api, monkeypatch) -> None:
+        headers = auth_headers(api)
+        restarted: list = []
+        monkeypatch.setattr(frp, "is_running", lambda *_a, **_k: True)
+        monkeypatch.setattr(
+            frp,
+            "start",
+            lambda cfg, sid="default", **_kw: restarted.append(sid),
+        )
+        created = api.post(
+            "/api/frp/rules",
+            headers=headers,
+            json={
+                "mode": "record",
+                "name": "record-only",
+                "type": "https",
+                "source_proxy": "alice_record-only",
+            },
+        )
+        assert created.status_code == 200, created.text
+        assert restarted == []
+
+        rule_id = created.json()["id"]
+        # 暂停 / 恢复 / 删除仅登记规则都不应重载
+        for enabled in (False, True):
+            changed = api.put(
+                f"/api/frp/rules/{rule_id}/enabled",
+                headers=headers,
+                json={"enabled": enabled},
+            )
+            assert changed.status_code == 200, changed.text
+            assert changed.json()["restart_error"] == ""
+        deleted = api.delete(f"/api/frp/rules/{rule_id}", headers=headers)
+        assert deleted.status_code == 200
+        assert restarted == []
+
+    def test_record_rule_can_be_switched_to_takeover(self, api) -> None:
+        headers = auth_headers(api)
+        created = api.post(
+            "/api/frp/rules",
+            headers=headers,
+            json={
+                "mode": "record",
+                "name": "legacy",
+                "type": "http",
+                "source_proxy": "legacy",
+            },
+        )
+        assert created.status_code == 200, created.text
+        rule_id = created.json()["id"]
+
+        # 只改名字：mode 沿用 record，其余字段保持原值
+        renamed = api.put(
+            f"/api/frp/rules/{rule_id}",
+            headers=headers,
+            json={"name": "legacy-renamed"},
+        )
+        assert renamed.status_code == 200, renamed.text
+        assert renamed.json()["mode"] == "record"
+        assert renamed.json()["type"] == "http"
+        assert renamed.json()["source_proxy"] == "legacy"
+
+        # 显式留空可清空仅登记的可选字段（不能因为空串就悄悄沿用旧值）
+        cleared = api.put(
+            f"/api/frp/rules/{rule_id}",
+            headers=headers,
+            json={
+                "mode": "record",
+                "name": "legacy-renamed",
+                "type": "http",
+                "source_proxy": "",
+                "local_ip": "",
+                "local_port": None,
+                "remote_port": None,
+            },
+        )
+        assert cleared.status_code == 200, cleared.text
+        assert cleared.json()["source_proxy"] == ""
+        assert cleared.json()["local_ip"] == ""
+        assert cleared.json()["local_port"] == 0
+        assert cleared.json()["remote_port"] == 0
+
+        # 切到接管但没补目标 / 端口 → 422
+        missing = api.put(
+            f"/api/frp/rules/{rule_id}",
+            headers=headers,
+            json={"mode": "takeover", "name": "legacy-renamed"},
+        )
+        assert missing.status_code == 422
+
+        takeover = api.put(
+            f"/api/frp/rules/{rule_id}",
+            headers=headers,
+            json={
+                "mode": "takeover",
+                "name": "legacy-renamed",
+                "type": "tcp",
+                "local_ip": "10.0.0.5",
+                "local_port": 8080,
+                "remote_port": 40010,
+            },
+        )
+        assert takeover.status_code == 200, takeover.text
+        body = takeover.json()
+        assert body["mode"] == "takeover"
+        assert body["type"] == "tcp"
+        assert body["source_proxy"] == ""
+        effective = api.get("/api/frp/effective", headers=headers).json()
+        assert [p["remote_port"] for p in effective["config"]["proxies"]] == [40010]
+
+    def test_takeover_rule_validates_type_and_domains(self, api) -> None:
+        headers = auth_headers(api)
+        unsupported = api.post(
+            "/api/frp/rules",
+            headers=headers,
+            json={**RULE, "type": "udp"},
+        )
+        assert unsupported.status_code == 422
+        # HTTP / HTTPS 接管必须填写子域名或自定义域名
+        missing_domain = api.post(
+            "/api/frp/rules",
+            headers=headers,
+            json={**RULE, "type": "http"},
+        )
+        assert missing_domain.status_code == 422
+
+    def test_duplicate_record_proxy_is_rejected(self, api) -> None:
+        headers = auth_headers(api)
+        payload = {
+            "mode": "record",
+            "name": "legacy",
+            "type": "tcp",
+            "source_proxy": "legacy-proxy",
+        }
+        assert api.post("/api/frp/rules", headers=headers, json=payload).status_code == 200
+        dup = api.post(
+            "/api/frp/rules",
+            headers=headers,
+            json={**payload, "name": "legacy-2"},
+        )
+        assert dup.status_code == 400
+        assert "legacy-proxy" in dup.json()["detail"]
+
+
+class TestFrpHttpRules:
+    """HTTP / HTTPS 接管：域名二选一、管理员自定义域名、按 (类型, 域名) 唯一。"""
+
+    @staticmethod
+    def _server(api, headers, **extra):
+        payload = {
+            "name": "web",
+            "server_addr": "frp.example.com",
+            "server_port": 7000,
+            "public_addr": "frp.example.com",
+            "subdomain_host": "frp.example.com",
+            "vhost_http_port": 8080,
+            "vhost_https_port": 8443,
+            **extra,
+        }
+        resp = api.post("/api/frp/servers", headers=headers, json=payload)
+        assert resp.status_code == 200, resp.text
+        return resp.json()["id"]
+
+    @staticmethod
+    def _http_rule(server_id: str, **extra):
+        return {
+            "name": "web-rule",
+            "mode": "takeover",
+            "type": "http",
+            "server_id": server_id,
+            "local_ip": "10.0.0.5",
+            "local_port": 8080,
+            "subdomain": "app",
+            **extra,
+        }
+
+    def test_server_accepts_and_validates_vhost_fields(self, api) -> None:
+        headers = auth_headers(api)
+        sid = self._server(api, headers)
+        row = next(
+            s
+            for s in api.get("/api/frp/servers", headers=headers).json()["servers"]
+            if s["id"] == sid
+        )
+        assert row["subdomain_host"] == "frp.example.com"
+        assert row["vhost_http_port"] == 8080
+        assert row["vhost_https_port"] == 8443
+
+        bad_host = api.post(
+            "/api/frp/servers",
+            headers=headers,
+            json={
+                "name": "bad",
+                "server_addr": "bad.example.com",
+                "server_port": 7000,
+                "subdomain_host": "https://frp.example.com/path",
+            },
+        )
+        assert bad_host.status_code == 400
+        bad_port = api.post(
+            "/api/frp/servers",
+            headers=headers,
+            json={
+                "name": "bad2",
+                "server_addr": "bad2.example.com",
+                "server_port": 7000,
+                "vhost_http_port": 70000,
+            },
+        )
+        assert bad_port.status_code == 400
+
+    def test_http_rule_renders_domain_and_public_url(self, api) -> None:
+        headers = auth_headers(api)
+        sid = self._server(api, headers)
+        created = api.post(
+            "/api/frp/rules",
+            headers=headers,
+            json=self._http_rule(sid),
+        )
+        assert created.status_code == 200, created.text
+        body = created.json()
+        assert body["type"] == "http"
+        assert body["subdomain"] == "app"
+        assert body["domains"] == ["app.frp.example.com"]
+        assert body["remote_port"] == 0
+        assert body["public_url"] == "http://app.frp.example.com:8080"
+
+        effective = api.get("/api/frp/effective", headers=headers).json()
+        proxy = effective["config"]["proxies"][0]
+        assert proxy["type"] == "http"
+        assert proxy["subdomain"] == "app"
+        assert proxy["remote_port"] == 0
+        toml = frp.render_toml(effective["config"])
+        assert 'subdomain = "app"' in toml
+        assert 'type = "http"' in toml
+        assert "remotePort" not in toml
+
+    def test_domain_uniqueness_is_per_type_and_includes_paused(self, api) -> None:
+        headers = auth_headers(api)
+        sid = self._server(api, headers)
+        http = api.post(
+            "/api/frp/rules",
+            headers=headers,
+            json=self._http_rule(sid, name="http-1"),
+        )
+        assert http.status_code == 200, http.text
+        # HTTPS 可以与 HTTP 共用同一域名
+        https = api.post(
+            "/api/frp/rules",
+            headers=headers,
+            json=self._http_rule(sid, name="https-1", type="https"),
+        )
+        assert https.status_code == 200, https.text
+        assert https.json()["public_url"] == "https://app.frp.example.com:8443"
+        # 同类型同域名冲突
+        dup = api.post(
+            "/api/frp/rules",
+            headers=headers,
+            json=self._http_rule(sid, name="http-2"),
+        )
+        assert dup.status_code == 409
+        assert "app.frp.example.com" in dup.json()["detail"]
+        # 暂停的接管规则仍然占着域名
+        paused = api.put(
+            f"/api/frp/rules/{http.json()['id']}/enabled",
+            headers=headers,
+            json={"enabled": False},
+        )
+        assert paused.status_code == 200, paused.text
+        still_dup = api.post(
+            "/api/frp/rules",
+            headers=headers,
+            json=self._http_rule(sid, name="http-3"),
+        )
+        assert still_dup.status_code == 409
+
+    def test_admin_custom_domains_and_subdomain_conflict(self, api) -> None:
+        headers = auth_headers(api)
+        sid = self._server(api, headers)
+        custom = api.post(
+            "/api/frp/rules",
+            headers=headers,
+            json=self._http_rule(
+                sid,
+                name="custom",
+                subdomain=None,
+                custom_domains=["App.Example.COM.", "app.example.com"],
+            ),
+        )
+        assert custom.status_code == 200, custom.text
+        assert custom.json()["custom_domains"] == ["app.example.com"]
+        assert custom.json()["subdomain"] == ""
+        assert custom.json()["domains"] == ["app.example.com"]
+        assert custom.json()["public_url"] == "http://app.example.com:8080"
+        # 把 subdomain_host 设为 example.com 时，子域名 app 展开后与自定义域名冲突
+        api.put(
+            f"/api/frp/servers/{sid}",
+            headers=headers,
+            json={"subdomain_host": "example.com"},
+        )
+        conflict = api.post(
+            "/api/frp/rules",
+            headers=headers,
+            json=self._http_rule(sid, name="sub", subdomain="app"),
+        )
+        assert conflict.status_code == 409
+        assert "app.example.com" in conflict.json()["detail"]
+        # 换一种类型就不冲突
+        https = api.post(
+            "/api/frp/rules",
+            headers=headers,
+            json=self._http_rule(sid, name="sub-https", type="https", subdomain="app"),
+        )
+        assert https.status_code == 200, https.text
+        toml_proxy = {
+            "name": "x",
+            "type": "http",
+            "local_ip": "10.0.0.5",
+            "local_port": 80,
+            "remote_port": 0,
+            "custom_domains": ["app.example.com"],
+            "subdomain": "",
+        }
+        rendered = frp.render_toml(
+            {"server_addr": "a", "server_port": 7000, "token": "", "proxies": [toml_proxy]}
+        )
+        assert 'customDomains = ["app.example.com"]' in rendered
+
+    def test_domain_syntax_is_validated(self, api) -> None:
+        headers = auth_headers(api)
+        sid = self._server(api, headers)
+        for extra in (
+            {"subdomain": "https://app"},
+            {"subdomain": "a.b"},
+            {"subdomain": "-bad"},
+            {"subdomain": None, "custom_domains": ["* .example.com"]},
+            {"subdomain": None, "custom_domains": ["http://app.example.com"]},
+            {"subdomain": None, "custom_domains": ["10.0.0.1"]},
+            {"subdomain": "app", "custom_domains": ["app.example.com"]},
+            {"type": "tcp", "remote_port": 40000, "subdomain": "app"},
+        ):
+            payload = {**self._http_rule(sid, name="bad"), **extra}
+            resp = api.post("/api/frp/rules", headers=headers, json=payload)
+            assert resp.status_code == 422, (extra, resp.text)
+
+    def test_user_subdomain_only_and_requires_host(self, api, monkeypatch) -> None:
+        monkeypatch.setattr(frpguard, "local_addresses", lambda: set())
+        monkeypatch.setattr(frpguard, "panel_networks", lambda: set())
+
+        async def _own(_username: str) -> set:
+            return {"10.0.0.5"}
+
+        monkeypatch.setattr(frpguard, "own_guest_ips", _own)
+        admin = auth_headers(api)
+        sid = self._server(api, admin)
+        alice = user_with_permissions(
+            api, ["frp.view", "frp.manage"], "http-alice"
+        )
+        # 普通用户可以用子域名
+        allowed = api.post(
+            "/api/frp/rules",
+            headers=alice,
+            json=self._http_rule(sid, name="alice-sub", subdomain="alice"),
+        )
+        assert allowed.status_code == 200, allowed.text
+        # 普通用户不能用自定义域名
+        denied = api.post(
+            "/api/frp/rules",
+            headers=alice,
+            json=self._http_rule(
+                sid,
+                name="alice-custom",
+                subdomain=None,
+                custom_domains=["alice.example.com"],
+            ),
+        )
+        assert denied.status_code == 403
+        assert "自定义域名" in denied.json()["detail"]
+
+        # 服务端未配置 subdomain_host 时，普通用户建不了子域名规则
+        api.put(
+            f"/api/frp/servers/{sid}",
+            headers=admin,
+            json={"subdomain_host": ""},
+        )
+        no_host = api.post(
+            "/api/frp/rules",
+            headers=alice,
+            json=self._http_rule(sid, name="alice-no-host", subdomain="alice"),
+        )
+        assert no_host.status_code == 400
+
+    def test_user_cannot_change_admin_custom_domains_but_can_keep_them(
+        self, api, monkeypatch
+    ) -> None:
+        monkeypatch.setattr(frpguard, "local_addresses", lambda: set())
+        monkeypatch.setattr(frpguard, "panel_networks", lambda: set())
+
+        async def _own(_username: str) -> set:
+            return {"10.0.0.5"}
+
+        monkeypatch.setattr(frpguard, "own_guest_ips", _own)
+        admin = auth_headers(api)
+        sid = self._server(api, admin)
+        alice = user_with_permissions(
+            api, ["frp.view", "frp.manage"], "http-bob"
+        )
+        created = api.post(
+            "/api/frp/rules",
+            headers=admin,
+            json=self._http_rule(
+                sid,
+                name="bob-custom",
+                username="http-bob",
+                subdomain=None,
+                custom_domains=["bob.example.com"],
+            ),
+        )
+        assert created.status_code == 200, created.text
+        rule_id = created.json()["id"]
+        base = {
+            "mode": "takeover",
+            "name": "bob-custom",
+            "type": "http",
+            "server_id": sid,
+            "local_ip": "10.0.0.5",
+            "local_port": 8080,
+        }
+        # 管理员设的域名不变：普通用户可保存其它字段
+        kept = api.put(
+            f"/api/frp/rules/{rule_id}",
+            headers=alice,
+            json={**base, "subdomain": None, "custom_domains": ["bob.example.com"]},
+        )
+        assert kept.status_code == 200, kept.text
+        # 改动自定义域名：拒绝
+        changed = api.put(
+            f"/api/frp/rules/{rule_id}",
+            headers=alice,
+            json={**base, "subdomain": None, "custom_domains": ["evil.example.com"]},
+        )
+        assert changed.status_code == 403
+        assert "自定义域名" in changed.json()["detail"]
+
+    def test_record_rule_does_not_occupy_domain_and_can_switch_to_http(
+        self, api
+    ) -> None:
+        headers = auth_headers(api)
+        sid = self._server(api, headers)
+        record = api.post(
+            "/api/frp/rules",
+            headers=headers,
+            json={
+                "mode": "record",
+                "name": "observed",
+                "type": "http",
+                "server_id": sid,
+                "custom_domains": ["observed.example.com"],
+                "subdomain": "observed",
+            },
+        )
+        assert record.status_code == 200, record.text
+        assert record.json()["custom_domains"] == ["observed.example.com"]
+        assert record.json()["subdomain"] == "observed"
+        assert record.json()["domains"] == ["observed.example.com"]
+        # 仅登记不占域名
+        takeover = api.post(
+            "/api/frp/rules",
+            headers=headers,
+            json=self._http_rule(
+                sid,
+                name="real",
+                subdomain=None,
+                custom_domains=["observed.example.com"],
+            ),
+        )
+        assert takeover.status_code == 200, takeover.text
+        # 仅登记切到接管（HTTP）必须补齐域名并重新校验
+        rule_id = record.json()["id"]
+        base = {
+            "mode": "takeover",
+            "name": "observed",
+            "type": "http",
+            "server_id": sid,
+            "local_ip": "10.0.0.5",
+            "local_port": 8080,
+        }
+        missing = api.put(
+            f"/api/frp/rules/{rule_id}",
+            headers=headers,
+            json=base,
+        )
+        assert missing.status_code == 422
+        switched = api.put(
+            f"/api/frp/rules/{rule_id}",
+            headers=headers,
+            json={**base, "subdomain": "observed"},
+        )
+        assert switched.status_code == 200, switched.text
+        assert switched.json()["mode"] == "takeover"
+        assert switched.json()["domains"] == ["observed.frp.example.com"]
+
+    def test_takeover_rule_can_change_type_between_tcp_and_http_https(
+        self, api
+    ) -> None:
+        """编辑弹窗里把 TCP 改成 HTTP / HTTPS（反向也成立），并重新渲染配置。"""
+        headers = auth_headers(api)
+        sid = self._server(api, headers)
+        tcp = api.post(
+            "/api/frp/rules",
+            headers=headers,
+            json={
+                "mode": "takeover",
+                "name": "mixed",
+                "type": "tcp",
+                "server_id": sid,
+                "local_ip": "10.0.0.5",
+                "local_port": 8080,
+                "remote_port": 40000,
+            },
+        )
+        assert tcp.status_code == 200, tcp.text
+        rule_id = tcp.json()["id"]
+
+        # TCP → HTTP：填子域名即可，公网端口清空
+        to_http = api.put(
+            f"/api/frp/rules/{rule_id}",
+            headers=headers,
+            json={
+                "mode": "takeover",
+                "name": "mixed",
+                "type": "http",
+                "server_id": sid,
+                "local_ip": "10.0.0.5",
+                "local_port": 8080,
+                "remote_port": None,
+                "subdomain": "mixed",
+            },
+        )
+        assert to_http.status_code == 200, to_http.text
+        assert to_http.json()["type"] == "http"
+        assert to_http.json()["remote_port"] == 0
+        assert to_http.json()["domains"] == ["mixed.frp.example.com"]
+        assert to_http.json()["public_url"] == "http://mixed.frp.example.com:8080"
+        effective = api.get("/api/frp/effective", headers=headers).json()
+        proxy = effective["config"]["proxies"][0]
+        assert proxy["type"] == "http"
+        assert proxy["subdomain"] == "mixed"
+        toml = frp.render_toml(effective["config"])
+        assert 'type = "http"' in toml
+        assert 'subdomain = "mixed"' in toml
+        assert "remotePort" not in toml
+
+        # HTTP → HTTPS：同一域名可以同时用于两种类型，这里直接原地改类型
+        to_https = api.put(
+            f"/api/frp/rules/{rule_id}",
+            headers=headers,
+            json={
+                "mode": "takeover",
+                "name": "mixed",
+                "type": "https",
+                "server_id": sid,
+                "local_ip": "10.0.0.5",
+                "local_port": 8080,
+                "remote_port": None,
+                "subdomain": "mixed",
+            },
+        )
+        assert to_https.status_code == 200, to_https.text
+        assert to_https.json()["type"] == "https"
+        assert to_https.json()["public_url"] == "https://mixed.frp.example.com:8443"
+        effective = api.get("/api/frp/effective", headers=headers).json()
+        assert effective["config"]["proxies"][0]["type"] == "https"
+
+        # HTTPS → TCP：必须重新填公网端口，且配置里回到 remotePort
+        missing_port = api.put(
+            f"/api/frp/rules/{rule_id}",
+            headers=headers,
+            json={
+                "mode": "takeover",
+                "name": "mixed",
+                "type": "tcp",
+                "server_id": sid,
+                "local_ip": "10.0.0.5",
+                "local_port": 8080,
+                "remote_port": None,
+                "subdomain": None,
+                "custom_domains": [],
+            },
+        )
+        assert missing_port.status_code == 422
+        back_to_tcp = api.put(
+            f"/api/frp/rules/{rule_id}",
+            headers=headers,
+            json={
+                "mode": "takeover",
+                "name": "mixed",
+                "type": "tcp",
+                "server_id": sid,
+                "local_ip": "10.0.0.5",
+                "local_port": 8080,
+                "remote_port": 40001,
+                "subdomain": None,
+                "custom_domains": [],
+            },
+        )
+        assert back_to_tcp.status_code == 200, back_to_tcp.text
+        assert back_to_tcp.json()["type"] == "tcp"
+        assert back_to_tcp.json()["remote_port"] == 40001
+        assert back_to_tcp.json()["domains"] == []
+        effective = api.get("/api/frp/effective", headers=headers).json()
+        proxy = effective["config"]["proxies"][0]
+        assert proxy["type"] == "tcp"
+        assert proxy["remote_port"] == 40001
+        toml = frp.render_toml(effective["config"])
+        assert 'type = "tcp"' in toml
+        assert "remotePort = 40001" in toml
+        assert "subdomain" not in toml
+
+    def test_policy_can_exclude_rule_itself_when_editing(self, api) -> None:
+        """编辑旧规则时排除自身端口：否则弹窗会把自己的端口判成占用。"""
+        headers = auth_headers(api)
+        sid = self._server(api, headers)
+        created = api.post(
+            "/api/frp/rules",
+            headers=headers,
+            json={
+                "mode": "takeover",
+                "name": "self-port",
+                "type": "tcp",
+                "server_id": sid,
+                "local_ip": "10.0.0.5",
+                "local_port": 8080,
+                "remote_port": 40000,
+            },
+        )
+        assert created.status_code == 200, created.text
+        rule_id = created.json()["id"]
+        other = api.post(
+            "/api/frp/rules",
+            headers=headers,
+            json={
+                "mode": "takeover",
+                "name": "other-port",
+                "type": "tcp",
+                "server_id": sid,
+                "local_ip": "10.0.0.5",
+                "local_port": 8080,
+                "remote_port": 40001,
+            },
+        )
+        assert other.status_code == 200, other.text
+
+        loaded = api.get(
+            "/api/frp/policy",
+            headers=headers,
+            params={"server_id": sid, "exclude_rule_id": rule_id},
+        ).json()
+        assert 40000 not in loaded["used_remote_ports"]
+        assert 40001 in loaded["used_remote_ports"]
+        # 不传排除参数时口径不变
+        plain = api.get(
+            "/api/frp/policy", headers=headers, params={"server_id": sid}
+        ).json()
+        assert 40000 in plain["used_remote_ports"]
+        # 排除自身后 40000 变成可用，默认空闲端口是它；不排除时顺延到 40002
+        assert loaded["default_remote_port"] == 40000
+        assert plain["default_remote_port"] == 40002
+
+    def test_rule_matches_proxy_checks_type_and_target(self) -> None:
+        server = {"subdomain_host": "frp.example.com"}
+        http_rule = {
+            "mode": "takeover",
+            "type": "http",
+            "remote_port": 0,
+            "subdomain": "app",
+            "custom_domains": [],
+        }
+        assert frp.rule_matches_proxy(
+            http_rule, server, {"type": "http", "target": "app"}
+        )
+        assert not frp.rule_matches_proxy(
+            http_rule, server, {"type": "https", "target": "app"}
+        )
+        assert not frp.rule_matches_proxy(
+            http_rule, server, {"type": "http", "target": "other"}
+        )
+        tcp_rule = {"mode": "takeover", "type": "tcp", "remote_port": 40000}
+        assert frp.rule_matches_proxy(
+            tcp_rule, server, {"type": "tcp", "target": "40000"}
+        )
+        assert not frp.rule_matches_proxy(
+            tcp_rule, server, {"type": "tcp", "target": "40001"}
+        )
+        # 旧形态（没有 type/target）仍按名字匹配
+        assert frp.rule_matches_proxy(tcp_rule, server, {})

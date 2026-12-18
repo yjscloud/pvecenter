@@ -26,8 +26,7 @@ import { FrpModuleNav } from "../components/FrpModuleNav";
 import { Button, IconButton } from "../components/ui/Button";
 import { Notice } from "../components/ui/EmptyState";
 import { Input, Select, Switch } from "../components/ui/Input";
-import { TargetSelect, type TargetChoice } from "../components/ui/TargetSelect";
-import { Modal } from "../components/ui/Modal";
+import { FrpRuleDialog, isIpLiteral } from "../components/FrpRuleDialog";
 import { useConfirm } from "../components/ui/ConfirmDialog";
 import {
   IconNetwork,
@@ -42,6 +41,7 @@ import {
   IconDownload,
   IconCopy,
   IconCheck,
+  IconEdit,
   IconChevronDown,
   IconUsers,
   IconLayers,
@@ -56,6 +56,7 @@ import type {
   FrpPolicy,
   FrpRule,
   FrpRuleInput,
+  FrpRuleMode,
   FrpRulePatch,
   FrpServer,
 } from "../api/types";
@@ -603,14 +604,6 @@ function Kpi({
   );
 }
 
-const EMPTY_RULE: FrpRuleInput = {
-  name: "tunnel",
-  type: "tcp",
-  local_ip: "",
-  local_port: 8080,
-  remote_port: 40000,
-};
-
 /** 拼「公网地址:端口」。IPv6 必须加方括号，否则 host:port 会被当成别的东西。 */
 function endpoint(host: string, port: number): string {
   const text = (host || "").trim();
@@ -630,6 +623,11 @@ function RulesSection() {
   const refresh = useRefreshInterval();
   /** 新建规则走弹窗，填完再保存 —— 避免先落库一条空规则再反复重启 frpc */
   const [creating, setCreating] = useState(false);
+  /** 正在弹窗编辑的规则与预选模式；null = 关闭。仅登记规则靠它修改字段或切换为面板接管 */
+  const [editing, setEditing] = useState<{
+    rule: FrpRule;
+    initialMode: FrpRuleMode;
+  } | null>(null);
   const [blockBusy, setBlockBusy] = useState(false);
   /** 存量规则补关联（管理员动作，逐人解析 PVE 地址，可能慢一点） */
   const [relinking, setRelinking] = useState(false);
@@ -661,13 +659,25 @@ function RulesSection() {
      逐条规则自带 public_host；这一份只在「列表接口还没到」时兜底。 */
   const fallbackHost = listQuery.data?.public_host || policy?.public_host || "";
 
-  const rules = listQuery.data?.rules ?? [];
+  const allRules = listQuery.data?.rules ?? [];
+  /* 仅登记规则只是 frps 代理页上的「已登记」标记，不进穿透规则列表；
+     只有改为面板 frpc 接管的规则才在这里出现。 */
+  const rules = useMemo(
+    () => allRules.filter((r) => r.mode !== 'record'),
+    [allRules],
+  );
   const isAdmin = listQuery.data?.is_admin ?? false;
   const ownUsername = listQuery.data?.own_username ?? "";
   /* 公网入口按规则各自的服务端算；列表还没到时拿策略接口的地址兜底 */
   const hasPublicHost = rules.length
-    ? rules.some((r) => Boolean(r.public_host))
+    ? rules.some((r) => Boolean(r.public_host) || Boolean(r.public_url))
     : Boolean(fallbackHost);
+  const missingHttpUrl = rules.some(
+    (r) =>
+      r.mode !== 'record' &&
+      (r.type === 'http' || r.type === 'https') &&
+      !r.public_url,
+  );
 
   /* 当前生效（合并后）的代理名集合 —— 用于标记「已生效 / 未应用」。
      比的是**渲染名**（proxy_name，带归属前缀），不是规则名：合并后的 frpc
@@ -682,8 +692,14 @@ function RulesSection() {
     return set;
   }, [effectiveQuery.data]);
 
+  /* 仅登记规则不进入 frpc 配置，「生效」口径只统计面板接管规则 */
   const effectiveCount = useMemo(
-    () => rules.filter((r) => effectiveNames.has(r.proxy_name ?? r.name)).length,
+    () =>
+      rules.filter(
+        (r) =>
+          r.mode !== "record" &&
+          effectiveNames.has(r.proxy_name ?? r.name),
+      ).length,
     [rules, effectiveNames],
   );
 
@@ -720,9 +736,13 @@ function RulesSection() {
   const longestEndpoint = useMemo(() => {
     let best = "";
     for (const r of rules) {
+      const isDomainRule = r.type === "http" || r.type === "https";
       const host = r.public_host || fallbackHost;
-      if (!host) continue;
-      const text = endpoint(host, r.remote_port);
+      const text = isDomainRule
+        ? r.public_url || ""
+        : host
+          ? endpoint(host, r.remote_port)
+          : "";
       if (text.length > best.length) best = text;
     }
     return best;
@@ -789,7 +809,8 @@ function RulesSection() {
   }
 
   function nextName(): string {
-    const used = new Set(rules.map((r) => r.name));
+    /* 默认名避开全部规则（包括隐藏的仅登记规则），免得后端按重名拒绝 */
+    const used = new Set(allRules.map((r) => r.name));
     for (let i = 1; i <= 999; i += 1) {
       const candidate = `tunnel-${i}`;
       if (!used.has(candidate)) return candidate;
@@ -900,7 +921,11 @@ function RulesSection() {
       ) : null}
 
       {/* 异常状态合并成一条通栏提醒区：各自单独成块会把规则列表推得太远 */}
-      {!hasPublicHost || servers.length === 0 || dupNames.length > 0 || staleCount > 0 ? (
+      {!hasPublicHost ||
+      missingHttpUrl ||
+      servers.length === 0 ||
+      dupNames.length > 0 ||
+      staleCount > 0 ? (
         <div className="frp-notices">
           {servers.length === 0 ? (
             <Notice tone="warning" title={t('frp.noServersTitle')}>
@@ -912,6 +937,13 @@ function RulesSection() {
               {isAdmin
                 ? t('frp.publicNotConfiguredAdmin')
                 : t('frp.publicNotConfiguredUser')}
+            </Notice>
+          ) : null}
+          {missingHttpUrl ? (
+            <Notice tone="info" title={t('frp.httpVhostMissingTitle')}>
+              {isAdmin
+                ? t('frp.httpVhostMissingAdmin')
+                : t('frp.httpVhostMissingUser')}
             </Notice>
           ) : null}
           {dupNames.length > 0 ? (
@@ -1000,6 +1032,12 @@ function RulesSection() {
                   portMax={policy?.remote_port_max}
                   canManageRow={canManage && (isAdmin || r.username === ownUsername)}
                   isEffective={effectiveNames.has(r.proxy_name ?? r.name)}
+                  onEdit={(mode) =>
+                    setEditing({
+                      rule: r,
+                      initialMode: mode ?? (r.mode === 'record' ? 'record' : 'takeover'),
+                    })
+                  }
                   onUpdate={async (patch) => {
                     try {
                       await update(r.id, { ...patch, server_id: patch.server_id || r.server_id });
@@ -1058,14 +1096,62 @@ function RulesSection() {
         </>
       )}
 
-      <RuleDialog
+      <FrpRuleDialog
         open={creating}
         initialName={nextName()}
         servers={servers}
         policy={policy}
+        allowRecordOnly={false}
         onClose={() => setCreating(false)}
         onSave={async (payload) => {
           await create(payload);
+          void qc.invalidateQueries({ queryKey: ["frp"] });
+        }}
+      />
+      <FrpRuleDialog
+        open={editing !== null}
+        initialValues={
+          editing
+            ? {
+                mode: editing.rule.mode === 'record' ? 'record' : 'takeover',
+                name: editing.rule.name,
+                type: editing.rule.type || 'tcp',
+                source_proxy: editing.rule.source_proxy ?? '',
+                local_ip: editing.rule.local_ip ?? '',
+                local_port: editing.rule.local_port || undefined,
+                remote_port: editing.rule.remote_port || undefined,
+                custom_domains: editing.rule.custom_domains ?? [],
+                subdomain: editing.rule.subdomain ?? undefined,
+                server_id: editing.rule.server_id,
+              }
+            : undefined
+        }
+        initialMode={editing?.initialMode}
+        excludeRuleId={editing?.rule.id}
+        servers={servers}
+        policy={policy}
+        allowRecordOnly={false}
+        title={t('frp.editRuleTitle')}
+        submitLabel={t('frp.editSubmit')}
+        successTitle={t('frp.editSuccess')}
+        successDetail={t('frp.editSuccessDetail')}
+        submitErrorTitle={t('frp.saveFailed')}
+        onClose={() => setEditing(null)}
+        onSave={async (payload) => {
+          if (!editing) return;
+          const patch: FrpRulePatch = {
+            name: payload.name,
+            mode: payload.mode,
+            type: payload.type,
+            source_proxy: payload.source_proxy,
+            local_ip: payload.local_ip,
+            local_port: payload.local_port ?? null,
+            remote_port: payload.remote_port ?? null,
+            custom_domains: payload.custom_domains ?? [],
+            subdomain: payload.subdomain ?? null,
+            server_id: payload.server_id || editing.rule.server_id,
+          };
+          await update(editing.rule.id, patch);
           void qc.invalidateQueries({ queryKey: ["frp"] });
         }}
       />
@@ -1289,448 +1375,6 @@ function PortRangeEditor({ policy }: { policy: FrpPolicy }) {
   );
 }
 
-/* ---------------------------------------------------------------------------
-   前端侧的轻量校验（权威判定在后端：归属要查 PVE、白名单是管理员配置）
-   --------------------------------------------------------------------------- */
-function isIpLiteral(value: string): boolean {
-  const text = value.trim().replace(/^\[/, "").replace(/\]$/, "");
-  if (!text) return false;
-  if (text.includes(":")) {
-    // IPv6 只做「字符合法 + 至少两段」的粗判，具体由后端 ipaddress 校验
-    return /^[0-9A-Fa-f:.]+$/.test(text) && text.split(":").length >= 3;
-  }
-  return text.split(".").length === 4 && text.split(".").every(
-    (part) => /^\d{1,3}$/.test(part) && Number(part) <= 255,
-  );
-}
-
-function ipv4ToInt(ip: string): number | null {
-  const parts = ip.trim().split(".");
-  if (parts.length !== 4) return null;
-  let value = 0;
-  for (const part of parts) {
-    if (!/^\d{1,3}$/.test(part)) return null;
-    const octet = Number(part);
-    if (octet > 255) return null;
-    value = value * 256 + octet;
-  }
-  return value;
-}
-
-/** ``cidr`` 是否覆盖 ``ip``（只处理 IPv4；其余交给后端判定）。 */
-function cidrContains(cidr: string, ip: string): boolean {
-  const [base, bitsRaw] = cidr.trim().split("/");
-  const target = ipv4ToInt(ip);
-  const network = ipv4ToInt(base);
-  if (target === null || network === null) return false;
-  const bits = bitsRaw === undefined || bitsRaw === "" ? 32 : Number(bitsRaw);
-  if (!Number.isInteger(bits) || bits < 0 || bits > 32) return false;
-  if (bits === 0) return true;
-  const mask = bits === 32 ? 0xffffffff : (0xffffffff << (32 - bits)) >>> 0;
-  return ((target & mask) >>> 0) === ((network & mask) >>> 0);
-}
-
-/* ---------------------------------------------------------------------------
-   新建规则弹窗：填完再保存
-   —— 原先是「点一下就落库一条空规则」，随后每次失焦又各触发一次 frpc 重启，
-   既容易卡顿，也会把没填完的规则写进配置。
-   --------------------------------------------------------------------------- */
-function RuleDialog({
-  open,
-  initialName,
-  servers,
-  policy,
-  onClose,
-  onSave,
-}: {
-  open: boolean;
-  initialName: string;
-  /** 已配置的服务端；规则必须从中选一个 */
-  servers: FrpServer[];
-  policy?: FrpPolicy;
-  onClose: () => void;
-  onSave: (payload: FrpRuleInput) => Promise<void>;
-}) {
-  const t = useT();
-  const toast = useToast();
-  const [form, setForm] = useState<FrpRuleInput>({
-    ...EMPTY_RULE,
-    name: initialName,
-    server_id: "",
-  });
-  const [errors, setErrors] = useState<Record<string, string>>({});
-  const [busy, setBusy] = useState(false);
-  const formRef = useRef<HTMLFormElement>(null);
-
-  /* 端口占用按「选中的服务端」算：不同 frps 的公网端口互不冲突。 */
-  const serverId = form.server_id ?? "";
-  const scopedPolicyQuery = useQuery({
-    queryKey: ["frp", "policy", "server", serverId],
-    queryFn: () => frpApi.policy({ serverId }),
-    enabled: open && Boolean(serverId),
-    staleTime: 60_000,
-  });
-  const portPolicy = scopedPolicyQuery.data ?? policy;
-
-  /* 普通用户的目标只能从「自己名下的虚机 / 容器 + 管理员授权给他的地址」里
-     选：下拉的选项就是 /api/frp/policy 的 targets / granted，后端用同一份清单
-     判定 —— 界面上根本没有「填一个别人的 IP 试试」这条路。只有放行过网段时，
-     才多给一个手动输入的入口（输入后仍然按网段校验）。 */
-  const restricted = policy?.restricted ?? false;
-  /* 管理员的可选目标要逐条连接读 PVE（离线连接会一直等到超时），所以不跟页面
-     一起拉：只在弹窗打开时单独请求一次。普通用户那份随 policy 一起到 —— 他们
-     名下没有归属机器时后端根本不会碰 PVE，很便宜。 */
-  const targetsQuery = useQuery({
-    queryKey: ["frp", "policy", "targets", serverId],
-    queryFn: () => frpApi.policy({ withTargets: true, serverId }),
-    enabled: open && !restricted,
-    staleTime: 60_000,
-  });
-  const targets = restricted
-    ? policy?.targets ?? []
-    : targetsQuery.data?.targets ?? [];
-  /* 读 PVE 失败（连接不通等）：下拉里只剩「自定义」，得说清为什么 */
-  const targetsError = restricted ? "" : targetsQuery.data?.own_ips_error ?? "";
-  const targetsLoading = !restricted && targetsQuery.isLoading;
-  const granted = policy?.granted ?? [];
-  const grantedIps = granted.filter((item) => !item.includes('/'));
-  const grantedCidrs = granted.filter((item) => item.includes('/'));
-  const manualCidrs = [...(policy?.allow_cidrs ?? []), ...grantedCidrs];
-  const allowManual = restricted && manualCidrs.length > 0;
-  /* 下拉的候选：虚机 / 容器（带主机名、VMID）+ 管理员单独放行的 IP（没有主机名，
-     只标一句「管理员授权」）。两种都支持按主机名 / IP / VMID 搜索。 */
-  const choices = useMemo<TargetChoice[]>(() => {
-    const guests: TargetChoice[] = targets.map((item) => ({
-      ip: item.ip,
-      name: item.name,
-      vmid: item.vmid,
-      node: item.node,
-      type: item.type,
-    }));
-    const grantedOnly: TargetChoice[] = grantedIps
-      .filter((ip) => !targets.some((item) => item.ip === ip))
-      .map((ip) => ({ ip, note: t('frp.targetGrantedName') }));
-    return [...guests, ...grantedOnly];
-  }, [targets, grantedIps, t]);
-  const [manual, setManual] = useState(false);
-  const noTarget = restricted && choices.length === 0 && !allowManual;
-
-  /* 策略与默认名每秒都在轮询 / 重算，如果它们进了依赖，弹窗开着的时候也会
-     把用户正在填的内容冲掉。只在「打开」这一刻取一次初值。 */
-  const policyRef = useRef(policy);
-  policyRef.current = policy;
-  const serversRef = useRef(servers);
-  serversRef.current = servers;
-  const initialNameRef = useRef(initialName);
-  initialNameRef.current = initialName;
-
-  useEffect(() => {
-    if (!open) return;
-    const current = policyRef.current;
-    const candidates = current?.targets ?? [];
-    const firstGranted = (current?.granted ?? []).find(
-      (item) => !item.includes('/'),
-    );
-    setForm({
-      ...EMPTY_RULE,
-      name: initialNameRef.current,
-      /* 默认选第一台：用户不必为了「随便连哪台」先做一次选择 */
-      server_id: serversRef.current[0]?.id ?? "",
-      /* 普通用户只有「自己名下」这一小组地址，直接选中第一个省一次点击；
-         管理员面对的是全平台清单（见 /api/frp/policy 的 targets），预选第一个
-         等于替他把公网端口指向一台随机的机器 —— 留空让他自己选。 */
-      local_ip: current?.restricted ? candidates[0]?.ip ?? firstGranted ?? "" : "",
-      remote_port: current?.default_remote_port ?? EMPTY_RULE.remote_port,
-    });
-    setManual(false);
-    setErrors({});
-    setBusy(false);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [open]);
-
-  function patch<K extends keyof FrpRuleInput>(key: K, value: FrpRuleInput[K]) {
-    setForm((prev) => ({ ...prev, [key]: value }));
-    /* 字段一改就把它的旧报错撤掉：报错挂着不走，用户会以为「改了也没用」 */
-    const field = key as string;
-    setErrors((prev) => {
-      if (!prev[field]) return prev;
-      const next = { ...prev };
-      delete next[field];
-      return next;
-    });
-  }
-
-  function validate(): boolean {
-    const next: Record<string, string> = {};
-    if (!serverId) next.server_id = t('frp.serverRequired');
-    const name = form.name.trim();
-    if (!name) next.name = t('frp.ruleNameRequired');
-    else if (!/^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/.test(name))
-      next.name = t('frp.ruleNameInvalid');
-
-    const localIp = (form.local_ip ?? "").trim();
-    if (!localIp) {
-      next.local_ip = t('frp.localIpRequired');
-    } else if (!isIpLiteral(localIp)) {
-      next.local_ip = t('frp.localIpInvalid');
-    } else if (restricted) {
-      /* 后端才是权威（归属 / 白名单要查 PVE），这里先按同一份候选拦一遍：
-         下拉本来选不出别人的地址，只有「手动输入」那条路需要这一层。 */
-      const own =
-        targets.some((item) => item.ip === localIp) || grantedIps.includes(localIp);
-      const allowed =
-        manual && manualCidrs.some((cidr) => cidrContains(cidr, localIp));
-      if (!own && !allowed) next.local_ip = t('frp.localIpNotAllowed');
-    }
-
-    if (!(form.local_port > 0 && form.local_port <= 65535))
-      next.local_port = t('frp.portRange');
-
-    const min = portPolicy?.remote_port_min ?? 40000;
-    const max = portPolicy?.remote_port_max ?? 50000;
-    if (!(form.remote_port >= min && form.remote_port <= max)) {
-      next.remote_port = t('frp.policyPortRange', { min, max });
-    } else if (portPolicy?.forbidden_ports.includes(form.remote_port)) {
-      next.remote_port = t('frp.policyForbiddenPort', { port: form.remote_port });
-    } else if (portPolicy?.used_remote_ports.includes(form.remote_port)) {
-      next.remote_port = t('frp.policyPortInUse', { port: form.remote_port });
-    }
-
-    setErrors(next);
-    /* 报错在弹窗里可能落在折叠区之外、也可能在下方：把焦点送到第一个
-       标红的字段，键盘和读屏用户不用自己一路 Tab 去找 */
-    if (Object.keys(next).length > 0) {
-      window.setTimeout(() => {
-        formRef.current
-          ?.querySelector<HTMLElement>('[aria-invalid="true"]')
-          ?.focus();
-      }, 0);
-    }
-    return Object.keys(next).length === 0;
-  }
-
-  async function submit() {
-    /* 回车可能连按：请求在飞的时候再提交一次，会多建一条同名规则 */
-    if (busy) return;
-    if (!validate()) return;
-    setBusy(true);
-    try {
-      await onSave({ ...form, name: form.name.trim() });
-      toast.success(t('frp.ruleCreated'), t('frp.ruleCreatedDetail'));
-      onClose();
-    } catch (err) {
-      toast.error(t('frp.createFailed'), errorMessage(err));
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  return (
-    <Modal
-      open={open}
-      onClose={onClose}
-      title={t('frp.dialogTitle')}
-      description={t('frp.dialogDesc')}
-      footer={
-        <>
-          <Button variant="ghost" onClick={onClose} disabled={busy}>
-            {t('common.cancel')}
-          </Button>
-          <Button
-            variant="primary"
-            icon={<IconCheck size={14} />}
-            loading={busy}
-            /* 没有任何可指向的目标时，保存按钮直接不可用 —— 让用户先看到
-               「去准备虚机 / 找管理员」这句，而不是点一下吃一个 403。 */
-            disabled={noTarget || servers.length === 0}
-            onClick={() => void submit()}
-          >
-            {t('common.save')}
-          </Button>
-        </>
-      }
-    >
-      {/* .modal-body 本身不带子元素间距（见 components.css 的说明），
-          这个弹窗叠了多个字段 + 提示条，统一在这里隔开 —— 否则上一个字段的
-          说明文字会和下一个字段的标签粘在一起，整张表看着又挤又密。 */}
-      <form
-        ref={formRef}
-        className="flex flex-col gap-16"
-        /* 手动校验：沿用组件自己的错误文案，不让浏览器弹原生气泡 */
-        noValidate
-        onSubmit={(event) => {
-          event.preventDefault();
-          void submit();
-        }}
-      >
-      <Select
-        label={t('frp.fieldServer')}
-        required
-        value={serverId}
-        options={servers.map((server) => ({
-          value: server.id,
-          label: `${server.name}（${server.server_addr}:${server.server_port}）`,
-        }))}
-        placeholder={t('frp.serverSelectPlaceholder')}
-        error={errors.server_id}
-        hint={t('frp.serverSelectHint')}
-        onChange={(event) => patch("server_id", event.target.value)}
-      />
-      <Input
-        label={t('frp.fieldRuleName')}
-        required
-        value={form.name}
-        error={errors.name}
-        hint={t('frp.ruleNameHint')}
-        onChange={(e) => patch("name", e.target.value)}
-      />
-      {restricted ? (
-        <>
-          {/* 普通用户：目标只能从自己名下虚机 / 容器的地址里选。选项由后端按
-              归属 + PVE 实况算出（/api/frp/policy 的 targets），不是前端自己
-              拼的列表 —— 列表和判定永远一致。机器多了就在框里搜（主机名 / IP /
-              VMID），规则见 utils/targetSearch.ts。 */}
-          <TargetSelect
-            label={t('frp.fieldLocalIp')}
-            required
-            choices={choices}
-            value={manual ? '' : form.local_ip}
-            manual={manual}
-            manualLabel={t('frp.targetManualOption')}
-            onSelect={(choice) => {
-              setManual(false);
-              patch('local_ip', choice.ip);
-            }}
-            onManual={
-              allowManual
-                ? (text) => {
-                    setManual(true);
-                    patch('local_ip', text);
-                  }
-                : undefined
-            }
-            disabled={noTarget}
-            placeholder={
-              noTarget
-                ? t('frp.targetSelectEmpty')
-                : t('frp.targetSearchPlaceholder')
-            }
-            error={manual ? undefined : errors.local_ip}
-            hint={
-              noTarget
-                ? undefined
-                : allowManual
-                  ? t('frp.targetSelectHintManual', {
-                      cidrs: manualCidrs.join('、'),
-                    })
-                  : t('frp.targetSelectHint', { n: choices.length })
-            }
-          />
-          {manual ? (
-            <Input
-              label={t('frp.fieldLocalIpManual')}
-              className="mono"
-              required
-              autoFocus
-              placeholder={t('frp.localIpPlaceholder')}
-              value={form.local_ip}
-              error={manual ? errors.local_ip : undefined}
-              hint={t('frp.policyAllowCidrs', { cidrs: manualCidrs.join('、') })}
-              onChange={(e) => patch('local_ip', e.target.value)}
-            />
-          ) : null}
-          {noTarget ? (
-            <Notice tone="warning" title={t('frp.policyNoTargetTitle')}>
-              {t('frp.policyNoTargetBody')}
-            </Notice>
-          ) : null}
-        </>
-      ) : (
-        <>
-          {/* 管理员不受目标白名单限制，所以这个选择器只是「预设地址」的快捷入口 ——
-              候选是 /api/frp/policy 的 targets（全部虚机 / 容器的地址，与普通用户
-              那份同一套生成逻辑），列表末尾单独一行切到「自定义 IP」手动填写。
-              默认不预选：这份清单是全平台的，预选第一个等于替他把公网端口指向
-              一台随机的机器，让他自己选（或切到自定义）。 */}
-          <TargetSelect
-            label={t('frp.fieldLocalIp')}
-            required
-            choices={choices}
-            value={manual ? '' : form.local_ip}
-            manual={manual}
-            manualLabel={t('frp.targetManualOptionAdmin')}
-            onSelect={(choice) => {
-              setManual(false);
-              patch('local_ip', choice.ip);
-            }}
-            onManual={(text) => {
-              setManual(true);
-              patch('local_ip', text);
-            }}
-            loading={targetsLoading}
-            placeholder={t('frp.targetSearchPlaceholder')}
-            error={manual ? undefined : errors.local_ip}
-            hint={
-              manual
-                ? undefined
-                : targetsLoading
-                  ? t('frp.targetSelectLoading')
-                  : targetsError
-                    ? t('frp.policyTargetLookupFailed', { error: targetsError })
-                    : choices.length > 0
-                      ? t('frp.targetSelectHintAdmin', { n: choices.length })
-                      : t('frp.targetSelectAdminNoPreset')
-            }
-          />
-          {manual ? (
-            <Input
-              label={t('frp.fieldLocalIpManualAdmin')}
-              className="mono"
-              required
-              autoFocus
-              placeholder={t('frp.localIpPlaceholder')}
-              value={form.local_ip}
-              error={manual ? errors.local_ip : undefined}
-              hint={t('frp.localIpHint')}
-              onChange={(e) => patch('local_ip', e.target.value)}
-            />
-          ) : null}
-        </>
-      )}
-      <div className="form-grid-2">
-        <Input
-          label={t('frp.fieldLocalPort')}
-          type="number"
-          inputMode="numeric"
-          min={1}
-          max={65535}
-          value={String(form.local_port || "")}
-          error={errors.local_port}
-          onChange={(e) => patch("local_port", Number(e.target.value))}
-        />
-        <Input
-          label={t('frp.fieldRemotePort')}
-          type="number"
-          inputMode="numeric"
-          min={portPolicy?.remote_port_min ?? 40000}
-          max={portPolicy?.remote_port_max ?? 50000}
-          value={String(form.remote_port || "")}
-          error={errors.remote_port}
-          hint={t('frp.remotePortHint', {
-            min: portPolicy?.remote_port_min ?? 40000,
-            max: portPolicy?.remote_port_max ?? 50000,
-          })}
-          onChange={(e) => patch("remote_port", Number(e.target.value))}
-        />
-      </div>
-      {/* 隐含提交按钮：没有它，输入框里按回车不一定会触发表单提交。
-          sr-only 不占视觉位置，tabIndex=-1 避免多一个看不见的 Tab 停留点 */}
-      <button type="submit" className="sr-only" tabIndex={-1} aria-hidden="true" />
-      </form>
-    </Modal>
-  );
-}
-
 function RuleRow({
   rule,
   showOwner,
@@ -1741,6 +1385,7 @@ function RuleRow({
   portMax,
   canManageRow,
   isEffective,
+  onEdit,
   onUpdate,
   onSetEnabled,
   onDelete,
@@ -1759,6 +1404,8 @@ function RuleRow({
   portMax?: number;
   canManageRow: boolean;
   isEffective: boolean;
+  /** 打开编辑弹窗（修改类型 / 域名 / 接管方式，或仅登记规则切换为面板接管） */
+  onEdit: (mode?: FrpRuleMode) => void;
   onUpdate: (patch: FrpRulePatch) => Promise<void>;
   /** 设置启用状态（false = 暂停，true = 恢复）；只改 enabled 一个字段 */
   onSetEnabled: (enabled: boolean) => Promise<void>;
@@ -1780,6 +1427,8 @@ function RuleRow({
      enabled 是用户自己的意图。旧规则没有这个字段，读出来按启用处理。 */
   const enabled = rule.enabled !== false;
   const paused = !enabled;
+  /* 仅登记规则：不进入 frpc 配置，行内只读，修改 / 切换接管方式走编辑弹窗 */
+  const recordOnly = rule.mode === 'record';
 
   /* 这条规则连往的那台 frps 的 frpc 是否在跑：行里「已生效 / 未应用」讲的是
      规则自己，服务端停着时隧道根本不通，多台时很容易看漏，所以单独标出来。
@@ -1796,9 +1445,16 @@ function RuleRow({
   }, [
     rule.id,
     rule.name,
+    rule.mode,
+    rule.type,
+    rule.source_proxy,
     rule.local_ip,
     rule.local_port,
     rule.remote_port,
+    rule.custom_domains?.join(','),
+    rule.subdomain,
+    rule.domains?.join(','),
+    rule.public_url,
     rule.server_id,
     /* 暂停 / 恢复也会从别处（管理员、另一个标签页）改到这一行；
        不跟着同步的话草稿会瞬间变成「未保存」 */
@@ -1810,9 +1466,20 @@ function RuleRow({
      错误文案直接说清是哪个字段的问题。 */
   function validateDraft(): string | null {
     if (!draft.name.trim()) return t('frp.ruleNameRequired');
+    if (recordOnly) return null;
     if (!isIpLiteral(draft.local_ip.trim())) return t('frp.localIpInvalid');
     if (!(draft.local_port >= 1 && draft.local_port <= 65535)) {
       return t('frp.portRange');
+    }
+    if (draft.type === 'http' || draft.type === 'https') {
+      if (
+        !(draft.domains?.length ?? 0) &&
+        !(draft.custom_domains?.length ?? 0) &&
+        !draft.subdomain
+      ) {
+        return t('frp.customDomainsRequired');
+      }
+      return null;
     }
     const min = portMin ?? 40000;
     const max = portMax ?? 50000;
@@ -1836,9 +1503,12 @@ function RuleRow({
     try {
       await onUpdate({
         name: draft.name,
+        type: draft.type,
         local_ip: draft.local_ip,
         local_port: draft.local_port,
         remote_port: draft.remote_port,
+        custom_domains: draft.custom_domains ?? [],
+        subdomain: draft.subdomain ?? null,
         server_id: draft.server_id || rule.server_id,
       });
     } catch (err) {
@@ -1892,7 +1562,8 @@ function RuleRow({
   async function copyEndpoint() {
     /* 走 copyText 而不是 navigator.clipboard：面板常以 http://<内网 IP> 部署，
        那种上下文里 clipboard API 不存在，直接用会永远「复制失败」 */
-    const ok = await copyText(endpoint(publicHost, draft.remote_port));
+    if (!publicEndpoint) return;
+    const ok = await copyText(publicEndpoint);
     if (!ok) {
       toast.error(t('common.copyFailed'), t('common.clipboardDenied'));
       return;
@@ -1905,25 +1576,44 @@ function RuleRow({
   /* 节点被管理员收回后规则暂停：除了删除，其余字段都不再可改 —— 改完也仍然
      不会生效，让人白填一遍表单。 */
   const accessBlocked = rule.stale_kind === 'access';
-  const locked = !canManageRow || busy || accessBlocked;
-  const publicEndpoint = publicHost ? endpoint(publicHost, draft.remote_port) : '';
+  const locked = !canManageRow || busy || accessBlocked || recordOnly;
+  const isDomainRule = draft.type === 'http' || draft.type === 'https';
+  const publicEndpoint = isDomainRule
+    ? draft.public_url || ''
+    : publicHost && draft.remote_port > 0
+      ? endpoint(publicHost, draft.remote_port)
+      : '';
+  const domainLabel = (
+    draft.domains && draft.domains.length > 0
+      ? draft.domains
+      : [
+          ...(draft.custom_domains ?? []),
+          draft.subdomain ? draft.subdomain : '',
+        ].filter(Boolean)
+  ).join(', ');
+  const recordProxy =
+    rule.source_proxy || rule.proxy_name || `${rule.username}_${rule.name}`;
   /* 管理员替别人暂停时把操作者说出来；自己停的自己知道，不再重复一遍 */
   const pausedByOther =
     paused && Boolean(rule.paused_by) && rule.paused_by !== rule.username;
-  /* 状态灯优先级：失效（系统排除）→ 暂停（用户主动）→ 已生效 / 未应用 */
+  /* 状态灯优先级：失效（系统排除）→ 暂停（用户主动）→ 仅登记 → 已生效 / 未应用 */
   const indicator = rule.stale
     ? 'is-stale'
     : paused
       ? 'is-paused'
-      : isEffective
-        ? 'is-on'
-        : 'is-off';
+      : recordOnly
+        ? 'is-record'
+        : isEffective
+          ? 'is-on'
+          : 'is-off';
 
   return (
     <div
       className={`frp-rule${rule.stale ? ' is-stale' : ''}${
         paused ? ' is-paused' : ''
-      }${isDirty ? ' is-dirty' : ''}${toggling ? ' is-toggling' : ''}`}
+      }${recordOnly ? ' is-record' : ''}${
+        isDirty ? ' is-dirty' : ''
+      }${toggling ? ' is-toggling' : ''}`}
       role="listitem"
       aria-busy={toggling || undefined}
     >
@@ -1952,9 +1642,34 @@ function RuleRow({
                 </span>
               </>
             ) : null}
+            {recordOnly ? (
+              <>
+                <span className="frp-pill">{rule.type.toUpperCase()}</span>
+                <code
+                  className="frp-record-proxy"
+                  title={t('frp.recordProxyName')}
+                >
+                  {recordProxy}
+                </code>
+                <span className="frp-rule-sep" aria-hidden="true">
+                  ·
+                </span>
+              </>
+            ) : isDomainRule ? (
+              <>
+                <span className="frp-pill">{draft.type.toUpperCase()}</span>
+                <code className="frp-record-proxy" title={domainLabel}>
+                  {domainLabel || '—'}
+                </code>
+                <span className="frp-rule-sep" aria-hidden="true">
+                  ·
+                </span>
+              </>
+            ) : null}
             <div className="frp-rule-status">
               {/* 失效优先于「暂停 / 已生效 / 未应用」：它不是「还没应用」，
-                  而是被系统主动排除；暂停则叠加显示，两种原因各自看得见 */}
+                  而是被系统主动排除；暂停则叠加显示，两种原因各自看得见。
+                  仅登记规则不进入 frpc 配置，不显示「未应用」，单独标「仅登记」。 */}
               {rule.stale ? (
                 <>
                   <span className="frp-tag is-warning">
@@ -1967,11 +1682,30 @@ function RuleRow({
                       {t('frp.pausedBadge')}
                     </span>
                   ) : null}
+                  {recordOnly ? (
+                    <span className="frp-tag is-record" title={t('frp.recordBadgeTitle')}>
+                      <span className="frp-dot" aria-hidden="true" />
+                      {t('frp.modeRecordBadge')}
+                    </span>
+                  ) : null}
                 </>
               ) : paused ? (
-                <span className="frp-tag is-paused" title={t('frp.pausedNote')}>
+                <>
+                  <span className="frp-tag is-paused" title={t('frp.pausedNote')}>
+                    <span className="frp-dot" aria-hidden="true" />
+                    {t('frp.pausedBadge')}
+                  </span>
+                  {recordOnly ? (
+                    <span className="frp-tag is-record" title={t('frp.recordBadgeTitle')}>
+                      <span className="frp-dot" aria-hidden="true" />
+                      {t('frp.modeRecordBadge')}
+                    </span>
+                  ) : null}
+                </>
+              ) : recordOnly ? (
+                <span className="frp-tag is-record" title={t('frp.recordBadgeTitle')}>
                   <span className="frp-dot" aria-hidden="true" />
-                  {t('frp.pausedBadge')}
+                  {t('frp.modeRecordBadge')}
                 </span>
               ) : (
                 <span className={`frp-tag${isEffective ? ' is-success' : ' is-muted'}`}>
@@ -1988,9 +1722,54 @@ function RuleRow({
           </div>
         </div>
         <div className="frp-rule-actions">
+          {/* 仅登记规则：提供「改为面板接管」与编辑入口；接管规则直接在行内改 */}
+          {canManageRow && recordOnly ? (
+            <>
+              <Button
+                variant="ghost"
+                size="sm"
+                className="frp-switch-btn"
+                icon={<IconEdit size={14} />}
+                disabled={busy}
+                title={t('frp.switchToTakeoverAria', { name: rule.name })}
+                aria-label={t('frp.switchToTakeoverAria', { name: rule.name })}
+                onClick={() => onEdit('takeover')}
+              >
+                {t('frp.switchToTakeover')}
+              </Button>
+              <Button
+                variant="ghost"
+                size="sm"
+                className="frp-action-btn is-edit"
+                icon={<IconEdit size={14} />}
+                disabled={busy}
+                title={t('frp.editRuleAria', { name: rule.name })}
+                aria-label={t('frp.editRuleAria', { name: rule.name })}
+                onClick={() => onEdit()}
+              >
+                {t('frp.editRuleAction')}
+              </Button>
+            </>
+          ) : null}
+          {/* 接管规则的编辑入口：可在弹窗里修改类型（如 TCP 改为 HTTP / HTTPS）、
+              域名、目标与端口；行内仍保留常用字段的直接编辑 */}
+          {canManageRow && !recordOnly ? (
+            <Button
+              variant="ghost"
+              size="sm"
+              className="frp-action-btn is-edit"
+              icon={<IconEdit size={14} />}
+              disabled={busy}
+              title={t('frp.editRuleAria', { name: rule.name })}
+              aria-label={t('frp.editRuleAria', { name: rule.name })}
+              onClick={() => onEdit()}
+            >
+              {t('frp.editRuleAction')}
+            </Button>
+          ) : null}
           {/* 暂停 / 恢复：只改 enabled，不提交行内草稿。草稿未保存时禁用，
-              避免用户以为暂停了屏幕上改过的版本 */}
-          {canManageRow ? (
+              避免用户以为暂停了屏幕上改过的版本。仅登记规则不在 frpc 里，不提供暂停 */}
+          {canManageRow && !recordOnly ? (
             <span
               className="frp-toggle-wrap"
               /* 禁用按钮本身收不到鼠标事件，提示挂在包一层的 span 上 */
@@ -2005,7 +1784,7 @@ function RuleRow({
               <Button
                 variant="ghost"
                 size="sm"
-                className={`frp-toggle-btn ${paused ? 'is-resume' : 'is-pause'}${
+                className={`frp-action-btn frp-toggle-btn ${paused ? 'is-resume' : 'is-pause'}${
                   toggling ? ' is-pending' : ''
                 }`}
                 icon={
@@ -2014,7 +1793,7 @@ function RuleRow({
                     className={`frp-toggle-icon${toggledOnce ? ' is-animated' : ''}`}
                     aria-hidden="true"
                   >
-                    {paused ? <IconPlay size={13} /> : <IconPause size={13} />}
+                    {paused ? <IconPlay size={14} /> : <IconPause size={14} />}
                   </span>
                 }
                 loading={toggling}
@@ -2048,14 +1827,18 @@ function RuleRow({
               </IconButton>
             </>
           ) : (
-            <IconButton
-              label={t('frp.deleteRule', { name: rule.name })}
-              variant="danger"
+            <Button
+              variant="ghost"
+              size="sm"
+              className="frp-action-btn is-danger"
+              icon={<IconTrash size={14} />}
               disabled={busy}
+              title={t('frp.deleteRule', { name: rule.name })}
+              aria-label={t('frp.deleteRule', { name: rule.name })}
               onClick={() => void remove()}
             >
-              <IconTrash size={15} />
-            </IconButton>
+              {t('common.delete')}
+            </Button>
           )}
         </div>
       </div>
@@ -2063,7 +1846,7 @@ function RuleRow({
       <div className="frp-rule-flow">
         <div className="frp-flow-group is-server">
           <span className="frp-flow-label">{t('frp.colServer')}</span>
-          {canManageRow && !accessBlocked && serverOptions.length > 0 ? (
+          {canManageRow && !accessBlocked && !recordOnly && serverOptions.length > 0 ? (
             <Select
               aria-label={t('frp.colServer')}
               className="frp-flow-select"
@@ -2099,6 +1882,8 @@ function RuleRow({
               value={draft.local_ip}
               disabled={locked}
               aria-label={t('frp.colLocalIp')}
+              placeholder={recordOnly ? '—' : undefined}
+              title={recordOnly ? t('frp.recordRuleReadonlyHint') : undefined}
               autoComplete="off"
               spellCheck={false}
               onKeyDown={onCellKeyDown}
@@ -2116,6 +1901,8 @@ function RuleRow({
               value={draft.local_port || ""}
               disabled={locked}
               aria-label={t('frp.colLocalPort')}
+              placeholder={recordOnly ? '—' : undefined}
+              title={recordOnly ? t('frp.recordRuleReadonlyHint') : undefined}
               onKeyDown={onCellKeyDown}
               onChange={(e) => setDraft({ ...draft, local_port: Number(e.target.value) })}
             />
@@ -2124,27 +1911,50 @@ function RuleRow({
 
         <div className="frp-flow-group is-port is-remote">
           <span className="frp-flow-label">{t('frp.colRemotePort')}</span>
-          <input
-            className="frp-inline is-port"
-            type="number"
-            inputMode="numeric"
-            min={portMin ?? 40000}
-            max={portMax ?? 50000}
-            value={draft.remote_port || ""}
-            disabled={locked}
-            aria-label={t('frp.colRemotePort')}
-            title={t('frp.remotePortHint', {
-              min: portMin ?? 40000,
-              max: portMax ?? 50000,
-            })}
-            onKeyDown={onCellKeyDown}
-            onChange={(e) => setDraft({ ...draft, remote_port: Number(e.target.value) })}
-          />
+          {isDomainRule && !recordOnly ? (
+            <span
+              className="frp-cell-muted"
+              title={t('frp.httpNoRemotePort')}
+            >
+              —
+            </span>
+          ) : (
+            <input
+              className="frp-inline is-port"
+              type="number"
+              inputMode="numeric"
+              min={recordOnly ? 1 : portMin ?? 40000}
+              max={recordOnly ? 65535 : portMax ?? 50000}
+              value={draft.remote_port || ""}
+              disabled={locked}
+              aria-label={t('frp.colRemotePort')}
+              placeholder={recordOnly ? '—' : undefined}
+              title={
+                recordOnly
+                  ? t('frp.recordRuleReadonlyHint')
+                  : t('frp.remotePortHint', {
+                      min: portMin ?? 40000,
+                      max: portMax ?? 50000,
+                    })
+              }
+              onKeyDown={onCellKeyDown}
+              onChange={(e) =>
+                setDraft({ ...draft, remote_port: Number(e.target.value) })
+              }
+            />
+          )}
         </div>
 
         <div className="frp-flow-group is-public">
           <span className="frp-flow-label">{t('frp.colPublic')}</span>
-          {publicHost ? (
+          {recordOnly ? (
+            <span
+              className="frp-cell-muted"
+              title={t('frp.modeRecordNote')}
+            >
+              {t('frp.recordPublicNotManaged')}
+            </span>
+          ) : publicEndpoint ? (
             <div className="frp-copy">
               {/* 地址在窄屏会被省略号截断：完整地址挂 title，且双击即可复制 */}
               <span
@@ -2162,7 +1972,11 @@ function RuleRow({
               </IconButton>
             </div>
           ) : (
-            <span className="frp-cell-muted">{t('frp.publicUnknown')}</span>
+            <span className="frp-cell-muted">
+              {isDomainRule
+                ? t('frp.publicUrlUnconfigured')
+                : t('frp.publicUnknown')}
+            </span>
           )}
         </div>
 
@@ -2179,8 +1993,15 @@ function RuleRow({
         </div>
       </div>
 
-      {/* 暂停状态由标签本身表达，下面不再追加说明。这里只在有失效原因、
-          或需要说明「谁替你暂停的」时才占一行。 */}
+      {/* 仅登记规则：说明它不由面板接管、如何切换；暂停状态由标签本身表达，
+          只在有失效原因或「谁替你暂停的」时才追加那一行。 */}
+      {recordOnly ? (
+        <p className="frp-rule-note is-record">
+          {showOwner
+            ? t('frp.recordNoteAdmin', { proxy: recordProxy })
+            : t('frp.recordNoteUser', { proxy: recordProxy })}
+        </p>
+      ) : null}
       {rule.stale || (paused && pausedByOther) ? (
         <p className={`frp-rule-note${paused && !rule.stale ? ' is-paused' : ''}`}>
           {rule.stale

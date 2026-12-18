@@ -47,6 +47,7 @@ import {
   IconUsers,
 } from '../components/Icons';
 import { copyText } from '../utils/clipboard';
+import { isValidDomain } from '../utils/frpDomain';
 import '../styles/frp.css';
 
 type ServerDraft = {
@@ -54,6 +55,9 @@ type ServerDraft = {
   server_addr: string;
   server_port: number;
   public_addr: string;
+  subdomain_host: string;
+  vhost_http_port: string;
+  vhost_https_port: string;
   token: string;
   token_clear: boolean;
   open_to_all: boolean;
@@ -69,6 +73,9 @@ const EMPTY_DRAFT: ServerDraft = {
   server_addr: '',
   server_port: 7000,
   public_addr: '',
+  subdomain_host: '',
+  vhost_http_port: '',
+  vhost_https_port: '',
   token: '',
   token_clear: false,
   open_to_all: true,
@@ -553,6 +560,43 @@ export function FrpServers() {
                           </span>
                         </div>
                         <div className="frp-band-cell">
+                          <span className="frp-band-label">
+                            {t('frp.fieldSubdomainHost')}
+                          </span>
+                          <span
+                            className={`frp-band-value${
+                              server.subdomain_host ? ' is-mono' : ' is-muted'
+                            }`}
+                            title={server.subdomain_host || undefined}
+                          >
+                            {server.subdomain_host || t('frp.advancedUnset')}
+                          </span>
+                        </div>
+                        <div className="frp-band-cell">
+                          <span className="frp-band-label">
+                            {t('frp.fieldVhostHttpPort')}
+                          </span>
+                          <span
+                            className={`frp-band-value${
+                              server.vhost_http_port ? '' : ' is-muted'
+                            }`}
+                          >
+                            {server.vhost_http_port || t('frp.advancedUnset')}
+                          </span>
+                        </div>
+                        <div className="frp-band-cell">
+                          <span className="frp-band-label">
+                            {t('frp.fieldVhostHttpsPort')}
+                          </span>
+                          <span
+                            className={`frp-band-value${
+                              server.vhost_https_port ? '' : ' is-muted'
+                            }`}
+                          >
+                            {server.vhost_https_port || t('frp.advancedUnset')}
+                          </span>
+                        </div>
+                        <div className="frp-band-cell">
                           <span className="frp-band-label">{t('frp.fieldToken')}</span>
                           <span
                             className={`frp-tag${server.token_set ? ' is-success' : ' is-muted'}`}
@@ -769,6 +813,13 @@ function ServerDialog({
       server_addr: server?.server_addr ?? '',
       server_port: server?.server_port ?? 7000,
       public_addr: server?.public_addr ?? '',
+      subdomain_host: server?.subdomain_host ?? '',
+      vhost_http_port: server?.vhost_http_port
+        ? String(server.vhost_http_port)
+        : '',
+      vhost_https_port: server?.vhost_https_port
+        ? String(server.vhost_https_port)
+        : '',
       token: '',
       token_clear: false,
       open_to_all: openAll,
@@ -797,6 +848,16 @@ function ServerDialog({
     }
     const pub = draft.public_addr.trim();
     if (pub && !isHostLike(pub)) out.public_addr = t('frp.errAddrShape');
+    const host = draft.subdomain_host.trim();
+    if (host && !isValidDomain(host)) out.subdomain_host = t('frp.errDomainShape');
+    for (const key of ['vhost_http_port', 'vhost_https_port'] as const) {
+      const raw = draft[key].trim();
+      if (!raw) continue;
+      const port = Number(raw);
+      if (!/^\d+$/.test(raw) || port < 0 || port > 65535) {
+        out[key] = t('frp.errVhostPortRange');
+      }
+    }
     return out;
   }, [draft, t]);
 
@@ -820,6 +881,13 @@ function ServerDialog({
         server_addr: draft.server_addr.trim(),
         server_port: draft.server_port,
         public_addr: draft.public_addr.trim(),
+        subdomain_host: draft.subdomain_host.trim(),
+        vhost_http_port: draft.vhost_http_port.trim()
+          ? Number(draft.vhost_http_port.trim())
+          : 0,
+        vhost_https_port: draft.vhost_https_port.trim()
+          ? Number(draft.vhost_https_port.trim())
+          : 0,
         open_to_all: mode === 'all',
         // 未选中的那一种名单清空：数据层虽然取并集，界面一次只表达一种授权，
         // 留着上一模式的名单会让「切到指定租户」之后用户名单仍然生效。
@@ -969,8 +1037,62 @@ function ServerDialog({
               {t('frp.clearTokenCheck')}
             </label>
           ) : null}
+        </section>
+        <section className="frp-form-section">
+          <div className="frp-form-section-head">
+            <span className="frp-form-section-title">{t('frp.sectionAdvanced')}</span>
+            <span className="frp-form-section-hint">{t('frp.sectionAdvancedHint')}</span>
+          </div>
+          <div className="frp-form-grid">
+            <Input
+              label={t('frp.fieldSubdomainHost')}
+              className="mono"
+              value={draft.subdomain_host}
+              placeholder={t('frp.subdomainHostPlaceholder')}
+              error={errorFor('subdomain_host')}
+              hint={t('frp.subdomainHostHint')}
+              onChange={(e) => {
+                setDraft({ ...draft, subdomain_host: e.target.value });
+                touch('subdomain_host');
+              }}
+            />
+            <Input
+              label={t('frp.fieldVhostHttpPort')}
+              type="number"
+              inputMode="numeric"
+              min={0}
+              max={65535}
+              value={draft.vhost_http_port}
+              placeholder={t('frp.vhostPortPlaceholder')}
+              error={errorFor('vhost_http_port')}
+              hint={t('frp.vhostHttpPortHint')}
+              onChange={(e) => {
+                setDraft({ ...draft, vhost_http_port: e.target.value });
+                touch('vhost_http_port');
+              }}
+            />
+            <Input
+              label={t('frp.fieldVhostHttpsPort')}
+              type="number"
+              inputMode="numeric"
+              min={0}
+              max={65535}
+              value={draft.vhost_https_port}
+              placeholder={t('frp.vhostPortPlaceholder')}
+              error={errorFor('vhost_https_port')}
+              hint={t('frp.vhostHttpsPortHint')}
+              onChange={(e) => {
+                setDraft({ ...draft, vhost_https_port: e.target.value });
+                touch('vhost_https_port');
+              }}
+            />
+          </div>
+        </section>
+        <section className="frp-form-section">
+          <div className="frp-form-section-head">
+            <span className="frp-form-section-title">{t('frp.accessTitle')}</span>
+          </div>
           <div className="frp-access-field">
-            <span className="frp-access-label">{t('frp.accessTitle')}</span>
             <div
               className="frp-access-modes"
               role="radiogroup"

@@ -20,7 +20,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import httpx
 
-from . import ownership, store, tenants
+from . import frpguard, ownership, store, tenants
 from .config import DATA_DIR
 
 logger = logging.getLogger(__name__)
@@ -114,6 +114,31 @@ def _port(value: Any, default: int) -> int:
     return num if 1 <= num <= 65535 else default
 
 
+def _optional_port(value: Any) -> int:
+    """可选端口：空 / 非法 / 0 一律按「未记录」存 0（仅登记规则用）。"""
+    try:
+        num = int(value)
+    except (TypeError, ValueError):
+        return 0
+    return num if 1 <= num <= 65535 else 0
+
+
+def _vhost_port(value: Any) -> int:
+    """frps 的 HTTP(S) 虚拟主机端口：0 表示未启用 / 未配置。"""
+    if value in (None, ""):
+        return 0
+    try:
+        num = int(value)
+    except (TypeError, ValueError):
+        return 0
+    return num if 0 <= num <= 65535 else 0
+
+
+def normalise_rule_mode(raw: Any) -> str:
+    """规则模式：``takeover``（面板 frpc 接管，默认）或 ``record``（仅登记）。"""
+    return "record" if str(raw or "").strip().lower() == "record" else "takeover"
+
+
 def _normalise_proxy(raw: Any) -> Dict[str, Any]:
     item = raw if isinstance(raw, dict) else {}
     name = str(item.get('name') or 'proxy').strip().replace(' ', '_')
@@ -161,8 +186,17 @@ def render_toml(cfg: Dict[str, Any], log_path: Optional[str] = None) -> str:
             'type = ' + json.dumps(item['type']),
             'localIP = ' + json.dumps(item['local_ip']),
             'localPort = ' + str(item['local_port']),
-            'remotePort = ' + str(item['remote_port']),
         ])
+        if str(item.get('type') or '').lower() in ('http', 'https'):
+            domains = item.get('custom_domains') or []
+            if domains:
+                lines.append(
+                    'customDomains = ' + json.dumps(domains, ensure_ascii=False)
+                )
+            elif item.get('subdomain'):
+                lines.append('subdomain = ' + json.dumps(item['subdomain']))
+        else:
+            lines.append('remotePort = ' + str(item['remote_port']))
     return chr(10).join(lines) + chr(10)
 
 
@@ -200,6 +234,12 @@ DEFAULT_SERVER: Dict[str, Any] = {
     "gateway_cert": "",
     "gateway_metrics": False,
     "gateway_registered_at": 0,
+    # HTTP / HTTPS 虚拟主机：frps 的 subdomainHost 与 vhostHTTPPort /
+    # vhostHTTPSPort。subdomain_host 为空表示未配置子域名后缀（普通用户
+    # 无法创建基于子域名的 HTTP/HTTPS 规则）；端口 0 = 未配置。
+    "subdomain_host": "",
+    "vhost_http_port": 0,
+    "vhost_https_port": 0,
     # 服务端加入面板的时间（Unix 秒）。旧数据没有这个字段，读出来是 0；
     # 启动时会尝试从审计日志里那次 create / auto-create 回填一次。
     "created_at": 0,
@@ -295,6 +335,9 @@ def normalise_server(raw: Any, fallback_id: str = DEFAULT_SERVER_ID) -> Dict[str
     cfg["server_addr"] = str(raw.get("server_addr") or "").strip()
     cfg["server_port"] = _port(raw.get("server_port"), 7000)
     cfg["public_addr"] = normalise_public_addr(raw.get("public_addr"))
+    cfg["subdomain_host"] = frpguard.normalise_domain(raw.get("subdomain_host"))
+    cfg["vhost_http_port"] = _vhost_port(raw.get("vhost_http_port"))
+    cfg["vhost_https_port"] = _vhost_port(raw.get("vhost_https_port"))
     cfg["token"] = str(raw.get("token") or "")
     # 旧数据没有这两个字段：默认对所有用户开放，行为不变。
     # 开放状态下名单仍然保留：临时放开再收回时，管理员不必重选一遍。
@@ -425,20 +468,61 @@ def normalise_rule(raw: Any, username: str = "") -> Dict[str, Any]:
     当前归属 / 节点授权算出来的「现在不该生效」，机器归还后会自动恢复；暂停则
     一直有效，直到用户自己恢复。旧数据没有这个字段 → 默认启用，不需要迁移。
     ``paused_at`` / ``paused_by`` 只在暂停时保留，恢复时清空（历史留在审计里）。
+
+    ``mode`` 是**接管方式**：``takeover``（默认，旧数据没有这个字段也按它处理）
+    表示由面板 frpc 渲染这条规则；``record`` 表示仅登记 —— 面板只记录 frps 上
+    已存在的代理，不把它写进 frpc 配置，也不需要内网目标。``record`` 的
+    ``type`` 保留 frps 上的真实代理类型（可能是 http / https 等），
+    ``source_proxy`` 记录原始代理名，用于和监控漂移对照时识别为「已登记」。
     """
     item = raw if isinstance(raw, dict) else {}
     # 只认真正的布尔值：手改过的 JSON 里出现 0 / 1 也按布尔处理
     enabled = item.get("enabled", True)
     enabled = enabled if isinstance(enabled, bool) else bool(enabled)
+    mode = normalise_rule_mode(item.get("mode"))
+    raw_type = str(item.get("type") or "tcp").strip().lower()[:16] or "tcp"
+    source_proxy = (
+        str(item.get("source_proxy") or "").strip()[:128]
+        if mode == "record"
+        else ""
+    )
+    if mode == "record":
+        local_ip = str(item.get("local_ip") or "").strip()
+        local_port = _optional_port(item.get("local_port"))
+        remote_port = _optional_port(item.get("remote_port"))
+        proxy_type = raw_type
+        guest_ref = ""
+        custom_domains = frpguard.normalise_domains(item.get("custom_domains"))
+        subdomain = frpguard.normalise_subdomain(item.get("subdomain"))
+    else:
+        local_ip = str(item.get("local_ip") or "127.0.0.1").strip()
+        local_port = _port(item.get("local_port"), 80)
+        proxy_type = raw_type if raw_type in ("http", "https") else "tcp"
+        guest_ref = normalise_guest_ref(item.get("guest_ref"))
+        if proxy_type in ("http", "https"):
+            # HTTP / HTTPS 走虚拟主机域名路由，不占公网端口
+            remote_port = 0
+            custom_domains = frpguard.normalise_domains(item.get("custom_domains"))
+            subdomain = frpguard.normalise_subdomain(item.get("subdomain"))
+            if custom_domains:
+                subdomain = ""
+        else:
+            remote_port = _port(item.get("remote_port"), 10000)
+            custom_domains = []
+            subdomain = ""
     return {
         "id": str(item.get("id") or uuid.uuid4().hex[:12]),
         "username": str(item.get("username") or username or "").strip(),
         "name": str(item.get("name") or "proxy").strip().replace(" ", "_") or "proxy",
-        "type": "tcp",
-        "local_ip": str(item.get("local_ip") or "127.0.0.1").strip(),
-        "local_port": _port(item.get("local_port"), 80),
-        "remote_port": _port(item.get("remote_port"), 10000),
-        "guest_ref": normalise_guest_ref(item.get("guest_ref")),
+        "mode": mode,
+        "type": proxy_type,
+        "source_proxy": source_proxy,
+        "local_ip": local_ip,
+        "local_port": local_port,
+        "remote_port": remote_port,
+        "custom_domains": custom_domains,
+        "subdomain": subdomain,
+        "guest_ref": guest_ref,
         # 规则属于哪台 frps。旧数据没有这个字段：归到 default（迁移时也正是
         # 旧单服务端配置的 id），既不丢规则，也不会把历史隧道改到别台上。
         "server_id": normalise_server_id(item.get("server_id"), DEFAULT_SERVER_ID),
@@ -736,6 +820,14 @@ async def annotate_rules(rules: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
         item = dict(rule)
         item["stale_kind"] = ""
         item["stale_owner"] = ""
+        # 仅登记规则没有内网目标，也不会被面板 frpc 渲染 —— 归属 / 授权复核
+        # 不适用于它，保持「未失效」，避免规则列表里出现误导性的状态提示。
+        if normalise_rule_mode(item.get("mode")) == "record":
+            item["stale"] = False
+            item["stale_reason"] = ""
+            item["owner_tenant"] = ""
+            out.append(item)
+            continue
         parts = rule_guest_parts(item.get("guest_ref"))
         if parts is None:
             item["stale"] = False
@@ -809,6 +901,8 @@ async def relink_guests() -> Dict[str, Any]:
     rules = await load_rules()
     pending: Dict[str, List[Dict[str, Any]]] = {}
     for rule in rules:
+        if normalise_rule_mode(rule.get("mode")) == "record":
+            continue
         if normalise_guest_ref(rule.get("guest_ref")):
             continue
         name = str(rule.get("username") or "")
@@ -910,6 +1004,30 @@ def _owner_slug(username: Any) -> str:
     return slug[:32]
 
 
+def takeover_rules(rules: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """只保留由面板 frpc 接管的规则（排除仅登记）。
+
+    公网端口占用、端口冲突检查、默认空闲端口都只看这些规则：仅登记规则不进入
+    frpc 配置、不占用端口，不应该让接管规则选不到或建不了同一个公网端口。
+    """
+    return [rule for rule in rules if normalise_rule_mode(rule.get("mode")) != "record"]
+
+
+def rule_proxy_base(rule: Dict[str, Any]) -> str:
+    """一条规则对应的 frps 代理名（未做重名兜底前的基名）。
+
+    接管规则是渲染名 ``<用户>_<规则名>``；仅登记规则优先用保存的原始代理名
+    ``source_proxy``（frps 上实际显示的名字），为空才退回 ``<用户>_<规则名>``。
+    单机监控的「未登记」对照与重名检查共用这一份口径。
+    """
+    record = normalise_rule_mode(rule.get("mode")) == "record"
+    if record:
+        source = str(rule.get("source_proxy") or "").strip()
+        if source:
+            return source
+    return f"{_owner_slug(rule.get('username'))}_{str(rule.get('name') or 'proxy')}"
+
+
 def proxy_names(rules: List[Dict[str, Any]]) -> Dict[str, str]:
     """每条规则在 frpc 配置里的**全局**名字（id → name）。
 
@@ -921,23 +1039,43 @@ def proxy_names(rules: List[Dict[str, Any]]) -> Dict[str, str]:
     所以渲染名统一带上归属用户：``<用户>_<规则名>``。前缀只是**渲染层**的，
     存储里的规则名不变，用户在自己的列表里看到的还是 ``tunnel-1``。
 
+    ``record``（仅登记）规则不参与 frpc 渲染，但它需要一个名字与 frps 上的实际
+    代理对应 —— 否则「未登记」判断永远对不上。接管规则按 ``<用户>_<规则名>``
+    照旧，并先占住这些名字；仅登记规则再按 :func:`rule_proxy_base` 占位
+    （优先原始代理名），撞名时只在自身上追加后缀，绝不影响接管规则的渲染名。
+
     极端情况（两个用户名清洗后相同、或历史数据里同人重名）追加 ``-2``/``-3``
     兜底；排序保证同一份规则每次算出同样的名字。
     """
     names: Dict[str, str] = {}
     taken: set = set()
-    for rule in sorted(
+    ordered = sorted(
         rules,
         key=lambda r: (
             str(r.get("username") or ""),
             str(r.get("name") or ""),
             str(r.get("id") or ""),
         ),
-    ):
+    )
+    takeover = [r for r in ordered if normalise_rule_mode(r.get("mode")) != "record"]
+    records = [r for r in ordered if normalise_rule_mode(r.get("mode")) == "record"]
+    for rule in takeover:
         rule_id = str(rule.get("id") or "")
         if not rule_id or rule_id in names:
             continue
-        base = f"{_owner_slug(rule.get('username'))}_{str(rule.get('name') or 'proxy')}"
+        base = rule_proxy_base(rule)
+        name = base
+        index = 2
+        while name in taken:
+            name = f"{base}-{index}"
+            index += 1
+        taken.add(name)
+        names[rule_id] = name
+    for rule in records:
+        rule_id = str(rule.get("id") or "")
+        if not rule_id or rule_id in names:
+            continue
+        base = rule_proxy_base(rule)
         name = base
         index = 2
         while name in taken:
@@ -946,6 +1084,87 @@ def proxy_names(rules: List[Dict[str, Any]]) -> Dict[str, str]:
         taken.add(name)
         names[rule_id] = name
     return names
+
+
+def rule_renders(rule: Dict[str, Any]) -> bool:
+    """这条规则是否**应当**出现在 frpc 配置里（渲染口径的唯一判定）。
+
+    只有同时满足「不是仅登记（``mode != record``）」「用户没有暂停
+    （``enabled``）」和「系统没有判失效（``stale``）」的规则才进入 frpc 配置。
+    配置漂移告警与单机监控的漂移明细都按这个口径算「应有」，否则暂停的规则、
+    目标机器已改派 / 已删除的规则、以及仅做登记的代理会被当成「面板登记了但
+    frps 上没有」而每轮误报。
+    """
+    return (
+        normalise_rule_mode(rule.get("mode")) != "record"
+        and bool(rule.get("enabled", True))
+        and not rule.get("stale")
+    )
+
+
+def rule_domains(
+    rule: Dict[str, Any], server: Optional[Dict[str, Any]] = None
+) -> List[str]:
+    """接管规则实际占用的完整域名列表（普通 TCP 规则 / 仅登记规则为空）。"""
+    if normalise_rule_mode(rule.get("mode")) == "record":
+        return []
+    rtype = str(rule.get("type") or "tcp").strip().lower()
+    if rtype not in ("http", "https"):
+        return []
+    custom = frpguard.normalise_domains(rule.get("custom_domains"))
+    if custom:
+        return custom
+    fqdn = frpguard.subdomain_fqdn(
+        rule.get("subdomain"), (server or {}).get("subdomain_host")
+    )
+    return [fqdn] if fqdn else []
+
+
+def rule_target_view(
+    rule: Dict[str, Any], server: Optional[Dict[str, Any]] = None
+) -> str:
+    """规则对外展示 / 漂移对照用的「单一标识」：TCP 端口号或第一个域名。"""
+    rtype = str(rule.get("type") or "tcp").strip().lower()
+    if rtype in ("http", "https"):
+        domains = rule_domains(rule, server)
+        if domains:
+            return domains[0]
+        sub = frpguard.normalise_subdomain(rule.get("subdomain"))
+        return sub
+    try:
+        port = int(rule.get("remote_port") or 0)
+    except (TypeError, ValueError):
+        return ""
+    return str(port) if port > 0 else ""
+
+
+def rule_matches_proxy(
+    rule: Dict[str, Any],
+    server: Optional[Dict[str, Any]],
+    proxy: Dict[str, Any],
+) -> bool:
+    """一条接管规则与 frps 上某个同名代理是否指向同一个目标。
+
+    按类型区分：TCP 比公网端口，HTTP / HTTPS 比域名（frps 的 subdomain 只给
+    子域名标签，因此同时接受「展开后的完整域名」与「标签本身」）。旧接口 / 测试
+    里没有 ``type`` 字段的代理只按名字匹配（兼容）。
+    """
+    ptype = str(proxy.get("type") or "").strip().lower()
+    if not ptype:
+        return True
+    rtype = str(rule.get("type") or "tcp").strip().lower()
+    if ptype != rtype:
+        return False
+    if "target" not in proxy:
+        return True
+    target = str(proxy.get("target") or "").strip().lower()
+    if rtype in ("http", "https"):
+        domains = rule_domains(rule, server)
+        if target in domains:
+            return True
+        sub = frpguard.normalise_subdomain(rule.get("subdomain"))
+        return bool(sub and not rule.get("custom_domains") and target == sub)
+    return target == rule_target_view(rule, server)
 
 
 def effective_config(
@@ -957,8 +1176,9 @@ def effective_config(
 ) -> Dict[str, Any]:
     """合并成 frpc 实际使用的配置（服务端 + 所有人的规则）。
 
-    ``stale`` 与 ``enabled = False``（用户暂停）的规则一律跳过：前者目标机器
-    已经不属于规则作者（判定见 :func:`annotate_rules`），后者是用户主动关掉。
+    ``stale`` 与 ``enabled = False``（用户暂停）的规则一律跳过（见
+    :func:`rule_renders`）：前者目标机器已经不属于规则作者（判定见
+    :func:`annotate_rules`），后者是用户主动关掉。
     调用方即使传的是未过滤的列表也不会漏。
 
     名字仍按**全量**规则算（``proxy_names`` 的调用方负责），暂停或失效都不影响
@@ -981,12 +1201,14 @@ def effective_config(
             "local_ip": r["local_ip"],
             "local_port": r["local_port"],
             "remote_port": r["remote_port"],
+            "custom_domains": list(r.get("custom_domains") or []),
+            "subdomain": str(r.get("subdomain") or ""),
         }
         for r in rules
-        if not r.get("stale")
-        # 用户暂停的规则不进入 frpc 配置。端口仍由它占着（见 check_remote_port），
+        # 暂停（enabled=False）与失效（stale）的规则都不进入 frpc 配置，
+        # 判定见 rule_renders；暂停的端口仍由它占着（见 check_remote_port），
         # 恢复时不会撞上后来者。
-        and r.get("enabled", True)
+        if rule_renders(r)
         # 节点授权在渲染这层再兜一次：即使调用方传了未标注的规则，也不能把
         # 未开放用户的隧道配置到这台 frps 上（与 annotate_rules 的判定一致）。
         and server_allows(
