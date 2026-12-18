@@ -261,6 +261,29 @@ export function FrpRuleDialog({
     return [...guests, ...grantedOnly];
   }, [targets, grantedIps, t]);
   const [manual, setManual] = useState(false);
+  /* 普通用户编辑一条「管理员放行网段内、手动填写」的规则时，重新打开弹窗
+     要回到手动模式：否则界面上既看不到原地址，保存也会被前端校验拦截。 */
+  const restrictedManualTarget = useMemo(() => {
+    if (!open || mode !== 'takeover' || !restricted || !allowManual) return false;
+    const ip = form.local_ip.trim();
+    if (!ip) return false;
+    if (targets.some((item) => item.ip === ip) || grantedIps.includes(ip)) {
+      return false;
+    }
+    return manualCidrs.some((cidr) => cidrContains(cidr, ip));
+  }, [
+    open,
+    mode,
+    restricted,
+    allowManual,
+    form.local_ip,
+    targets,
+    grantedIps,
+    manualCidrs,
+  ]);
+  useEffect(() => {
+    if (restrictedManualTarget && !manual) setManual(true);
+  }, [restrictedManualTarget, manual]);
   const noTarget =
     mode === 'takeover' && restricted && choices.length === 0 && !allowManual;
 
@@ -957,7 +980,7 @@ export function FrpRuleDialog({
                 allowManual
                   ? (text) => {
                       setManual(true);
-                      patch('local_ip', text);
+                      if (text || !manual) patch('local_ip', text);
                     }
                   : undefined
               }
@@ -1019,7 +1042,7 @@ export function FrpRuleDialog({
               }}
               onManual={(text) => {
                 setManual(true);
-                patch('local_ip', text);
+                if (text || !manual) patch('local_ip', text);
               }}
               loading={targetsLoading}
               placeholder={t('frp.targetSearchPlaceholder')}

@@ -1007,6 +1007,7 @@ function RulesSection() {
               ) : null}
               <span className="frp-rulehead-name">{t('frp.colName')}</span>
               <span className="frp-rulehead-server">{t('frp.colServer')}</span>
+              <span className="frp-rulehead-type">{t('frp.fieldProxyType')}</span>
               <span className="frp-rulehead-ip">{t('frp.colLocalIp')}</span>
               <span className="frp-rulehead-lport">{t('frp.colLocalPort')}</span>
               <span className="frp-rulehead-rport">{t('frp.colRemotePort')}</span>
@@ -1429,6 +1430,8 @@ function RuleRow({
   const paused = !enabled;
   /* 仅登记规则：不进入 frpc 配置，行内只读，修改 / 切换接管方式走编辑弹窗 */
   const recordOnly = rule.mode === 'record';
+  /** 列表里单独展示的代理类型（TCP / HTTP / HTTPS 或仅登记时记录的其它类型） */
+  const proxyTypeLabel = (draft.type || rule.type || 'tcp').trim().toUpperCase();
 
   /* 这条规则连往的那台 frps 的 frpc 是否在跑：行里「已生效 / 未应用」讲的是
      规则自己，服务端停着时隧道根本不通，多台时很容易看漏，所以单独标出来。
@@ -1644,7 +1647,6 @@ function RuleRow({
             ) : null}
             {recordOnly ? (
               <>
-                <span className="frp-pill">{rule.type.toUpperCase()}</span>
                 <code
                   className="frp-record-proxy"
                   title={t('frp.recordProxyName')}
@@ -1657,7 +1659,6 @@ function RuleRow({
               </>
             ) : isDomainRule ? (
               <>
-                <span className="frp-pill">{draft.type.toUpperCase()}</span>
                 <code className="frp-record-proxy" title={domainLabel}>
                   {domainLabel || '—'}
                 </code>
@@ -1872,6 +1873,13 @@ function RuleRow({
               {serverName}
             </span>
           )}
+        </div>
+
+        <div className="frp-flow-group is-type">
+          <span className="frp-flow-label">{t('frp.fieldProxyType')}</span>
+          <span className="frp-type-badge" title={t('frp.fieldProxyType')}>
+            {proxyTypeLabel}
+          </span>
         </div>
 
         <div className="frp-flow-group is-target">

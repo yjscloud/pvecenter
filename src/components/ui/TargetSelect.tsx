@@ -99,7 +99,7 @@ export function TargetSelect({
     ? manualLabel ?? ''
     : selected
       ? displayText(selected)
-      : '';
+      : value.trim();
   const text = keyword ?? committed;
 
   const close = () => {
@@ -122,7 +122,10 @@ export function TargetSelect({
 
   const chooseManual = () => {
     if (!onManual) return;
-    onManual((keyword ?? '').trim());
+    /* 没敲搜索词时沿用当前已选 / 已填的值：编辑已有规则切到「自定义 IP」
+       时不该先把原地址清空。 */
+    const prefill = keyword ?? (manual ? '' : value);
+    onManual(prefill.trim());
     close();
     inputRef.current?.blur();
   };

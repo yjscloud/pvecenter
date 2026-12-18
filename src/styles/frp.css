@@ -942,14 +942,15 @@
   --frp-cols:
     [name] max-content [g1] minmax(10px, 1fr)
     [server] max-content [g2] minmax(10px, 1fr)
-    [ip] max-content [g3] minmax(10px, 1fr)
-    [lport] max-content [g4] minmax(10px, 1fr)
-    [rport] max-content [g5] minmax(10px, 1fr)
+    [ptype] max-content [g3] minmax(10px, 1fr)
+    [ip] max-content [g4] minmax(10px, 1fr)
+    [lport] max-content [g5] minmax(10px, 1fr)
+    [rport] max-content [g6] minmax(10px, 1fr)
     /* 公网地址列按「本页最长的那条地址」定宽（--frp-public-w 由页面量出后写到
        这块面板上）：整列只有一个宽度，所有行的地址框一样长 */
-    [public] minmax(min(var(--frp-public-w, 178px), 40%), max-content) [g6] minmax(10px, 1fr)
-    [created] max-content [g7] minmax(10px, 1fr)
-    [status] max-content [g8] minmax(10px, 1fr)
+    [public] minmax(min(var(--frp-public-w, 178px), 40%), max-content) [g7] minmax(10px, 1fr)
+    [created] max-content [g8] minmax(10px, 1fr)
+    [status] max-content [g9] minmax(10px, 1fr)
     [actions] max-content;
 }
 
@@ -958,12 +959,13 @@
     [owner] max-content [g0] minmax(10px, 1fr)
     [name] max-content [g1] minmax(10px, 1fr)
     [server] max-content [g2] minmax(10px, 1fr)
-    [ip] max-content [g3] minmax(10px, 1fr)
-    [lport] max-content [g4] minmax(10px, 1fr)
-    [rport] max-content [g5] minmax(10px, 1fr)
-    [public] minmax(min(var(--frp-public-w, 178px), 40%), max-content) [g6] minmax(10px, 1fr)
-    [created] max-content [g7] minmax(10px, 1fr)
-    [status] max-content [g8] minmax(10px, 1fr)
+    [ptype] max-content [g3] minmax(10px, 1fr)
+    [ip] max-content [g4] minmax(10px, 1fr)
+    [lport] max-content [g5] minmax(10px, 1fr)
+    [rport] max-content [g6] minmax(10px, 1fr)
+    [public] minmax(min(var(--frp-public-w, 178px), 40%), max-content) [g7] minmax(10px, 1fr)
+    [created] max-content [g8] minmax(10px, 1fr)
+    [status] max-content [g9] minmax(10px, 1fr)
     [actions] max-content;
 }
 
@@ -1623,6 +1625,25 @@
   padding: 0 6px;
   border-color: transparent;
   background: transparent;
+}
+
+/* 代理类型：列表里的一格只读信息，统一成胶囊样式，宽窄屏都与相邻字段同高 */
+.frp-type-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 26px;
+  padding: 0 8px;
+  border: 1px solid var(--border-muted);
+  border-radius: var(--radius-sm);
+  background: var(--bg-elevated);
+  color: var(--text-secondary);
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  line-height: 1;
+  white-space: nowrap;
 }
 
 /* 公网地址：和别的字段同一个输入框外形，右边留一个复制按钮。
@@ -3203,6 +3224,7 @@
   .frp-rulehead-owner { grid-column: owner; }
   .frp-rulehead-name { grid-column: name; }
   .frp-rulehead-server { grid-column: server; }
+  .frp-rulehead-type { grid-column: ptype; }
   .frp-rulehead-ip { grid-column: ip; }
   .frp-rulehead-lport { grid-column: lport; }
   .frp-rulehead-rport { grid-column: rport; }
@@ -3237,11 +3259,10 @@
     display: none;
   }
 
-  /* 宽度拆成表格后，名称区里的类型胶囊与域名/代理名也会参与网格布局；
-     它们没有显式列轨道，会被自动塞进列间的弹性间隔轨道，看起来像挂在
-     「服务端」列前面。宽屏下域名已由「公网访问地址」列展示，仅登记规则
-     的代理名在行下说明里也有，这里直接隐去，只保留名称 / 归属 / 状态 */
-  .frp-rule-sub > .frp-pill,
+  /* 宽度拆成表格后，名称区里的域名 / 代理名也会参与网格布局；它们没有
+     显式列轨道，会被自动塞进列间的弹性间隔轨道，看起来像挂在「服务端」
+     列前面。宽屏下域名已由「公网访问地址」列展示，仅登记规则的代理名在
+     行下说明里也有，这里直接隐去，只保留名称 / 归属 / 状态 */
   .frp-rule-sub > .frp-record-proxy {
     display: none;
   }
@@ -3303,6 +3324,13 @@
   .frp-flow-group.is-server {
     grid-column: server;
     grid-row: 1;
+  }
+
+  .frp-flow-group.is-type {
+    grid-column: ptype;
+    grid-row: 1;
+    justify-self: start;
+    max-width: 100%;
   }
 
   .frp-flow-group.is-remote {
@@ -4045,6 +4073,16 @@
   /* 创建时间是次要信息：两列时再给它一整行，只会把每条规则撑高一倍 */
   .frp-flow-group.is-created {
     display: none;
+  }
+
+  /* 代理类型单独放一行，标签与值横排；用 order 排到其它字段之后，
+     不打断「服务端 / 内网目标」「公网端口 / 公网地址」原有的两列节奏 */
+  .frp-flow-group.is-type {
+    grid-column: 1 / -1;
+    flex-direction: row;
+    align-items: center;
+    gap: 8px;
+    order: 1;
   }
 }
 
