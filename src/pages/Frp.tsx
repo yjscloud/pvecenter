@@ -25,7 +25,7 @@ import { PageShell } from "../components/Layout";
 import { FrpModuleNav } from "../components/FrpModuleNav";
 import { Button, IconButton } from "../components/ui/Button";
 import { Notice } from "../components/ui/EmptyState";
-import { Input, Select, Switch } from "../components/ui/Input";
+import { Checkbox, Input, Select, Switch } from "../components/ui/Input";
 import { FrpRuleDialog, isIpLiteral } from "../components/FrpRuleDialog";
 import { useConfirm } from "../components/ui/ConfirmDialog";
 import {
@@ -632,6 +632,9 @@ function RulesSection() {
   /** 存量规则补关联（管理员动作，逐人解析 PVE 地址，可能慢一点） */
   const [relinking, setRelinking] = useState(false);
   const [confirmEl, confirm] = useConfirm();
+  /** 批量删除勾选的规则 id；跨页保留，刷新后自动剔除已不存在或权限变化的规则 */
+  const [picked, setPicked] = useState<string[]>([]);
+  const [bulkBusy, setBulkBusy] = useState(false);
 
   const listQuery = useQuery({
     queryKey: ["frp", "rules"],
@@ -668,6 +671,42 @@ function RulesSection() {
   );
   const isAdmin = listQuery.data?.is_admin ?? false;
   const ownUsername = listQuery.data?.own_username ?? "";
+
+  /* 批量删除：只有当前用户能管理的规则才可勾选（管理员看全部，普通用户只看自己的） */
+  const selectableRules = useMemo(
+    () => (canManage ? rules.filter((r) => isAdmin || r.username === ownUsername) : []),
+    [rules, canManage, isAdmin, ownUsername],
+  );
+  const selectableIds = useMemo(
+    () => new Set(selectableRules.map((r) => r.id)),
+    [selectableRules],
+  );
+  const pickedIds = useMemo(
+    () => picked.filter((id) => selectableIds.has(id)),
+    [picked, selectableIds],
+  );
+  useEffect(() => {
+    setPicked((prev) => {
+      const next = prev.filter((id) => selectableIds.has(id));
+      return next.length === prev.length ? prev : next;
+    });
+  }, [selectableIds]);
+  const allPicked =
+    selectableRules.length > 0 && pickedIds.length === selectableRules.length;
+  const somePicked = pickedIds.length > 0 && !allPicked;
+
+  function togglePick(id: string) {
+    setPicked((prev) => {
+      const base = prev.filter((item) => selectableIds.has(item));
+      return base.includes(id)
+        ? base.filter((item) => item !== id)
+        : [...base, id];
+    });
+  }
+
+  function toggleAllPicked() {
+    setPicked(allPicked ? [] : selectableRules.map((r) => r.id));
+  }
   /* 公网入口按规则各自的服务端算；列表还没到时拿策略接口的地址兜底 */
   const hasPublicHost = rules.length
     ? rules.some((r) => Boolean(r.public_host) || Boolean(r.public_url))
@@ -806,6 +845,48 @@ function RulesSection() {
 
   async function remove(id: string) {
     await frpApi.rules.remove(id);
+  }
+
+  /** 批量删除：先确认（列出待删规则），再一次提交；失败时整批未删 */
+  async function removeMany() {
+    const items = selectableRules.filter((r) => pickedIds.includes(r.id));
+    const ids = items.map((r) => r.id);
+    if (!ids.length || bulkBusy) return;
+    const ok = await confirm({
+      title: t('frp.bulkDeleteTitle'),
+      message: (
+        <>
+          <div>{t('frp.bulkDeleteBody', { n: ids.length })}</div>
+          {items.length > 0 ? (
+            <ul className="frp-bulk-confirm-list">
+              {items.slice(0, 6).map((r) => (
+                <li key={r.id}>{r.name}</li>
+              ))}
+              {items.length > 6 ? (
+                <li className="is-more">
+                  {t('frp.bulkDeleteMore', { n: items.length - 6 })}
+                </li>
+              ) : null}
+            </ul>
+          ) : null}
+        </>
+      ),
+      confirmText: t('frp.bulkDeleteConfirm'),
+      danger: true,
+    });
+    if (!ok) return;
+    setBulkBusy(true);
+    try {
+      const res = await frpApi.rules.removeMany(ids);
+      setPicked((prev) => prev.filter((id) => !ids.includes(id)));
+      void qc.invalidateQueries({ queryKey: ["frp"] });
+      toast.success(t('frp.bulkDeleted', { n: res.count ?? ids.length }));
+    } catch (err) {
+      toast.error(t('frp.bulkDeleteFailed'), errorMessage(err));
+      void qc.invalidateQueries({ queryKey: ["frp"] });
+    } finally {
+      setBulkBusy(false);
+    }
   }
 
   function nextName(): string {
@@ -993,7 +1074,58 @@ function RulesSection() {
         </div>
       ) : (
         <>
-          <div className={`frp-ruleboard${isAdmin ? ' is-owner' : ''}`} ref={boardRef}>
+          <div
+            className={`frp-ruleboard${isAdmin ? ' is-owner' : ''}${
+              canManage ? ' has-pick' : ''
+            }`}
+            ref={boardRef}
+          >
+            {/* 批量操作条：始终提供「全选」，有勾选时出现待删除计数与一键删除，
+                窄屏下也在这里完成全选（表头在窄屏是不显示的） */}
+            {canManage ? (
+              <div
+                className={`frp-pick-bar${pickedIds.length > 0 ? ' is-active' : ''}`}
+              >
+                <Checkbox
+                  label={t('frp.bulkSelectAll')}
+                  aria-label={t('frp.bulkSelectAll')}
+                  checked={allPicked}
+                  indeterminate={somePicked && !allPicked}
+                  disabled={selectableRules.length === 0 || bulkBusy}
+                  onChange={() => toggleAllPicked()}
+                />
+                {pickedIds.length > 0 ? (
+                  <>
+                    <span className="frp-pick-count" role="status" aria-live="polite">
+                      {t('frp.bulkPicked', { n: pickedIds.length })}
+                    </span>
+                    <span className="frp-pick-spacer" />
+                    <Button
+                      variant="danger"
+                      size="sm"
+                      icon={<IconTrash size={14} />}
+                      loading={bulkBusy}
+                      onClick={() => void removeMany()}
+                    >
+                      {t('frp.bulkDeleteBtn', { n: pickedIds.length })}
+                    </Button>
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      disabled={bulkBusy}
+                      onClick={() => setPicked([])}
+                    >
+                      {t('frp.bulkClear')}
+                    </Button>
+                  </>
+                ) : (
+                  <>
+                    <span className="frp-pick-spacer" />
+                    <span className="frp-pick-hint">{t('frp.bulkHint')}</span>
+                  </>
+                )}
+              </div>
+            ) : null}
             {/* 宽度探针：以本页最长的那条地址为内容，量出地址框该有多宽。
                 不可见、不占位，只为让整列共用一个宽度 */}
             <div className="frp-copy is-probe" ref={probeRef} aria-hidden="true">
@@ -1002,6 +1134,7 @@ function RulesSection() {
             </div>
             {/* 表头：宽屏下每条规则只留值，字段名统一放在这一行 */}
             <div className="frp-rulehead" aria-hidden="true">
+              {canManage ? <span className="frp-rulehead-pick" /> : null}
               {isAdmin ? (
                 <span className="frp-rulehead-owner">{t('frp.colOwner')}</span>
               ) : null}
@@ -1026,6 +1159,10 @@ function RulesSection() {
                   key={r.id}
                   rule={r}
                   showOwner={isAdmin}
+                  showPick={canManage}
+                  picked={pickedIds.includes(r.id)}
+                  pickDisabled={bulkBusy}
+                  onTogglePick={() => togglePick(r.id)}
                   serverName={r.server_name || t('frp.unknownServer')}
                   serverOptions={servers}
                   publicHost={r.public_host || fallbackHost}
@@ -1083,6 +1220,7 @@ function RulesSection() {
                     if (!ok) return;
                     try {
                       await remove(r.id);
+                      setPicked((prev) => prev.filter((id) => id !== r.id));
                       void qc.invalidateQueries({ queryKey: ["frp"] });
                       toast.success(t('frp.deleted'));
                     } catch (err) {
@@ -1379,6 +1517,10 @@ function PortRangeEditor({ policy }: { policy: FrpPolicy }) {
 function RuleRow({
   rule,
   showOwner,
+  showPick,
+  picked,
+  pickDisabled,
+  onTogglePick,
   serverName,
   serverOptions,
   publicHost,
@@ -1394,6 +1536,11 @@ function RuleRow({
   rule: FrpRule;
   /** 是否展示「归属」列：普通用户看到的全是自己的规则，那一列只会重复自己的名字 */
   showOwner: boolean;
+  /** 是否展示批量勾选框（有规则管理权限时） */
+  showPick: boolean;
+  picked: boolean;
+  pickDisabled: boolean;
+  onTogglePick: () => void;
   /** 规则所属服务端的显示名 */
   serverName: string;
   /** 可切换到的服务端（行内编辑用） */
@@ -1616,13 +1763,23 @@ function RuleRow({
         paused ? ' is-paused' : ''
       }${recordOnly ? ' is-record' : ''}${
         isDirty ? ' is-dirty' : ''
-      }${toggling ? ' is-toggling' : ''}`}
+      }${toggling ? ' is-toggling' : ''}${picked ? ' is-picked' : ''}`}
       role="listitem"
       aria-busy={toggling || undefined}
     >
       <UnsavedChangesDialog blocker={unsaved} />
       <div className="frp-rule-head">
         <span className={`frp-rule-indicator ${indicator}`} aria-hidden="true" />
+        {showPick ? (
+          <span className="frp-rule-pick">
+            <Checkbox
+              aria-label={t('frp.bulkPickOne', { name: rule.name })}
+              checked={picked}
+              disabled={pickDisabled}
+              onChange={() => onTogglePick()}
+            />
+          </span>
+        ) : null}
         <div className="frp-rule-id">
           <input
             className="frp-rule-name"

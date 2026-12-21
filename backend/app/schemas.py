@@ -2778,6 +2778,12 @@ class FrpRuleEnabledIn(BaseModel):
     enabled: bool
 
 
+class FrpRuleBatchDeleteIn(BaseModel):
+    """批量删除穿透规则：一次提交多条规则 id。"""
+
+    ids: List[str] = Field(..., min_length=1, max_length=500)
+
+
 class FrpGrantIn(BaseModel):
     """管理员给某个用户单独放行的目标（单个 IP 或网段）。"""
 

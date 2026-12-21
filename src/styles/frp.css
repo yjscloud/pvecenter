@@ -969,6 +969,38 @@
     [actions] max-content;
 }
 
+/* 有批量勾选权限时，在最左侧多一条勾选列；表头与规则行仍共用同一套轨道 */
+.frp-ruleboard.has-pick {
+  --frp-cols:
+    [pick] max-content [gpick] minmax(10px, 1fr)
+    [name] max-content [g1] minmax(10px, 1fr)
+    [server] max-content [g2] minmax(10px, 1fr)
+    [ptype] max-content [g3] minmax(10px, 1fr)
+    [ip] max-content [g4] minmax(10px, 1fr)
+    [lport] max-content [g5] minmax(10px, 1fr)
+    [rport] max-content [g6] minmax(10px, 1fr)
+    [public] minmax(min(var(--frp-public-w, 178px), 40%), max-content) [g7] minmax(10px, 1fr)
+    [created] max-content [g8] minmax(10px, 1fr)
+    [status] max-content [g9] minmax(10px, 1fr)
+    [actions] max-content;
+}
+
+.frp-ruleboard.is-owner.has-pick {
+  --frp-cols:
+    [pick] max-content [gpick] minmax(10px, 1fr)
+    [owner] max-content [g0] minmax(10px, 1fr)
+    [name] max-content [g1] minmax(10px, 1fr)
+    [server] max-content [g2] minmax(10px, 1fr)
+    [ptype] max-content [g3] minmax(10px, 1fr)
+    [ip] max-content [g4] minmax(10px, 1fr)
+    [lport] max-content [g5] minmax(10px, 1fr)
+    [rport] max-content [g6] minmax(10px, 1fr)
+    [public] minmax(min(var(--frp-public-w, 178px), 40%), max-content) [g7] minmax(10px, 1fr)
+    [created] max-content [g8] minmax(10px, 1fr)
+    [status] max-content [g9] minmax(10px, 1fr)
+    [actions] max-content;
+}
+
 /* 量宽度用的探针：和真实地址框同一套字号 / 内边距 / 复制按钮位置，
    绝对定位在面板左上角外、不可见、不占位，量出的宽度写回 --frp-public-w */
 .frp-copy.is-probe {
@@ -990,6 +1022,82 @@
 
 .frp-rulehead {
   display: none;
+}
+
+/* 批量操作条：常驻在规则面板顶部，负责全选与一键删除已勾选的规则 */
+.frp-pick-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 10px;
+  padding: 9px 20px;
+  border-bottom: 1px solid var(--border-muted);
+  background: color-mix(in srgb, var(--accent) 3%, var(--bg-surface));
+  transition: background var(--transition-fast), border-color var(--transition-fast);
+}
+
+.frp-pick-bar.is-active {
+  background: var(--accent-dim);
+}
+
+.frp-pick-bar .checkbox-label {
+  color: var(--text-primary);
+  font-size: var(--font-size-sm);
+  font-weight: 500;
+}
+
+.frp-pick-bar .checkbox-field.is-disabled,
+.frp-pick-bar .checkbox-field:has(.checkbox-input:disabled) {
+  cursor: not-allowed;
+  opacity: 0.6;
+}
+
+.frp-pick-count {
+  color: var(--text-secondary);
+  font-size: var(--font-size-sm);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.frp-pick-spacer {
+  flex: 1 1 auto;
+}
+
+.frp-pick-hint {
+  color: var(--text-muted);
+  font-size: 11.5px;
+}
+
+.frp-bulk-confirm-list {
+  margin: 8px 0 0;
+  padding-left: 18px;
+  max-height: 150px;
+  overflow: auto;
+  color: var(--text-secondary);
+  font-size: 12px;
+  line-height: 1.75;
+}
+
+.frp-bulk-confirm-list li.is-more {
+  color: var(--text-muted);
+  list-style: none;
+  margin-left: -14px;
+}
+
+.frp-rule-pick {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  align-self: start;
+  padding-top: 5px;
+}
+
+.frp-rule.is-picked {
+  background: color-mix(in srgb, var(--accent) 5.5%, transparent);
+}
+
+.frp-rule.is-picked:hover {
+  background: color-mix(in srgb, var(--accent) 8%, transparent);
 }
 
 .frp-rule {
@@ -1038,6 +1146,10 @@
   align-items: start;
   gap: 4px 14px;
   min-width: 0;
+}
+
+.frp-ruleboard.has-pick .frp-rule-head {
+  grid-template-columns: 8px auto minmax(0, 1fr) auto;
 }
 
 .frp-rule-indicator {
@@ -1743,6 +1855,7 @@
 
 /* 宽屏下面板本身是网格：分页条不参与列轨道，跨满一整行 */
 @container (min-width: 1100px) {
+  .frp-pick-bar,
   .frp-ruleboard > .pagination {
     grid-column: 1 / -1;
   }
@@ -3104,7 +3217,7 @@
 /* 中宽及以上：一条规则压成一行 —— 身份在左、端口映射在中、操作在右。
    端口映射在这段宽度先排两列，宽屏再展开成四列；规则多时一屏能扫到
    更多条，不必上下跳。 */
-@container (min-width: 700px) {
+@container (min-width: 700px) and (max-width: 1099px) {
   .frp-rule {
     display: grid;
     grid-template-columns: 8px minmax(180px, 0.95fr) minmax(0, 2.1fr) auto;
@@ -3113,7 +3226,11 @@
     padding: 9px 20px 10px;
   }
 
-  /* 拆掉 head 这层盒子，让圆点 / 身份 / 操作直接参与整行的网格 */
+  .frp-ruleboard.has-pick .frp-rule {
+    grid-template-columns: 8px auto minmax(180px, 0.95fr) minmax(0, 2.1fr) auto;
+  }
+
+  /* 拆掉 head 这层盒子，让圆点 / 勾选框 / 身份 / 操作直接参与整行的网格 */
   .frp-rule-head {
     display: contents;
   }
@@ -3125,9 +3242,20 @@
     align-self: center;
   }
 
+  .frp-rule-pick {
+    grid-column: 2;
+    grid-row: 1;
+    align-self: center;
+    padding-top: 0;
+  }
+
   .frp-rule-id {
     grid-column: 2;
     grid-row: 1;
+  }
+
+  .frp-ruleboard.has-pick .frp-rule-id {
+    grid-column: 3;
   }
 
   .frp-rule-flow {
@@ -3138,14 +3266,26 @@
     align-items: center;
   }
 
+  .frp-ruleboard.has-pick .frp-rule-flow {
+    grid-column: 4;
+  }
+
   .frp-rule-actions {
     grid-column: 4;
     grid-row: 1;
   }
 
+  .frp-ruleboard.has-pick .frp-rule-actions {
+    grid-column: 5;
+  }
+
   .frp-rule-note {
     grid-column: 2 / -1;
     padding-left: 0;
+  }
+
+  .frp-ruleboard.has-pick .frp-rule-note {
+    grid-column: 3 / -1;
   }
 }
 
@@ -3156,9 +3296,25 @@
     grid-template-columns: 8px minmax(0, 1fr) auto;
   }
 
+  .frp-ruleboard.has-pick .frp-rule {
+    grid-template-columns: 8px auto minmax(0, 1fr) auto;
+  }
+
+  .frp-rule-id {
+    grid-column: 2;
+  }
+
+  .frp-ruleboard.has-pick .frp-rule-id {
+    grid-column: 3;
+  }
+
   .frp-rule-actions {
     grid-column: 3;
     grid-row: 1;
+  }
+
+  .frp-ruleboard.has-pick .frp-rule-actions {
+    grid-column: 4;
   }
 
   .frp-rule-flow {
@@ -3221,6 +3377,7 @@
     white-space: nowrap;
   }
 
+  .frp-rulehead-pick { grid-column: pick; }
   .frp-rulehead-owner { grid-column: owner; }
   .frp-rulehead-name { grid-column: name; }
   .frp-rulehead-server { grid-column: server; }
@@ -3232,6 +3389,11 @@
   .frp-rulehead-created { grid-column: created; }
   .frp-rulehead-status { grid-column: status; }
   .frp-rulehead-actions { grid-column: actions; }
+
+  /* 批量操作条与分页条不参与列轨道，跨满一整行 */
+  .frp-pick-bar {
+    grid-column: 1 / -1;
+  }
 
   .frp-rule {
     display: grid;
@@ -3286,6 +3448,13 @@
     /* 宽度交给下面的内容自适应：这里只定位置与内边距 */
     margin: 0;
     padding: 0 6px;
+  }
+
+  .frp-rule-pick {
+    grid-column: pick;
+    grid-row: 1;
+    align-self: center;
+    padding-top: 0;
   }
 
   .frp-owner {

@@ -31,6 +31,7 @@ from ..schemas import (
     FrpGrantIn,
     FrpPanelSubnetIn,
     FrpPortRangeIn,
+    FrpRuleBatchDeleteIn,
     FrpRuleEnabledIn,
     FrpRuleIn,
     FrpRuleUpdateIn,
@@ -2151,6 +2152,54 @@ async def set_rule_enabled(
         # 免得用户以为隧道已经按预期断开了。
         "restart_error": restart_error,
     }
+
+
+@router.post("/rules/batch-delete")
+async def batch_delete_rules(
+    payload: FrpRuleBatchDeleteIn,
+    request: Request,
+    user: Dict[str, Any] = Depends(security.require_permission(_PERM_MANAGE_RULE)),
+    _step_up: Dict[str, Any] = Depends(security.require_step_up()),
+) -> Dict[str, Any]:
+    """批量删除穿透规则（owner 或 admin，全有或全无）。
+
+    先校验全部目标规则都存在且当前用户有权删除，再一次性落库；任意一条
+    不存在（404）或无权删除（403）时整批拒绝，不会出现「删了一半」。
+    只要删掉的是接管规则就统一重载一次 frpc，避免逐条重启进程。
+    """
+    ids: List[str] = []
+    seen: set = set()
+    for raw in payload.ids:
+        rid = str(raw or "").strip()
+        if rid and rid not in seen:
+            seen.add(rid)
+            ids.append(rid)
+    if not ids:
+        raise HTTPException(status_code=422, detail="请至少选择一条规则")
+    rules = await _load_rules()
+    targets = [r for r in rules if str(r.get("id") or "") in seen]
+    found = {str(r.get("id") or "") for r in targets}
+    if any(rid not in found for rid in ids):
+        raise HTTPException(status_code=404, detail="规则不存在或已被删除")
+    for target in targets:
+        is_owner = target.get("username") == str(user.get("username") or "")
+        if not (is_owner or _is_admin(user)):
+            raise HTTPException(status_code=403, detail="只能删除自己的规则")
+    has_takeover = any(
+        frp.normalise_rule_mode(r.get("mode")) != "record" for r in targets
+    )
+    rules = [r for r in rules if str(r.get("id") or "") not in seen]
+    await frp.save_rules(rules)
+    # 仅登记规则不在 frpc 配置里，只删它们不需要重载进程
+    if has_takeover:
+        await _restart_if_running()
+    await security.audit(
+        request, user, "frp.rule.batch_delete", "frp/rules",
+        "success",
+        f"count={len(ids)} ids={','.join(ids[:50])} "
+        f"names={','.join(str(r.get('name') or '') for r in targets[:20])}",
+    )
+    return {"deleted": ids, "count": len(ids)}
 
 
 @router.delete("/rules/{rule_id}")

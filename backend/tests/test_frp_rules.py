@@ -591,6 +591,49 @@ class TestFrpRuleApi:
         assert body["own_ips"] == []
         assert body["used_remote_ports"] == []
 
+    def test_batch_delete_is_all_or_nothing(self, api) -> None:
+        headers = auth_headers(api)
+        first = api.post("/api/frp/rules", headers=headers, json=RULE)
+        assert first.status_code == 200, first.text
+        second = api.post(
+            "/api/frp/rules",
+            headers=headers,
+            json={**RULE, "name": "tunnel-2", "remote_port": 40001},
+        )
+        assert second.status_code == 200, second.text
+        ids = [first.json()["id"], second.json()["id"]]
+
+        # 空列表直接 422
+        empty = api.post(
+            "/api/frp/rules/batch-delete", headers=headers, json={"ids": []}
+        )
+        assert empty.status_code == 422
+
+        # 混入不存在的 id：整批拒绝，已存在的两条也不能被删
+        missing = api.post(
+            "/api/frp/rules/batch-delete",
+            headers=headers,
+            json={"ids": ids + ["does-not-exist"]},
+        )
+        assert missing.status_code == 404
+        still = api.get("/api/frp/rules", headers=headers).json()["rules"]
+        assert {r["id"] for r in still} >= set(ids)
+
+        # 正常批量删除：一次删掉两条并返回计数
+        deleted = api.post(
+            "/api/frp/rules/batch-delete", headers=headers, json={"ids": ids}
+        )
+        assert deleted.status_code == 200, deleted.text
+        assert deleted.json() == {"deleted": ids, "count": 2}
+        left = api.get("/api/frp/rules", headers=headers).json()["rules"]
+        assert not any(r["id"] in ids for r in left)
+
+        # 写入审计，便于追溯是谁批量删了哪些规则
+        audit = api.get(
+            "/api/audit?action=frp.rule.batch_delete", headers=headers
+        ).json()["items"]
+        assert audit and audit[0]["target"] == "frp/rules"
+
 
 # ---------------------------------------------------------------- 用户授权
 class TestFrpGrants:

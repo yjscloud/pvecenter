@@ -2634,6 +2634,9 @@ export const frpApi = {
       }),
     remove: (id: string) =>
       del<{ deleted: string }>(`/frp/rules/${id}`),
+    /** 批量删除规则（owner 或 admin；全有或全无，失败时不会删掉任何一条） */
+    removeMany: (ids: string[]) =>
+      post<{ deleted: string[]; count: number }>("/frp/rules/batch-delete", { ids }),
     /**
      * 给升级前创建的规则补上「指向哪台机器」（仅管理员）。
      *
