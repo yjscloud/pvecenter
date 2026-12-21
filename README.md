@@ -58,7 +58,7 @@ pvecenter 由个人维护。它帮你省下时间的话，欢迎自愿赞赏，�
   </tr>
 </table>
 
-> 安全漏洞不要开公开 issue，走 [SECURITY.md](.github/SECURITY.md) 里的私下渠道。
+> 安全漏洞不要开公开 issue，走 [SECURITY.md](.github/SECURITY.md) 里的私下渠道（GitHub 私密漏洞上报，或发邮件至 [yjscloud@gmail.com](mailto:yjscloud@gmail.com)）。
 
 ---
 

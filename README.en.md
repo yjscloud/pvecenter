@@ -58,7 +58,7 @@ pvecenter is maintained by one person. If it saved you time, a voluntary tip hel
   </tr>
 </table>
 
-> Do not open a public issue for a security problem. Use the private channel in [SECURITY.md](.github/SECURITY.md).
+> Do not open a public issue for a security problem. Use the private channel in [SECURITY.md](.github/SECURITY.md): GitHub Private Vulnerability Reporting, or email [yjscloud@gmail.com](mailto:yjscloud@gmail.com).
 
 ---
 

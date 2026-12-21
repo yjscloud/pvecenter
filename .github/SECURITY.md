@@ -15,7 +15,9 @@
 
 1. **推荐**：仓库页 **Security → Report a vulnerability**（GitHub 私密漏洞上报，
    只有维护者能看到，修复发布后再转成公开 advisory）。
-2. 用不了私密上报时，按 [README「联系与支持」](../README.md#联系与支持) 里的方式私下联系维护者。
+2. **备用**：发邮件至 **[yjscloud@gmail.com](mailto:yjscloud@gmail.com)**，标题
+   建议注明 `[Security] pvecenter`。请勿在邮件或任何公开渠道附带真实的生产
+   Token、口令或客户数据。
 
 报告里请尽量包含：
 
