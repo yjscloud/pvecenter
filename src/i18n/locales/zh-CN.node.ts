@@ -668,6 +668,14 @@ export const zhNode = {
     '已连接的 Proxmox 主机读不到任何节点，通常是 API Token 权限不足。可在「连接管理」里对该令牌执行「修复权限」。',
   'nodes.noMatchTitle': '没有匹配的节点',
   'nodes.noMatchDesc': '调整搜索关键词或来源主机筛选试试。',
+  /* 从总览 KPI 或待办下钻（?filter=attention）后的筛选提示与空态 */
+  'nodes.attentionFilterTitle': '仅显示需要关注的节点',
+  'nodes.attentionFilterBody':
+    '已筛选出离线，或 CPU / 内存 / 磁盘使用率达到 {pct}% 及以上的节点。',
+  'nodes.attentionFilterAction': '清除筛选',
+  'nodes.attentionEmptyTitle': '当前没有需要关注的节点',
+  'nodes.attentionEmptyDesc':
+    '所有节点都在线，且 CPU / 内存 / 磁盘使用率均低于 {pct}%。',
   'nodes.onlineRatio': '{online}/{total} 在线',
   /* 机器按「台」数：PVE、节点、离线台数统一台 */
   'nodes.pveCount': '{n} 台 PVE',
@@ -808,6 +816,12 @@ export const zhNode = {
   'storages.emptyDescPath': '数据中心 → 存储 → 添加',
   'storages.emptyDescPost': '），加好后回到这里刷新即可看到。',
   'storages.refreshList': '刷新列表',
+  /* 从总览 KPI 下钻（?filter=attention）后的筛选提示与空态 */
+  'storages.attentionFilterTitle': '仅显示需要关注的存储',
+  'storages.attentionFilterBody': '已筛选出使用率达到 {pct}% 及以上的存储池。',
+  'storages.attentionFilterAction': '清除筛选',
+  'storages.attentionEmptyTitle': '当前没有需要关注的存储',
+  'storages.attentionEmptyBody': '所有存储池的使用率均低于 {pct}%。',
   'storages.colName': '名称',
   'storages.colType': '类型',
   'storages.colContent': '内容类型',

@@ -58,11 +58,13 @@ import {
   IconLayers,
 } from '../components/Icons';
 import {
+  USAGE_HIGH_PERCENT,
   formatBytes,
   formatUptime,
   formatUptimeShort,
   toPercent,
   usageColor,
+  usageLevel,
 } from '../utils/format';
 import { nodeStatusMeta } from '../utils/status'
 import { useT, type MessageKey } from '../i18n';
@@ -105,6 +107,22 @@ export function Nodes() {
   const [search, setSearch] = useState('');
   const [connFilter, setConnFilter] = useState('');
   const [sortKey, setSortKey] = useState<SortKey>('name');
+
+  /* 从总览页 KPI 卡下钻：?filter=attention 只列需要关注的节点
+     （离线，或 CPU / 内存 / 磁盘任一项达到高占用阈值）。筛选状态留在地址栏，
+     刷新、转发链接都能复现同一份列表。 */
+  const [searchParams, setSearchParams] = useSearchParams();
+  const attentionOnly = searchParams.get('filter') === 'attention';
+  const clearAttentionFilter = () => {
+    setSearchParams(
+      (prev) => {
+        const params = new URLSearchParams(prev);
+        params.delete('filter');
+        return params;
+      },
+      { replace: false },
+    );
+  };
 
   /* 提示允许用户关掉，关掉后记住；等仲裁恢复正常会自动清掉标记，
      这样下次真出问题时还会重新提醒，而不是永久失声 */
@@ -175,7 +193,18 @@ export function Nodes() {
   const visible = useMemo(() => {
     const q = search.trim().toLowerCase();
     const connId = connFilter || '';
+    const needsAttention = (n: NodeInfo) => {
+      if (n.status !== 'online') return true;
+      const memPct = n.maxmem ? ((n.mem ?? 0) / n.maxmem) * 100 : 0;
+      const diskPct = n.maxdisk ? ((n.disk ?? 0) / n.maxdisk) * 100 : 0;
+      return (
+        usageLevel(toPercent(n.cpu)) === 'danger' ||
+        usageLevel(memPct) === 'danger' ||
+        usageLevel(diskPct) === 'danger'
+      );
+    };
     const filtered = list.filter((n) => {
+      if (attentionOnly && !needsAttention(n)) return false;
       if (connId && (n.connection_id ?? '') !== connId) return false;
       if (!q) return true;
       const haystack = [n.node, n.connection_name, n.level, n.kernel]
@@ -213,7 +242,7 @@ export function Nodes() {
       if (Math.abs(diff) > 0.0001) return diff;
       return a.node.localeCompare(b.node);
     });
-  }, [list, search, connFilter, sortKey]);
+  }, [list, search, connFilter, sortKey, attentionOnly]);
 
   /* ---- 按来源 PVE 分组 ----
      多主机同名节点最容易踩坑，分组后「这是哪台机器上的 node1」一目了然。
@@ -244,13 +273,14 @@ export function Nodes() {
     for (const conn of conns) {
       const id = String(conn.id ?? '');
       if (!id || map.has(id) || !conn.paused) continue;
+      if (attentionOnly) continue;
       if (connFilter && connFilter !== id) continue;
       const label = String(conn.name || id);
       if (q && !label.toLowerCase().includes(q)) continue;
       map.set(id, { label, nodes: [], paused: true });
     }
     return [...map.entries()].map(([id, value]) => ({ id, ...value }));
-  }, [visible, conns, connFilter, search, t]);
+  }, [visible, conns, connFilter, search, attentionOnly, t]);
 
   /* ---- 区域 / 机房（填在连接上的标签）----
      三级树的最外层：区域 / 机房 → 连接 → 节点（与网络页同一套层级语言）。
@@ -464,7 +494,6 @@ export function Nodes() {
      集群，节点页却只剩一台」看起来就像面板只认了其中一套 —— 而这一页又恰好
      只读作用域内的那一条连接。这里把事实摆出来，并给一个一键回到全部集群的
      出口；否则用户唯一的线索只有顶栏那个不起眼的当前值。 */
-  const [, setSearchParams] = useSearchParams();
   const scopeName = useMemo(() => {
     if (!scope) return '';
     const hit = conns.find((c) => String(c.id) === scope);
@@ -639,6 +668,22 @@ export function Nodes() {
         </Notice>
       ) : null}
 
+      {/* 从总览 KPI 下钻的筛选条件：说明「为什么列表变短了」并给一键出口，
+          不让用户误以为还有节点没加载出来 */}
+      {attentionOnly ? (
+        <Notice
+          tone="info"
+          title={t('nodes.attentionFilterTitle')}
+          action={
+            <Button variant="secondary" size="sm" onClick={clearAttentionFilter}>
+              {t('nodes.attentionFilterAction')}
+            </Button>
+          }
+        >
+          {t('nodes.attentionFilterBody', { pct: USAGE_HIGH_PERCENT })}
+        </Notice>
+      ) : null}
+
       {/* ---- 工具栏：节点多时才值得占一行 ---- */}
       {list.length > 3 ? (
         <div className="toolbar">
@@ -772,8 +817,23 @@ export function Nodes() {
       ) : groups.length === 0 ? (
         <Card>
           <EmptyState
-            title={t('nodes.noMatchTitle')}
-            description={t('nodes.noMatchDesc')}
+            title={
+              attentionOnly
+                ? t('nodes.attentionEmptyTitle')
+                : t('nodes.noMatchTitle')
+            }
+            description={
+              attentionOnly
+                ? t('nodes.attentionEmptyDesc', { pct: USAGE_HIGH_PERCENT })
+                : t('nodes.noMatchDesc')
+            }
+            action={
+              attentionOnly ? (
+                <Button variant="secondary" size="sm" onClick={clearAttentionFilter}>
+                  {t('nodes.attentionFilterAction')}
+                </Button>
+              ) : undefined
+            }
             compact
           />
         </Card>

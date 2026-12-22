@@ -7673,6 +7673,13 @@
   color: var(--text-muted);
 }
 
+/* 「最近检查」时间：只补充事实，不抢标题主位 */
+.wb-clear-checked {
+  margin-top: 2px;
+  font-size: var(--font-size-xs);
+  color: var(--text-muted);
+}
+
 /* ---- 快捷操作 ---- */
 
 .wb-actions {

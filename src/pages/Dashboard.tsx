@@ -72,6 +72,7 @@ import {
   IconLayers,
 } from '../components/Icons';
 import {
+  USAGE_HIGH_PERCENT,
   formatBytes,
   formatUptimeShort,
   formatRelative,
@@ -1104,6 +1105,24 @@ export function Dashboard() {
      右边空两格（原本想避免的「整行跳一下」会以另一种形式回来） */
   const kpiCols = Math.min(Math.max(kpiCount, 2), 5) as 2 | 3 | 4 | 5;
 
+  /* KPI 卡下钻：使用率达到「高占用」档位时，带筛选进列表直接看超阈值的对象；
+     没到档位就进普通列表。与 usageTone / 节点页筛选共用同一组阈值。 */
+  const cpuAttention = nodeStats.cpuAvg >= USAGE_HIGH_PERCENT;
+  const memAttention = nodeStats.memPercent >= USAGE_HIGH_PERCENT;
+  const storageAttention = storageStats.percent >= USAGE_HIGH_PERCENT;
+  const nodesDrillTo = (attention: boolean) =>
+    attention ? '/nodes?filter=attention' : '/nodes';
+  const nodesDrillLabel = (attention: boolean) =>
+    t(attention ? 'dashboard.drill.nodesAttention' : 'dashboard.drill.nodes');
+  const storagesDrillTo = storageAttention
+    ? '/storages?filter=attention'
+    : '/storages';
+  const storagesDrillLabel = t(
+    storageAttention
+      ? 'dashboard.drill.storagesAttention'
+      : 'dashboard.drill.storages',
+  );
+
   const bodies: Record<string, ReactNode> = {
     /* ---- KPI 卡片（含集群态势，共 5 项，按权限裁剪）---- */
     kpi: kpiCount === 0 ? null : isAdmin ? (
@@ -1115,6 +1134,9 @@ export function Dashboard() {
             icon={<IconVm size={18} />}
             tone="accent"
             loading={summaryQuery.isLoading}
+            onClick={() => navigate('/vms')}
+            title={t('dashboard.drill.vms')}
+            ariaLabel={t('dashboard.drill.vms')}
             hint={
               <>
                 <span className="text-success">
@@ -1185,6 +1207,9 @@ export function Dashboard() {
               progress={nodeStats.cpuAvg}
               progressColor={usageColor(nodeStats.cpuAvg)}
               trend={adminCpuSeries}
+              onClick={() => navigate(nodesDrillTo(cpuAttention))}
+              title={nodesDrillLabel(cpuAttention)}
+              ariaLabel={nodesDrillLabel(cpuAttention)}
               hint={
                 <span className="mono">
                   {t('dashboard.kpi.cores', {
@@ -1204,6 +1229,9 @@ export function Dashboard() {
               progress={nodeStats.memPercent}
               progressColor={usageColor(nodeStats.memPercent)}
               trend={adminMemSeries}
+              onClick={() => navigate(nodesDrillTo(memAttention))}
+              title={nodesDrillLabel(memAttention)}
+              ariaLabel={nodesDrillLabel(memAttention)}
               hint={
                 <span className="mono">
                   {formatBytes(nodeStats.usedMem)} / {formatBytes(nodeStats.totalMem)}
@@ -1223,6 +1251,9 @@ export function Dashboard() {
             progress={storageStats.percent}
             progressColor={usageColor(storageStats.percent)}
             trend={storageSeries}
+            onClick={() => navigate(storagesDrillTo)}
+            title={storagesDrillLabel}
+            ariaLabel={storagesDrillLabel}
             hint={
               <span className="mono">
                 {formatBytes(storageStats.used)} / {formatBytes(storageStats.total)}
@@ -1243,6 +1274,9 @@ export function Dashboard() {
             icon={<IconVm size={18} />}
             tone="accent"
             loading={summaryQuery.isLoading}
+            onClick={() => navigate('/vms')}
+            title={t('dashboard.drill.vms')}
+            ariaLabel={t('dashboard.drill.vms')}
             hint={
               <>
                 <span className="text-success">
@@ -1266,6 +1300,9 @@ export function Dashboard() {
             icon={<IconServer size={18} />}
             tone="accent"
             loading={summaryQuery.isLoading}
+            onClick={() => navigate('/lxc')}
+            title={t('dashboard.drill.lxc')}
+            ariaLabel={t('dashboard.drill.lxc')}
             hint={
               <>
                 <span className="text-success">

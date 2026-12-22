@@ -680,6 +680,14 @@ export const enNode: Partial<Record<MessageKey, string>> = {
     'The connected Proxmox host returned no nodes, which usually means the API token lacks privileges. Open "Connections" and use "Repair permissions" for that token.',
   'nodes.noMatchTitle': 'No matching nodes',
   'nodes.noMatchDesc': 'Try another search keyword or source-host filter.',
+  /* Shown after drilling down from a dashboard KPI or to-do (?filter=attention) */
+  'nodes.attentionFilterTitle': 'Showing nodes that need attention',
+  'nodes.attentionFilterBody':
+    'Filtered to nodes that are offline, or whose CPU / memory / disk usage is {pct}% or higher.',
+  'nodes.attentionFilterAction': 'Clear filter',
+  'nodes.attentionEmptyTitle': 'No nodes need attention',
+  'nodes.attentionEmptyDesc':
+    'All nodes are online and their CPU / memory / disk usage is below {pct}%.',
   'nodes.onlineRatio': '{online}/{total} online',
   'nodes.pveCount': '{n} PVE hosts',
   'nodes.nodeCount': '{n} nodes',
@@ -829,6 +837,13 @@ export const enNode: Partial<Record<MessageKey, string>> = {
   'storages.emptyDescPath': 'Datacenter → Storage → Add',
   'storages.emptyDescPost': '); come back here and refresh once they exist.',
   'storages.refreshList': 'Refresh list',
+  /* Shown after drilling down from a dashboard KPI (?filter=attention) */
+  'storages.attentionFilterTitle': 'Showing storage that needs attention',
+  'storages.attentionFilterBody':
+    'Filtered to storage pools with {pct}% or higher usage.',
+  'storages.attentionFilterAction': 'Clear filter',
+  'storages.attentionEmptyTitle': 'No storage needs attention',
+  'storages.attentionEmptyBody': 'Every storage pool is below {pct}% usage.',
   'storages.colName': 'Name',
   'storages.colType': 'Type',
   'storages.colContent': 'Content types',

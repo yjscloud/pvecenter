@@ -54,6 +54,14 @@ export const enMonitor: Partial<Record<MessageKey, string>> = {
   'dashboard.kpi.myDisk': 'Disk',
   'dashboard.kpi.myDiskAllocated': 'Allocated (PVE reports no usage)',
   'dashboard.kpi.myCores': '{used} / {total} cores',
+  /* KPI cards drill down to the matching list; the label switches when the
+     target list opens pre-filtered to high-usage items */
+  'dashboard.drill.vms': 'Open the VM list',
+  'dashboard.drill.lxc': 'Open the container list',
+  'dashboard.drill.nodes': 'Open the node list',
+  'dashboard.drill.nodesAttention': 'Open high-load nodes',
+  'dashboard.drill.storages': 'Open the storage list',
+  'dashboard.drill.storagesAttention': 'Open high-usage storage',
   'dashboard.ha.unavailable': 'HA status unavailable',
   'dashboard.ha.standalone': 'Standalone · no HA',
   'dashboard.ha.lostQuorum': 'Cluster lost quorum',
@@ -157,6 +165,18 @@ export const enMonitor: Partial<Record<MessageKey, string>> = {
   'wb.todo.andMore': ' and more',
   'wb.todo.baseline': '{n} security baseline checks failing',
   'wb.todo.baselineDetail': '{hosts} servers checked; {fixable} can be hardened with one click',
+  /* Health issues share the to-do list with connection/quota/alert items and
+     are sorted together by severity in Workbench */
+  'wb.todo.quorum': '{n} clusters lost quorum',
+  'wb.todo.quorumDetail': '{names}',
+  'wb.todo.nodesOffline': '{n} nodes offline',
+  'wb.todo.capacity': 'Storage full in about {days} days',
+  'wb.todo.capacityDetail': '{pct}% used ({used} / {total})',
+  'wb.todo.backupsFailed': '{n} backup failures in the last {days} days',
+  'wb.todo.certsExpiring': '{n} certificates expire within {days} days',
+  'wb.todo.tasksFailed': '{n} recent tasks failed',
+  /* When the list is empty, show when it was last checked rather than just "all clear" */
+  'wb.clearChecked': 'Last checked: {time}',
   'wb.action.createVm': 'Create VM',
   'wb.action.createVmHint': 'Open the creation wizard directly',
   'wb.action.frp': 'Port forwarding',

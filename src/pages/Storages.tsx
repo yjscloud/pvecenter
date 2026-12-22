@@ -3,6 +3,7 @@
    ========================================================================== */
 
 import { useEffect, useMemo, useRef, useState } from 'react';
+import { useSearchParams } from 'react-router';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { backupsApi, connectionsApi, nodesApi, storagesApi } from '../api/endpoints';
 import { errorMessage, isNotImplemented } from '../api/client';
@@ -32,6 +33,7 @@ import {
   IconServer,
 } from '../components/Icons';
 import {
+  USAGE_HIGH_PERCENT,
   formatBytes,
   formatDateTime,
   usageColor,
@@ -165,6 +167,21 @@ export function Storages() {
   const [uploadOpen, setUploadOpen] = useState(false);
   const [busy, setBusy] = useState(false);
 
+  /* 从总览页 KPI 卡下钻：?filter=attention 只保留使用率达到高占用阈值的存储池。
+     与节点页同一套地址栏筛选约定，刷新 / 转发链接可复现。 */
+  const [searchParams, setSearchParams] = useSearchParams();
+  const attentionOnly = searchParams.get('filter') === 'attention';
+  const clearAttentionFilter = () => {
+    setSearchParams(
+      (prev) => {
+        const params = new URLSearchParams(prev);
+        params.delete('filter');
+        return params;
+      },
+      { replace: false },
+    );
+  };
+
   const nodesQuery = useQuery({
     queryKey: ['nodes'],
     queryFn: nodesApi.list,
@@ -205,6 +222,17 @@ export function Storages() {
   });
 
   const storages = storagesQuery.data ?? [];
+  const visibleStorages = useMemo(
+    () =>
+      attentionOnly
+        ? storages.filter(
+            (s) =>
+              s.total > 0 &&
+              ((s.used ?? 0) / s.total) * 100 >= USAGE_HIGH_PERCENT,
+          )
+        : storages,
+    [storages, attentionOnly],
+  );
 
   /* PBS 概况：只有真的存在 PBS 存储时才请求。这个接口要为每个 PBS 存储额外扫
      一遍归档目录，普通的存储页不该为它买单；没有 PBS 时连一次空请求都不发。 */
@@ -269,7 +297,7 @@ export function Storages() {
         storages: Storage[];
       }
     >();
-    for (const item of storages) {
+    for (const item of visibleStorages) {
       const connId = item.connection_id ?? '';
       const key = `${connId}::${item.node}`;
       const hit = nodeMap.get(key);
@@ -333,14 +361,14 @@ export function Storages() {
         if (Boolean(a.id) !== Boolean(b.id)) return a.id ? -1 : 1;
         return a.label.localeCompare(b.label);
       });
-  }, [storages, conns, t]);
+  }, [visibleStorages, conns, t]);
   /* ---- 三层固定铺满：区域 / 机房 → 连接 → 节点 ----
      与节点页、网络页同一套写法：区域层照渲染，没填区域的连接归到「未分区」；
      连接层在区域层出现时也必须跟着出现 —— 少一级的话剩下那几行会往上顶，
      读者看不出这里是三级。 */
   const showRegion = regionGroups.length > 0;
   const showConnection =
-    new Set(storages.map((item) => item.connection_id ?? '')).size > 1 ||
+    new Set(visibleStorages.map((item) => item.connection_id ?? '')).size > 1 ||
     showRegion;
 
   /* 三级的折叠状态分两套语义，因为默认值刚好相反：
@@ -784,6 +812,21 @@ export function Storages() {
         </>
       }
     >
+      {/* 从总览 KPI 下钻的筛选条件：说明列表为何变短并给一键出口 */}
+      {attentionOnly ? (
+        <Notice
+          tone="info"
+          title={t('storages.attentionFilterTitle')}
+          action={
+            <Button variant="secondary" size="sm" onClick={clearAttentionFilter}>
+              {t('storages.attentionFilterAction')}
+            </Button>
+          }
+        >
+          {t('storages.attentionFilterBody', { pct: USAGE_HIGH_PERCENT })}
+        </Notice>
+      ) : null}
+
       {/* ---- 存储列表 ---- */}
       <div>
         <div className="toolbar">
@@ -864,6 +907,21 @@ export function Storages() {
                   loading={storagesQuery.isFetching}
                 >
                   {t('storages.refreshList')}
+                </Button>
+              }
+              compact
+            />
+          </Card>
+        ) : attentionOnly && visibleStorages.length === 0 ? (
+          <Card>
+            <EmptyState
+              title={t('storages.attentionEmptyTitle')}
+              description={t('storages.attentionEmptyBody', {
+                pct: USAGE_HIGH_PERCENT,
+              })}
+              action={
+                <Button variant="secondary" size="sm" onClick={clearAttentionFilter}>
+                  {t('storages.attentionFilterAction')}
                 </Button>
               }
               compact

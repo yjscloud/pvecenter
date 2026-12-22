@@ -62,6 +62,14 @@ export const zhMonitor = {
   'dashboard.kpi.myDiskAllocated': '已分配容量（PVE 未提供已用空间）',
   /* 与上面的「物理核心」分开：这里是他名下机器**分配到的** vCPU，不是宿主机核数 */
   'dashboard.kpi.myCores': '{used} / {total} 核',
+  /* KPI 卡可点击下钻到对应列表；高负载时文案改为「查看高负载…」，
+     提示目标页已带上关注筛选 */
+  'dashboard.drill.vms': '查看虚拟机列表',
+  'dashboard.drill.lxc': '查看容器列表',
+  'dashboard.drill.nodes': '查看节点列表',
+  'dashboard.drill.nodesAttention': '查看高负载节点',
+  'dashboard.drill.storages': '查看存储列表',
+  'dashboard.drill.storagesAttention': '查看高占用存储',
   'dashboard.ha.unavailable': 'HA 状态暂不可用',
   'dashboard.ha.standalone': '单机模式 · 无 HA',
   'dashboard.ha.lostQuorum': '集群失去仲裁',
@@ -172,6 +180,18 @@ export const zhMonitor = {
   'wb.todo.andMore': ' 等',
   'wb.todo.baseline': '{n} 项安全基线未通过',
   'wb.todo.baselineDetail': '{hosts} 台服务器受检，其中 {fixable} 项可一键加固',
+  /* 健康类异常：与连接/额度/告警等合并进同一份「待处理」列表，
+     由 Workbench 统一按严重程度排序 */
+  'wb.todo.quorum': '{n} 个集群失去仲裁',
+  'wb.todo.quorumDetail': '{names}',
+  'wb.todo.nodesOffline': '{n} 台节点离线',
+  'wb.todo.capacity': '容量预计 {days} 天后写满',
+  'wb.todo.capacityDetail': '已用 {pct}%（{used} / {total}）',
+  'wb.todo.backupsFailed': '近 {days} 天有 {n} 次备份失败',
+  'wb.todo.certsExpiring': '{n} 张证书将在 {days} 天内到期',
+  'wb.todo.tasksFailed': '最近 {n} 个任务失败',
+  /* 待办清空时补一句最近检查时间，而不是只留一句「一切正常」 */
+  'wb.clearChecked': '最近检查：{time}',
   'wb.action.createVm': '创建虚拟机',
   'wb.action.createVmHint': '直接打开创建向导',
   'wb.action.frp': '内网穿透',

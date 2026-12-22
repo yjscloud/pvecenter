@@ -26,8 +26,13 @@ import { useNavigate } from 'react-router';
 import { useQuery } from '@tanstack/react-query';
 import {
   alertsApi,
+  backupsApi,
   baselineApi,
+  certsApi,
+  clusterApi,
   connectionsApi,
+  dashboardApi,
+  nodesApi,
   templatesApi,
   usersApi,
   vmsApi,
@@ -37,7 +42,9 @@ import { useRefreshInterval } from '../hooks/useRefreshInterval';
 import { QuotaApprovalList, useQuotaApprovals } from './QuotaApproval';
 import {
   IconAlert,
+  IconBackup,
   IconBell,
+  IconCertificate,
   IconChevronRight,
   IconCheck,
   IconFrp,
@@ -47,11 +54,14 @@ import {
   IconServer,
   IconShield,
   IconShieldCheck,
+  IconStorage,
   IconTasks,
   IconTemplate,
   IconUsers,
   IconVm,
 } from './Icons';
+import { formatBytes, formatRelative } from '../utils/format';
+import { classifyTaskExit } from '../utils/status';
 import { useT } from '../i18n';
 
 /* ---------------------------------------------------------------------------
@@ -64,6 +74,8 @@ type TodoTone = 'danger' | 'warning' | 'info';
 interface TodoItem {
   id: string;
   tone: TodoTone;
+  /** 同色调内的先后顺序：数值越小越靠前（健康异常按硬故障 → 容量 → 告警 → 数据保护 → 证书 → 任务） */
+  rank: number;
   title: string;
   detail: string;
   /** 点击后跳转的目标 */
@@ -111,6 +123,18 @@ function setupDismissedFor(username: string | undefined): boolean {
 
 const TONE_ORDER: Record<TodoTone, number> = { danger: 0, warning: 1, info: 2 };
 
+/* 与仪表盘各卡片保持同一套轮询节拍：同一 queryKey 的两处观察者错开偏移，
+   避免同一 tick 里并发打多路接口（见 Dashboard 的 stagger 说明）。 */
+const stagger = (ms: number | false, offset: number): number | false =>
+  ms === false ? false : ms + offset;
+
+/** 容量预测「将满」窗口：与容量卡片同一档（90 天内视为需要处理） */
+const CAPACITY_SOON_DAYS = 90;
+/** 证书到期提醒窗口：与证书通知的 30/14/7/3 分级对齐，待办只收 14 天内 */
+const CERT_EXPIRING_DAYS = 14;
+/** 待办明细最多点名几个对象，其余折叠成「等」 */
+const TODO_DETAIL_MAX = 3;
+
 /* 配额告急的判定：剩余台数不超过 2 台，或只剩不到 10% 的额度。
    两者取其一即可 —— 100 台的额度剩 8 台还很宽裕，3 台的额度剩 1 台就很紧。 */
 const LOW_QUOTA_ABSOLUTE = 2;
@@ -138,6 +162,16 @@ export function Workbench() {
   const canViewTemplates = hasPermission('template.view');
   const canManageTemplates = hasPermission('template.manage');
   const canTasks = hasPermission('task.view');
+  /* 备份页与证书页的只读入口权限：与后端 BACKUP_VIEW / CERT_VIEW 对齐。
+     没有权限就不请求，也不显示对应待办，避免点进去只换来一屏 403。 */
+  const canBackup =
+    hasPermission('backup.view') ||
+    hasPermission('vm.backup') ||
+    hasPermission('ct.backup');
+  const canCert = hasPermission('cert.view');
+  /* 集群级健康（仲裁 / 节点离线 / 容量预测）与仪表盘节点卡片同口径：管理员视角。
+     普通用户的首页只讲自己名下的机器，不把全集群的容量与仲裁塞给他。 */
+  const canClusterHealth = isAdmin && canNodes;
   /* 额度审批的可见范围与后端列表一致：超管、租户管理员（tenant.quota.manage），
      以及持有 users.manage / settings.manage 的账号（后端允许他们审批）。 */
   const canApproveQuota =
@@ -211,6 +245,57 @@ export function Workbench() {
     enabled: canAlert,
   });
 
+  /* ---- 健康类待办的数据来源 ----
+     全部复用仪表盘 / 节点页 / 备份页 / 证书页已有的 queryKey 与查询口径，
+     页面间共享同一份缓存；受各自权限守卫约束，没权限的查询保持 disabled。 */
+  const nodesQuery = useQuery({
+    queryKey: ['nodes'],
+    queryFn: nodesApi.list,
+    refetchInterval: stagger(refresh, 250),
+    enabled: canClusterHealth,
+  });
+
+  const fleetQuery = useQuery({
+    queryKey: ['cluster', 'fleet-status'],
+    queryFn: clusterApi.fleetStatus,
+    refetchInterval: stagger(refresh, 1000),
+    retry: false,
+    enabled: canClusterHealth,
+  });
+
+  const capacityQuery = useQuery({
+    queryKey: ['dashboard', 'capacity', 'month'],
+    queryFn: () => dashboardApi.capacity('month'),
+    refetchInterval: stagger(refresh, 2250),
+    retry: false,
+    enabled: canManageSettings,
+  });
+
+  const backupStatsQuery = useQuery({
+    queryKey: ['backups', 'stats'],
+    queryFn: () => backupsApi.stats(),
+    refetchInterval: stagger(refresh, 1750),
+    retry: false,
+    enabled: canBackup,
+  });
+
+  const certsQuery = useQuery({
+    queryKey: ['certs'],
+    queryFn: certsApi.get,
+    refetchInterval: refresh,
+    retry: false,
+    enabled: canCert,
+  });
+
+  /* 最近任务里的失败项：与仪表盘「最近任务」卡片共用同一份查询 */
+  const failedTasksQuery = useQuery({
+    queryKey: ['cluster', 'tasks', 8],
+    queryFn: () => clusterApi.tasks({ limit: 8 }),
+    refetchInterval: stagger(refresh, 1500),
+    retry: false,
+    enabled: isAdmin && canTasks,
+  });
+
   /* 基线体检会并发去 SSH 每台受管主机（实测 3 秒，主机不可达时几十秒）—— 它是
      待办里**最不紧急**的一项，所以三件事一起做，别让它拖慢首页：
 
@@ -228,9 +313,17 @@ export function Workbench() {
     enabled: canBaseline,
   });
 
-  /* ---- 待办聚合 ---- */
+  /* ---- 待办聚合 ----
+     排序先按紧急度（danger → warning → info），同色调内再按 rank：
+     硬故障（连接 / 仲裁 / 节点离线）→ 容量将满 → 未恢复告警 → 备份失败 →
+     证书临期 → 近期任务失败 → 审批与配额 → 安全基线。 */
   const todos = useMemo<TodoItem[]>(() => {
     const items: TodoItem[] = [];
+    const joinNames = (names: string[]) => {
+      const list = names.filter(Boolean);
+      const shown = list.slice(0, TODO_DETAIL_MAX).join(t('wb.listSep'));
+      return list.length > TODO_DETAIL_MAX ? shown + t('wb.todo.andMore') : shown;
+    };
 
     /* 1) 连接未配置 / 2) 已配置的 PVE 连不上。
        这是最该先说的事：它一断，页面上到处都是空的，别让用户以为是数据不刷新。 */
@@ -240,6 +333,7 @@ export function Workbench() {
         items.push({
           id: 'conn-missing',
           tone: 'danger',
+          rank: 10,
           title: t('wb.todo.connMissing'),
           detail: t('wb.todo.connMissingDetail'),
           to: '/settings',
@@ -251,11 +345,9 @@ export function Workbench() {
           items.push({
             id: 'conn-down',
             tone: 'danger',
+            rank: 10,
             title: t('wb.todo.connDown', { n: down.length }),
-            detail: down
-              .map((c) => c.name || c.host)
-              .filter(Boolean)
-              .join(t('wb.listSep')),
+            detail: joinNames(down.map((c) => c.name || c.host)),
             to: '/settings',
             icon: <IconAlert size={16} />,
           });
@@ -263,12 +355,176 @@ export function Workbench() {
       }
     }
 
-    /* 3) 待审批注册（管理员）：账号在门外等着，审批前一步也走不了 */
+    /* 3) 集群失去仲裁 / 4) 节点离线 ----
+       仲裁丢失比单个节点离线更重：整个集群会进入只读保护，配额内的写操作全被拒。
+       节点离线若来自「连接不可达」已在上面报过，不重复计入。 */
+    const fleetConnections = fleetQuery.data?.connections ?? [];
+    const lostQuorum = fleetConnections.filter((c) => c.quorate === false);
+    if (lostQuorum.length > 0) {
+      items.push({
+        id: 'cluster-quorum',
+        tone: 'danger',
+        rank: 20,
+        title: t('wb.todo.quorum', { n: lostQuorum.length }),
+        detail: t('wb.todo.quorumDetail', {
+          names: joinNames(lostQuorum.map((c) => c.name || c.host || '')),
+        }),
+        to: '/nodes',
+        icon: <IconServer size={16} />,
+      });
+    }
+
+    const unreachableConnectionIds = new Set(
+      fleetConnections.filter((c) => !c.ok).map((c) => String(c.id)),
+    );
+    const offlineNodes = (nodesQuery.data ?? []).filter(
+      (n) =>
+        n.status !== 'online' &&
+        !(n.connection_id && unreachableConnectionIds.has(String(n.connection_id))),
+    );
+    if (offlineNodes.length > 0) {
+      items.push({
+        id: 'nodes-offline',
+        tone: 'danger',
+        rank: 30,
+        title: t('wb.todo.nodesOffline', { n: offlineNodes.length }),
+        detail: joinNames(offlineNodes.map((n) => n.node)),
+        to: '/nodes?filter=attention',
+        icon: <IconServer size={16} />,
+      });
+    }
+
+    /* 5) 容量预测将满：与容量卡片的 90 天结论同一档；30 天内视为高危 */
+    const capacity = capacityQuery.data;
+    if (
+      capacity &&
+      capacity.days_to_full != null &&
+      capacity.days_to_full < CAPACITY_SOON_DAYS
+    ) {
+      const days = Math.max(0, Math.round(capacity.days_to_full));
+      const usedPct =
+        capacity.total_bytes > 0
+          ? (capacity.current_used / capacity.total_bytes) * 100
+          : 0;
+      items.push({
+        id: 'capacity',
+        tone: days < 30 ? 'danger' : 'warning',
+        rank: 40,
+        title: t('wb.todo.capacity', { days }),
+        detail: t('wb.todo.capacityDetail', {
+          pct: usedPct.toFixed(1),
+          used: formatBytes(capacity.current_used),
+          total: formatBytes(capacity.total_bytes),
+        }),
+        to: '/storages',
+        icon: <IconStorage size={16} />,
+      });
+    }
+
+    /* 6) 待处理告警：**只数还没恢复的**。
+       早先这里数的是历史条数（除「恢复」外的都算），但历史回答的是「发生过
+       什么」—— 实测过：某个时刻一个对象都没在告警，待办却挂着 50 条，全是
+       过去 27 小时里反复触发的旧记录。
+       改用后端给的 active（正在告警中的对象）：它已经排除了已恢复的，以及
+       来源被静默（停推）的。按目标去重，同一台机器的 CPU 与内存两条规则也
+       只算一个对象。 */
+    const activeAlarms = alertsQuery.data?.active ?? [];
+    const alarmingTargets = Array.from(
+      new Set(activeAlarms.map((a) => String(a.target || '')).filter(Boolean)),
+    );
+    if (alarmingTargets.length > 0) {
+      const shown = alarmingTargets.slice(0, 3).join(t('wb.listSep'));
+      items.push({
+        id: 'alerts',
+        tone: 'warning',
+        rank: 50,
+        title: t('wb.todo.alerts', { n: alarmingTargets.length }),
+        detail: t('wb.todo.alertsDetail', {
+          shown,
+          more: alarmingTargets.length > 3 ? t('wb.todo.andMore') : '',
+        }),
+        to: '/alerts',
+        icon: <IconBell size={16} />,
+      });
+    }
+
+    /* 7) 备份任务失败：近 7 天统计来自 /backups/stats。最怕「要恢复时才发现
+       最近一次备份是空的」，所以按失败中列出的目标点名到具体机器。 */
+    const backupStats = backupStatsQuery.data;
+    if (backupStats && backupStats.failed > 0) {
+      const failedTargets = backupStats.failures.map((f) =>
+        `${
+          f.vmid ? `VM ${f.vmid}` : f.node
+        }${f.connection_name ? ` · ${f.connection_name}` : ''}`,
+      );
+      items.push({
+        id: 'backups-failed',
+        tone: 'warning',
+        rank: 60,
+        title: t('wb.todo.backupsFailed', {
+          n: backupStats.failed,
+          days: backupStats.days,
+        }),
+        detail: joinNames(failedTargets),
+        to: '/backups',
+        icon: <IconBackup size={16} />,
+      });
+    }
+
+    /* 8) 证书临期 / 已过期：只收 14 天内到期的启用站点（含已过期），
+       剩余 3 天内或已过期升级为 danger */
+    const expiringCerts = (certsQuery.data?.sites ?? [])
+      .filter(
+        (s) =>
+          s.enabled !== false &&
+          typeof s.days_left === 'number' &&
+          s.days_left <= CERT_EXPIRING_DAYS,
+      )
+      .sort((a, b) => (a.days_left ?? 0) - (b.days_left ?? 0));
+    if (expiringCerts.length > 0) {
+      const soonestDays = expiringCerts[0].days_left ?? 0;
+      items.push({
+        id: 'certs-expiring',
+        tone: soonestDays <= 3 ? 'danger' : 'warning',
+        rank: 70,
+        title: t('wb.todo.certsExpiring', {
+          n: expiringCerts.length,
+          days: CERT_EXPIRING_DAYS,
+        }),
+        detail: joinNames(expiringCerts.map((s) => s.domain || s.name)),
+        to: '/certificates',
+        icon: <IconCertificate size={16} />,
+      });
+    }
+
+    /* 9) 最近任务里的非备份失败项：备份（vzdump）已由上一项按 7 天统计兜住，
+       这里排除它，避免同一次失败出现两条待办；软件源更新（aptupdate）
+       失败通常只是镜像源临时不可达，也不进工作台打扰 */
+    const failedTasks = (failedTasksQuery.data ?? []).filter(
+      (task) =>
+        task.type !== 'vzdump' &&
+        task.type !== 'aptupdate' &&
+        classifyTaskExit(task.status, task.exitstatus) === 'failed',
+    );
+    if (failedTasks.length > 0) {
+      items.push({
+        id: 'tasks-failed',
+        tone: 'warning',
+        rank: 75,
+        title: t('wb.todo.tasksFailed', { n: failedTasks.length }),
+        detail: joinNames(failedTasks.map((task) => `${task.type} · ${task.node}`)),
+        to: '/tasks',
+        icon: <IconTasks size={16} />,
+      });
+    }
+
+    /* 10) 待审批注册（管理员）：账号在门外等着，审批前一步也走不了 */
     const pendingCount = pendingQuery.data?.length ?? 0;
     if (canViewUsers && pendingCount > 0) {
       items.push({
         id: 'pending-users',
         tone: 'warning',
+        rank: 80,
         title: t('wb.todo.pending', { n: pendingCount }),
         detail: t('wb.todo.pendingDetail'),
         to: '/users',
@@ -276,7 +532,7 @@ export function Workbench() {
       });
     }
 
-    /* 4) 下发配额告急：快没额度了，等建不出来时才说就晚了 */
+    /* 11) 下发配额告急：快没额度了，等建不出来时才说就晚了 */
     const quota = quotaQuery.data;
     if (quota?.limited && quota.remaining !== null) {
       const ratio = quota.quota && quota.quota > 0 ? quota.remaining / quota.quota : 1;
@@ -287,6 +543,7 @@ export function Workbench() {
         items.push({
           id: 'quota-low',
           tone: exhausted ? 'danger' : 'warning',
+          rank: 85,
           title: exhausted
             ? t('wb.todo.quotaExhausted')
             : t('wb.todo.quotaLow', { n: quota.remaining }),
@@ -306,38 +563,13 @@ export function Workbench() {
       }
     }
 
-    /* 5) 待处理告警：**只数还没恢复的**。
-       早先这里数的是历史条数（除「恢复」外的都算），但历史回答的是「发生过
-       什么」—— 实测过：某个时刻一个对象都没在告警，待办却挂着 50 条，全是
-       过去 27 小时里反复触发的旧记录。
-       改用后端给的 active（正在告警中的对象）：它已经排除了已恢复的，以及
-       来源被静默（停推）的。按目标去重，同一台机器的 CPU 与内存两条规则也
-       只算一个对象。 */
-    const activeAlarms = alertsQuery.data?.active ?? [];
-    const alarmingTargets = Array.from(
-      new Set(activeAlarms.map((a) => String(a.target || '')).filter(Boolean)),
-    );
-    if (alarmingTargets.length > 0) {
-      const shown = alarmingTargets.slice(0, 3).join(t('wb.listSep'));
-      items.push({
-        id: 'alerts',
-        tone: 'warning',
-        title: t('wb.todo.alerts', { n: alarmingTargets.length }),
-        detail: t('wb.todo.alertsDetail', {
-          shown,
-          more: alarmingTargets.length > 3 ? t('wb.todo.andMore') : '',
-        }),
-        to: '/alerts',
-        icon: <IconBell size={16} />,
-      });
-    }
-
-    /* 6) 安全基线：不阻塞工作，但越早处理代价越小 */
+    /* 12) 安全基线：不阻塞工作，但越早处理代价越小 */
     const totals = baselineQuery.data?.totals;
     if (totals && totals.fail > 0) {
       items.push({
         id: 'baseline',
         tone: 'info',
+        rank: 90,
         title: t('wb.todo.baseline', { n: totals.fail }),
         detail: t('wb.todo.baselineDetail', {
           hosts: totals.hosts,
@@ -348,15 +580,23 @@ export function Workbench() {
       });
     }
 
-    return items.sort((a, b) => TONE_ORDER[a.tone] - TONE_ORDER[b.tone]);
+    return items.sort(
+      (a, b) => TONE_ORDER[a.tone] - TONE_ORDER[b.tone] || a.rank - b.rank,
+    );
   }, [
     canManageSettings,
     canViewUsers,
     connectionsQuery.data,
     connStatusQuery.data,
+    fleetQuery.data,
+    nodesQuery.data,
+    capacityQuery.data,
     pendingQuery.data,
     quotaQuery.data,
     alertsQuery.data,
+    backupStatsQuery.data,
+    certsQuery.data,
+    failedTasksQuery.data,
     baselineQuery.data,
     t,
   ]);
@@ -552,6 +792,28 @@ export function Workbench() {
     return () => window.removeEventListener('keydown', handler);
   }, [actions, navigate]);
 
+  /* 健康类查询还没回来的情况：不能先报「待办已清空」，它们随时可能带出异常项。
+     与 loading 分开写，因为「已清空」分支在刻意不等基线体检之后仍要看这几路。 */
+  const healthPending =
+    (canClusterHealth && (nodesQuery.isPending || fleetQuery.isPending)) ||
+    (canManageSettings && capacityQuery.isPending) ||
+    (canBackup && backupStatsQuery.isPending) ||
+    (canCert && certsQuery.isPending) ||
+    (isAdmin && canTasks && failedTasksQuery.isPending);
+
+  /* 「最近检查」时间取所有参与待办判定的查询里最新的一次成功更新时间 */
+  const checkedAt = Math.max(
+    alertsQuery.dataUpdatedAt,
+    quotaQuery.dataUpdatedAt,
+    nodesQuery.dataUpdatedAt,
+    fleetQuery.dataUpdatedAt,
+    capacityQuery.dataUpdatedAt,
+    backupStatsQuery.dataUpdatedAt,
+    certsQuery.dataUpdatedAt,
+    failedTasksQuery.dataUpdatedAt,
+    baselineQuery.dataUpdatedAt,
+  );
+
   /* 首屏还在等数据（且暂时没有待办可展示）时才铺骨架屏；
      已有待办就先显示，剩下的慢慢补，避免整块区域闪烁。
 
@@ -566,7 +828,8 @@ export function Workbench() {
       (canViewTemplates && templatesQuery.isPending) ||
       quotaQuery.isPending ||
       (canApproveQuota && approvalsQuery.isPending) ||
-      (canAlert && alertsQuery.isPending));
+      (canAlert && alertsQuery.isPending) ||
+      healthPending);
 
   if (
     todos.length === 0 &&
@@ -686,8 +949,10 @@ export function Workbench() {
                 <div key={i} className="skeleton wb-skeleton" />
               ))}
             </div>
-          ) : todos.length === 0 && approvals.length === 0 && baselineQuery.isPending ? (
-            /* 体检还没回来：这时候不能先说「待办已清空」—— 它随时可能带出一条 */
+          ) : todos.length === 0 &&
+            approvals.length === 0 &&
+            (baselineQuery.isPending || healthPending) ? (
+            /* 体检或健康类查询还没回来：这时候不能先说「待办已清空」—— 它随时可能带出一条 */
             <div className="wb-list">
               <div className="skeleton wb-skeleton" />
             </div>
@@ -699,6 +964,13 @@ export function Workbench() {
               <div className="wb-clear-text">
                 <div className="wb-clear-title">{t('wb.clearTitle')}</div>
                 <div className="wb-clear-desc">{t('wb.clearDesc')}</div>
+                {checkedAt > 0 ? (
+                  <div className="wb-clear-checked">
+                    {t('wb.clearChecked', {
+                      time: formatRelative(checkedAt),
+                    })}
+                  </div>
+                ) : null}
               </div>
             </div>
           ) : todos.length === 0 ? null : (
