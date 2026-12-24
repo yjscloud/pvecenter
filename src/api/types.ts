@@ -2354,6 +2354,21 @@ export interface BulkResponse {
    HTTP 200 只表示批次已受理；每台的 PVE 任务还要前端继续轮询（方案 A）。
    --------------------------------------------------------------------------- */
 
+/** 创建时每块额外硬盘 / 挂载点的处理结果 */
+export interface DiskResult {
+  /** 在请求 disks / mounts 里的序号（从 0 开始） */
+  index: number;
+  storage: string;
+  /** 容量，GB */
+  size: number;
+  /** 落到的配置键（scsiN / mpN）；分配失败时为空 */
+  key: string;
+  /** 容器挂载路径；虚拟机为空 */
+  mount: string;
+  ok: boolean;
+  error: string;
+}
+
 export interface BatchCreateItemResult extends BulkItemResult {
   index: number;
   /**
@@ -2374,6 +2389,8 @@ export interface BatchCreateItemResult extends BulkItemResult {
   disk_ok?: boolean;
   /** 规格要求的系统盘容量（GB）；未走规格时为 0 */
   disk_gb?: number;
+  /** 额外数据盘 / 挂载点逐块处理结果 */
+  disk_results?: DiskResult[];
   template?: boolean;
 }
 
@@ -2892,6 +2909,8 @@ export interface LxcCreateResponse {
   vmid: number;
   node: string;
   type: 'lxc';
+  /** 额外挂载点逐块处理结果 */
+  disk_results?: DiskResult[];
 }
 
 export interface LxcCloneRequest {
@@ -3781,6 +3800,8 @@ export interface VmCreateResponse {
    * 开不了机（`Boot failed: not a bootable disk`），必须当面告诉用户。
    */
   warnings?: string[];
+  /** 额外数据盘逐块处理结果 */
+  disk_results?: DiskResult[];
 }
 
 export interface VmCloneRequest {

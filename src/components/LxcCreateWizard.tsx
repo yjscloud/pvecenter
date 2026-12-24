@@ -76,7 +76,7 @@ import { useNodeBridges } from '../hooks/useNodeBridges';
 import { useTaskRunner } from '../hooks/useTaskRunner';
 import { useT, type TFunc } from '../i18n';
 import { IconBox, IconSparkle, IconVm, IconWrench } from './Icons';
-import type { LxcCreateNetwork, LxcCreateRequest } from '../api/types';
+import type { DiskResult, LxcCreateNetwork, LxcCreateRequest } from '../api/types';
 
 type StepIndex = 0 | 1 | 2;
 
@@ -197,8 +197,14 @@ export interface LxcCreateWizardProps {
   /** 页面挂载中即开始取数；保留这个开关是为了让关闭后能停掉请求 */
   open: boolean;
   onClose: () => void;
-  /** 第二参数是所在节点，第三是主机名：创建成功后页面据此回报到列表顶上 */
-  onCreated?: (vmid: number, node?: string, name?: string) => void;
+  /** 第二参数是所在节点，第三是主机名，第四是警告说明（如系统盘容量未达规格），第五是额外挂载点逐块结果：创建成功后页面据此回报到列表顶上 */
+  onCreated?: (
+    vmid: number,
+    node?: string,
+    name?: string,
+    warn?: string,
+    diskResults?: DiskResult[],
+  ) => void;
   /** 批量下发逐台落定后回调：页面据此跳回列表并带上结果提示卡 */
   onBatchFinished?: (payload: CreateResultPayload) => void;
   /**
@@ -807,7 +813,13 @@ export function LxcCreateWizard({
         node: form.node,
         invalidate: [['vms'], ['lxc'], ['cluster'], ['quota']],
       });
-      onCreated?.(created.vmid, form.node, payload.name);
+      onCreated?.(
+        created.vmid,
+        form.node,
+        payload.name,
+        undefined,
+        created.disk_results ?? [],
+      );
       void queryClient.invalidateQueries({ queryKey: ['vms'] });
       /* 刚建出来一台，名下用量变了：额度胶囊带 30 秒 staleTime，
          不主动作废就会挂着创建前的已用数。 */

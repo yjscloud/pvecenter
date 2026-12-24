@@ -135,6 +135,7 @@ import type { CreateResultPayload } from '../utils/createResult';
 import { NicSegmentFields, type IpMode } from './NicSegmentFields';
 import type {
   BatchCreateResponse,
+  DiskResult,
   LxcCreateRequest,
   NodeInfo,
   VmCreateRequest,
@@ -296,8 +297,15 @@ export interface QuickDeployFormProps {
   /** 由外层向导决定，本组件不再自选类型 */
   kind: QuickDeployKind;
   /** 创建成功（拿得到 VMID 时带上；第二参数是落点节点，第三是机器名，第四是
-   *  「建成了但有警告」的说明，供列表页的结果卡如实标注） */
-  onCreated?: (vmid: number, node?: string, name?: string, warn?: string) => void;
+   *  「建成了但有警告」的说明，第五是额外硬盘逐块结果，供列表页的结果卡
+   *  如实标注每块硬盘是否加上） */
+  onCreated?: (
+    vmid: number,
+    node?: string,
+    name?: string,
+    warn?: string,
+    diskResults?: DiskResult[],
+  ) => void;
   /**
    * 批量下发的每一台都落定后回调一次。创建页据此跳回列表，并把逐台结果作为
    * 提示卡带过去（见 BatchCreateProgress.onSettled）。
@@ -2068,6 +2076,8 @@ export function QuickDeployForm({
           buildVmPayload(name.trim(), 0),
           targetConn,
         );
+        const diskResults = result.disk_results ?? [];
+        const diskFailed = diskResults.filter((item) => !item.ok).length;
         /* 扩容结果如实带出来：「模板盘 20G ≥ 规格 20G」和「已扩到 100G」
            必须让人看到，否则规格是否生效只能靠猜。disk_ok=false 时说明机器
            建出来了、但系统盘没达到规格容量，不能报成一次干净的创建。 */
@@ -2076,6 +2086,11 @@ export function QuickDeployForm({
           : t('quickDeploy.createdVmHint', { vmid: result.vmid ?? '-' });
         if (result.disk_ok === false) {
           toast.info(t('quickDeploy.createdDiskMismatch'), createdHint);
+        } else if (diskFailed > 0) {
+          toast.warning(
+            t('quickDeploy.createdDiskPartial'),
+            t('quickDeploy.diskAddPartial', { failed: diskFailed }),
+          );
         } else {
           toast.success(t('quickDeploy.created'), createdHint);
         }
@@ -2084,12 +2099,13 @@ export function QuickDeployForm({
            用户/角色额度…），只刷 ['quota'] 会漏掉其余几份 —— 统一走 invalidateQuota。 */
         invalidateQuota(queryClient);
         /* 第四参数是「建成了但有话说」（系统盘没到规格容量）：列表页的结果卡
-           据此标成「有警告」，而不是一律绿灯 */
+           据此标成「有警告」，而不是一律绿灯；第五参数是额外硬盘逐块结果 */
         onCreated?.(
           result.vmid ?? 0,
           node,
           name.trim(),
           result.disk_ok === false ? (result.disk_note ?? undefined) : undefined,
+          diskResults,
         );
         onClose();
       } else {
@@ -2097,14 +2113,23 @@ export function QuickDeployForm({
           buildLxcPayload(name.trim(), 0),
           targetConn,
         );
-        toast.success(
-          t('quickDeploy.created'),
-          t('quickDeploy.createdLxcHint', { vmid: result.vmid ?? '-' }),
-        );
+        const diskResults = result.disk_results ?? [];
+        const diskFailed = diskResults.filter((item) => !item.ok).length;
+        if (diskFailed > 0) {
+          toast.warning(
+            t('quickDeploy.createdDiskPartial'),
+            t('quickDeploy.diskAddPartial', { failed: diskFailed }),
+          );
+        } else {
+          toast.success(
+            t('quickDeploy.created'),
+            t('quickDeploy.createdLxcHint', { vmid: result.vmid ?? '-' }),
+          );
+        }
         queryClient.invalidateQueries({ queryKey: ['lxc'] });
         /* 同虚拟机那条 */
         invalidateQuota(queryClient);
-        onCreated?.(result.vmid ?? 0, node, name.trim());
+        onCreated?.(result.vmid ?? 0, node, name.trim(), undefined, diskResults);
         onClose();
       }
     } catch (err) {

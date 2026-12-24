@@ -4260,6 +4260,154 @@
   }
 }
 
+/* ---- 批量添加弹窗 ----
+   弹窗挂在 body 上（见 Modal），所以这里不用容器查询，窄屏直接折成一列。
+   表头 / 行 / 单元格沿用上面列表的 quick-disk-table 布局，只补弹窗独有的
+   块数步进器与逐块结果列表。 */
+.quick-disk-batch {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.quick-disk-batch-top {
+  display: flex;
+  align-items: flex-start;
+  gap: 16px;
+  flex-wrap: wrap;
+}
+
+.quick-disk-batch-top .quick-disk-batch-count {
+  width: 150px;
+}
+
+.quick-disk-batch-bulk {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.quick-disk-batch-bulk-input {
+  width: 150px;
+}
+
+/* 列表里已有多块硬盘时的统一容量入口 */
+.quick-disk-list-bulk {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-bottom: 8px;
+}
+
+.quick-disk-list-bulk-input {
+  width: 150px;
+}
+
+.quick-disk-list-bulk-hint {
+  font-size: var(--font-size-xs);
+  color: var(--text-muted);
+}
+
+.quick-disk-batch-hint {
+  flex: 1 1 200px;
+  min-width: 0;
+  padding-top: 4px;
+  font-size: var(--font-size-xs);
+  line-height: 1.5;
+  color: var(--text-muted);
+}
+
+.quick-disk-batch-result-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 6px;
+}
+
+.quick-disk-batch-result {
+  display: grid;
+  grid-template-columns: 16px minmax(0, 1fr) auto;
+  gap: 2px 8px;
+  align-items: center;
+  padding: 7px 10px;
+  border: 1px solid var(--border-muted);
+  border-radius: var(--radius-sm);
+  background: var(--bg-surface);
+  font-size: var(--font-size-xs);
+}
+
+.quick-disk-batch-result.is-error {
+  border-color: color-mix(in srgb, var(--danger) 35%, var(--border-muted));
+}
+
+.quick-disk-batch-result-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--success);
+}
+
+.quick-disk-batch-result.is-error .quick-disk-batch-result-icon {
+  color: var(--danger);
+}
+
+.quick-disk-batch-result-text {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+}
+
+.quick-disk-batch-result-text b {
+  font-weight: var(--font-weight-semibold);
+  color: var(--text-primary);
+}
+
+.quick-disk-batch-result-text span {
+  color: var(--text-muted);
+  overflow-wrap: anywhere;
+}
+
+.quick-disk-batch-result-state {
+  font-size: 11px;
+  font-weight: var(--font-weight-medium);
+  white-space: nowrap;
+  color: var(--success);
+}
+
+.quick-disk-batch-result.is-error .quick-disk-batch-result-state {
+  color: var(--danger);
+}
+
+.quick-disk-batch-result-reason {
+  grid-column: 2 / -1;
+  font-size: 11px;
+  line-height: 1.4;
+  color: var(--danger);
+  overflow-wrap: anywhere;
+}
+
+@media (max-width: 640px) {
+  .quick-disk-batch-table .quick-disk-thead {
+    display: none;
+  }
+
+  .quick-disk-batch-row {
+    position: relative;
+    grid-template-columns: minmax(0, 1fr);
+    align-items: stretch;
+    padding-right: 44px;
+  }
+
+  .quick-disk-batch-row .quick-disk-batch-remove {
+    position: absolute;
+    top: 8px;
+    right: 8px;
+  }
+}
+
 /* 手机上数量另起一行，名称独占整行；桌面/平板保持缩短的宽度 */
 @media (max-width: 640px) {
   .quick-name-row {

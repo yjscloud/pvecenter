@@ -220,6 +220,8 @@ async def run_batch(
             # 规格容量是否真的达成：批量结果页与单台用同一套判定。
             "disk_ok": bool(created.get("disk_ok", True)),
             "disk_gb": int(created.get("disk_gb") or 0),
+            # 额外数据盘 / 挂载点逐块结果（与单台创建同一个字段）
+            "disk_results": created.get("disk_results") or [],
             "template": bool(created.get("template")),
         }
 

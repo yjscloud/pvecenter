@@ -114,6 +114,7 @@ import { formatBytes } from '../utils/format';
 import type { CreateResultPayload } from '../utils/createResult';
 import type {
   CloudInitConfig,
+  DiskResult,
   NumaNodeSpec,
   TemplateItem,
   VmCreateDisk,
@@ -264,8 +265,19 @@ interface FormState {
    * MAC / VLAN / 速率保持模板里的值；静态地址与 DHCP 都适用。
    */
   cloneBridge: string;
+  /**
+   * 克隆后系统盘要扩到多少 GB（字符串：'' = 沿用模板系统盘）。
+   * 只增不减：小于模板系统盘的输入会被校验拦住，留空则原样沿用模板。
+   */
+  cloneDiskSize: string;
   /** 克隆完成后是否自动开机 */
   cloneStart: boolean;
+  /**
+   * 克隆模式追加的额外数据盘（可选、可多块）。与 disks 分开存：
+   * disks 是「全新安装」的系统盘+数据盘，克隆模式里模板自带的系统盘
+   * 不走这里；克隆完成后由后端按第一个空闲的 scsiN 追加这些盘。
+   */
+  cloneDisks: DiskRow[];
   disks: DiskRow[];
   networks: NetRow[];
   iso: string;
@@ -328,8 +340,11 @@ const initialState: FormState = {
   cloneStorage: '',
   /** 空串 = 沿用模板网卡所在的网桥 */
   cloneBridge: '',
+  /** 空串 = 沿用模板系统盘，不请求扩容 */
+  cloneDiskSize: '',
   /** 默认克隆后自动开机 */
   cloneStart: true,
+  cloneDisks: [],
   disks: [
     { key: uid(), storage: '', size: 20, interface: 'scsi0', format: 'qcow2' },
   ],
@@ -363,6 +378,9 @@ function formFromDraft(payload: unknown): FormState {
     ...initialState,
     ...patch,
     ciPassword: '',
+    /* 旧草稿没有这个字段：补齐成空串（沿用模板），不能把 undefined 带进受控输入 */
+    cloneDiskSize: typeof patch.cloneDiskSize === 'string' ? patch.cloneDiskSize : '',
+    cloneDisks: Array.isArray(patch.cloneDisks) ? patch.cloneDisks : [],
     numaNodes: Array.isArray(patch.numaNodes) ? patch.numaNodes : initialState.numaNodes,
     disks: Array.isArray(patch.disks) ? patch.disks : initialState.disks,
     networks: Array.isArray(patch.networks) ? patch.networks : initialState.networks,
@@ -418,6 +436,21 @@ const CPUSET_RE = /^\d+(?:-\d+)?(?:,\d+(?:-\d+)?)*$/;
 
 const isCpuset = (value: string) => CPUSET_RE.test(value.trim());
 
+/** 克隆系统盘目标容量的上限（GB）：与快速部署的硬盘容量上限一致 */
+const MAX_CLONE_DISK_GB = 65536;
+
+/** 克隆模式额外数据盘的块数上限：与快速部署的批量磁盘上限保持一致 */
+const MAX_CLONE_EXTRA_DISKS = 8;
+
+/** 解析克隆系统盘目标容量：留空或非法返回 null（留空 = 沿用模板，不下发） */
+function parseCloneDiskSize(raw: string): number | null {
+  const trimmed = raw.trim();
+  if (!/^\d+$/.test(trimmed)) return null;
+  const value = Number(trimmed);
+  if (!Number.isInteger(value) || value < 1 || value > MAX_CLONE_DISK_GB) return null;
+  return value;
+}
+
 /* ---------------------------------------------------------------------------
    初始化配置（Cloud-Init / Cloudbase-Init）：实际会不会下发
    ---------------------------------------------------------------------------
@@ -446,6 +479,8 @@ function validateStep(
   step: StepIndex,
   form: FormState,
   takenVmids?: Set<number>,
+  /** 所选模板的系统盘容量（GB）；undefined/null = 未知，交给后端守卫判断 */
+  cloneRequiredDiskGb?: number | null,
 ): Errors {
   const e: Errors = {};
 
@@ -512,6 +547,32 @@ function validateStep(
     if (form.tpmEnabled && !form.tpmStorage) e.tpmStorage = t('vmCreate.vTpmStorage');
   }
 
+  if (step === 3 && form.mode === 'clone') {
+    /* 克隆系统盘容量：留空 = 沿用模板；填了必须是整数、不小于模板系统盘
+       （克隆只支持扩容，缩盘会被 PVE 拒绝且可能截断分区表）。模板容量读不到时
+       只做格式校验，装不装得下由后端守卫在写操作前再判一次。 */
+    if (form.cloneDiskSize.trim() !== '') {
+      const parsed = parseCloneDiskSize(form.cloneDiskSize);
+      if (parsed === null) {
+        e.cloneDiskSize = t('vmCreate.vCloneDiskSize', { max: MAX_CLONE_DISK_GB });
+      } else if (
+        typeof cloneRequiredDiskGb === 'number' &&
+        cloneRequiredDiskGb > 0 &&
+        parsed < cloneRequiredDiskGb
+      ) {
+        e.cloneDiskSize = t('vmCreate.vCloneDiskSmall', {
+          required: cloneRequiredDiskGb,
+        });
+      }
+    }
+    /* 克隆模式的额外数据盘：每块都要选存储、容量至少 1 GB；槽位由后端分配，
+       这里不校验总线/接口。 */
+    form.cloneDisks.forEach((d, i) => {
+      if (!d.storage) e[`clone-disk-storage-${i}`] = t('vmDetail.selectStorage');
+      if (d.size < 1) e[`clone-disk-size-${i}`] = t('vmCreate.vDiskSize');
+    });
+  }
+
   if (step === 3 && form.mode === 'new') {
     form.disks.forEach((d, i) => {
       if (!d.storage) e[`disk-storage-${i}`] = t('vmDetail.selectStorage');
@@ -556,8 +617,14 @@ export interface VmCreateWizardProps {
   /** 页面挂载中即开始取数；保留这个开关是为了让关闭后能停掉请求 */
   open: boolean;
   onClose: () => void;
-  /** 第二参数是所在节点，第三是机器名：创建成功后页面据此回报到列表顶上 */
-  onCreated?: (vmid: number, node?: string, name?: string) => void;
+  /** 第二参数是所在节点，第三是机器名，第四是警告说明（如系统盘容量未达规格），第五是额外硬盘逐块结果：创建成功后页面据此回报到列表顶上 */
+  onCreated?: (
+    vmid: number,
+    node?: string,
+    name?: string,
+    warn?: string,
+    diskResults?: DiskResult[],
+  ) => void;
   /** 批量下发逐台落定后回调：页面据此跳回列表并带上结果提示卡 */
   onBatchFinished?: (payload: CreateResultPayload) => void;
   /** 首屏模式：从容器页带着 ?mode= 切过来时沿用，默认交给下面的自动判断 */
@@ -776,17 +843,6 @@ export function VmCreateWizard({
     retry: false,
   });
   const myGroup = myQuotaQuery.data?.groups.vm;
-  /* 当前草稿的规格 vs 额度：越界的维度（空 = 没问题） */
-  const quotaOver = useMemo(
-    () =>
-      checkGuestSpec(myGroup, {
-        count: 1,
-        cores: (form.cores || 0) * (form.sockets || 1),
-        memory_mb: form.memory || null,
-        disk_gb: form.disks.reduce((sum, d) => sum + (Number(d.size) || 0), 0) || null,
-      }),
-    [myGroup, form.cores, form.sockets, form.memory, form.disks],
-  );
   const mySummary = remainingSummary(
     myGroup,
     {
@@ -1205,6 +1261,28 @@ export function VmCreateWizard({
     return cloneSources.find((v) => v.node === node && v.vmid === vmid);
   }, [form.cloneFrom, clonePickItems, cloneSources]);
 
+  /* 所选模板的系统盘容量（GB）：克隆系统盘容量的下限，也是「沿用模板」时的
+     展示值。undefined/null = 后端没给（读不到），不拦输入，由后端守卫兜底。 */
+  const cloneRequiredDiskGb: number | null = useMemo(() => {
+    if (!form.cloneFrom) return null;
+    return clonePickItems.find((item) => item.value === form.cloneFrom)?.minDiskGb ?? null;
+  }, [form.cloneFrom, clonePickItems]);
+
+  /* 已填的克隆系统盘目标容量（合法时）；留空/非法时为 null */
+  const cloneDiskSizeValue = parseCloneDiskSize(form.cloneDiskSize);
+
+  /* 克隆系统盘容量提示：始终说明模板当前容量与「留空 = 不改」的口径；
+     链接克隆扩盘受存储实现限制，额外提醒一句（不阻止提交）。 */
+  const cloneDiskSizeHint = useMemo(() => {
+    const base =
+      cloneRequiredDiskGb && cloneRequiredDiskGb > 0
+        ? t('vmCreate.cloneDiskSizeHintKnown', { required: cloneRequiredDiskGb })
+        : t('vmCreate.cloneDiskSizeHintUnknown');
+    return form.cloneFull || !form.cloneDiskSize.trim()
+      ? base
+      : `${base} ${t('vmCreate.cloneDiskLinkedHint')}`;
+  }, [cloneRequiredDiskGb, form.cloneDiskSize, form.cloneFull, t]);
+
   /* 面板默认克隆方式：只用来给「链接 / 完整」两张卡片标一个「默认」（见下面
      第 2 步的 clone-method 卡片），不改写用户已选的值 */
   const panelDefaultFull = Boolean(vmDefaultsQuery.data?.full_clone);
@@ -1292,11 +1370,11 @@ export function VmCreateWizard({
   const submit = async () => {
     /* 全量校验 */
     const allErrors: Errors = {
-      ...validateStep(t, 0, form, takenVmids),
-      ...validateStep(t, 1, form, takenVmids),
-      ...validateStep(t, 2, form, takenVmids),
-      ...validateStep(t, 3, form, takenVmids),
-      ...validateStep(t, 4, form, takenVmids),
+      ...validateStep(t, 0, form, takenVmids, cloneRequiredDiskGb),
+      ...validateStep(t, 1, form, takenVmids, cloneRequiredDiskGb),
+      ...validateStep(t, 2, form, takenVmids, cloneRequiredDiskGb),
+      ...validateStep(t, 3, form, takenVmids, cloneRequiredDiskGb),
+      ...validateStep(t, 4, form, takenVmids, cloneRequiredDiskGb),
     };
     setErrors(allErrors);
     if (Object.keys(allErrors).length > 0) {
@@ -1406,7 +1484,14 @@ export function VmCreateWizard({
         ostype: form.ostype,
         balloon: balloonOption,
         ...numaOptions,
-        disks: [],
+        /* 克隆路径里 disks 是额外数据盘：后端克隆完成后按空闲 scsiN 逐个追加，
+           每块的成败在 disk_results 里逐块回报 */
+        disks: form.cloneDisks.map((d) => ({
+          storage: d.storage,
+          size: d.size,
+          interface: d.interface,
+          format: d.format,
+        })),
         /* 空 = 继承模板网卡；选了桥就只改 bridge 那一段（见后端 bridge_override） */
         networks: [],
         bridge_override: form.cloneBridge || undefined,
@@ -1430,6 +1515,9 @@ export function VmCreateWizard({
              的话后端只能按它落点 —— 克隆体会悄悄建在模板那台机器上。 */
           target_node:
             selectedCloneSource.node !== form.node ? form.node : undefined,
+          /* 系统盘目标容量：留空不传（沿用模板），填了才请求克隆后扩容。
+             后端只增不减，小于模板容量会由前端校验/后端守卫拦截。 */
+          disk_size: cloneDiskSizeValue ?? undefined,
           start: form.cloneStart,
         },
       };
@@ -1489,10 +1577,31 @@ export function VmCreateWizard({
     try {
       /* targetConn 为空表示用面板当前连接，否则在指定 PVE 主机上创建 */
       const result = await vmsApi.create(payload, targetConn);
-      toast.success(
-        t('vmCreate.toastCreated'),
-        t('vmCreate.toastCreatedHint', { vmid: result.vmid ?? form.vmid }),
-      );
+      const vmidLabel = result.vmid ?? form.vmid;
+      const createdHint = result.disk_note
+        ? `${t('vmCreate.toastCreatedHint', { vmid: vmidLabel })} · ${result.disk_note}`
+        : t('vmCreate.toastCreatedHint', { vmid: vmidLabel });
+      const diskFailed = result.disk_ok === false;
+      const extraFailed = (result.disk_results ?? []).filter((item) => !item.ok).length;
+      /* 系统盘没扩到目标容量时机器已经建出来了：如实标成警示态，绝不报成一次
+         干净的创建。扩容成功（有 disk_note）也把说明带上，让用户看到结果；
+         额外数据盘有失败时同样转警告并提示到结果卡明细里看原因。 */
+      if (diskFailed) {
+        toast.info(
+          t('vmCreate.toastCreatedDiskMismatch'),
+          createdHint,
+        );
+      } else if (extraFailed > 0) {
+        toast.warning(
+          t('quickDeploy.createdDiskPartial'),
+          t('quickDeploy.diskAddPartial', { failed: extraFailed }),
+        );
+      } else {
+        toast.success(
+          t('vmCreate.toastCreated'),
+          createdHint,
+        );
+      }
       /* 这个组件**不走 runner**（创建是直连调用），所以列表与派生数据都得自己
          作废：向导是盖在列表页上的，只刷额度的话，关掉向导后新机器那一行要等
          「数据刷新间隔」（默认 30 秒）才出现 —— 用户会以为没建成，转头再点一次。
@@ -1503,7 +1612,13 @@ export function VmCreateWizard({
       void queryClient.invalidateQueries({ queryKey: ['guests'] });
       void queryClient.invalidateQueries({ queryKey: ['storages'] });
       invalidateQuota(queryClient);
-      onCreated?.(result.vmid ?? Number(form.vmid), form.node, payload.name);
+      onCreated?.(
+        result.vmid ?? Number(form.vmid),
+        form.node,
+        payload.name,
+        diskFailed ? (result.disk_note ?? undefined) : undefined,
+        result.disk_results ?? [],
+      );
       onClose();
     } catch (err) {
       toast.error(t('vmCreate.toastCreateFailed'), errorMessage(err));
@@ -1537,6 +1652,41 @@ export function VmCreateWizard({
     setForm((f) => ({
       ...f,
       disks: f.disks.map((d) => (d.key === key ? { ...d, ...patch } : d)),
+    }));
+
+  /* ---- 克隆模式的额外数据盘 ----
+     克隆只复制模板自带的磁盘，这些盘是克隆完成后追加的数据盘：存储与格式
+     要在这里选，容量各自指定；总线/槽位由后端挑第一个空闲的 scsiN 分配，
+     所以不占位、也不让用户填接口名。 */
+  const addCloneDisk = () =>
+    setForm((f) => {
+      if (f.cloneDisks.length >= MAX_CLONE_EXTRA_DISKS) return f;
+      return {
+        ...f,
+        cloneDisks: [
+          ...f.cloneDisks,
+          {
+            key: uid(),
+            storage: f.cloneStorage || '',
+            size: 50,
+            /* interface 仅作占位：克隆路径下后端按空闲 scsiN 分配，不读这个字段 */
+            interface: `scsi${f.cloneDisks.length + 1}`,
+            format: 'qcow2',
+          },
+        ],
+      };
+    });
+
+  const removeCloneDisk = (key: string) =>
+    setForm((f) => ({
+      ...f,
+      cloneDisks: f.cloneDisks.filter((d) => d.key !== key),
+    }));
+
+  const patchCloneDisk = (key: string, patch: Partial<DiskRow>) =>
+    setForm((f) => ({
+      ...f,
+      cloneDisks: f.cloneDisks.map((d) => (d.key === key ? { ...d, ...patch } : d)),
     }));
 
   const addNet = () =>
@@ -1695,10 +1845,45 @@ export function VmCreateWizard({
       ...(patch.poolId !== undefined ? { poolId: patch.poolId } : {}),
     });
 
-  /* ---- 磁盘总量估算 ---- */
+  /* ---- 磁盘总量估算 ----
+     克隆模式：系统盘取「目标容量（留空 = 模板容量，未知则不计）」+ 额外盘；
+     全新安装：就是 disks 求和（与原先一致）。只累加 form.disks 会让克隆模式
+     显示 0 块、额度少算整块系统盘。 */
+  const cloneDiskGb = useMemo(() => {
+    if (form.mode !== 'clone') return 0;
+    if (cloneDiskSizeValue !== null) return cloneDiskSizeValue;
+    return cloneRequiredDiskGb && cloneRequiredDiskGb > 0 ? cloneRequiredDiskGb : 0;
+  }, [form.mode, cloneDiskSizeValue, cloneRequiredDiskGb]);
+
   const diskTotal = useMemo(
-    () => form.disks.reduce((s, d) => s + d.size * 1024 ** 3, 0),
-    [form.disks],
+    () =>
+      form.disks.reduce((s, d) => s + d.size * 1024 ** 3, 0) +
+      form.cloneDisks.reduce((s, d) => s + d.size * 1024 ** 3, 0) +
+      cloneDiskGb * 1024 ** 3,
+    [form.disks, form.cloneDisks, cloneDiskGb],
+  );
+
+  /* 右栏/额度口径的磁盘块数与容量：克隆模式把模板系统盘算作一块 */
+  const diskRowsForSummary =
+    form.mode === 'clone'
+      ? form.cloneDisks.length + (cloneDiskGb > 0 ? 1 : 0)
+      : form.disks.length;
+  const diskTotalGbForQuota =
+    form.disks.reduce((sum, d) => sum + (Number(d.size) || 0), 0) +
+    form.cloneDisks.reduce((sum, d) => sum + (Number(d.size) || 0), 0) +
+    (form.mode === 'clone' ? cloneDiskGb : 0);
+
+  /* 当前草稿的规格 vs 额度：越界的维度（空 = 没问题）。放在磁盘估算之后，
+     克隆模式才能把系统盘容量一起算进去（与后端 _requested_disk_gb 口径一致） */
+  const quotaOver = useMemo(
+    () =>
+      checkGuestSpec(myGroup, {
+        count: 1,
+        cores: (form.cores || 0) * (form.sockets || 1),
+        memory_mb: form.memory || null,
+        disk_gb: diskTotalGbForQuota || null,
+      }),
+    [myGroup, form.cores, form.sockets, form.memory, diskTotalGbForQuota],
   );
 
   /* ---- 当前错误数量（右栏校验汇总用） ---- */
@@ -1847,10 +2032,28 @@ export function VmCreateWizard({
         <SummaryRow
           label={t('vmCreate.stepDisks')}
           value={t('guestCreate.briefDisks', {
-            count: form.disks.length,
+            count: diskRowsForSummary,
             total: formatBytes(diskTotal),
           })}
         />
+        {form.mode === 'clone' ? (
+          <SummaryRow
+            label={t('vmCreate.cloneDiskSize')}
+            value={
+              cloneDiskSizeValue !== null
+                ? t('vmCreate.cloneDiskSummaryTarget', {
+                    from: cloneRequiredDiskGb && cloneRequiredDiskGb > 0
+                      ? cloneRequiredDiskGb
+                      : cloneDiskSizeValue,
+                    to: cloneDiskSizeValue,
+                  })
+                : cloneRequiredDiskGb && cloneRequiredDiskGb > 0
+                  ? t('guestCreate.briefDiskValue', { size: cloneRequiredDiskGb })
+                  : t('vmCreate.cloneDiskSummaryTemplate')
+            }
+            mono
+          />
+        ) : null}
         <SummaryRow
           label={t('guestCreate.briefNics')}
           value={t('guestCreate.briefNicsValue', { count: form.networks.length })}
@@ -2192,7 +2395,17 @@ export function VmCreateWizard({
                     items={clonePickItems}
                     value={form.cloneFrom}
                     preferredNode={form.node}
-                    onChange={(next) => update('cloneFrom', next)}
+                    onChange={(next) => {
+                      update('cloneFrom', next);
+                      /* 换模板后原来的「小于模板系统盘」可能已不成立：清掉旧错误，
+                         统一在提交时按新模板容量重新校验 */
+                      setErrors((e) => {
+                        if (!e.cloneDiskSize) return e;
+                        const rest = { ...e };
+                        delete rest.cloneDiskSize;
+                        return rest;
+                      });
+                    }}
                     emptyState={templateEmptyState}
                   />
                 </Field>
@@ -2216,43 +2429,6 @@ export function VmCreateWizard({
                     {t('vmCreate.cloneSourceEmptyBody', { conn: targetConnLabel })}
                   </Notice>
                 ) : null}
-
-                {/* 目标存储与接入网桥并排：两者都是「这台克隆体落在哪儿」的选择，
-                    一行两格比各占一整行短一半，也不至于把克隆方式挤下去 */}
-                <div className="create-field-grid">
-                  <Select
-                    label={t('vmCreate.cloneStorage')}
-                    value={form.cloneStorage}
-                    onChange={(e) => update('cloneStorage', e.target.value)}
-                    options={storageOptions}
-                    disabled={!form.cloneFull}
-                    hint={
-                      form.cloneFull
-                        ? t('vmCreate.cloneStorageHintFull')
-                        : t('vmCreate.cloneStorageHintLinked')
-                    }
-                  />
-
-                  {/* 接入网桥：克隆体默认沿用模板的网卡。要换网络（模板在 A 网、
-                      新机器要进 B 网）时在这里选 —— 只替换 bridge 一段，MAC 与
-                      VLAN 不变。地址是静态还是 DHCP 都能选，二者共用同一块网卡。 */}
-                  <Select
-                    label={t('vmCreate.cloneBridge')}
-                    value={form.cloneBridge}
-                    onChange={(e) => update('cloneBridge', e.target.value)}
-                    options={[
-                      { label: t('vmCreate.cloneBridgeKeep'), value: '' },
-                      ...(bridges.options.length
-                        ? bridges.options
-                        : [{ label: 'vmbr0', value: 'vmbr0' }]),
-                    ]}
-                    hint={
-                      bridges.isError
-                        ? t('vmCreate.nicBridgeLoadFailed')
-                        : t('vmCreate.cloneBridgeHint')
-                    }
-                  />
-                </div>
 
                 <Field label={t('vmCreate.cloneMethod')}>
                   <div className="clone-methods">
@@ -2789,9 +2965,166 @@ export function VmCreateWizard({
         <div className="wizard-section create-section" id={SECTION_IDS[3]}>
           <CreateSectionHead index={4} title={t('vmCreate.stepDisks')} />
             {form.mode === 'clone' ? (
-              <Notice tone="info" title={t('vmCreate.cloneDisksNoticeTitle')}>
-                {t('vmCreate.cloneDisksNoticeBody')}
-              </Notice>
+              <>
+                <Notice tone="info" title={t('vmCreate.cloneDisksNoticeTitle')}>
+                  {t('vmCreate.cloneDisksNoticeBody')}
+                  {cloneDiskSizeValue !== null ? (
+                    <>
+                      {' '}
+                      {cloneRequiredDiskGb && cloneRequiredDiskGb > 0 && cloneDiskSizeValue > cloneRequiredDiskGb
+                        ? t('vmCreate.cloneDiskResizeNote', {
+                            from: cloneRequiredDiskGb,
+                            to: cloneDiskSizeValue,
+                          })
+                        : t('vmCreate.cloneDiskResizeNoteUnknown', {
+                            to: cloneDiskSizeValue,
+                          })}
+                    </>
+                  ) : null}
+                </Notice>
+
+                {/* 克隆体的磁盘与网络都在这一分区：目标存储、系统盘容量、接入网桥
+                    三个单值选择排一行。克隆方式（链接 / 完整）在第 2 步，这里按它
+                    的状态提示目标存储是否可填。 */}
+                <div className="create-row-3-compact">
+                  <Select
+                    label={t('vmCreate.cloneStorage')}
+                    value={form.cloneStorage}
+                    onChange={(e) => update('cloneStorage', e.target.value)}
+                    options={storageOptions}
+                    disabled={!form.cloneFull}
+                    hint={
+                      form.cloneFull
+                        ? t('vmCreate.cloneStorageHintFull')
+                        : t('vmCreate.cloneStorageHintLinked')
+                    }
+                  />
+
+                  {/* 系统盘容量：克隆只支持扩容（只增不减），留空沿用模板系统盘。
+                      模板容量读得到时作为占位与下限；读不到时只校验格式，由后端守卫
+                      在写操作前再判一次。上面的提示会同步说明目标容量。 */}
+                  <Input
+                    label={t('vmCreate.cloneDiskSize')}
+                    type="number"
+                    min={1}
+                    max={MAX_CLONE_DISK_GB}
+                    step={1}
+                    inputMode="numeric"
+                    value={form.cloneDiskSize}
+                    onChange={(e) => update('cloneDiskSize', e.target.value)}
+                    placeholder={
+                      cloneRequiredDiskGb && cloneRequiredDiskGb > 0
+                        ? String(cloneRequiredDiskGb)
+                        : t('vmCreate.cloneDiskSizePlaceholder')
+                    }
+                    error={errors.cloneDiskSize}
+                    hint={cloneDiskSizeHint}
+                    mono
+                  />
+
+                  {/* 接入网桥：克隆体默认沿用模板的网卡。要换网络（模板在 A 网、
+                      新机器要进 B 网）时在这里选 —— 只替换 bridge 一段，MAC 与
+                      VLAN 不变。地址是静态还是 DHCP 都能选，二者共用同一块网卡。 */}
+                  <Select
+                    label={t('vmCreate.cloneBridge')}
+                    value={form.cloneBridge}
+                    onChange={(e) => update('cloneBridge', e.target.value)}
+                    options={[
+                      { label: t('vmCreate.cloneBridgeKeep'), value: '' },
+                      ...(bridges.options.length
+                        ? bridges.options
+                        : [{ label: 'vmbr0', value: 'vmbr0' }]),
+                    ]}
+                    hint={
+                      bridges.isError
+                        ? t('vmCreate.nicBridgeLoadFailed')
+                        : t('vmCreate.cloneBridgeHint')
+                    }
+                  />
+                </div>
+
+                {/* 克隆模式的额外数据盘：模板自带的系统盘沿用（或按上面的容量扩容），
+                    这里加的是克隆完成后追加的数据盘，数量与每块容量都可以单独指定。
+                    总线/槽位由后端挑空闲 scsiN，不让用户填接口名。 */}
+                <div className="create-sub">
+                  <div className="create-sub-head">
+                    <h3 className="create-sub-title">{t('vmCreate.cloneExtraDisks')}</h3>
+                    {form.cloneDisks.length > 0 ? (
+                      <span className="create-sub-note">
+                        {t('vmCreate.cloneExtraDisksCount', { count: form.cloneDisks.length })}
+                      </span>
+                    ) : null}
+                  </div>
+                  {form.cloneDisks.length > 0 ? (
+                    <div className="dyn-list">
+                      {form.cloneDisks.map((disk, i) => (
+                        <div className="dyn-item" key={disk.key}>
+                          <div className="dyn-item-fields">
+                            <div className="create-row-3-compact">
+                              <Select
+                                label={t('vmCreate.diskStorage', { index: i + 1 })}
+                                required
+                                value={disk.storage}
+                                onChange={(e) =>
+                                  patchCloneDisk(disk.key, { storage: e.target.value })
+                                }
+                                options={storageOptions}
+                                error={errors[`clone-disk-storage-${i}`]}
+                              />
+                              <Input
+                                label={t('vmCreate.diskSize')}
+                                required
+                                type="number"
+                                min={1}
+                                max={MAX_CLONE_DISK_GB}
+                                value={disk.size}
+                                onChange={(e) =>
+                                  patchCloneDisk(disk.key, {
+                                    size: Number(e.target.value) || 0,
+                                  })
+                                }
+                                error={errors[`clone-disk-size-${i}`]}
+                              />
+                              <Select
+                                label={t('vmDetail.addDiskFormat')}
+                                value={disk.format}
+                                onChange={(e) =>
+                                  patchCloneDisk(disk.key, { format: e.target.value })
+                                }
+                                options={DISK_FORMAT_OPTIONS.map((o) => ({
+                                  label: o.label,
+                                  value: o.value,
+                                }))}
+                              />
+                            </div>
+                          </div>
+                          <div className="dyn-item-remove">
+                            <IconButton
+                              label={t('vmCreate.diskRemove', { index: i + 1 })}
+                              variant="danger"
+                              onClick={() => removeCloneDisk(disk.key)}
+                            >
+                              <IconTrash size={15} />
+                            </IconButton>
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  ) : null}
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    icon={<IconPlus size={14} />}
+                    disabled={form.cloneDisks.length >= MAX_CLONE_EXTRA_DISKS}
+                    onClick={addCloneDisk}
+                  >
+                    {t('vmCreate.diskAdd')}
+                  </Button>
+                  <p className="create-section-desc">
+                    {t('vmCreate.cloneExtraDisksHint')}
+                  </p>
+                </div>
+              </>
             ) : (
               <>
                 <div className="create-sub-head">

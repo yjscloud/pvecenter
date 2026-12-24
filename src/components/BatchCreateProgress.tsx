@@ -357,6 +357,7 @@ export function BatchCreateProgress({
       name: row.name,
       phase: row.phase as CreateResultRow['phase'],
       note: row.note ?? row.disk_note,
+      diskResults: row.disk_results?.length ? row.disk_results : undefined,
     }));
     if (firedRef.current) return;
     firedRef.current = true;
@@ -440,6 +441,17 @@ export function BatchCreateProgress({
           <tbody>
             {rows.map((row) => {
               const meta = PHASE_META[row.phase];
+              /* 机器受理成功但某块额外硬盘没加上：在备注里先点出来，
+                 落定后的结果卡会展开逐块明细。 */
+              const diskFailed = (row.disk_results ?? []).filter(
+                (item) => !item.ok,
+              ).length;
+              const notes = [
+                row.note || row.disk_note,
+                diskFailed > 0
+                  ? t('batchCreate.diskPartialNote', { failed: diskFailed })
+                  : '',
+              ].filter(Boolean);
               return (
                 <tr key={`${row.node}-${row.vmid}-${row.index}`}>
                   <td className="mono fs-sm">
@@ -456,7 +468,7 @@ export function BatchCreateProgress({
                     </Badge>
                   </td>
                   <td className="fs-xs text-muted bulk-detail-error">
-                    {row.note || row.disk_note || '—'}
+                    {notes.length ? notes.join(' · ') : '—'}
                   </td>
                 </tr>
               );

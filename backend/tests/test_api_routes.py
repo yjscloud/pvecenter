@@ -973,6 +973,312 @@ class TestWriteRoutes:
             "local-lvm:200",
         ]
 
+    def test_clone_create_reports_per_disk_results(self, api) -> None:
+        """克隆路径按块回报 ``disk_results``：每块盘给到槽位、存储、容量与成败。"""
+        payload = {
+            "node": "pve1",
+            "name": "clone-disk-result",
+            "clone_from": {
+                "node": "pve1",
+                "vmid": 9000,
+                "full": False,
+                "disk_size": 20,
+            },
+            "disks": [
+                {"storage": "local-lvm", "size": 100, "interface": "scsi1"},
+                {"storage": "local", "size": 200, "interface": "scsi2"},
+            ],
+        }
+        resp = api.post("/api/vms", json=payload, headers=auth_headers(api))
+        assert resp.status_code == 200, resp.text
+        results = resp.json()["disk_results"]
+        assert [item["index"] for item in results] == [0, 1]
+        assert [item["storage"] for item in results] == ["local-lvm", "local"]
+        assert [item["size"] for item in results] == [100, 200]
+        assert all(item["ok"] for item in results)
+        assert all(item["error"] == "" for item in results)
+        # 模板配置为空，两块盘落在 scsi0 / scsi1
+        assert [item["key"] for item in results] == ["scsi0", "scsi1"]
+
+    def test_clone_create_reports_per_disk_failure_on_retry(
+        self, api, monkeypatch
+    ) -> None:
+        """整批下发失败时逐块重试：成的那块标 ok，败的那块单独给出原因，不整批 207。"""
+        original = pve_module.ProxmoxClient.qemu_set_config
+        seen: list = []
+
+        async def flaky_set_config(self, node, vmid, config):
+            if any(str(key).startswith("scsi") for key in config):
+                seen.append(dict(config))
+            if "scsi1" in config:
+                raise ProxmoxError(
+                    "storage full", status_code=400, pve_status=400
+                )
+            return await original(self, node, vmid, config)
+
+        monkeypatch.setattr(
+            pve_module.ProxmoxClient, "qemu_set_config", flaky_set_config
+        )
+
+        payload = {
+            "node": "pve1",
+            "name": "clone-partial-disks",
+            "clone_from": {
+                "node": "pve1",
+                "vmid": 9000,
+                "full": False,
+                "disk_size": 20,
+            },
+            "disks": [
+                {"storage": "local-lvm", "size": 100, "interface": "scsi1"},
+                {"storage": "local-lvm", "size": 200, "interface": "scsi2"},
+            ],
+        }
+        resp = api.post("/api/vms", json=payload, headers=auth_headers(api))
+        assert resp.status_code == 200, resp.text
+        results = resp.json()["disk_results"]
+        assert [item["ok"] for item in results] == [True, False]
+        assert results[0]["key"] == "scsi0"
+        assert results[1]["key"] == "scsi1"
+        assert results[1]["error"] == "storage full"
+        # 失败后确实逐块重试过，而不是把整批当作失败
+        assert any(list(body) == ["scsi0"] for body in seen)
+        assert any(list(body) == ["scsi1"] for body in seen)
+
+    def test_clone_create_reports_exhausted_disk_slots_per_disk(
+        self, api, monkeypatch
+    ) -> None:
+        """整台机器的 scsi 槽位已满时按块失败记录，不抛 409，也不影响机器创建。"""
+        import test_pve_client as mock_mod
+
+        busy = {"scsi0": "local-lvm:1"} | {
+            f"scsi{index}": f"local-lvm:{index}" for index in range(1, 31)
+        }
+        monkeypatch.setitem(
+            mock_mod.ROUTES,
+            ("GET", "/api2/json/nodes/pve1/qemu/105/config"),
+            lambda: dict(busy),
+        )
+        payload = {
+            "node": "pve1",
+            "name": "clone-no-slots",
+            "clone_from": {
+                "node": "pve1",
+                "vmid": 9000,
+                "full": False,
+                "disk_size": 20,
+            },
+            "disks": [
+                {"storage": "local-lvm", "size": 100, "interface": "scsi1"},
+            ],
+        }
+        resp = api.post("/api/vms", json=payload, headers=auth_headers(api))
+        assert resp.status_code == 200, resp.text
+        results = resp.json()["disk_results"]
+        assert len(results) == 1
+        assert results[0]["ok"] is False
+        assert results[0]["key"] == ""
+        assert "槽位已用满" in results[0]["error"]
+
+    def test_create_vm_reports_disk_results(self, api) -> None:
+        """全新创建（非克隆）同样按块回报，前端与克隆路径共用逐块反馈。"""
+        payload = {
+            "node": "pve1",
+            "name": "new-vm-disks",
+            "memory": 2048,
+            "cores": 2,
+            "disks": [
+                {"storage": "local-lvm", "size": 20, "interface": "scsi0"},
+                {"storage": "local", "size": 30, "interface": "scsi1"},
+            ],
+            "networks": [{"bridge": "vmbr0", "model": "virtio"}],
+        }
+        resp = api.post("/api/vms", json=payload, headers=auth_headers(api))
+        assert resp.status_code == 200, resp.text
+        results = resp.json()["disk_results"]
+        assert [item["index"] for item in results] == [0, 1]
+        assert [item["key"] for item in results] == ["scsi0", "scsi1"]
+        assert [item["size"] for item in results] == [20, 30]
+        assert all(item["ok"] for item in results)
+
+    def test_create_container_reports_mount_results(self, api) -> None:
+        """容器创建按挂载点逐块回报，并带上 mpN 键与容器内路径。"""
+        import test_pve_client as mock_mod
+
+        mock_mod.REQUESTS.clear()
+        payload = {
+            "node": "pve1",
+            "ostemplate": "local:vztmpl/debian-12-standard_12.7-1_amd64.tar.zst",
+            "storage": "local-lvm",
+            "rootfs": 8,
+            "memory": 512,
+            "cores": 1,
+            "hostname": "ct-mounts",
+            "mounts": [
+                {"storage": "local-lvm", "size": 10, "mp": "/data"},
+                {"storage": "local-lvm", "size": 20, "mp": "/backup"},
+            ],
+        }
+        resp = api.post("/api/lxc", json=payload, headers=auth_headers(api))
+        assert resp.status_code == 200, resp.text
+        body = resp.json()
+        results = body["disk_results"]
+        assert [item["index"] for item in results] == [0, 1]
+        assert [item["key"] for item in results] == ["mp0", "mp1"]
+        assert [item["mount"] for item in results] == ["/data", "/backup"]
+        assert [item["size"] for item in results] == [10, 20]
+        assert all(item["ok"] for item in results)
+
+        config_body = next(
+            b
+            for m, p, b, _ in mock_mod.REQUESTS
+            if m == "POST" and p == "/api2/json/nodes/pve1/lxc"
+        )
+        assert config_body["mp0"] == "local-lvm:10,mp=/data"
+        assert config_body["mp1"] == "local-lvm:20,mp=/backup"
+
+    def test_clone_create_reports_root_disk_resize_miss(self, api) -> None:
+        """请求了克隆系统盘扩容但读不到目标盘时：机器建出来，disk_ok=false + 原因。
+
+        自定义部署的「系统盘容量」走的就是 clone_from.disk_size；扩容没达成
+        必须如实回报，前端据此在 toast 与结果卡里标警示，不能静默当成功。
+        """
+        payload = {
+            "node": "pve1",
+            "name": "clone-root-miss",
+            "clone_from": {
+                "node": "pve1",
+                "vmid": 9000,
+                "full": False,
+                "disk_size": 100,
+            },
+        }
+        resp = api.post("/api/vms", json=payload, headers=auth_headers(api))
+        assert resp.status_code == 200, resp.text
+        body = resp.json()
+        assert body["disk_gb"] == 100
+        assert body["disk_ok"] is False
+        assert "未找到磁盘" in body["disk_note"]
+
+    def test_clone_create_rejects_root_disk_below_template(
+        self, api, monkeypatch
+    ) -> None:
+        """系统盘目标小于模板系统盘：写操作前 400，不发出克隆请求。"""
+        import test_pve_client as mock_mod
+        from app import diskspec
+
+        monkeypatch.setattr(diskspec, "_guard_cache", None)
+        mock_mod.REQUESTS.clear()
+        monkeypatch.setitem(
+            mock_mod.ROUTES,
+            ("GET", "/api2/json/nodes/pve1/qemu/9000/config"),
+            lambda: {
+                "boot": "order=scsi0",
+                "scsi0": "local-lvm:vm-9000-disk-0,size=20G",
+            },
+        )
+        payload = {
+            "node": "pve1",
+            "name": "clone-root-too-small",
+            "clone_from": {
+                "node": "pve1",
+                "vmid": 9000,
+                "full": False,
+                "disk_size": 10,
+            },
+        }
+        resp = api.post("/api/vms", json=payload, headers=auth_headers(api))
+        assert resp.status_code == 400, resp.text
+        assert resp.json()["code"] == "spec_disk_too_small"
+        assert not any(p.endswith("/clone") for _m, p, _b, _h in mock_mod.REQUESTS)
+
+    def test_clone_create_grows_root_disk_and_reports_success(
+        self, api, monkeypatch
+    ) -> None:
+        """系统盘目标大于模板：克隆后真的调 resize，读回后 disk_ok=true。"""
+        import test_pve_client as mock_mod
+        from app import diskspec
+
+        monkeypatch.setattr(diskspec, "_guard_cache", None)
+        mock_mod.REQUESTS.clear()
+        monkeypatch.setitem(
+            mock_mod.ROUTES,
+            ("GET", "/api2/json/nodes/pve1/qemu/9000/config"),
+            lambda: {
+                "boot": "order=scsi0",
+                "scsi0": "local-lvm:vm-9000-disk-0,size=20G",
+            },
+        )
+        state = {
+            "boot": "order=scsi0",
+            "scsi0": "local-lvm:vm-105-disk-0,size=20G",
+        }
+        monkeypatch.setitem(
+            mock_mod.ROUTES,
+            ("GET", "/api2/json/nodes/pve1/qemu/105/config"),
+            lambda: dict(state),
+        )
+
+        def _resize() -> str:
+            state["scsi0"] = "local-lvm:vm-105-disk-0,size=100G"
+            return "UPID:pve1:0000B1B8:00C3D4EB:65F00007:qmresize:105:root@pam:"
+
+        monkeypatch.setitem(
+            mock_mod.ROUTES,
+            ("PUT", "/api2/json/nodes/pve1/qemu/105/resize"),
+            _resize,
+        )
+        payload = {
+            "node": "pve1",
+            "name": "clone-root-grow",
+            "clone_from": {
+                "node": "pve1",
+                "vmid": 9000,
+                "full": True,
+                "disk_size": 100,
+            },
+        }
+        resp = api.post("/api/vms", json=payload, headers=auth_headers(api))
+        assert resp.status_code == 200, resp.text
+        body = resp.json()
+        assert body["disk_ok"] is True
+        assert body["disk_gb"] == 100
+        assert "20G" in body["disk_note"] and "100G" in body["disk_note"]
+        resizes = [
+            b
+            for m, p, b, _ in mock_mod.REQUESTS
+            if m == "PUT" and p == "/api2/json/nodes/pve1/qemu/105/resize"
+        ]
+        assert resizes and resizes[0]["disk"] == "scsi0"
+        assert resizes[0]["size"] == "100G"
+
+    def test_batch_create_vms_carries_per_disk_results(self, api) -> None:
+        """批量下发每台结果里都透传该台的逐块硬盘结果。"""
+        base = {
+            "node": "pve1",
+            "memory": 1024,
+            "cores": 1,
+            "disks": [
+                {"storage": "local-lvm", "size": 20, "interface": "scsi0"},
+                {"storage": "local-lvm", "size": 50, "interface": "scsi1"},
+            ],
+            "networks": [{"bridge": "vmbr0", "model": "virtio"}],
+        }
+        payload = {
+            "batch_id": "batch-disks-1",
+            "items": [
+                {**base, "name": "batch-disk-1"},
+                {**base, "name": "batch-disk-2"},
+            ],
+        }
+        resp = api.post("/api/vms/batch", json=payload, headers=auth_headers(api))
+        assert resp.status_code == 200, resp.text
+        for row in resp.json()["results"]:
+            results = row["disk_results"]
+            assert [item["key"] for item in results] == ["scsi0", "scsi1"]
+            assert [item["size"] for item in results] == [20, 50]
+            assert all(item["ok"] for item in results)
+
     def test_batch_create_vms_returns_per_item_results(self, api) -> None:
         """一次下发 3 台：逐台结果、VMID 不重复、每台都有 PVE 任务。"""
         base = {

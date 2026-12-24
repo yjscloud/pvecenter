@@ -21,6 +21,7 @@ import {
   type CreateResultPayload,
 } from '../utils/createResult';
 import { takeCreateDraft } from '../utils/createDraft';
+import type { DiskResult } from '../api/types';
 
 export function LxcCreate() {
   const navigate = useNavigate();
@@ -68,8 +69,16 @@ export function LxcCreate() {
   );
 
   const onCreated = useCallback(
-    (vmid: number, node?: string, name?: string, warn?: string) => {
-      backToCreateList(singleCreateResult('lxc', vmid, node, name, warn));
+    (
+      vmid: number,
+      node?: string,
+      name?: string,
+      warn?: string,
+      diskResults?: DiskResult[],
+    ) => {
+      backToCreateList(
+        singleCreateResult('lxc', vmid, node, name, warn, diskResults),
+      );
     },
     [backToCreateList],
   );

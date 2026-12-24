@@ -1050,6 +1050,20 @@ async def _create_lxc_core(
         "vmid": vmid,
         "node": payload.node,
         "type": "lxc",
+        # 挂载点逐块结果：挂载点随容器创建一起下发，建单成功即全部生效；
+        # 仍然按块列出来，前端才能和虚拟机一样给出「每块硬盘」的结果反馈。
+        "disk_results": [
+            {
+                "index": index,
+                "storage": mount.storage,
+                "size": int(mount.size),
+                "key": mount.interface or f"mp{index}",
+                "mount": mount.mp,
+                "ok": True,
+                "error": "",
+            }
+            for index, mount in enumerate(payload.mounts)
+        ],
     }
 
 

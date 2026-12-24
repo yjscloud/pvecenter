@@ -129,6 +129,9 @@ const LXC_NIC_SPEC = ['vlan', 'firewall', 'mtu', 'rate'] as const;
    切换手感不一致会让人以为点进了别的页面。 */
 const TABS: Array<{ key: TabKey; labelKey: MessageKey; icon: ReactNode }> = [
   { key: 'overview', labelKey: 'lxcDetail.tabOverview', icon: <IconInfo size={15} /> },
+  /* 控制台紧跟概览：看容器状态之后最常用的就是进终端，放在最后要横跨整条
+     页签栏才够得着。 */
+  { key: 'console', labelKey: 'lxcDetail.tabConsole', icon: <IconTerminal size={15} /> },
   /* 监控从概览里独立出来：四条曲线占满整页高度才读得清刻度，挤在概览底部
      既拉长了概览、又让人以为「概览」就是全部信息。位置与虚拟机详情的
      「监控」页签一致（VmDetail 的 TABS），两页切过去的肌肉记忆不会打架。 */
@@ -136,7 +139,6 @@ const TABS: Array<{ key: TabKey; labelKey: MessageKey; icon: ReactNode }> = [
   { key: 'network', labelKey: 'lxcDetail.tabNetwork', icon: <IconNetwork size={15} /> },
   { key: 'storage', labelKey: 'lxcDetail.tabStorage', icon: <IconStorage size={15} /> },
   { key: 'snapshot', labelKey: 'lxcDetail.tabSnapshot', icon: <IconSnapshot size={15} /> },
-  { key: 'console', labelKey: 'lxcDetail.tabConsole', icon: <IconTerminal size={15} /> },
 ];
 
 export function LxcDetail() {

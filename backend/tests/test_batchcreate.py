@@ -119,6 +119,45 @@ def test_run_batch_continues_after_a_single_failure() -> None:
     assert all(row["skipped"] is False for row in result["results"])
 
 
+def test_run_batch_carries_per_disk_results() -> None:
+    """单台创建带回来的逐块硬盘结果要原样进到批量结果的每一行。"""
+
+    async def create_one(item):
+        return {
+            "task": f"UPID:{item.name}",
+            "vmid": item.vmid,
+            "node": "pve1",
+            "post_steps": [],
+            "disk_results": [
+                {
+                    "index": 0,
+                    "storage": "local-lvm",
+                    "size": 50,
+                    "key": "scsi0",
+                    "mount": "",
+                    "ok": True,
+                    "error": "",
+                }
+            ],
+        }
+
+    items = [SimpleNamespace(vmid=101, node="pve1", name="with-disk")]
+    result = _run(
+        batchcreate.run_batch(
+            batch_id="b3",
+            kind="vm",
+            items=items,
+            create_one=create_one,
+            stop_on_error=False,
+        )
+    )
+    row = result["results"][0]
+    assert row["ok"] is True
+    assert len(row["disk_results"]) == 1
+    assert row["disk_results"][0]["key"] == "scsi0"
+    assert row["disk_results"][0]["ok"] is True
+
+
 def test_batch_cache_is_scoped_by_user_and_expires() -> None:
     batchcreate.remember_batch("alice", "same-key", {"ok": 1})
     assert batchcreate.cached_batch("alice", "same-key") == {"ok": 1}

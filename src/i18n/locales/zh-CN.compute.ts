@@ -670,6 +670,8 @@ export const zhCompute = {
   'vmCreate.vEfiStorage': '请选择 EFI 盘的存储池',
   'vmCreate.vTpmStorage': '请选择 TPM 状态盘的存储池',
   'vmCreate.vDiskSize': '磁盘大小至少 1 GB',
+  'vmCreate.vCloneDiskSize': '系统盘容量需为 1 ~ {max} GB 的整数',
+  'vmCreate.vCloneDiskSmall': '不能小于模板系统盘容量（{required} GB）；克隆只支持扩容',
   'vmCreate.vDisksRequired': '至少需要一块磁盘',
   'vmCreate.vCiUser': '请输入 {agent} 用户名',
 
@@ -680,6 +682,7 @@ export const zhCompute = {
   'vmCreate.toastInvalidHint': '请返回上一步修正表单错误',
   'vmCreate.toastCreated': '创建虚拟机成功',
   'vmCreate.toastCreatedHint': 'VMID {vmid} 已提交创建，可在任务队列查看进度',
+  'vmCreate.toastCreatedDiskMismatch': '已创建，但系统盘未达目标容量',
   'vmCreate.toastCreateFailed': '创建虚拟机失败',
   'vmCreate.toastWin11': '已应用 Windows 11 推荐配置',
   'vmCreate.toastWin11Hint': 'BIOS=OVMF、机型=q35、CPU=host，启用 EFI 盘与虚拟 TPM，磁盘改 SATA、网卡改 Intel E1000',
@@ -806,6 +809,15 @@ export const zhCompute = {
   'vmCreate.cloneFull': '完整克隆',
   'vmCreate.cloneFullDesc': '复制独立磁盘副本，占用额外空间，与模板完全解耦',
   'vmCreate.cloneStart': '创建后自动开机',
+  'vmCreate.cloneDiskSize': '系统盘容量（GB，可选）',
+  'vmCreate.cloneDiskSizePlaceholder': '留空沿用模板',
+  'vmCreate.cloneDiskSizeHintKnown': '模板系统盘 {required} GB；留空则沿用模板，填了将在克隆后扩容（只增不减）',
+  'vmCreate.cloneDiskSizeHintUnknown': '留空则沿用模板系统盘；填写后将在克隆完成后扩容（只增不减）',
+  'vmCreate.cloneDiskLinkedHint': '链接克隆的扩容受存储实现限制，扩不动时可改用完整克隆。',
+  'vmCreate.cloneDiskResizeNote': '系统盘将由模板 {from} GB 扩到 {to} GB。',
+  'vmCreate.cloneDiskResizeNoteUnknown': '系统盘将在克隆后扩到 {to} GB。',
+  'vmCreate.cloneDiskSummaryTarget': '{from} GB → {to} GB',
+  'vmCreate.cloneDiskSummaryTemplate': '沿用模板',
   'vmCreate.installFreshNotice': '将从零分配磁盘并挂载 ISO 安装系统，相关配置在第 4 步「磁盘与网络」中设置。',
 
   /* ---- 第 3 步：系统配置 ---- */
@@ -881,6 +893,9 @@ export const zhCompute = {
   'vmCreate.diskBusWinHint': 'Windows 无 virtio 驱动',
   'vmCreate.diskRemove': '移除磁盘 #{index}',
   'vmCreate.diskAdd': '添加磁盘',
+  'vmCreate.cloneExtraDisks': '额外数据盘（可选）',
+  'vmCreate.cloneExtraDisksCount': '已添加 {count} 块',
+  'vmCreate.cloneExtraDisksHint': '克隆完成后按存储逐块追加；总线与槽位自动分配（scsiN），结果会逐块反馈。',
   'vmCreate.secNetwork': '网络',
   'vmCreate.nicBridge': '网桥 #{index}',
   'vmCreate.nicBridgeLoadFailed': '无法读取节点网卡列表，请手动确认网桥名',
@@ -1867,6 +1882,7 @@ export const zhCompute = {
   'batchCreate.errQuota': '本次数量超过剩余额度（最多还能建 {n} 台）',
   'batchCreate.toastAccepted': '已受理 {n} 台',
   'batchCreate.toastAcceptedHint': '任务已提交，可在下方查看逐台进度',
+  'batchCreate.diskPartialNote': '{failed} 块额外硬盘未添加',
   /* ---- 创建结果提示卡（回到列表页后显示，见 CreateResultNotice） ----
      与 bulk.* 同一套形状：一行结论 + 明细 + 关闭。这里只补创建独有的措辞，
      台数徽标（已创建 / 有警告 / 失败…）沿用 batchCreate.*，两处不各说一套。 */
@@ -1878,15 +1894,22 @@ export const zhCompute = {
   'createResult.titlePartial': '部分完成：成功 {ok} 台，未建成 {failed} 台',
   'createResult.titleFailed': '创建失败：{failed} 台未建成',
   'createResult.titleUnknown': '结果待确认：{unknown} 台',
+  'createResult.titleDiskPartial': '创建完成，但 {failed} 块额外硬盘未添加',
   'createResult.bodyOk': '{target} 已加入下面的列表',
   'createResult.bodyBatchOk': '已加入下面的列表，可展开明细逐台核对',
   'createResult.bodyPartial': '成功的 {ok} 台已加入下面的列表，失败原因见明细',
   'createResult.bodyFailed': '这台没有建成，失败原因见明细',
   'createResult.tableCaption': '{target}创建结果明细',
+  /* 额外硬盘逐盘结果：默认在有失败时展开，全部成功则收起，按钮上带块数 */
+  'createResult.diskExpand': '硬盘明细（{count} 块）',
+  'createResult.diskTableCaption': '额外硬盘添加结果明细',
   'quickDeploy.created': '已提交创建',
   'quickDeploy.createdVmHint': 'VMID {vmid}，可在任务队列查看进度',
   'quickDeploy.createdLxcHint': 'CT {vmid}，可在任务队列查看进度',
   'quickDeploy.createdDiskMismatch': '已创建，但系统盘未达规格容量',
+  /* 机器建出来了、但某块额外硬盘没加上 */
+  'quickDeploy.createdDiskPartial': '已创建，但部分硬盘未添加',
+  'quickDeploy.diskAddPartial': '{failed} 块额外硬盘未能添加，详见结果明细',
   'quickDeploy.createFailed': '创建失败',
   /* 单位写全：原先的 1C / 1G / 20G 里「C」不是通用写法，「G」也分不清是内存
      还是带宽。规格卡片与提交摘要共用这两条，改一次两处一致。 */
@@ -2032,8 +2055,37 @@ export const zhCompute = {
   'quickDeploy.diskErrStorageMissing': '该存储已不在当前节点上，请换一个',
   'quickDeploy.diskErrMount': '挂载点需以 / 开头，且不能含空格',
   'quickDeploy.diskErrMountDup': '挂载点 {mount} 已被占用',
+  'quickDeploy.diskErrMax': '最多只能添加 {max} 块硬盘',
   'quickDeploy.errDiskStorage': '有数据盘的存储已不可用，请先修改或删除',
   'quickDeploy.errDiskInvalid': '请检查数据盘的容量与挂载点',
+  /* ---- 批量添加硬盘弹窗 ---- */
+  'quickDeploy.batchAddDisk': '批量添加',
+  'quickDeploy.batchAddTitle': '批量添加硬盘',
+  'quickDeploy.batchAddDescVm':
+    '一次配置多块数据盘，每块可单独填写容量；确认后按行加入存储列表，槽位由后端自动分配',
+  'quickDeploy.batchAddDescLxc':
+    '一次配置多个挂载点，每个可单独填写容量与容器内路径；确认后按行加入存储列表',
+  'quickDeploy.batchAddCount': '添加块数',
+  'quickDeploy.batchAddCountMinus': '减少一块',
+  'quickDeploy.batchAddCountPlus': '增加一块',
+  'quickDeploy.batchAddCountErr': '块数需在 1 ~ {max} 之间',
+  'quickDeploy.batchAddRemaining': '本单还可添加 {max} 块',
+  'quickDeploy.batchAddBulkSize': '统一容量',
+  'quickDeploy.batchAddBulkHint': '修改后同步到下方每一块硬盘，仍可逐块单独调整',
+  'quickDeploy.batchAddBulkMinus': '统一容量减 {step} GB',
+  'quickDeploy.batchAddBulkPlus': '统一容量加 {step} GB',
+  'quickDeploy.batchAddHint':
+    '可用「统一容量」一次设置全部硬盘，再逐块微调（1 ~ 65536 GB 的整数）；存储与格式 / 挂载点也可逐块调整，未通过校验的行会在确认时单独列出原因。',
+  'quickDeploy.batchAddSubmit': '添加 {n} 块硬盘',
+  'quickDeploy.batchAddBack': '返回修改未添加项',
+  'quickDeploy.batchAddDone': '完成',
+  'quickDeploy.batchAddResultAllOk': '已添加 {ok} 块硬盘',
+  'quickDeploy.batchAddResultSummary':
+    '已添加 {ok} 块，{failed} 块未添加',
+  'quickDeploy.batchAddResultOk': '已添加',
+  'quickDeploy.batchAddResultFail': '未添加',
+  'quickDeploy.listBulkSize': '全部硬盘统一容量',
+  'quickDeploy.listBulkHint': '修改后同步到下方每块硬盘，仍可逐块调整',
   'quickDeploy.fullClone': '完整克隆',
   'quickDeploy.linkedClone': '链接克隆',
   'quickDeploy.cloneMode': '克隆方式',

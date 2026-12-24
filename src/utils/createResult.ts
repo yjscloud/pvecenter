@@ -16,7 +16,7 @@
    两套叫法。``running`` 不在这里：能离开创建页时任务都已经有结论了。
    ========================================================================== */
 
-import type { BadgeVariant } from '../api/types';
+import type { BadgeVariant, DiskResult } from '../api/types';
 import type { MessageKey } from '../i18n';
 
 export type CreatePhase = 'done' | 'warning' | 'failed' | 'skipped' | 'unknown';
@@ -41,6 +41,8 @@ export interface CreateResultRow {
   phase: CreatePhase;
   /** 失败原因 / 警告说明。没有就不显示连字符以外的内容 */
   note?: string;
+  /** 额外数据盘 / 挂载点逐块处理结果（没有加盘时不带） */
+  diskResults?: DiskResult[];
 }
 
 /** 随导航带过去的一整批创建结果 */
@@ -77,6 +79,7 @@ export function singleCreateResult(
   node?: string,
   name?: string,
   warn?: string,
+  diskResults?: DiskResult[],
 ): CreateResultPayload {
   return {
     kind,
@@ -87,6 +90,7 @@ export function singleCreateResult(
         name,
         phase: warn ? 'warning' : 'done',
         note: warn,
+        diskResults: diskResults?.length ? diskResults : undefined,
       },
     ],
   };

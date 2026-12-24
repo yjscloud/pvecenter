@@ -71,6 +71,7 @@ from ..schemas import (
     BulkRequest,
     CloneRequest,
     CloudInitSpec,
+    DiskSpec,
     GuestPasswordRequest,
     GuestSpecChangeRequest,
     IpConfigRequest,
@@ -1988,6 +1989,20 @@ async def _create_vm_core(
         "post_steps": post_steps,
         "template": payload.template_mode,
         "warnings": warnings,
+        # 非克隆路径的磁盘随建机请求一并下发，建机受理即全部生效；
+        # 仍按块列出，前端与克隆路径共用同一套逐块反馈。
+        "disk_results": [
+            {
+                "index": index,
+                "storage": disk.storage,
+                "size": int(disk.size),
+                "key": disk.interface or f"scsi{index}",
+                "mount": "",
+                "ok": True,
+                "error": "",
+            }
+            for index, disk in enumerate(payload.disks)
+        ],
     }
 
 
@@ -2343,41 +2358,95 @@ async def _create_from_clone(
     # 克隆只复制模板自带的磁盘；请求里的 disks 是用户在「存储」区块加的额外盘，
     # 克隆完成后按存储类型逐个分配。槽位由后端挑第一个空闲的 scsiN —— 模板可能
     # 已经占了 scsi0 / scsi1，前端硬编码槽号会撞键。
+    #
+    # 每块盘的结果都记进 ``disk_results``（逐块 ok / error），前端据此在创建完成
+    # 后逐块反馈；某一块失败不连坐其余盘，机器本身已经建好，不再整批抛 207。
+    disk_results: List[Dict[str, Any]] = []
     if payload.disks:
         storage_types = await _storage_type_map(target_node)
         try:
             layout = await client.qemu_config(target_node, vmid) or {}
         except ProxmoxError:
             layout = dict(current_config)
+
+        pending: List[Tuple[int, DiskSpec, str, str]] = []
         allocation: Dict[str, str] = {}
-        try:
-            for disk in payload.disks:
+        for index, disk in enumerate(payload.disks):
+            try:
                 key = vmconfig.next_free_key(
                     "scsi", {**layout, **allocation}, 31
                 )
-                allocation[key] = vmconfig.format_disk_config(
+                value = vmconfig.format_disk_config(
                     disk, storage_types.get(disk.storage, "")
                 )
-        except ValueError as exc:
-            raise HTTPException(
-                status_code=409,
-                detail=f"虚拟机 {vmid} 已创建，但附加数据盘失败：{exc}",
-            ) from exc
-        try:
-            await client.qemu_set_config(target_node, vmid, allocation)
-        except ProxmoxError as exc:
-            await security.audit(
-                request,
-                user,
-                "vm.disk.add",
-                target=f"{target_node}/{vmid}",
-                result="failed",
-                detail=exc.message,
-            )
-            raise HTTPException(
-                status_code=207,
-                detail=f"虚拟机 {vmid} 已克隆，但附加数据盘失败：{exc.message}",
-            ) from exc
+            except ValueError as exc:
+                disk_results.append(
+                    {
+                        "index": index,
+                        "storage": disk.storage,
+                        "size": int(disk.size),
+                        "key": "",
+                        "mount": "",
+                        "ok": False,
+                        "error": str(exc),
+                    }
+                )
+                continue
+            allocation[key] = value
+            pending.append((index, disk, key, value))
+
+        if pending:
+            results_by_index: Dict[int, Dict[str, Any]] = {}
+            try:
+                await client.qemu_set_config(target_node, vmid, allocation)
+            except ProxmoxError as exc:
+                # 整批下发失败时逐块重试，把「哪块成了、哪块没成」分开报
+                await security.audit(
+                    request,
+                    user,
+                    "vm.disk.add",
+                    target=f"{target_node}/{vmid}",
+                    result="failed",
+                    detail=exc.message,
+                )
+                for index, disk, key, value in pending:
+                    try:
+                        await client.qemu_set_config(
+                            target_node, vmid, {key: value}
+                        )
+                    except ProxmoxError as block_exc:
+                        results_by_index[index] = {
+                            "index": index,
+                            "storage": disk.storage,
+                            "size": int(disk.size),
+                            "key": key,
+                            "mount": "",
+                            "ok": False,
+                            "error": block_exc.message,
+                        }
+                    else:
+                        results_by_index[index] = {
+                            "index": index,
+                            "storage": disk.storage,
+                            "size": int(disk.size),
+                            "key": key,
+                            "mount": "",
+                            "ok": True,
+                            "error": "",
+                        }
+            else:
+                for index, disk, key, _value in pending:
+                    results_by_index[index] = {
+                        "index": index,
+                        "storage": disk.storage,
+                        "size": int(disk.size),
+                        "key": key,
+                        "mount": "",
+                        "ok": True,
+                        "error": "",
+                    }
+            disk_results.extend(results_by_index.values())
+        disk_results.sort(key=lambda item: int(item.get("index", 0)))
 
     # 克隆完成、覆盖配置已应用后按需自动开机（best-effort，失败不影响克隆结果）。
     # 开机同样是「用户发起的一次操作」，必须登记操作态 —— 但**不能盖掉**
@@ -2454,6 +2523,8 @@ async def _create_from_clone(
         "disk_note": disk_note,
         "disk_ok": disk_ok,
         "disk_gb": disk_gb,
+        # 额外数据盘逐块结果：未加盘时为空列表，前端据此在完成后逐块反馈
+        "disk_results": disk_results,
         "template": False,
     }
 

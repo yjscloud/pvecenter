@@ -43,18 +43,34 @@ export function CreateResultNotice({ payload, onClose }: CreateResultNoticeProps
      全成功则收起，别为了一条「都成功了」再多占半屏。 */
   const [open, setOpen] = useState(hasFailure);
 
+  const single = total === 1 ? rows[0] : null;
+  /* 额外硬盘逐块结果：单台创建和批量创建都会带回来（没加盘时为空）。
+     有失败的硬盘就默认把这块明细摊开 —— 用户最想知道的正是「哪块没加上」。 */
+  const diskRows = rows.flatMap((row) =>
+    (row.diskResults ?? []).map((disk) => ({
+      ...disk,
+      node: row.node,
+      vmid: row.vmid,
+      name: row.name,
+    })),
+  );
+  const diskFailed = diskRows.filter((disk) => !disk.ok).length;
+  const [diskOpen, setDiskOpen] = useState(diskFailed > 0);
+
+  /* 机器都建成了、但某块额外盘没加上：不是失败，也不能报成干净的绿灯 */
+  const diskWarning = !hasFailure && unknown === 0 && diskFailed > 0;
   const tone: 'success' | 'warning' | 'danger' = hasFailure
     ? 'danger'
-    : unknown > 0
+    : unknown > 0 || diskWarning
       ? 'warning'
       : 'success';
 
-  const single = total === 1 ? rows[0] : null;
-
   let title: string;
-  if (single && !hasFailure && unknown === 0) {
+  if (single && !hasFailure && unknown === 0 && !diskWarning) {
     /* 建一台成功最常发生：标题直接点名「虚拟机创建完成」，不必报台数 */
     title = t('createResult.singleTitle', { target });
+  } else if (diskWarning) {
+    title = t('createResult.titleDiskPartial', { failed: diskFailed });
   } else if (ok === total) {
     title =
       warned > 0
@@ -97,6 +113,23 @@ export function CreateResultNotice({ payload, onClose }: CreateResultNoticeProps
       title={title}
       action={
         <div className="flex items-center gap-8">
+          {diskRows.length ? (
+            <Button
+              size="sm"
+              variant="secondary"
+              iconRight={
+                <span className={`bulk-caret ${diskOpen ? 'is-open' : ''}`}>
+                  <IconChevronDown size={13} />
+                </span>
+              }
+              aria-expanded={diskOpen}
+              onClick={() => setDiskOpen((value) => !value)}
+            >
+              {diskOpen
+                ? t('bulk.collapse')
+                : t('createResult.diskExpand', { count: diskRows.length })}
+            </Button>
+          ) : null}
           {total > 1 ? (
             <Button
               size="sm"
@@ -120,6 +153,71 @@ export function CreateResultNotice({ payload, onClose }: CreateResultNoticeProps
     >
       <div className="flex flex-col gap-8">
         <span className="fs-sm text-secondary">{body}</span>
+        {diskOpen && diskRows.length ? (
+          <div className="bulk-detail-scroll">
+            <table className="bulk-detail-table">
+              <caption className="sr-only">
+                {t('createResult.diskTableCaption')}
+              </caption>
+              <thead>
+                <tr>
+                  <th scope="col">{t('quickDeploy.diskColPurpose')}</th>
+                  {total > 1 ? (
+                    <th scope="col">{t('bulk.colTarget')}</th>
+                  ) : null}
+                  <th scope="col">{t('quickDeploy.diskColStorage')}</th>
+                  <th scope="col">{t('quickDeploy.diskColSize')}</th>
+                  <th scope="col">{t('bulk.colResult')}</th>
+                  <th scope="col">{t('bulk.colNote')}</th>
+                </tr>
+              </thead>
+              <tbody>
+                {diskRows.map((disk) => (
+                  <tr
+                    key={`${disk.node}-${disk.vmid ?? 'x'}-${disk.index}`}
+                    className={disk.ok ? '' : 'is-failed'}
+                  >
+                    <td className="fs-sm">
+                      {t('quickDeploy.diskCardTitle', { n: disk.index + 1 })}
+                    </td>
+                    {total > 1 ? (
+                      <td className="mono fs-sm">
+                        {disk.node}/{disk.vmid ?? '—'}
+                        {disk.name ? (
+                          <span className="bulk-detail-name fs-xs text-muted">
+                            {disk.name}
+                          </span>
+                        ) : null}
+                      </td>
+                    ) : null}
+                    <td className="mono fs-sm">
+                      {disk.storage || '—'}
+                      {disk.mount ? ` · ${disk.mount}` : ''}
+                      {disk.key ? (
+                        <span className="fs-xs text-muted"> ({disk.key})</span>
+                      ) : null}
+                    </td>
+                    <td className="fs-sm">{disk.size} GB</td>
+                    <td>
+                      <Badge
+                        variant={disk.ok ? 'success' : 'danger'}
+                        size="sm"
+                        dot
+                      >
+                        {disk.ok
+                          ? t('quickDeploy.batchAddResultOk')
+                          : t('quickDeploy.batchAddResultFail')}
+                      </Badge>
+                    </td>
+                    <td className="fs-xs text-muted bulk-detail-error">
+                      {disk.error || '—'}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        ) : null}
         {open && total > 1 ? (
           /* 台数上限 50（批量下发），表格自己滚，不把列表页顶下去 */
           <div className="bulk-detail-scroll">

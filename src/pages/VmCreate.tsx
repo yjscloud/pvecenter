@@ -21,6 +21,7 @@ import {
   type CreateResultPayload,
 } from '../utils/createResult';
 import { takeCreateDraft } from '../utils/createDraft';
+import type { DiskResult } from '../api/types';
 
 export function VmCreate() {
   const navigate = useNavigate();
@@ -66,14 +67,22 @@ export function VmCreate() {
   );
 
   const onCreated = useCallback(
-    (vmid: number, node?: string, name?: string, warn?: string) => {
+    (
+      vmid: number,
+      node?: string,
+      name?: string,
+      warn?: string,
+      diskResults?: DiskResult[],
+    ) => {
       /* 勾了「接入安全管控」的机器在创建那一刻就登记成受管主机，而端口进程 /
          安全基线 / SSH 安全三页的总览都有几分钟缓存。原先这一步在列表页的
          创建回调里做，创建搬到独立页面后得跟着一起搬过来。 */
       void queryClient.invalidateQueries({ queryKey: ['ports'] });
       void queryClient.invalidateQueries({ queryKey: ['baseline'] });
       void queryClient.invalidateQueries({ queryKey: ['ssh'] });
-      backToCreateList(singleCreateResult('qemu', vmid, node, name, warn));
+      backToCreateList(
+        singleCreateResult('qemu', vmid, node, name, warn, diskResults),
+      );
     },
     [backToCreateList, queryClient],
   );

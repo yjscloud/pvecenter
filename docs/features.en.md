@@ -8,13 +8,16 @@ where its limits are. Parameters, API behaviour and the long edge cases stay in 
 
 ## Virtual machines (QEMU / KVM)
 
-Four-step create wizard (VMID, OS, disks and NICs, cloud-init) for blank VMs, clones and cloud images.
+Four-step create wizard (VMID, OS, disks and NICs, cloud-init) for blank VMs, clones and cloud images. Custom-deploy cloning lets you set a target system disk size (empty keeps the template size; cloning only grows, and sizes below the template are blocked), with the resize result reported through `disk_note` / `disk_ok` in the toast and result card.
 Power on/off (graceful shutdown with a forced-stop fallback), reboot, suspend, delete; live changes to
 CPU, memory, name, tags, autostart and protection; disk resize, disk move, cross-node migration.
 Batch operations run per VM and report each result, and failed items can be retried on their own.
 Guest password reset prefers the Guest Agent and falls back to `cipassword` plus a regenerated config
 drive. Import from OVF / OVA, export to VMDK / QCOW2 / RAW / OVA (powered-off VMs only), and OS
-reinstall via cloud-init that keeps VMID, MAC, CPU and disk topology.
+reinstall via cloud-init that keeps VMID, MAC, CPU and disk topology. Quick deploy can add several
+extra disks (or container mount points) in one batch, each with its own size, storage and format or
+mount point, with per-disk validation and a per-disk result in both the batch dialog and the creation
+result card.
 
 ## LXC containers
 
