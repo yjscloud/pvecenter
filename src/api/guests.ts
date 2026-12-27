@@ -224,8 +224,8 @@ export const guestsApi = {
    */
   rename: (g: GuestRef, name: string): Promise<TaskResponseLike> =>
     isLxc(g)
-      ? lxcApi.updateConfig(g.node, g.vmid, { hostname: name })
-      : vmsApi.updateConfig(g.node, g.vmid, { name }),
+      ? lxcApi.updateConfig(g.node, g.vmid, { hostname: name }, g.connection_id ?? undefined)
+      : vmsApi.updateConfig(g.node, g.vmid, { name }, g.connection_id ?? undefined),
 
   /**
    * 该类 guest 的下发额度读数。虚拟机与容器各有一份额度，

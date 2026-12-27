@@ -148,6 +148,24 @@ def peek(key: str, ttl: Optional[float] = None) -> Optional[Any]:
     return hit[2]
 
 
+async def put(
+    key: str,
+    ttl: float,
+    value: Any,
+    *,
+    age: float = 0.0,
+) -> Any:
+    """直接写入缓存（不经过 ``factory``）。
+
+    给「先读落盘快照灌回内存、再以 stale-while-revalidate 后台刷新」这类场景用；
+    ``age`` 指定条目的「已存在时长」：灌入旧快照时传它的实际年龄，让下一次请求
+    立刻当成过期并触发后台刷新，而不是把旧快照当新数据钉住一个完整 TTL。
+    """
+    epoch = await _current_epoch()
+    _store(key, ttl, value, time.time() - max(age, 0.0), epoch)
+    return value
+
+
 def age(key: str) -> Optional[float]:
     """条目已存在多少秒（没有则 ``None``）。给「数据截至 xx 秒前」用。
 

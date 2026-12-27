@@ -6,6 +6,7 @@ import {
   useCallback,
   useEffect,
   useRef,
+  useState,
   type ReactNode,
 } from 'react';
 import { createPortal } from 'react-dom';
@@ -110,6 +111,26 @@ export function Modal({
      这个 effect 只能依赖 open。它一旦跟着 handleKeyDown 走，就会随调用方的每次
      重渲染重跑，里面的 setTimeout 会把焦点强行抢回弹窗第一个可交互元素 ——
      表现就是表单里每输入一个字符，输入框立刻失焦，根本没法连续输入。 */
+  /* 关闭时的渐出：open 由 true 变 false 后先保持渲染，等退场动画播完再真正卸载。
+     reduced-motion 下 CSS 已把动画压到 0.01ms，这里仍然走同一条定时器路径，
+     只是 180ms 的等待上限不会让用户明显感到延迟。 */
+  const [closing, setClosing] = useState(false);
+  const [rendered, setRendered] = useState(open);
+  useEffect(() => {
+    if (open) {
+      setRendered(true);
+      setClosing(false);
+      return;
+    }
+    if (!rendered) return;
+    setClosing(true);
+    const timer = window.setTimeout(() => {
+      setClosing(false);
+      setRendered(false);
+    }, 180);
+    return () => window.clearTimeout(timer);
+  }, [open, rendered]);
+
   useEffect(() => {
     if (!open) return;
 
@@ -150,10 +171,13 @@ export function Modal({
     return () => document.removeEventListener('keydown', handleKeyDown, true);
   }, [open, handleKeyDown]);
 
-  if (!open) return null;
+  if (!rendered) return null;
 
   return createPortal(
-    <div className="modal-layer" role="presentation">
+    <div
+      className={`modal-layer${closing ? ' is-closing' : ''}`}
+      role="presentation"
+    >
       <div
         className="modal-overlay"
         onClick={closeOnOverlay ? onClose : undefined}

@@ -1,0 +1,25 @@
+/* ==========================================================================
+   pvecenter — 官方镜像目录补充发行版的家族色
+   --------------------------------------------------------------------------
+   Linux Containers 官方索引里还有一批发行版（Mint / Kali / Devuan / Gentoo /
+   NixOS / Void / Slackware / FreeBSD / NetBSD / Oracle / Amazon / ALT /
+   BusyBox / Plamo / CachyOS），各自有官方 logo 与品牌主色。这些颜色只随
+   OsLogo 组件在用到系统图标的页面加载（首屏不含它们），因此从 layout.css 的
+   [data-os] 基础色表拆到这份独立样式里，避免再占首屏 CSS 预算。
+   -------------------------------------------------------------------------- */
+
+[data-os='mint']      { --os-color:#86be43; --os-tint:rgba(134,190,67,.12); }
+[data-os='kali']      { --os-color:#557c94; --os-tint:rgba(85,124,148,.12); }
+[data-os='devuan']    { --os-color:#004489; --os-tint:rgba(0,68,137,.10); }
+[data-os='gentoo']    { --os-color:#54487a; --os-tint:rgba(84,72,122,.10); }
+[data-os='nixos']     { --os-color:#5277c3; --os-tint:rgba(82,119,195,.12); }
+[data-os='void']      { --os-color:#478061; --os-tint:rgba(71,128,97,.12); }
+[data-os='slackware'] { --os-color:#4a4a4a; --os-tint:rgba(74,74,74,.10); }
+[data-os='freebsd']   { --os-color:#ab2b28; --os-tint:rgba(171,43,40,.10); }
+[data-os='netbsd']    { --os-color:#ff6600; --os-tint:rgba(255,102,0,.12); }
+[data-os='oracle']    { --os-color:#c74634; --os-tint:rgba(199,70,52,.10); }
+[data-os='amazon']    { --os-color:#ff9900; --os-tint:rgba(255,153,0,.12); }
+[data-os='alt']       { --os-color:#fc0;    --os-tint:rgba(255,204,0,.14); }
+[data-os='busybox']   { --os-color:#6d5bd0; --os-tint:rgba(109,91,208,.10); }
+[data-os='plamo']     { --os-color:#5b7c7a; --os-tint:rgba(91,124,122,.12); }
+[data-os='cachyos']   { --os-color:#00aa88; --os-tint:rgba(0,170,136,.12); }

@@ -35,28 +35,45 @@
 import { useState } from 'react';
 import alibabaLogo from '../assets/os-logos/alios.svg';
 import alpineLogo from '../assets/os-logos/alpine.svg';
+import altLogo from '../assets/os-logos/alt.png';
+import amazonLogo from '../assets/os-logos/amazon.svg';
 import archLinuxLogo from '../assets/os-logos/arch.svg';
 import almaLinuxLogo from '../assets/os-logos/alma.svg';
 import anolisLogo from '../assets/os-logos/anolis.png';
+import busyboxLogo from '../assets/os-logos/busybox.png';
+import cachyosLogo from '../assets/os-logos/cachyos.svg';
 import centosLogo from '../assets/os-logos/centos.svg';
 import coreosLogo from '../assets/os-logos/coreos.svg';
 import debianLogo from '../assets/os-logos/debian.svg';
 import deepinLogo from '../assets/os-logos/deepin.svg';
+import devuanLogo from '../assets/os-logos/devuan.svg';
 import fedoraLogo from '../assets/os-logos/fedora.svg';
 import fnosLogo from '../assets/os-logos/fnos.svg';
+import freebsdLogo from '../assets/os-logos/freebsd.svg';
+import gentooLogo from '../assets/os-logos/gentoo.svg';
+import kaliLogo from '../assets/os-logos/kali.svg';
 import linuxLogo from '../assets/os-logos/linux.svg';
+import mintLogo from '../assets/os-logos/mint.svg';
+import netbsdLogo from '../assets/os-logos/netbsd.svg';
+import nixosLogo from '../assets/os-logos/nixos.svg';
 import opencloudosLogo from '../assets/os-logos/opencloudos.svg';
 import openEulerLogo from '../assets/os-logos/openeuler.svg';
 import openwrtLogo from '../assets/os-logos/openwrt.svg';
+import oracleLogo from '../assets/os-logos/oracle.svg';
+import plamoLogo from '../assets/os-logos/plamo.png';
 import proxmoxLogo from '../assets/os-logos/proxmox.svg';
 import redhatLogo from '../assets/os-logos/redhat.svg';
 import rockyLogo from '../assets/os-logos/rocky.svg';
+import slackwareLogo from '../assets/os-logos/slackware.svg';
 import suseLogo from '../assets/os-logos/suse.svg';
 import tencentLogo from '../assets/os-logos/tencent.svg';
 import uosLogo from '../assets/os-logos/uos.svg';
 import ubuntuLogo from '../assets/os-logos/ubuntu.svg';
+import voidLogo from '../assets/os-logos/void.svg';
 import windowsLogo from '../assets/os-logos/windows.svg';
 import { osFamilyMark, type OsFamily, type OsFamilyKey } from '../utils/osFamily';
+/* 补充发行版的家族色随本组件加载，不占首屏 CSS 预算（见 layout.css 的 [data-os] 注释） */
+import '../styles/os-logos.css';
 
 /**
  * 家族 → 官方 logo 资源的唯一映射。
@@ -103,6 +120,25 @@ const OS_LOGOS: Partial<Record<OsFamilyKey, string>> = {
   fnos: fnosLogo,
   alpine: alpineLogo,
   arch: archLinuxLogo,
+  /* 官方镜像目录里其它常见发行版（按 Linux Containers 官方索引补齐）：
+     mint / kali / devuan / gentoo / nixos / void / slackware / freebsd / netbsd /
+     oracle / amazon / cachyos 来自 simple-icons 的官方品牌矢量；
+     alt / busybox / plamo 官方只有位图，取自各自官网的官方标识。 */
+  mint: mintLogo,
+  kali: kaliLogo,
+  devuan: devuanLogo,
+  gentoo: gentooLogo,
+  nixos: nixosLogo,
+  void: voidLogo,
+  slackware: slackwareLogo,
+  freebsd: freebsdLogo,
+  netbsd: netbsdLogo,
+  oracle: oracleLogo,
+  amazon: amazonLogo,
+  cachyos: cachyosLogo,
+  alt: altLogo,
+  busybox: busyboxLogo,
+  plamo: plamoLogo,
   linux: linuxLogo,
 };
 

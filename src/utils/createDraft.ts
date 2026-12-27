@@ -154,11 +154,27 @@ export function templatesPath(from: string, kind: CreateDraftKind): string {
   return `/templates?${params.toString()}`;
 }
 
+export interface ResumeExtra {
+  /** 刚准备好的模板 volid：回到创建页后直接预选它 */
+  template?: string;
+  /** 模板所在节点（模板是节点级资源，必须一起带） */
+  node?: string;
+  /** 模板所在 PVE 连接 */
+  connection?: string;
+}
+
 /** 从模板页回到创建页：带上 resume，让创建页去取草稿 */
-export function resumePath(from: string): string {
+export function resumePath(from: string, extra?: ResumeExtra): string {
   const [pathname, search = ''] = from.split('?');
   const params = new URLSearchParams(search);
   params.set('resume', '1');
+  if (extra?.template) {
+    params.set('template', extra.template);
+    if (extra.node) params.set('node', extra.node);
+    else params.delete('node');
+    if (extra.connection) params.set('connection', extra.connection);
+    else params.delete('connection');
+  }
   return `${pathname}?${params.toString()}`;
 }
 

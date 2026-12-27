@@ -619,6 +619,8 @@ class TestReadRoutes:
         assert resp.status_code == 200
         tpl = resp.json()[0]
         assert tpl["ostype"] == "win11"
+        # 模板自带的 cloud-init 用户名（克隆向导据此预填默认用户名）
+        assert "ciuser" in tpl
         # 归属信息一并带齐：跨连接的同名模板只能靠「连接 + 节点 + VMID」区分
         assert "connection_id" in tpl
         assert tpl["node"] == "pve1"
@@ -1400,6 +1402,87 @@ class TestWriteRoutes:
         }
         resp = api.post("/api/vms", json=payload, headers=auth_headers(api))
         assert resp.status_code == 200, resp.text
+
+    def test_template_mode_converts_and_waits_before_responding(self, api, monkeypatch) -> None:
+        """模板模式必须等建机 / 扩容 / 转模板全部结束后才回成功。
+
+        回归：过去转模板任务只被发起、没有等待，响应里还带着 207 错误状态。
+        用户看到「模板创建已提交」，实际只建出一台普通虚拟机。
+        """
+        import test_pve_client as mock_mod
+
+        mock_mod.REQUESTS.clear()
+        converted = {"count": 0}
+
+        def _to_template() -> str:
+            converted["count"] += 1
+            return "UPID:pve1:0000C1B5:00C3D4E8:65F00009:qmtemplate:105:root@pam:"
+
+        monkeypatch.setitem(
+            mock_mod.ROUTES,
+            ("POST", "/api2/json/nodes/pve1/qemu/105/template"),
+            _to_template,
+        )
+        payload = {
+            "node": "pve1",
+            "name": "tpl-mode",
+            "templateMode": True,
+            "source_image": "local:iso/ubuntu.img",
+            "target_storage": "local-lvm",
+            "disks": [{"storage": "local-lvm", "size": 20, "interface": "scsi0"}],
+            "networks": [{"bridge": "vmbr0", "model": "virtio"}],
+            "cloudinit": {"enabled": True, "user": "ubuntu"},
+        }
+        resp = api.post("/api/vms", json=payload, headers=auth_headers(api))
+        assert resp.status_code == 200, resp.text
+        body = resp.json()
+        assert body["template"] is True
+        assert converted["count"] == 1
+        assert body["post_steps"], "转换任务的 UPID 应回传给前端"
+        # 转模板之前必须先等建机任务结束（顺序不能反）
+        paths = [p for m, p, _b, _h in mock_mod.REQUESTS if m == "POST"]
+        assert paths.index("/api2/json/nodes/pve1/qemu") < paths.index(
+            "/api2/json/nodes/pve1/qemu/105/template"
+        )
+
+    def test_template_mode_reports_conversion_failure_as_error(self, api, monkeypatch) -> None:
+        """转模板失败不能回 2xx：否则前端会把一台普通 VM 当模板报成功。"""
+        import test_pve_client as mock_mod
+
+        # mock 默认把任意任务都当 OK；这里让转模板任务以失败结束，
+        # 验证失败任务不会静默变成「模板创建成功」。
+        mock_mod.REQUESTS.clear()
+        monkeypatch.setitem(
+            mock_mod.ROUTES,
+            ("POST", "/api2/json/nodes/pve1/qemu/105/template"),
+            lambda: "UPID:pve1:0000C1B6:00C3D4E9:65F0000A:qmtemplate:105:root@pam:",
+        )
+        orig_status = mock_mod.MockPveHandler._route
+
+        def _bad_task_status(self, method, path, query, body):
+            if path.endswith("/tasks/UPID:pve1:0000C1B6:00C3D4E9:65F0000A:qmtemplate:105:root@pam:/status"):
+                return lambda: {
+                    "status": "stopped",
+                    "exitstatus": "command 'qm template' failed: VM 105 is locked",
+                    "type": "qmtemplate",
+                    "user": "root@pam",
+                    "pid": 1234,
+                }
+            return orig_status(self, method, path, query, body)
+
+        monkeypatch.setattr(mock_mod.MockPveHandler, "_route", _bad_task_status)
+        payload = {
+            "node": "pve1",
+            "name": "tpl-mode-fail",
+            "templateMode": True,
+            "source_image": "local:iso/ubuntu.img",
+            "target_storage": "local-lvm",
+            "disks": [{"storage": "local-lvm", "size": 20, "interface": "scsi0"}],
+            "networks": [{"bridge": "vmbr0", "model": "virtio"}],
+        }
+        resp = api.post("/api/vms", json=payload, headers=auth_headers(api))
+        assert resp.status_code == 500
+        assert "转换为模板失败" in resp.json()["detail"]
 
     def test_create_vm_sends_numa_and_efi_to_proxmox(self, api) -> None:
         """高级硬件要真的落进 PVE 的创建请求体，而不是只被面板 schema 收下。"""

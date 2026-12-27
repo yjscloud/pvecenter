@@ -3354,6 +3354,8 @@ export interface TemplateItem {
    * 可能是 Windows。OS 图标必须靠它兜底，不能只看名称。
    */
   ostype?: string;
+  /** 模板自带的 cloud-init 用户名（PVE 配置里的 ciuser）；克隆时作为默认用户名 */
+  ciuser?: string;
   maxcpu?: number;
   maxmem?: number;
   maxdisk?: number;
@@ -3512,8 +3514,8 @@ export interface StorageDownloadRequest {
   node: string;
   storage: string;
   url: string;
-  /** import（磁盘镜像，做模板用这个）或 iso（安装盘） */
-  content?: 'iso' | 'import';
+  /** import（磁盘镜像，做模板用这个）、iso（安装盘）或 vztmpl（容器系统模板） */
+  content?: 'iso' | 'import' | 'vztmpl';
   /** 不填就用 URL 最后一段。面板会按内容类型校正后缀（import 下 .img → .qcow2） */
   filename?: string;
   checksum?: string;
@@ -3529,6 +3531,43 @@ export interface StorageDownloadResult {
   filename: string;
   /** 非空表示后缀被校正过（典型：.img → .qcow2，否则 PVE 会按裸盘复制） */
   renamed_to?: string;
+}
+
+/** PVE 官方容器模板目录条目（`GET /api/storages/aplinfo`） */
+export interface AplInfoItem {
+  /** 模板文件名，如 alpine-3.23-default_20261105_amd64.tar.xz */
+  template: string;
+  os: string;
+  version: string;
+  section: string;
+  description: string;
+  headline: string;
+  /** 官方下载直链 */
+  location: string;
+  sha512sum: string;
+  md5sum: string;
+  architecture: string;
+  package: string;
+}
+
+/** 各发行版官方容器模板条目（`GET /api/storages/ct-catalog`，Linux Containers 镜像索引） */
+export interface CtCatalogItem {
+  /** 产品标识，如 ubuntu:noble:amd64:default */
+  id: string;
+  os: string;
+  release: string;
+  /** 可读版本号（如 24.04），没有时退回 release */
+  version_label: string;
+  variant: string;
+  arch: string;
+  /** 建议保存到 vztmpl 的文件名（已按 PVE 规则归一化） */
+  file: string;
+  /** 官方下载直链（扁平 root.tar.xz） */
+  url: string;
+  /** 字节数 */
+  size: number;
+  sha256: string;
+  updated: string;
 }
 
 /** 任意可挂载的 ISO / 镜像卷 */
@@ -3580,6 +3619,14 @@ export interface TemplateBuildStep {
   detail?: string;
 }
 
+/** 自动制作模板的步骤计划项（后端实时更新每一步状态） */
+export interface TemplateBuildPlanStep {
+  key: string;
+  step: string;
+  status: 'pending' | 'running' | 'done' | 'failed' | 'skipped' | 'warn' | 'cancelled';
+  detail: string;
+}
+
 export interface TemplateBuildResult {
   vmid: number;
   node: string;
@@ -3587,6 +3634,68 @@ export interface TemplateBuildResult {
   success: boolean;
   steps: TemplateBuildStep[];
   task?: string;
+}
+
+/** 自动制作模板作业 */
+export interface TemplateBuildJob {
+  id: string;
+  owner: string;
+  connection: string;
+  node: string;
+  vmid: number;
+  name: string;
+  storage: string;
+  image_storage: string;
+  image_url: string;
+  image: string;
+  volume: string;
+  /** 客户机系统类型（l26 / win11 等），乐观插入新模板时用 */
+  ostype?: string;
+  /** 模板标签（逗号分隔），乐观插入新模板时用 */
+  tags?: string;
+  disk_size: number;
+  cores: number;
+  memory: number;
+  bridge: string;
+  ci_user: string;
+  status: 'running' | 'success' | 'failed' | 'cancelled';
+  /** 用户已请求停止（流水线正在收尾） */
+  cancel_requested?: boolean;
+  stage: string;
+  detail: string;
+  steps: TemplateBuildStep[];
+  /** 全流程步骤计划与状态（pending / running / done / failed / skipped / warn） */
+  plan?: TemplateBuildPlanStep[];
+  ip: string;
+  template: boolean;
+  created: number;
+  finished: number;
+  started_at: number;
+}
+
+export interface TemplateAutoBuildRequest {
+  node: string;
+  name: string;
+  vmid?: number;
+  storage: string;
+  image?: string;
+  url?: string;
+  image_storage?: string;
+  disk_size?: number;
+  cores?: number;
+  memory?: number;
+  bridge?: string;
+  ci_user?: string;
+  ssh_keys?: string;
+  tags?: string;
+  description?: string;
+  deleteImage?: boolean;
+  /** 客户机类型（l26 / win11 等） */
+  ostype?: string;
+  /** CPU 类型（host / kvm64 等） */
+  cpu_type?: string;
+  /** 内存气球下限（MB）；不传则整份内存不回收 */
+  balloon?: number;
 }
 
 /** 从模板克隆一台新虚拟机 */

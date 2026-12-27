@@ -1,0 +1,2025 @@
+/* ==========================================================================
+   pvecenter — 自动制作模板：步骤进度面板（系统模板页常驻顶部）
+
+   只被系统模板页使用，随页面按需加载，不进首屏全局样式。
+   ========================================================================== */
+
+.tpl-build {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 14px 16px;
+  border: 1px solid var(--accent-border);
+  border-radius: var(--radius-lg);
+  background: var(--bg-surface);
+  box-shadow: var(--shadow-sm);
+}
+
+.tpl-build.is-failed {
+  border-color: color-mix(in srgb, var(--danger) 45%, transparent);
+}
+
+.tpl-build-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.tpl-build-heading {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.tpl-build-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.tpl-build-name {
+  font-size: var(--font-size-md);
+  font-weight: var(--font-weight-semibold);
+  color: var(--text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.tpl-build-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 1px 8px;
+  border-radius: var(--radius-pill);
+  font-size: var(--font-size-xs);
+  font-weight: var(--font-weight-medium);
+  white-space: nowrap;
+}
+
+.tpl-build-status.is-running {
+  color: var(--accent);
+  background: var(--accent-dim);
+}
+
+.tpl-build-status.is-success {
+  color: var(--success);
+  background: var(--success-dim);
+}
+
+.tpl-build-status.is-failed {
+  color: var(--danger);
+  background: var(--danger-dim);
+}
+
+.tpl-build-meta {
+  font-size: var(--font-size-xs);
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.tpl-build-sub {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  font-size: var(--font-size-xs);
+  color: var(--text-secondary);
+}
+
+.tpl-build-elapsed {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.tpl-build-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.tpl-build-jobs {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+/* 步骤列表：每行图标 + 名称 + 状态 + 说明（说明吃掉剩余宽度） */
+.tpl-build-steps {
+  display: flex;
+  flex-direction: column;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  border-top: 1px solid var(--border-muted);
+}
+
+.tpl-build-step {
+  display: grid;
+  grid-template-columns: 18px minmax(96px, 148px) 52px minmax(0, 1fr);
+  align-items: center;
+  gap: 8px;
+  padding: 6px 2px;
+  border-bottom: 1px solid var(--border-muted);
+  font-size: var(--font-size-xs);
+  color: var(--text-secondary);
+}
+
+.tpl-build-step:last-child {
+  border-bottom: none;
+}
+
+.tpl-build-step.is-running {
+  background: var(--accent-dim);
+}
+
+.tpl-build-step.is-failed .tpl-build-step-name,
+.tpl-build-step.is-failed .tpl-build-step-status {
+  color: var(--danger);
+}
+
+.tpl-build-step.is-done .tpl-build-step-name {
+  color: var(--text-primary);
+}
+
+.tpl-build-step.is-skipped .tpl-build-step-name,
+.tpl-build-step.is-pending .tpl-build-step-name {
+  color: var(--text-muted);
+}
+
+.tpl-build-step-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  border-radius: var(--radius-pill);
+  color: var(--success);
+}
+
+.tpl-build-step.is-running .tpl-build-step-icon {
+  color: var(--accent);
+}
+
+.tpl-build-step.is-failed .tpl-build-step-icon {
+  color: var(--danger);
+}
+
+.tpl-build-step.is-warn .tpl-build-step-icon {
+  color: var(--warning);
+}
+
+.tpl-build-step.is-pending .tpl-build-step-icon,
+.tpl-build-step.is-skipped .tpl-build-step-icon {
+  color: var(--text-muted);
+}
+
+.tpl-build-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: var(--radius-pill);
+  background: currentColor;
+  opacity: .55;
+}
+
+.tpl-build-spin {
+  width: 12px;
+  height: 12px;
+  border-radius: var(--radius-pill);
+  border: 2px solid color-mix(in srgb, var(--accent) 28%, transparent);
+  border-top-color: var(--accent);
+  animation: tpl-build-spin .8s linear infinite;
+}
+
+@keyframes tpl-build-spin {
+  to { transform: rotate(360deg); }
+}
+
+.tpl-build-step-name {
+  color: var(--text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.tpl-build-step-status {
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+
+.tpl-build-step.is-running .tpl-build-step-status {
+  color: var(--accent);
+}
+
+.tpl-build-step.is-done .tpl-build-step-status {
+  color: var(--success);
+}
+
+.tpl-build-step.is-warn .tpl-build-step-status {
+  color: var(--warning);
+}
+
+.tpl-build-step-detail {
+  color: var(--text-secondary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.tpl-build-step.is-pending .tpl-build-step-detail {
+  color: var(--text-muted);
+}
+
+@media (max-width: 720px) {
+  .tpl-build-step {
+    grid-template-columns: 18px minmax(0, 1fr) 52px;
+  }
+
+  .tpl-build-step-detail {
+    grid-column: 1 / -1;
+    padding-left: 26px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .tpl-build-spin {
+    animation: none;
+  }
+}
+
+/* ==========================================================================
+   创建模板向导（TemplateCreateWizard，xl 弹窗）
+
+   布局：标题区（模态头）→ 模式切换（顶部分段标签）→ 单一面板内的 01~04
+   连续分区（靠分隔线区分，不再逐块套卡片）→ 底部操作区（左侧摘要 chips +
+   右侧按钮，窄屏自动换行）。只被模板页使用。
+   ========================================================================== */
+
+.tpl-wiz-modal {
+  overflow: hidden;
+}
+
+.tpl-wiz-modal .modal-header {
+  align-items: center;
+  padding: 15px 22px;
+  gap: 12px;
+  background: var(--bg-surface);
+}
+
+.tpl-wiz-modal .modal-title {
+  line-height: 1.3;
+}
+
+/* 单一面板：正文（模式切换 + 提示条 + 各分区）共用一块表面 */
+.tpl-wiz-modal .modal-body {
+  padding: 0;
+  background: var(--bg-surface);
+}
+
+.tpl-wiz-modal .modal-footer {
+  padding: 12px 22px;
+  align-items: center;
+  background: var(--bg-surface);
+}
+
+/* ---- 标题 ---- */
+.tpl-wiz-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+
+.tpl-wiz-title-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 30px;
+  height: 30px;
+  flex-shrink: 0;
+  border-radius: var(--radius);
+  color: var(--accent);
+  background: var(--accent-dim);
+  border: 1px solid var(--accent-border);
+}
+
+/* ---- 正文容器：一张连续面板 ---- */
+.tpl-wiz-body {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  background: var(--bg-surface);
+}
+
+/* ---- 模式切换：顶部分段标签（与面板同一水平线，不单独成卡） ---- */
+.tpl-wiz-modes {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+  padding: 14px 22px 4px;
+}
+
+.tpl-wiz-mode {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  width: 100%;
+  padding: 10px 12px;
+  text-align: left;
+  font: inherit;
+  color: var(--text-primary);
+  background: var(--bg-elevated);
+  border: 1px solid transparent;
+  border-radius: var(--radius);
+  cursor: pointer;
+  transition:
+    border-color var(--transition-fast),
+    background var(--transition-fast),
+    box-shadow var(--transition-fast);
+}
+
+.tpl-wiz-mode:hover {
+  background: var(--bg-hover);
+}
+
+.tpl-wiz-mode:focus-visible {
+  outline: none;
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px var(--focus-ring);
+}
+
+.tpl-wiz-mode.is-active {
+  border-color: var(--accent-border);
+  background: var(--accent-dim);
+  box-shadow: inset 0 0 0 1px var(--accent-border);
+}
+
+.tpl-wiz-mode-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  flex-shrink: 0;
+  margin-top: 1px;
+  border-radius: var(--radius-sm);
+  color: var(--text-secondary);
+  background: var(--bg-surface);
+  border: 1px solid var(--border-muted);
+}
+
+.tpl-wiz-mode.is-active .tpl-wiz-mode-icon {
+  color: var(--accent);
+  border-color: var(--accent-border);
+}
+
+.tpl-wiz-mode-text {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.tpl-wiz-mode-title {
+  font-size: var(--font-size-sm);
+  font-weight: 600;
+  line-height: 1.35;
+}
+
+.tpl-wiz-mode-desc {
+  font-size: var(--font-size-xs);
+  line-height: 1.45;
+  color: var(--text-secondary);
+}
+
+/* ---- 提示条：只占内容宽度，不再是独立卡片 ---- */
+.tpl-wiz-strip {
+  padding: 10px 22px 0;
+}
+
+/* ---- 分区：同一面板内用分隔线区分，不再各自成卡 ---- */
+.tpl-wiz-sec {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+  padding: 16px 22px 18px;
+}
+
+.tpl-wiz-sec + .tpl-wiz-sec {
+  border-top: 1px solid var(--border-muted);
+}
+
+.tpl-wiz-sec-head {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 8px;
+  min-width: 0;
+}
+
+.tpl-wiz-sec-index {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 22px;
+  height: 18px;
+  padding: 0 4px;
+  flex-shrink: 0;
+  border-radius: var(--radius-sm);
+  font-size: 11px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: .02em;
+  color: var(--accent);
+  background: var(--accent-dim);
+}
+
+.tpl-wiz-sec-title {
+  margin: 0;
+  font-size: var(--font-size-md);
+  font-weight: 600;
+  color: var(--text-primary);
+  line-height: 1.35;
+}
+
+.tpl-wiz-sec-desc {
+  font-size: var(--font-size-xs);
+  color: var(--text-muted);
+  line-height: 1.5;
+  min-width: 0;
+}
+
+/* ---- 字段网格 ---- */
+.tpl-wiz-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px 16px;
+  align-items: start;
+  min-width: 0;
+}
+
+.tpl-wiz-grid.is-3 {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+
+.tpl-wiz-grid-gap {
+  display: block;
+}
+
+.tpl-wiz-span-all {
+  grid-column: 1 / -1;
+}
+
+/* ---- 镜像来源页签 ---- */
+.tpl-wiz-source-tabs {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  align-self: flex-start;
+  padding: 3px;
+  border-radius: var(--radius);
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-muted);
+}
+
+.tpl-wiz-source-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 28px;
+  padding: 0 12px;
+  border: 1px solid transparent;
+  border-radius: var(--radius-sm);
+  font-family: inherit;
+  font-size: var(--font-size-sm);
+  font-weight: 500;
+  color: var(--text-secondary);
+  background: transparent;
+  cursor: pointer;
+  white-space: nowrap;
+  transition:
+    color var(--transition-fast),
+    background var(--transition-fast),
+    border-color var(--transition-fast);
+}
+
+.tpl-wiz-source-tab:hover {
+  color: var(--text-primary);
+  background: var(--bg-hover);
+}
+
+.tpl-wiz-source-tab:focus-visible {
+  outline: none;
+  box-shadow: 0 0 0 3px var(--focus-ring);
+}
+
+.tpl-wiz-source-tab.is-active {
+  color: var(--accent);
+  background: var(--bg-surface);
+  border-color: var(--accent-border);
+  box-shadow: var(--shadow-sm);
+}
+
+/* ---- 底部操作区 ---- */
+.tpl-wiz-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  width: 100%;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+
+.tpl-wiz-summary {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  min-width: 0;
+  flex: 1 1 200px;
+}
+
+.tpl-wiz-summary-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  max-width: 100%;
+  padding: 2px 8px;
+  border-radius: var(--radius-pill);
+  font-size: var(--font-size-xs);
+  font-weight: 500;
+  color: var(--text-secondary);
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.tpl-wiz-summary-chip.is-accent {
+  color: var(--accent);
+  background: var(--accent-dim);
+  border-color: var(--accent-border);
+}
+
+.tpl-wiz-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  flex-shrink: 0;
+  margin-left: auto;
+}
+
+/* ---- 响应式：先收窄列数，再换行 ---- */
+@media (max-width: 900px) {
+  .tpl-wiz-grid.is-3 {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 720px) {
+  .tpl-wiz-modal .modal-header {
+    padding: 13px 16px;
+  }
+
+  .tpl-wiz-modal .modal-footer {
+    padding: 12px 16px;
+  }
+
+  .tpl-wiz-modes {
+    grid-template-columns: minmax(0, 1fr);
+    padding: 12px 16px 2px;
+    gap: 6px;
+  }
+
+  .tpl-wiz-strip {
+    padding: 10px 16px 0;
+  }
+
+  .tpl-wiz-sec {
+    padding: 14px 16px 16px;
+    gap: 10px;
+  }
+
+  .tpl-wiz-grid,
+  .tpl-wiz-grid.is-3 {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 10px;
+  }
+
+  .tpl-wiz-grid-gap {
+    display: none;
+  }
+
+  .tpl-wiz-footer {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 10px;
+  }
+
+  .tpl-wiz-summary {
+    flex: 0 0 auto;
+  }
+
+  .tpl-wiz-actions {
+    width: 100%;
+    justify-content: flex-end;
+  }
+
+  .tpl-wiz-actions > * {
+    flex: 1 1 auto;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .tpl-wiz-mode,
+  .tpl-wiz-source-tab {
+    transition: none;
+  }
+}
+
+/* ---- 模板卡片名称旁的改名按钮 ---------------------------------------------
+   放在模板页的路由样式里（Templates-*.css），不进首屏 index CSS 预算。
+   名称行用横向 flex：名字占满剩余宽度并保持省略号，按钮固定在右侧。 */
+.tpl-card-name-row {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  min-width: 0;
+}
+
+.tpl-card-name-row > .tpl-card-name {
+  /* 按钮紧跟名字（而不是被推到卡片最右）：名字按内容宽度收缩，
+     过长时仍由省略号截断并给按钮留出位置 */
+  flex: 0 1 auto;
+  min-width: 0;
+}
+
+.tpl-card-rename,
+.tpl-rename-inline {
+  width: 24px;
+  height: 24px;
+  flex: none;
+  /* 每张卡片常亮一枚满不透明度的铅笔会抢名字的注意力：
+     压暗到「看得见、找得到」，悬停 / 键盘聚焦再提到 100% */
+  opacity: 0.6;
+  transition: opacity var(--transition-fast);
+}
+
+.tpl-card-name-row:hover > .tpl-card-rename,
+.tpl-card-rename:hover,
+.tpl-card-rename:focus-visible,
+.tpl-rename-inline:hover,
+.tpl-rename-inline:focus-visible {
+  opacity: 1;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .tpl-card-rename,
+  .tpl-rename-inline {
+    transition: none;
+  }
+}
+
+/* ---- 已停止 / 历史记录弹窗 ---------------------------------------------- */
+.tpl-build.is-cancelled {
+  border-color: var(--border);
+}
+
+.tpl-build-status.is-cancelled {
+  color: var(--text-secondary);
+  background: var(--bg-elevated);
+}
+
+.tpl-build-step.is-cancelled .tpl-build-step-name,
+.tpl-build-step.is-cancelled .tpl-build-step-status {
+  color: var(--text-secondary);
+}
+
+.tpl-build-step.is-cancelled .tpl-build-step-icon {
+  color: var(--text-secondary);
+}
+
+.tpl-history-modal .modal-body {
+  padding-top: 14px;
+}
+
+.tpl-history-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 12px;
+  flex-wrap: wrap;
+}
+
+.tpl-history-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.tpl-history-item {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 12px;
+  border: 1px solid var(--border-muted);
+  border-radius: var(--radius);
+  background: var(--bg-elevated);
+}
+
+.tpl-history-item.is-active {
+  border-color: var(--accent-border);
+  box-shadow: inset 0 0 0 1px var(--accent-border);
+}
+
+.tpl-history-item.is-failed {
+  border-color: color-mix(in srgb, var(--danger) 35%, transparent);
+}
+
+.tpl-history-main {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.tpl-history-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.tpl-history-name {
+  font-size: var(--font-size-sm);
+  font-weight: var(--font-weight-semibold);
+  color: var(--text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.tpl-history-meta {
+  display: flex;
+  align-items: center;
+  gap: 8px 12px;
+  flex-wrap: wrap;
+  font-size: var(--font-size-xs);
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.tpl-history-detail {
+  font-size: var(--font-size-xs);
+  color: var(--text-secondary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.tpl-history-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+@media (max-width: 720px) {
+  .tpl-history-item {
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  .tpl-history-actions {
+    justify-content: flex-end;
+  }
+}
+
+/* ==========================================================================
+   容器模板导入弹窗（CtImportDialog）与卡片高亮
+   放在模板页的路由级样式里，不进首屏 index CSS 预算。
+
+   视觉：浅色控制台里的「导入工作台」—— 两步信息（目标位置 / 模板来源），
+   来源用四张可读卡片切换，目录是可选中的清单行（点选 + 底部主按钮），
+   不再每行一个重复的「导入」按钮。移动端改为单列、弹窗贴边。
+   ========================================================================== */
+.tpl-card.is-recent {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px var(--accent-dim);
+}
+
+/* ---- 弹窗外壳：固定头尾、正文独立滚动，避免长列表把弹窗撑出屏幕 ---- */
+.ct-imp-modal {
+  overflow: hidden;
+  max-height: min(88vh, 760px);
+}
+
+.ct-imp-modal .modal-header {
+  align-items: flex-start;
+  padding: 16px 22px 14px;
+  gap: 12px;
+  background: var(--bg-surface);
+}
+
+.ct-imp-modal .modal-body {
+  padding: 0;
+  background:
+    radial-gradient(120% 90% at 100% 0%, var(--accent-dim) 0%, transparent 58%),
+    var(--bg-surface);
+}
+
+.ct-imp-modal .modal-footer {
+  padding: 12px 22px;
+  background: var(--bg-elevated);
+}
+
+.ct-imp-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  font-size: var(--font-size-lg);
+  font-weight: 600;
+  letter-spacing: -0.01em;
+}
+
+.ct-imp-title-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 30px;
+  height: 30px;
+  flex: none;
+  border-radius: var(--radius);
+  background: var(--accent-dim);
+  color: var(--accent);
+}
+
+.ct-imp-body {
+  display: flex;
+  flex-direction: column;
+}
+
+/* ---- 顶部两步进度条 ---- */
+.ct-imp-steps {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0;
+  padding: 10px 22px;
+  list-style: none;
+  font-size: var(--font-size-xs);
+  color: var(--text-secondary);
+  background: var(--bg-elevated);
+  border-bottom: 1px solid var(--border-muted);
+}
+
+.ct-imp-step {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  color: var(--text-secondary);
+}
+
+.ct-imp-step + .ct-imp-step::before {
+  content: '';
+  width: 18px;
+  height: 1px;
+  flex: none;
+  margin-right: 2px;
+  background: var(--border);
+}
+
+.ct-imp-step-num {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  flex: none;
+  border-radius: 50%;
+  font-size: 11px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  background: var(--bg-surface);
+  border: 1px solid var(--border);
+  color: var(--text-secondary);
+}
+
+.ct-imp-step.is-done .ct-imp-step-num {
+  background: var(--success-dim);
+  border-color: transparent;
+  color: var(--success);
+}
+
+.ct-imp-step.is-current {
+  color: var(--text-primary);
+  font-weight: 600;
+}
+
+.ct-imp-step.is-current .ct-imp-step-num {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #fff;
+}
+
+.ct-imp-step-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* ---- 分区：大间距分隔，正文区统一 22px 左右内边距 ---- */
+.ct-imp-sec {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 16px 22px 18px;
+  min-width: 0;
+}
+
+.ct-imp-sec + .ct-imp-sec {
+  border-top: 1px solid var(--border-muted);
+}
+
+.ct-imp-sec-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.ct-imp-sec-title {
+  margin: 0;
+  font-size: var(--font-size-md);
+  font-weight: 600;
+  color: var(--text-primary);
+  line-height: 1.35;
+}
+
+.ct-imp-sec-hint {
+  font-size: var(--font-size-xs);
+  color: var(--text-secondary);
+}
+
+.ct-imp-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 12px;
+  align-items: start;
+}
+
+.ct-imp-grid.is-2 {
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+}
+
+/* ---- 来源卡片：四张并排（2×2 在窄屏），带一句各自的说明 ---- */
+.ct-imp-sources {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.ct-imp-source-card {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 7px;
+  min-width: 0;
+  padding: 10px 11px;
+  text-align: left;
+  font-family: inherit;
+  color: var(--text-secondary);
+  background: var(--bg-surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  cursor: pointer;
+  transition:
+    border-color var(--transition-fast),
+    background var(--transition-fast),
+    box-shadow var(--transition-fast);
+}
+
+.ct-imp-source-card:hover:not(:disabled) {
+  border-color: var(--border);
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+
+.ct-imp-source-card:focus-visible {
+  outline: none;
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px var(--focus-ring);
+}
+
+.ct-imp-source-card.is-active {
+  border-color: var(--accent);
+  background: var(--accent-dim);
+  color: var(--text-primary);
+  box-shadow: inset 0 0 0 1px var(--accent-border);
+}
+
+.ct-imp-source-card:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+
+.ct-imp-source-card-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-base);
+  color: var(--text-secondary);
+}
+
+.ct-imp-source-card.is-active .ct-imp-source-card-icon {
+  background: var(--accent);
+  color: #fff;
+}
+
+.ct-imp-source-card-text {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.ct-imp-source-card-title {
+  font-size: var(--font-size-sm);
+  font-weight: 600;
+  color: inherit;
+  line-height: 1.35;
+}
+
+.ct-imp-source-card-desc {
+  font-size: 11px;
+  line-height: 1.4;
+  color: var(--text-secondary);
+}
+
+.ct-imp-source {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+}
+
+/* ---- 搜索 / 筛选工具行 ---- */
+.ct-imp-catalog-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.ct-imp-search {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex: 1 1 200px;
+  min-width: 0;
+  height: 32px;
+  padding: 0 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg-base);
+  color: var(--text-secondary);
+  transition: border-color var(--transition-fast), box-shadow var(--transition-fast);
+}
+
+.ct-imp-search:focus-within {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px var(--focus-ring);
+}
+
+.ct-imp-search input {
+  flex: 1;
+  min-width: 0;
+  height: 100%;
+  border: none;
+  outline: none;
+  background: transparent;
+  color: var(--text-primary);
+  font-family: inherit;
+  font-size: var(--font-size-sm);
+}
+
+.ct-imp-search input::placeholder {
+  color: var(--text-secondary);
+}
+
+.ct-imp-catalog-bar > .select-wrap,
+.ct-imp-catalog-bar > .field {
+  flex: 0 0 auto;
+}
+
+.ct-imp-distro-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.ct-imp-hint {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  font-size: var(--font-size-xs);
+  line-height: 1.5;
+  color: var(--text-secondary);
+}
+
+.ct-imp-hint > svg {
+  flex: none;
+  margin-top: 2px;
+  color: var(--text-muted);
+}
+
+/* ---- 目录清单：可选中的行，固定高度内滚动 ---- */
+.ct-imp-list-wrap {
+  display: flex;
+  flex-direction: column;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  overflow: hidden;
+  background: var(--bg-surface);
+}
+
+.ct-imp-list {
+  list-style: none;
+  margin: 0;
+  padding: 4px;
+  max-height: 256px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  scrollbar-width: thin;
+}
+
+.ct-imp-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  min-width: 0;
+  padding: 7px 8px;
+  border: 1px solid transparent;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  font-family: inherit;
+  text-align: left;
+  color: var(--text-primary);
+  cursor: pointer;
+  transition: background var(--transition-fast), border-color var(--transition-fast);
+}
+
+.ct-imp-row:hover:not(:disabled) {
+  background: var(--bg-hover);
+}
+
+.ct-imp-row:focus-visible {
+  outline: none;
+  border-color: var(--accent);
+  background: var(--accent-dim);
+}
+
+.ct-imp-row.is-selected {
+  background: var(--accent-dim);
+  border-color: var(--accent-border);
+}
+
+.ct-imp-row:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+
+.ct-imp-row-mark {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  flex: none;
+  border-radius: var(--radius-sm);
+  background: var(--bg-base);
+  color: var(--text-secondary);
+}
+
+.ct-imp-row-main {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.ct-imp-row-title {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  font-size: var(--font-size-base);
+  font-weight: 600;
+  color: var(--text-primary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.ct-imp-row-ver {
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-secondary);
+}
+
+.ct-imp-row-tag {
+  display: inline-flex;
+  align-items: center;
+  height: 16px;
+  padding: 0 5px;
+  border-radius: var(--radius-sm);
+  font-size: 10px;
+  font-weight: 500;
+  letter-spacing: 0.02em;
+  color: var(--text-secondary);
+  background: var(--bg-hover);
+  border: 1px solid var(--border-muted);
+}
+
+.ct-imp-row-sub {
+  font-size: 11px;
+  color: var(--text-secondary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.ct-imp-row-side {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex: none;
+}
+
+.ct-imp-row-size {
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-secondary);
+  white-space: nowrap;
+}
+
+.ct-imp-row-radio {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  border: 1px solid var(--border);
+  background: var(--bg-surface);
+  color: #fff;
+  flex: none;
+}
+
+.ct-imp-row.is-selected .ct-imp-row-radio,
+.ct-imp-row-radio.is-on {
+  background: var(--accent);
+  border-color: var(--accent);
+}
+
+.ct-imp-list-foot {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 7px 10px;
+  font-size: 11px;
+  line-height: 1.4;
+  color: var(--text-secondary);
+  background: var(--bg-elevated);
+  border-top: 1px solid var(--border-muted);
+}
+
+.ct-imp-list-foot > svg {
+  flex: none;
+  color: var(--text-muted);
+}
+
+.ct-imp-catalog-empty {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 2px;
+  padding: 26px 14px;
+  text-align: center;
+  color: var(--text-secondary);
+  font-size: var(--font-size-sm);
+  border: 1px dashed var(--border);
+  border-radius: var(--radius);
+  background: var(--bg-elevated);
+}
+
+/* ---- 目录加载态：转圈 + 说明 + 骨架行，替代原来一行干等文字 ---- */
+.ct-imp-catalog-loading {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 14px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--bg-elevated);
+}
+
+.ct-imp-catalog-spinner {
+  display: inline-flex;
+  align-items: center;
+  align-self: flex-start;
+}
+
+.ct-imp-catalog-loading-text {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+
+.ct-imp-catalog-loading-title {
+  font-size: var(--font-size-base);
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.ct-imp-catalog-loading-hint {
+  font-size: var(--font-size-xs);
+  line-height: 1.55;
+  color: var(--text-secondary);
+}
+
+.ct-imp-catalog-skeleton {
+  list-style: none;
+  margin: 0;
+  padding: 4px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  border: 1px solid var(--border-muted);
+  border-radius: var(--radius-sm);
+  background: var(--bg-surface);
+}
+
+.ct-imp-catalog-skeleton-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 7px 8px;
+}
+
+.ct-imp-catalog-skeleton-mark,
+.ct-imp-catalog-skeleton-line,
+.ct-imp-catalog-skeleton-size {
+  background: linear-gradient(
+    90deg,
+    var(--bg-hover) 0%,
+    var(--bg-elevated) 50%,
+    var(--bg-hover) 100%
+  );
+  background-size: 200% 100%;
+  animation: skeleton-shimmer 1.4s ease-in-out infinite;
+  border-radius: 4px;
+}
+
+.ct-imp-catalog-skeleton-mark {
+  width: 26px;
+  height: 26px;
+  flex: none;
+  border-radius: var(--radius-sm);
+}
+
+.ct-imp-catalog-skeleton-lines {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.ct-imp-catalog-skeleton-line {
+  display: block;
+  width: 72%;
+  height: 9px;
+}
+
+.ct-imp-catalog-skeleton-line.is-title {
+  width: 46%;
+  height: 11px;
+}
+
+.ct-imp-catalog-skeleton-size {
+  width: 44px;
+  height: 10px;
+  flex: none;
+}
+
+/* ---- 上传区 ---- */
+.ct-imp-drop {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 18px 16px;
+  border: 1.5px dashed var(--border);
+  border-radius: var(--radius);
+  background: var(--bg-elevated);
+  cursor: pointer;
+  text-align: left;
+  transition: border-color var(--transition-fast), background var(--transition-fast);
+}
+
+.ct-imp-drop:hover:not(.is-disabled),
+.ct-imp-drop.is-dragover {
+  border-color: var(--accent);
+  background: var(--accent-dim);
+}
+
+.ct-imp-drop:focus-visible {
+  outline: none;
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px var(--focus-ring);
+}
+
+.ct-imp-drop.has-file {
+  border-style: solid;
+  border-color: var(--accent-border);
+  background: var(--accent-dim);
+}
+
+.ct-imp-drop.is-disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+
+.ct-imp-drop-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 40px;
+  height: 40px;
+  flex: none;
+  border-radius: var(--radius);
+  background: var(--bg-surface);
+  border: 1px solid var(--border-muted);
+  color: var(--accent);
+}
+
+.ct-imp-drop.has-file .ct-imp-drop-icon {
+  background: var(--success-dim);
+  border-color: transparent;
+  color: var(--success);
+}
+
+.ct-imp-drop-text {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.ct-imp-drop-title {
+  font-size: var(--font-size-base);
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.ct-imp-drop-name {
+  font-size: var(--font-size-base);
+  font-weight: 600;
+  color: var(--text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ct-imp-drop-meta {
+  font-size: var(--font-size-xs);
+  color: var(--text-secondary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ct-imp-drop-action {
+  flex: none;
+  padding: 4px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  font-size: var(--font-size-xs);
+  font-weight: 500;
+}
+
+.ct-imp-checksum {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 140px;
+  gap: 8px;
+  align-items: start;
+}
+
+.ct-imp-progress {
+  padding-top: 2px;
+}
+
+/* ---- 底部：左侧目标摘要 + 右侧动作 ---- */
+.ct-imp-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  width: 100%;
+  flex-wrap: wrap;
+}
+
+.ct-imp-footer-info {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  font-size: var(--font-size-xs);
+  color: var(--text-secondary);
+}
+
+.ct-imp-footer-dot {
+  width: 7px;
+  height: 7px;
+  flex: none;
+  border-radius: 50%;
+  background: var(--warning);
+}
+
+.ct-imp-footer-dot.is-ok {
+  background: var(--success);
+}
+
+.ct-imp-footer-dot.is-done {
+  background: var(--success);
+}
+
+.ct-imp-footer-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ct-imp-footer-actions,
+.ct-imp-done-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+/* ==========================================================================
+   导入状态：进行中（阶段清单）/ 成功面板 / 失败重试
+   ========================================================================== */
+
+/* ---- 进行中：进度条 + 阶段清单 + 已用时 ---- */
+.ct-imp-progress {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px 14px;
+  border: 1px solid var(--accent-border);
+  border-radius: var(--radius);
+  background: var(--accent-dim);
+}
+
+.ct-imp-progress-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.ct-imp-progress-label {
+  font-size: var(--font-size-sm);
+  font-weight: 600;
+  color: var(--text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ct-imp-progress-elapsed {
+  flex: none;
+  font-size: var(--font-size-xs);
+  color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
+}
+
+.ct-imp-stage-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  gap: 8px 14px;
+}
+
+.ct-imp-stage {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  font-size: var(--font-size-xs);
+  color: var(--text-secondary);
+}
+
+.ct-imp-stage-dot {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
+  flex: none;
+  border-radius: 50%;
+  border: 1px solid var(--border);
+  background: var(--bg-surface);
+  color: var(--text-muted);
+}
+
+.ct-imp-stage.is-done .ct-imp-stage-dot {
+  background: var(--success);
+  border-color: var(--success);
+  color: #fff;
+}
+
+.ct-imp-stage.is-active {
+  color: var(--text-primary);
+  font-weight: 600;
+}
+
+.ct-imp-stage.is-active .ct-imp-stage-dot {
+  border-color: var(--accent);
+  background: var(--bg-surface);
+}
+
+.ct-imp-stage-spin {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--accent);
+  animation: ct-imp-pulse 1.1s ease-in-out infinite;
+}
+
+@keyframes ct-imp-pulse {
+  0%, 100% { opacity: 1; transform: scale(1); }
+  50% { opacity: 0.35; transform: scale(0.7); }
+}
+
+.ct-imp-stage-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ct-imp-stage-status {
+  margin-left: auto;
+  flex: none;
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--text-secondary);
+}
+
+.ct-imp-stage.is-active .ct-imp-stage-status {
+  color: var(--accent);
+}
+
+.ct-imp-stage.is-done .ct-imp-stage-status {
+  color: var(--success);
+}
+
+.ct-imp-progress-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  padding: 20px 22px 22px;
+}
+
+.ct-imp-working-target {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: var(--font-size-xs);
+  color: var(--text-secondary);
+}
+
+.ct-imp-working-target > svg {
+  color: var(--text-muted);
+}
+
+/* ---- 成功面板：占满正文，重结果优先 ---- */
+.ct-imp-success {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  padding: 22px 22px 20px;
+  animation: ct-imp-rise 220ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+@keyframes ct-imp-rise {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.ct-imp-success-head {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+}
+
+.ct-imp-success-mark {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 46px;
+  height: 46px;
+  flex: none;
+  border-radius: 50%;
+  background: var(--success-dim);
+  color: var(--success);
+}
+
+.ct-imp-success-text {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.ct-imp-success-title {
+  font-size: var(--font-size-lg);
+  font-weight: 600;
+  line-height: 1.35;
+  color: var(--text-primary);
+  overflow-wrap: anywhere;
+}
+
+.ct-imp-success-sub {
+  font-size: var(--font-size-xs);
+  color: var(--text-secondary);
+}
+
+.ct-imp-success-meta {
+  display: grid;
+  grid-template-columns: minmax(0, 1.2fr) minmax(0, 1fr);
+  gap: 10px;
+  margin: 0;
+  padding: 12px 14px;
+  border: 1px solid var(--border-muted);
+  border-radius: var(--radius);
+  background: var(--bg-elevated);
+}
+
+.ct-imp-success-meta > div {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+
+.ct-imp-success-meta dt {
+  font-size: 11px;
+  color: var(--text-secondary);
+}
+
+.ct-imp-success-meta dd {
+  margin: 0;
+  font-size: var(--font-size-sm);
+  color: var(--text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ct-imp-success-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.ct-imp-success-foot {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: var(--font-size-xs);
+  color: var(--text-secondary);
+}
+
+.ct-imp-success-foot > svg {
+  flex: none;
+  color: var(--text-muted);
+}
+
+/* ---- 失败面板 ---- */
+.ct-imp-error-panel {
+  padding: 16px 22px 4px;
+}
+
+.ct-imp-error-body {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  overflow-wrap: anywhere;
+}
+
+.ct-imp-error-log {
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-surface);
+  border: 1px solid var(--border-muted);
+  font-size: 11px;
+  line-height: 1.5;
+  color: var(--text-secondary);
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 120px;
+  overflow-y: auto;
+}
+
+.ct-imp-error-hint,
+.ct-imp-error-timeout {
+  font-size: var(--font-size-xs);
+  color: var(--text-secondary);
+}
+
+.ct-imp-error-timeout {
+  padding: 7px 9px;
+  border-radius: var(--radius-sm);
+  background: var(--warning-dim);
+  color: var(--warning);
+}
+
+.ct-imp-error-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 10px;
+}
+
+.ct-imp-footer-dot.is-error {
+  background: var(--danger);
+}
+
+/* ---- 响应式 ---- */
+@media (max-width: 860px) {
+  .ct-imp-sources {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 720px) {
+  .ct-imp-modal {
+    max-height: calc(100vh - 24px);
+  }
+
+  .ct-imp-modal .modal-header {
+    padding: 14px 16px 12px;
+  }
+
+  .ct-imp-modal .modal-footer {
+    padding: 10px 16px;
+  }
+
+  .ct-imp-steps {
+    padding: 9px 16px;
+  }
+
+  .ct-imp-sec {
+    padding: 14px 16px 16px;
+  }
+
+  .ct-imp-grid,
+  .ct-imp-grid.is-2,
+  .ct-imp-checksum {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .ct-imp-catalog-bar {
+    align-items: stretch;
+  }
+
+  .ct-imp-search {
+    flex-basis: 100%;
+  }
+
+  .ct-imp-list {
+    max-height: 220px;
+  }
+
+  .ct-imp-drop {
+    flex-wrap: wrap;
+  }
+
+  .ct-imp-drop-action {
+    display: none;
+  }
+
+  .ct-imp-footer {
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  .ct-imp-footer-actions > *,
+  .ct-imp-done-actions > * {
+    flex: 1 1 auto;
+  }
+
+  .ct-imp-success {
+    padding: 16px 16px 14px;
+  }
+
+  .ct-imp-success-meta {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .ct-imp-success-actions > * {
+    flex: 1 1 auto;
+  }
+
+  .ct-imp-error-panel {
+    padding: 12px 16px 2px;
+  }
+
+  .ct-imp-stage-list {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ct-imp-source-card,
+  .ct-imp-row,
+  .ct-imp-drop,
+  .ct-imp-search {
+    transition: none;
+  }
+}
+
+/* ---- 模板制作进度弹窗（复用导入容器模板的 ct-imp-modal 外壳） ------------- */
+.tpl-build-modal-body {
+  padding: 16px 22px 18px;
+}
+
+.tpl-build-modal .tpl-build {
+  border: none;
+  box-shadow: none;
+  background: transparent;
+  padding: 0;
+  gap: 12px;
+}
+
+.tpl-build-modal .tpl-build-sub {
+  justify-content: flex-start;
+}
+
+.tpl-build-modal .tpl-build-steps {
+  max-height: 46vh;
+  overflow-y: auto;
+}

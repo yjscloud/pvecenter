@@ -2106,7 +2106,8 @@ class StorageDownloadUrl(BaseModel):
     UPID 由调用方等。``content`` 决定落到哪个内容目录，也决定文件名规则：
 
     * ``import`` —— 磁盘镜像（.qcow2 / .raw / .vmdk / .ova），做云镜像模板走这里；
-    * ``iso``    —— 安装盘（.iso）。
+    * ``iso``    —— 安装盘（.iso）；
+    * ``vztmpl`` —— 容器系统模板（.tar.gz / .tar.xz / .tar.zst / .tgz），新建容器用。
 
     ``filename`` 不填就用 URL 最后一段。面板会按内容类型校正后缀：``import``
     下 ``.img`` 一律改成 ``.qcow2``（PVE 只对白名单后缀跑 ``qemu-img info``，
@@ -2227,7 +2228,7 @@ class TemplateFromImage(BaseModel):
     image: str                      # volid of the .img on a PVE storage
     storage: str                    # where the VM disk lands
     memory: int = 2048
-    cores: int = 2
+    cores: int = 1
     # 内存气球的最低保留量（MiB）。模板设了它，克隆出来的机器才有可回收的余量
     balloon: Optional[int] = None
     cpu_type: str = "host"
@@ -2239,13 +2240,44 @@ class TemplateFromImage(BaseModel):
     bios: str = "seabios"
     # 同上：留空 = PVE 默认机型。模板会被克隆继承，值写错了的模板会一直往下传
     machine: str = ""
-    ci_user: str = "ubuntu"
+    ci_user: str = ""
     ci_password: Optional[str] = None
     ssh_keys: Optional[str] = None
     nameserver: Optional[str] = None
     tags: str = "template,cloud-init"
     description: str = ""
     start_on_boot: bool = False
+
+
+class TemplateAutoBuild(BaseModel):
+    """自动制作 Cloud-Init 模板（下载/导入 → 启动 → Guest Agent → 云模板初始化 →
+    核验 → 清理关机 → 转模板）。
+
+    两种镜像来源二选一：``image``（已有 import 镜像卷 ID）或 ``url``（交给 PVE
+    ``download-url`` 下载到 ``image_storage`` 的 import 目录）。
+    """
+
+    model_config = {"populate_by_name": True}
+
+    node: str
+    name: str
+    vmid: Optional[int] = None
+    storage: str                    # 系统盘落点（需要 images 内容）
+    image: str = ""                 # 已有镜像 volid
+    url: str = ""                   # 镜像下载地址
+    image_storage: str = ""         # 下载镜像的目标存储（需要 import 内容，缺省同 storage）
+    disk_size: int = Field(default=20, ge=1, le=4096)
+    cores: int = Field(default=1, ge=1, le=128)
+    memory: int = Field(default=2048, ge=512)
+    ostype: str = "l26"
+    cpu_type: str = "host"
+    balloon: Optional[int] = Field(default=None, ge=0)
+    bridge: str = "vmbr0"
+    ci_user: str = ""
+    ssh_keys: str = ""
+    tags: str = ""
+    description: str = ""
+    delete_image: bool = Field(default=False, alias="deleteImage")
 
 
 class FeaturedTemplateIn(BaseModel):

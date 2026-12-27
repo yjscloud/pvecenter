@@ -1995,6 +1995,16 @@
   animation: fade-in 140ms ease;
 }
 
+/* 关闭时整层淡出：只改动画，不延长各弹窗的生命周期 */
+.modal-layer.is-closing .modal-overlay {
+  animation: overlay-out 180ms ease forwards;
+}
+
+.modal-layer.is-closing .modal {
+  animation: modal-out 180ms ease forwards;
+  pointer-events: none;
+}
+
 .modal {
   position: relative;
   background: var(--bg-surface);

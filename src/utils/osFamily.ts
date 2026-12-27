@@ -41,6 +41,23 @@ export type OsFamilyKey =
   | 'fnos'
   | 'alpine'
   | 'arch'
+  /* 官方镜像目录（Linux Containers 索引）里还有一批常见发行版：各自有官方标识，
+     单独成组，避免落进通用 Tux 或「其它系统」里认不出来。 */
+  | 'mint'
+  | 'kali'
+  | 'devuan'
+  | 'gentoo'
+  | 'nixos'
+  | 'void'
+  | 'slackware'
+  | 'freebsd'
+  | 'netbsd'
+  | 'oracle'
+  | 'amazon'
+  | 'alt'
+  | 'busybox'
+  | 'plamo'
+  | 'cachyos'
   | 'linux'
   | 'other';
 
@@ -61,34 +78,49 @@ export interface OsLabeled {
 const FAMILIES: Record<OsFamilyKey, OsFamily> = {
   windows: { key: 'windows', label: 'Windows', rank: 0 },
   ubuntu: { key: 'ubuntu', label: 'Ubuntu', rank: 1 },
-  debian: { key: 'debian', label: 'Debian', rank: 2 },
+  mint: { key: 'mint', label: 'Linux Mint', rank: 2 },
+  debian: { key: 'debian', label: 'Debian', rank: 3 },
   /* RHEL 排在 CentOS 族群之前：它是 Rocky / Alma / CentOS 的上游，运维心里
      那张谱系表就是这个顺序。 */
-  redhat: { key: 'redhat', label: 'Red Hat', rank: 3 },
-  centos: { key: 'centos', label: 'CentOS', rank: 4 },
-  rocky: { key: 'rocky', label: 'Rocky Linux', rank: 5 },
-  alma: { key: 'alma', label: 'AlmaLinux', rank: 6 },
-  fedora: { key: 'fedora', label: 'Fedora', rank: 7 },
+  redhat: { key: 'redhat', label: 'Red Hat', rank: 4 },
+  centos: { key: 'centos', label: 'CentOS', rank: 5 },
+  rocky: { key: 'rocky', label: 'Rocky Linux', rank: 6 },
+  alma: { key: 'alma', label: 'AlmaLinux', rank: 7 },
+  fedora: { key: 'fedora', label: 'Fedora', rank: 8 },
   /* 国产发行版集中排在 RHEL 系之后：这是运维挑模板时的实际顺序 —— 先看通用
      发行版，再在国产替代里按「麒麟 / 统信 / 欧拉 / 龙蜥 / 腾讯系」找。 */
-  kylin: { key: 'kylin', label: 'Kylin', rank: 8 },
-  uos: { key: 'uos', label: 'UOS', rank: 9 },
-  openeuler: { key: 'openeuler', label: 'openEuler', rank: 10 },
-  anolis: { key: 'anolis', label: 'Anolis OS', rank: 11 },
-  tencent: { key: 'tencent', label: 'TencentOS', rank: 12 },
-  opencloudos: { key: 'opencloudos', label: 'openCloudOS', rank: 13 },
-  deepin: { key: 'deepin', label: 'deepin', rank: 14 },
-  alios: { key: 'alios', label: 'Alibaba Cloud Linux', rank: 15 },
-  redflag: { key: 'redflag', label: 'Red Flag', rank: 16 },
-  proxmox: { key: 'proxmox', label: 'Proxmox', rank: 17 },
-  suse: { key: 'suse', label: 'openSUSE', rank: 18 },
-  coreos: { key: 'coreos', label: 'CoreOS', rank: 19 },
-  openwrt: { key: 'openwrt', label: 'OpenWrt', rank: 20 },
-  fnos: { key: 'fnos', label: 'fnOS', rank: 21 },
-  alpine: { key: 'alpine', label: 'Alpine', rank: 22 },
-  arch: { key: 'arch', label: 'Arch Linux', rank: 23 },
-  linux: { key: 'linux', label: 'Linux', rank: 24 },
-  other: { key: 'other', label: 'Other', rank: 25 },
+  kylin: { key: 'kylin', label: 'Kylin', rank: 9 },
+  uos: { key: 'uos', label: 'UOS', rank: 10 },
+  openeuler: { key: 'openeuler', label: 'openEuler', rank: 11 },
+  anolis: { key: 'anolis', label: 'Anolis OS', rank: 12 },
+  tencent: { key: 'tencent', label: 'TencentOS', rank: 13 },
+  opencloudos: { key: 'opencloudos', label: 'openCloudOS', rank: 14 },
+  deepin: { key: 'deepin', label: 'deepin', rank: 15 },
+  alios: { key: 'alios', label: 'Alibaba Cloud Linux', rank: 16 },
+  redflag: { key: 'redflag', label: 'Red Flag', rank: 17 },
+  proxmox: { key: 'proxmox', label: 'Proxmox', rank: 18 },
+  suse: { key: 'suse', label: 'openSUSE', rank: 19 },
+  coreos: { key: 'coreos', label: 'CoreOS', rank: 20 },
+  openwrt: { key: 'openwrt', label: 'OpenWrt', rank: 21 },
+  fnos: { key: 'fnos', label: 'fnOS', rank: 22 },
+  alpine: { key: 'alpine', label: 'Alpine', rank: 23 },
+  arch: { key: 'arch', label: 'Arch Linux', rank: 24 },
+  kali: { key: 'kali', label: 'Kali Linux', rank: 25 },
+  devuan: { key: 'devuan', label: 'Devuan', rank: 26 },
+  gentoo: { key: 'gentoo', label: 'Gentoo', rank: 27 },
+  nixos: { key: 'nixos', label: 'NixOS', rank: 28 },
+  void: { key: 'void', label: 'Void Linux', rank: 29 },
+  slackware: { key: 'slackware', label: 'Slackware', rank: 30 },
+  freebsd: { key: 'freebsd', label: 'FreeBSD', rank: 31 },
+  netbsd: { key: 'netbsd', label: 'NetBSD', rank: 32 },
+  oracle: { key: 'oracle', label: 'Oracle Linux', rank: 33 },
+  amazon: { key: 'amazon', label: 'Amazon Linux', rank: 34 },
+  alt: { key: 'alt', label: 'ALT Linux', rank: 35 },
+  busybox: { key: 'busybox', label: 'BusyBox', rank: 36 },
+  plamo: { key: 'plamo', label: 'Plamo Linux', rank: 37 },
+  cachyos: { key: 'cachyos', label: 'CachyOS', rank: 38 },
+  linux: { key: 'linux', label: 'Linux', rank: 39 },
+  other: { key: 'other', label: 'Other', rank: 40 },
 };
 
 /** 名称 → 家族。顺序有意义：更具体的词排在更宽泛的前面。 */
@@ -98,7 +130,13 @@ const NAME_RULES: Array<[RegExp, OsFamilyKey]> = [
      全漏进「认不出的系统」。`win2019` 这类缩写同样要能认出来。 */
   [/\bwindows|w2k|wxp|win(?:7|8|10|11|20\d\d|vista)/i, 'windows'],
   [/ubuntu/i, 'ubuntu'],
+  /* Linux Mint：官方索引写 `Mint`，模板名常见 `linuxmint` / `mint-22`。
+     用词边界避免 `xxxmintyyy` 这类机器名误伤。 */
+  [/linux\s*mint|\bmint\b/i, 'mint'],
   [/debian/i, 'debian'],
+  /* Devuan 是 Debian 的分叉但有自己的官方标识，必须排在 /debian/ 之后 —— 它名字
+     里不含 debian，放前后都不冲突，放这里与发行版谱系一致。 */
+  [/devuan/i, 'devuan'],
   /* Fedora CoreOS 名字里带 Fedora，必须排在 /fedora/ 之前，否则会被分进 Fedora 组；
      `Container Linux`（CoreOS 的旧名）同样归到这一族。 */
   [/core\s*os|container\s*linux/i, 'coreos'],
@@ -138,15 +176,27 @@ const NAME_RULES: Array<[RegExp, OsFamilyKey]> = [
   /* fnOS（飞牛）：名字很短，用词边界避免误伤 `xxxfnosyyy` 这类机器名；
      但版本号会直接粘在后面（`fnos4` / `fnOS-1.0`），所以只卡**词首**边界。 */
   [/\bfnos|\bfn\s*os\b/i, 'fnos'],
+  [/kali\s*linux|\bkali\b/i, 'kali'],
+  [/gentoo/i, 'gentoo'],
+  [/nix\s*os/i, 'nixos'],
+  [/void\s*linux|\bvoidlinux\b/i, 'void'],
+  [/slackware/i, 'slackware'],
+  [/free\s*bsd/i, 'freebsd'],
+  [/net\s*bsd/i, 'netbsd'],
+  [/oracle\s*linux|\bol\d|\boracle\b/i, 'oracle'],
+  [/amazon\s*linux|\bamzn\b|\bamazon\b/i, 'amazon'],
+  /* BusyBox：官方索引里 os 就是 `Busybox`，模板名可能写 busybox。 */
+  [/busy\s*box/i, 'busybox'],
+  [/plamo/i, 'plamo'],
+  [/cachy\s*os/i, 'cachyos'],
   [/alpine/i, 'alpine'],
   [/\barch(?:linux)?\b/i, 'arch'],
-  /* 认得出是 Linux、但没有（也不需要）单独 logo 的发行版：Oracle Linux /
-     Amazon Linux 等。落到通用的 Tux，比扔进「认不出」诚实 ——
-     列表里一排「···」会让人以为面板坏了。 */
-  [
-    /oracle\s*linux|\bol\d|amazon\s*linux|\bamzn\b|gentoo|slackware|nixos|void\s*linux/i,
-    'linux',
-  ],
+  /* ALT Linux：官方索引的 os 字段只有 `Alt` 三个字母，模板名常见 `altlinux` /
+     `alt-p11`。用词边界防止误伤 `default` 之类含 alt 的单词。 */
+  [/alt\s*linux|\baltlinux\b|\balt\b/i, 'alt'],
+  /* 认得出是 Linux、但没有（也不需要）单独 logo 的发行版。落到通用的 Tux，
+     比扔进「认不出」诚实 —— 列表里一排「···」会让人以为面板坏了。 */
+  [/linux/i, 'linux'],
 ];
 
 function matchName(text: string): OsFamily | null {
@@ -371,6 +421,21 @@ const MARKS: Record<OsFamilyKey, string> = {
   fnos: 'FNS',
   alpine: 'ALP',
   arch: 'ARC',
+  mint: 'MNT',
+  kali: 'KAL',
+  devuan: 'DVU',
+  gentoo: 'GEN',
+  nixos: 'NIX',
+  void: 'VOI',
+  slackware: 'SLW',
+  freebsd: 'BSD',
+  netbsd: 'NBS',
+  oracle: 'ORL',
+  amazon: 'AMZ',
+  alt: 'ALT',
+  busybox: 'BBX',
+  plamo: 'PLM',
+  cachyos: 'CAC',
   linux: 'LNX',
   other: '···',
 };

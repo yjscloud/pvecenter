@@ -220,3 +220,47 @@ class TestSshFallback:
             run(aivm._choose_guest_channel({**LEASE, "access": "ops"}))
         assert "受管主机" in str(exc.value)
 
+
+
+class TestSshEscalation:
+    """临时 SSH 通道的提权：sudo -> doas -> 普通用户；sshd 状态兼容 OpenRC。"""
+
+    def test_ssh_exec_falls_back_to_doas(self, monkeypatch) -> None:
+        calls: list[str] = []
+
+        async def fake_run(row, command, timeout=0, on_output=None):
+            calls.append(command)
+            if command.startswith("sudo "):
+                return False, "sh: sudo: not found"
+            return True, "ok"
+
+        monkeypatch.setattr(sshremote, "run_command", fake_run)
+        lease = {
+            **LEASE,
+            "access": "ops",
+            "_ssh_host_row": {"id": "tmp", "host": "1.2.3.4", "username": "alpine", "use_sudo": True},
+        }
+        result = run(aivm._agent_exec(lease, ["sh", "-c", "id -u"]))
+        assert result["exitcode"] == 0
+        assert len(calls) == 2
+        assert calls[1].startswith("doas -n ")
+
+    def test_sshd_running_accepts_openrc_started(self) -> None:
+        assert aivm._sshd_running("status: started") is True
+        assert aivm._sshd_running("active") is True
+        assert aivm._sshd_running("sshd is running") is True
+        assert aivm._sshd_running("inactive") is False
+        assert aivm._sshd_running("status: stopped") is False
+        assert aivm._sshd_running("") is False
+
+
+class TestRootSshMainBlock:
+    """主配置兜底块不能带 Include：CentOS 7 的 OpenSSH 7.4 不认该指令。"""
+
+    def test_main_block_has_no_include(self) -> None:
+        block = aivm.ROOT_SSH_MAIN_BLOCK
+        assert "Include" not in block
+        assert "PermitRootLogin yes" in block
+        assert "PasswordAuthentication yes" in block
+        # drop-in 正文同样不含 Include（否则会递归包含自己）
+        assert "Include" not in aivm.ROOT_SSH_DROPIN_BODY

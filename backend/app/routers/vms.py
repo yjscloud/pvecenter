@@ -66,6 +66,7 @@ from ..pve import (
     node_from_upid,
     parallel,
     requested_connection,
+    task_exit_ok,
 )
 from ..schemas import (
     BulkRequest,
@@ -1908,9 +1909,11 @@ async def _create_vm_core(
                 client, payload, vmid, upid, post_steps
             )
         except ProxmoxError as exc:
-            # The VM exists but is not yet bootable; report clearly.
+            # 建机请求已经成功、机器也已存在，但镜像导入失败或未完成。
+            # 不能用 2xx（207）返回：前端按 2xx 当成功，会把一台开不了机的
+            # 空壳当模板建好。500 才会被统一错误处理拦下来并显示原因。
             raise HTTPException(
-                status_code=207,
+                status_code=500,
                 detail=(
                     f"虚拟机 {vmid} 已创建，但导入 cloud 镜像失败：{exc.message}。"
                     "请检查镜像路径与存储类型。"
@@ -1919,15 +1922,40 @@ async def _create_vm_core(
 
     if payload.template_mode:
         try:
-            if payload.disks and not import_disk:
-                pass  # nothing extra
-            tpl_upid = await client.qemu_to_template(payload.node, vmid)
-            post_steps.append(str(tpl_upid))
+            # 未导入镜像时建机任务本身可能还在跑（VM 带 lock），直接转模板会被
+            # PVE 以「VM is locked」拒绝，结果就是只留下一台虚拟机。
+            if not import_disk and isinstance(upid, str) and upid.startswith("UPID:"):
+                status = await client.wait_for_task(upid, timeout=1800)
+                if not task_exit_ok(status.get("exitstatus")):
+                    raise ProxmoxError(
+                        f"任务执行失败（{status.get('exitstatus') or '未知'}），"
+                        f"详见任务日志 {upid}",
+                        status_code=500,
+                    )
+            tpl_result = await client.qemu_to_template(payload.node, vmid)
+            tpl_upid = (
+                tpl_result
+                if isinstance(tpl_result, str)
+                else (tpl_result or {}).get("task", "")
+            )
+            if isinstance(tpl_upid, str) and tpl_upid.startswith("UPID:"):
+                status = await client.wait_for_task(tpl_upid, timeout=600)
+                if not task_exit_ok(status.get("exitstatus")):
+                    raise ProxmoxError(
+                        f"任务执行失败（{status.get('exitstatus') or '未知'}），"
+                        f"详见任务日志 {tpl_upid}",
+                        status_code=500,
+                    )
+                post_steps.append(tpl_upid)
         except ProxmoxError as exc:
             raise HTTPException(
-                status_code=207,
+                status_code=500,
                 detail=f"虚拟机 {vmid} 已创建，但转换为模板失败：{exc.message}",
             ) from exc
+        # 模板刚建好：模板元信息与克隆前系统盘容量都按 (连接, 节点, VMID)
+        # 缓存，不清的话界面在 5 分钟内还会显示同号旧盘 / 旧系统的数据。
+        pvecache.invalidate("templates:meta:")
+        pvecache.invalidate("vms:template-rootfs:")
 
     # 记录归属（普通用户只能看到自己创建的虚拟机）+ 勾了「接入安全管控」时的
     # 受管主机登记：两者互不依赖，并发写。后者此刻只写一条记录、指纹留空 ——
@@ -2536,27 +2564,48 @@ async def _import_cloud_image(
     upid: str,
     post_steps: List[str],
 ) -> None:
-    """云镜像建机的收尾：等 PVE 把镜像搬完，再按需扩容。
+    """云镜像建机的收尾：等 PVE 把镜像搬完，再按需扩容（并等扩容结束）。
 
     磁盘本身已经在 ``POST /qemu`` 的配置里用 ``import-from=`` 交代清楚了
     （见 :func:`vmconfig.build_vm_config`），所以这里没有 importdisk 那一步 ——
     那个端点在 PVE 9.2 已被移除，早先的实现会让整条路径直接 501。
 
-    为什么还要等：导入是创建任务的一部分，任务没结束就 resize，PVE 会回
-    「卷还没建好」。
+    为什么每一步都要等：导入是创建任务的一部分，任务没结束就 resize，PVE 会回
+    「卷还没建好」；resize 也是异步任务，没结束就转模板，PVE 会因 VM 被锁
+    直接拒绝 —— 这正是「模板模式只建出虚拟机、没转成模板」的原因之一。
     """
     node = payload.node
     if isinstance(upid, str) and upid.startswith("UPID:"):
         # 几十 GB 的镜像搬起来要几分钟到十几分钟，窗口给足
-        await client.wait_for_task(upid, timeout=1800)
+        status = await client.wait_for_task(upid, timeout=1800)
+        if not task_exit_ok(status.get("exitstatus")):
+            raise ProxmoxError(
+                f"任务执行失败（{status.get('exitstatus') or '未知'}），"
+                f"详见任务日志 {upid}",
+                status_code=500,
+            )
 
     disk_key = (payload.disks[0].interface if payload.disks else None) or "scsi0"
     if payload.cloudinit and payload.disks and payload.disks[0].size:
         try:
-            await client.qemu_resize(node, vmid, disk_key, f"{payload.disks[0].size}G")
+            resized = await client.qemu_resize(
+                node, vmid, disk_key, f"{payload.disks[0].size}G"
+            )
         except ProxmoxError:
             # 扩容是 best-effort：镜像本身可能已经比要求的大
-            pass
+            resized = None
+        resize_upid = (
+            resized
+            if isinstance(resized, str)
+            else (resized or {}).get("task", "")
+        )
+        if isinstance(resize_upid, str) and resize_upid.startswith("UPID:"):
+            try:
+                await client.wait_for_task(resize_upid, timeout=600)
+            except ProxmoxError:
+                # 等不到 / 失败都不阻断：后续步骤（转模板）自己会因锁或容量
+                # 状态报出明确错误；镜像已比目标大时 resize 失败本就是常态。
+                pass
 
 
 # ============================================================== power paths

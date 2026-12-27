@@ -11,6 +11,7 @@ from urllib.parse import unquote, urlsplit
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Request, UploadFile
 
 from .. import (
+    ctcatalog,
     guestguard,
     i18n,
     ownership,
@@ -101,6 +102,36 @@ def _probe_image_format(file: UploadFile) -> str:
         except Exception:  # noqa: BLE001
             return ""
     for magic, fmt in _IMAGE_MAGIC.items():
+        if head.startswith(magic):
+            return fmt
+    return ""
+
+
+#: 容器模板压缩格式的 magic（前 4~6 字节）。扩展名可以被改，字节不会说谎。
+_ARCHIVE_MAGIC: Tuple[Tuple[bytes, str], ...] = (
+    (b"\x1f\x8b", "gzip"),
+    (b"\xfd7zXZ\x00", "xz"),
+    (b"\x28\xb5\x2f\xfd", "zstd"),
+    (b"BZh", "bzip2"),
+)
+
+
+def _probe_vztmpl_format(file: UploadFile) -> str:
+    """读前几个字节判断是不是合法的容器模板压缩包，认不出返回空串。
+
+    与 :func:`_probe_image_format` 一样读完把指针放回开头；探测失败不抛异常。
+    """
+    try:
+        file.file.seek(0)
+        head = file.file.read(8)
+    except Exception:  # noqa: BLE001
+        head = b""
+    finally:
+        try:
+            file.file.seek(0)
+        except Exception:  # noqa: BLE001
+            return ""
+    for magic, fmt in _ARCHIVE_MAGIC:
         if head.startswith(magic):
             return fmt
     return ""
@@ -694,6 +725,9 @@ async def delete_storage_content(
     )
     # 删掉的卷得立刻从列表里消失，不能等 TTL 到期
     pvecache.invalidate("storage-content:")
+    # 容器模板列表缓存 60 秒（templates:vztmpl）：删掉的 vztmpl 要立刻从列表里消失
+    if ctype == "vztmpl" or ":vztmpl/" in volid:
+        pvecache.invalidate("templates:vztmpl")
     # PVE performs this synchronously and returns null.
     return {"task": None, "deleted": volid}
 
@@ -731,6 +765,42 @@ async def upload_to_storage(
     # 开机就是「not a bootable disk」，而 PVE 那边整条任务都是成功的 ——
     # 故障会一路拖到开机那一刻才暴露（见 _IMAGE_MAGIC）。
     renamed_to = ""
+    if content == "vztmpl":
+        normalized = _normalize_vztmpl_name(filename)
+        if normalized != filename:
+            filename = normalized
+            renamed_to = filename
+        lowered = filename.lower()
+        if not lowered.endswith(_VZTMPL_SUFFIX):
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    f"{filename} 不是容器模板：vztmpl 目录只收 tar 压缩包"
+                    f"（{'/'.join(_VZTMPL_SUFFIX)}），例如 debian-12-standard_12.7-1_amd64.tar.zst。"
+                ),
+            )
+        if not _SAFE_FILENAME_RE.match(filename):
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    f"文件名 {filename} 含 PVE 不接受的字符：只能用字母、数字与 . _ -"
+                    "（+ 会自动改成 _），且要以字母或数字开头。"
+                ),
+            )
+        probed_archive = _probe_vztmpl_format(file)
+        if not probed_archive:
+            await security.audit(
+                request, user, "storage.upload",
+                target=f"{node}/{storage}/{filename}",
+                result="failed", detail="unrecognised vztmpl container format",
+            )
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    f"{filename} 不是有效的 tar 压缩包（内容不是 gzip / xz / zstd / bzip2）。"
+                    "容器模板请用 pveam 或官方提供的 .tar.gz / .tar.xz / .tar.zst 文件。"
+                ),
+            )
     if content in ("iso", "import"):
         probed = _probe_image_format(file)
         if probed and not filename.lower().endswith(_PVE_RECOGNISED_EXT):
@@ -829,9 +899,24 @@ _ISO_IMAGE_SUFFIX = (".iso", ".dmg")
 #: 进来之前先改成 ``.qcow2``（见 _download_filename）。
 _IMPORT_IMAGE_SUFFIX = vmconfig.PVE_IMAGE_EXT + (".ova",)
 
+#: ``vztmpl`` 内容收的文件：容器系统模板本身就是 tar 压缩包。PVE 的
+#: ``VZTMPL_EXT_RE`` 只认这几种（``.tgz`` 只是 gzip 的别名，一并收下）。
+_VZTMPL_SUFFIX = (".tar.gz", ".tar.xz", ".tar.zst", ".tar.bz2", ".tgz")
+
 #: PVE 对存储文件名的安全字符集（``$SAFE_CHAR_CLASS_RE``）。对不上会在传完之后
 #: 才报 ``invalid filename``，所以先自己拦。
 _SAFE_FILENAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]*$")
+
+
+def _normalize_vztmpl_name(name: str) -> str:
+    """容器模板文件名归一化。
+
+    PVE 的 ``normalize_content_filename`` 只保留 ``[A-Za-z0-9_.-]``，会把 ``+``
+    换成 ``_``。不先做这一步的话，接口返回的 volid 和存储里实际落盘的名字对
+    不上（用户按返回的 volid 去选模板会选不中）。其余不安全字符交给调用方的
+    ``_SAFE_FILENAME_RE`` 拦。
+    """
+    return name.replace("+", "_")
 
 
 def _download_filename(url_path: str, wanted: str, content: str) -> str:
@@ -850,6 +935,17 @@ def _download_filename(url_path: str, wanted: str, content: str) -> str:
             detail="无法从链接推断文件名，请显式填写 filename（例如 ubuntu-24.04.qcow2）",
         )
     lowered = name.lower()
+
+    if content == "vztmpl":
+        if not lowered.endswith(_VZTMPL_SUFFIX):
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    f"{name} 不能放进 vztmpl 目录：容器模板必须是 tar 压缩包"
+                    f"（{'/'.join(_VZTMPL_SUFFIX)}），例如 debian-12-standard_12.7-1_amd64.tar.zst。"
+                ),
+            )
+        return _normalize_vztmpl_name(name)
 
     if lowered.endswith(_COMPRESSED_SUFFIX):
         raise HTTPException(
@@ -912,11 +1008,11 @@ async def download_image_from_url(
             status_code=400, detail="下载链接只支持 http / https，且必须带主机名"
         )
 
-    content = payload.content if payload.content in ("iso", "import") else ""
+    content = payload.content if payload.content in ("iso", "import", "vztmpl") else ""
     if not content:
         raise HTTPException(
             status_code=400,
-            detail="content 只能是 import（磁盘镜像）或 iso（安装盘）",
+            detail="content 只能是 import（磁盘镜像）、iso（安装盘）或 vztmpl（容器模板）",
         )
 
     original = (payload.filename or "").strip() or unquote(
@@ -927,8 +1023,8 @@ async def download_image_from_url(
         raise HTTPException(
             status_code=400,
             detail=(
-                f"文件名 {name} 含 PVE 不接受的字符：只能用字母、数字与 . _ + - ，"
-                "且要以字母或数字开头（中文、空格会让 PVE 存进去之后列不出来）。"
+                f"文件名 {name} 含 PVE 不接受的字符：只能用字母、数字与 . _ -"
+                "（+ 会自动改成 _），且要以字母或数字开头（中文、空格会让 PVE 存进去之后列不出来）。"
             ),
         )
 
@@ -1004,6 +1100,8 @@ async def download_image_from_url(
     # 选不中，看起来像「下载了却没被自动选上」。做法与 /storages/upload 一致。
     if content in ("iso", "import"):
         pvecache.invalidate("templates:images")
+    if content == "vztmpl":
+        pvecache.invalidate("templates:vztmpl")
     pvecache.invalidate("storage-content:")
 
     return {
@@ -1021,6 +1119,80 @@ def httpx_timeout_long() -> Any:
     import httpx
 
     return httpx.Timeout(1800.0, connect=20.0)
+
+
+@router.get("/storages/ct-catalog")
+async def list_ct_distro_catalog(
+    fresh: bool = Query(False, description="绕过缓存，重新拉取各系统官方镜像索引"),
+    user: Dict[str, Any] = Depends(security.require_permission("storage.manage")),
+) -> List[Dict[str, Any]]:
+    """各发行版官方容器模板目录（Linux Containers 官方镜像索引，amd64）。
+
+    与 :func:`list_aplinfo` 的区别：aplinfo 是 PVE 自己打包的二十来个标准模板；
+    这里列的是各发行版官方构建的容器根文件系统（Ubuntu / Debian / Alpine /
+    Rocky / AlmaLinux / CentOS Stream / Fedora / Arch / openSUSE / Gentoo …），
+    统一为扁平 ``root.tar.xz``，带 sha256 与下载直链。
+
+    索引由面板服务端拉取并带缓存（索引约 1.2MB，不该每次打开弹窗都拉一遍）；
+    真正下载仍走 :func:`download_image_from_url`（PVE 直连，不经过面板）。
+    """
+    import httpx
+
+    try:
+        return await ctcatalog.get_catalog(fresh=fresh is True)
+    except httpx.HTTPError as exc:
+        raise HTTPException(
+            status_code=502,
+            detail=f"读取各系统官方镜像目录失败：{exc}",
+        ) from exc
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=502,
+            detail=f"各系统官方镜像目录格式异常：{exc}",
+        ) from exc
+
+
+@router.get("/storages/aplinfo")
+async def list_aplinfo(
+    node: str = Query(...),
+    user: Dict[str, Any] = Depends(security.require_permission("storage.manage")),
+) -> List[Dict[str, Any]]:
+    """PVE 官方应用模板目录（``GET /nodes/{node}/aplinfo``），只留容器模板。
+
+    PVE 的 aplinfo 里同时有 ``lxc`` 与 ``qemu`` 两类；容器模板导入只关心
+    ``type == "lxc"`` 的条目。``location`` 是官方下载直链，前端拿到后可以直接
+    走 :func:`download_image_from_url`（content=vztmpl），不经过面板转发字节。
+    """
+    try:
+        check_location(node, "x")
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    client = get_client()
+    try:
+        items = await client.aplinfo(node)
+    except ProxmoxError as exc:
+        _raise(exc)
+    out: List[Dict[str, Any]] = []
+    for item in items or []:
+        if str(item.get("type") or "").lower() != "lxc":
+            continue
+        out.append(
+            {
+                "template": str(item.get("template") or ""),
+                "os": str(item.get("os") or ""),
+                "version": str(item.get("version") or ""),
+                "section": str(item.get("section") or ""),
+                "description": str(item.get("description") or ""),
+                "headline": str(item.get("headline") or ""),
+                "location": str(item.get("location") or ""),
+                "sha512sum": str(item.get("sha512sum") or ""),
+                "md5sum": str(item.get("md5sum") or ""),
+                "architecture": str(item.get("architecture") or ""),
+                "package": str(item.get("package") or ""),
+            }
+        )
+    out.sort(key=lambda i: (i["section"], i["os"], i["template"]))
+    return out
 
 
 @router.get("/storages/iso")

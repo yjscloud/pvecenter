@@ -823,6 +823,14 @@ class ProxmoxClient:
             api_path("nodes", node, "storage", storage, "download-url"), data=data
         )
 
+    async def aplinfo(self, node: str) -> Any:
+        """PVE 官方应用模板目录（``GET /nodes/{node}/aplinfo``）。
+
+        返回的是 PVE 自带的 ``aplinfo`` 列表；不同版本字段略有差异，调用方按
+        ``type`` / ``location`` / ``sha512sum`` 等宽松读取。
+        """
+        return await self.get(f"/nodes/{node}/aplinfo")
+
     async def storage_content_set_protected(
         self, node: str, storage: str, volume: str, protected: bool = True
     ) -> None:

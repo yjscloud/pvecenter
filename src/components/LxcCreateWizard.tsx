@@ -355,18 +355,33 @@ export function LxcCreateWizard({
     /* 从系统模板卡片进来时带上了目标节点与模板（见 props 注释）。
        三个值必须一起落：只给模板不给节点，选中的 volid 不在当前节点的模板
        列表里，下拉会显示成空值 —— 看着像预选失败。
-       「去准备模板」回来的草稿优先：那一趟的目的就是接着填，不能被默认值抹掉。 */
-    setForm(
-      restored ?? {
+       「去准备模板」回来的草稿优先：那一趟的目的就是接着填，不能被默认值抹掉。
+       但若这一趟刚导入了一张新模板，回来地址会带 template（及其节点 / 连接）：
+       草稿保留已填字段，模板与落点换成刚准备好的那一个。 */
+    const pickedNode = initialTemplate && initialNode ? initialNode : undefined;
+    const pickedConn =
+      initialTemplate && initialConnection ? initialConnection : undefined;
+    if (restored) {
+      setForm({
+        ...restored,
+        ...(initialTemplate ? { ostemplate: initialTemplate } : {}),
+        ...(pickedNode ? { node: pickedNode } : {}),
+      });
+    } else {
+      setForm({
         ...INITIAL,
         ...(initialNode ? { node: initialNode } : {}),
         ...(initialTemplate ? { ostemplate: initialTemplate } : {}),
-      },
-    );
+      });
+    }
     resumeNodeRef.current = restored
-      ? { conn: custom?.targetConn ?? '', node: restored.node }
+      ? {
+          conn: pickedConn ?? custom?.targetConn ?? '',
+          node: pickedNode ?? restored.node,
+        }
       : null;
-    if (custom?.targetConn) setTargetConn(custom.targetConn);
+    if (pickedConn) setTargetConn(pickedConn);
+    else if (custom?.targetConn) setTargetConn(custom.targetConn);
     else if (initialConnection) setTargetConn(initialConnection);
     if (custom?.region) setRegion(custom.region);
     setErrors({});

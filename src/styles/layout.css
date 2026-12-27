@@ -2880,6 +2880,8 @@
 [data-os='arch']    { --os-color:#0f7fb8; --os-tint:rgba(15,127,184,.10); }
 [data-os='linux']   { --os-color:#4b5a74; --os-tint:rgba(75,90,116,.10); }
 [data-os='other']   { --os-color:#8c8c8c; --os-tint:rgba(140,140,140,.10); }
+/* 官方镜像目录里的其它发行版（Mint / Kali / FreeBSD / Oracle …）的品牌色见
+   src/styles/os-logos.css —— 单独一份样式随 OsLogo 组件走，不再抬首屏 CSS。 */
 
 /* ---------------------------------------------------------------------------
    系统 logo 显示规范（组件：src/components/OsLogo.tsx）

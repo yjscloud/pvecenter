@@ -941,6 +941,7 @@ ZH_EN: Dict[str, str] = {
     "巡检快照保留清理": "Inspection snapshot retention purge",
     "站内通知保留清理": "Notification retention purge",
     "API Token 残留清理": "API token residue purge",
+    "官方容器模板目录预热": "Official container template catalog warm-up",
     # ---- 后台作业：说明 ----
     "汇总各用户可见主机的巡检结论，发现高 / 中优先级问题时推送到飞书 / 邮件":
         "Summarise inspection findings for each user's visible hosts and push when high/medium issues appear",
@@ -978,6 +979,8 @@ ZH_EN: Dict[str, str] = {
     "清理已读且超期的站内消息": "Purge read notifications past their retention",
     "清理过期 / 已吊销超过 30 天的 API Token 记录":
         "Purge API tokens expired or revoked more than 30 days ago",
+    "后台拉取并缓存各发行版官方容器模板索引，打开「导入容器模板」时无需等待":
+        "Fetch and cache the official container template index in the background so the import dialog opens instantly",
     # ---- 后台作业：无数字的固定摘要 ----
     "无变化": "No change",
     "无新增": "Nothing new",
@@ -987,6 +990,8 @@ ZH_EN: Dict[str, str] = {
     "frpc 运行中": "frpc is running",
     "无需清理": "Nothing to purge",
     "无需续期": "Nothing to renew",
+    "目录已就绪": "Catalog ready",
+    "目录为空": "Catalog is empty",
     # ---- SSH 安全：指纹确认结果 ----
     "没能从这台主机取到 SSH 指纹：请确认地址、端口与 SSH 服务正常后重试":
         "Could not fetch the SSH fingerprint from this host: check the address, port and SSH service, then try again",

@@ -281,6 +281,8 @@ import type {
   TemplateVisibilityResponse,
   CloudImageItem,
   TemplateFromImageRequest,
+  TemplateAutoBuildRequest,
+  TemplateBuildJob,
   TemplateBuildResult,
   TemplateCloneRequest,
   TemplateCloneResult,
@@ -288,6 +290,8 @@ import type {
   DashboardSummary,
   DashboardTop,
   IsoItem,
+  AplInfoItem,
+  CtCatalogItem,
   StorageDownloadRequest,
   StorageDownloadResult,
   AlertRecord,
@@ -1039,9 +1043,27 @@ export const storagesApi = {
       params: node ? { node } : {},
       ...scoped(connectionId),
     }),
-  deleteContent: (body: { node: string; storage: string; volid: string }) =>
+  deleteContent: (
+    body: { node: string; storage: string; volid: string },
+    connectionId?: string,
+  ) =>
     del<TaskResponse & { deleted?: string }>('/storages/content', {
       params: body,
+      ...scoped(connectionId),
+    }),
+  /** PVE 官方容器模板目录（GET /nodes/{node}/aplinfo，只含 lxc 条目） */
+  aplinfo: (node: string, connectionId?: string) =>
+    get<AplInfoItem[]>('/storages/aplinfo', {
+      params: { node },
+      ...scoped(connectionId),
+    }),
+  /**
+   * 各发行版官方容器模板目录（Linux Containers 官方镜像索引，amd64）。
+   * 与 aplinfo 不同，不是 PVE 打包的模板，而是各系统官方构建的根文件系统。
+   */
+  ctCatalog: (fresh = false) =>
+    get<CtCatalogItem[]>('/storages/ct-catalog', {
+      params: fresh ? { fresh: true } : {},
     }),
   /**
    * 让 PVE 自己把镜像从 URL 下载进存储（云镜像模板的第一步）。
@@ -1193,8 +1215,13 @@ export const vmsApi = {
    */
   operations: (connectionId?: string) =>
     get<{ items: GuestOperation[] }>('/vms/operations', scoped(connectionId)),
-  create: (body: VmCreateRequest, connectionId?: string) =>
-    post<VmCreateResponse>('/vms', body, scoped(connectionId)),
+  create: (body: VmCreateRequest, connectionId?: string, options?: { timeout?: number }) =>
+    post<VmCreateResponse>('/vms', body, {
+      ...scoped(connectionId),
+      /* 模板创建会等镜像导入 + 扩容 + 转模板完成（几十 GB 镜像可能十几分钟）；
+         默认 60 秒会在中途超时，看起来像建好了却没转成模板。 */
+      ...(options?.timeout ? { timeout: options.timeout } : {}),
+    }),
   /** 一次下发多台（逐台结果；每台的 task 由前端继续轮询） */
   createBatch: (
     body: BatchCreateRequest<VmCreateRequest>,
@@ -1236,8 +1263,14 @@ export const vmsApi = {
   /* 配置 */
   clone: (node: string, vmid: number, body: VmCloneRequest) =>
     post<TaskResponse>(`/vms/${node}/${vmid}/clone`, body),
-  updateConfig: (node: string, vmid: number, body: Partial<VmConfig>) =>
-    put<TaskResponse>(`/vms/${node}/${vmid}/config`, body),
+  /* connectionId 可选：多主机场景下模板 / 机器所在连接可能与默认连接不同，
+     改配置必须打到它实际所在的那条连接上（与 delete 同口径） */
+  updateConfig: (
+    node: string,
+    vmid: number,
+    body: Partial<VmConfig>,
+    connectionId?: string,
+  ) => put<TaskResponse>(`/vms/${node}/${vmid}/config`, body, scoped(connectionId)),
   toTemplate: (node: string, vmid: number, connectionId?: unknown) =>
     post<TaskResponse>(`/vms/${node}/${vmid}/template`, undefined, scoped(connectionId)),
   resize: (node: string, vmid: number, body: VmResizeRequest) =>
@@ -1502,8 +1535,13 @@ export const lxcApi = {
     post<TaskResponse>(`/lxc/${node}/${vmid}/status/resume`),
 
   /* 配置 */
-  updateConfig: (node: string, vmid: number, body: LxcConfigUpdate) =>
-    put<TaskResponse>(`/lxc/${node}/${vmid}/config`, body),
+  /* connectionId 可选：与 vmsApi.updateConfig 同口径，见那段注释 */
+  updateConfig: (
+    node: string,
+    vmid: number,
+    body: LxcConfigUpdate,
+    connectionId?: string,
+  ) => put<TaskResponse>(`/lxc/${node}/${vmid}/config`, body, scoped(connectionId)),
   clone: (
     node: string,
     vmid: number,
@@ -2294,6 +2332,19 @@ export const templatesApi = {
       params: { node },
       ...scoped(connectionId),
     }),
+  /** 提交自动制作模板作业（后台执行，立即返回作业） */
+  autoBuild: (body: TemplateAutoBuildRequest) =>
+    post<{ job: TemplateBuildJob }>('/templates/auto-build', body),
+  /** 自动制作模板作业列表 */
+  autoBuildJobs: () => get<{ jobs: TemplateBuildJob[] }>('/templates/auto-build-jobs'),
+  /** 单个自动制作模板作业（含一次性 root 密码） */
+  autoBuildJob: (jobId: string) =>
+    get<{ job: TemplateBuildJob }>(`/templates/auto-build-jobs/${jobId}`),
+  /** 停止正在执行的自动制作作业（会清理临时虚拟机与本次下载的镜像） */
+  cancelAutoBuild: (jobId: string) =>
+    post<{ job: TemplateBuildJob; stopping: boolean }>(
+      `/templates/auto-build-jobs/${jobId}/cancel`,
+    ),
   /** 流水线：从 cloud 镜像构建模板（后端逐步执行并等待每步完成）*/
   buildFromImage: (body: TemplateFromImageRequest) =>
     post<TemplateBuildResult>('/templates/from-image', body),

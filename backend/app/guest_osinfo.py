@@ -51,10 +51,12 @@ _LXC_FAMILY = {
     "tencentos": "tencent",
     "redhat": "redhat",
     "rhel": "redhat",
-    "oracle": "redhat",
+    # Oracle Linux 有自己的家族与官方标识（前端 osFamily.ts 的 oracle）
+    "oracle": "oracle",
     "alios": "alios",
     "opencloudos": "opencloudos",
     "redflag": "redflag",
+    # 其余容器 ostype 与前端家族 key 同名，交给 family_of 的通用回落
 }
 
 

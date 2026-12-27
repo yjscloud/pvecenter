@@ -1401,3 +1401,75 @@ class TestWriteFile:
 
         assert ok is False
         assert "SFTP 写入失败" in error and "tee 也失败" in error
+
+
+# ------------------------------------------ 连接池：不打搅正在跑命令的连接
+class TestPoolRetireActive:
+    """长命令（装 Guest Agent、等 cloud-init）跑几分钟很常见，超过 180s 空闲 TTL
+    不代表连接不用了。清理 / 凭据刷新只应退役连接，等命令结束再关 —— 否则命令
+    被半路截断，现场只剩一句「无输出」。"""
+
+    class _Transport:
+        def __init__(self, active: bool = True) -> None:
+            self._active = active
+
+        def is_active(self) -> bool:
+            return self._active
+
+    class _Client:
+        def __init__(self) -> None:
+            self.closed = 0
+            self._transport = TestPoolRetireActive._Transport()
+
+        def get_transport(self) -> Any:
+            return self._transport
+
+        def close(self) -> None:
+            self.closed += 1
+
+    def _entry(self, monkeypatch):
+        monkeypatch.setattr(sshremote, "_pool", {})
+        client = self._Client()
+        entry = sshremote._PooledConnection(client)
+        sshremote._pool["h1"] = entry
+        return entry, client
+
+    def test_sweep_keeps_busy_connection(self, monkeypatch):
+        entry, client = self._entry(monkeypatch)
+        entry.active = 1
+        entry.last_used = time.time() - 10_000
+        sshremote._sweep_pool()
+        assert sshremote._pool.get("h1") is entry
+        assert client.closed == 0
+
+    def test_sweep_drops_idle_stale_connection(self, monkeypatch):
+        entry, client = self._entry(monkeypatch)
+        entry.last_used = time.time() - 10_000
+        sshremote._sweep_pool()
+        assert "h1" not in sshremote._pool
+        assert client.closed == 1
+
+    def test_forget_retires_busy_connection_until_command_ends(self, monkeypatch):
+        entry, client = self._entry(monkeypatch)
+        entry.active = 1
+        sshremote.forget_connection("h1")
+        assert "h1" not in sshremote._pool
+        # 命令还在跑：连接先不关
+        assert client.closed == 0
+        sshremote._release_entry(entry)
+        assert client.closed == 1
+
+    def test_max_pool_only_evicts_idle_entries(self, monkeypatch):
+        monkeypatch.setattr(sshremote, "_pool", {})
+        busy = sshremote._PooledConnection(self._Client())
+        busy.active = 1
+        busy.last_used = time.time() - 10_000
+        idle = sshremote._PooledConnection(self._Client())
+        idle.last_used = time.time() - 1
+        sshremote._pool["busy"] = busy
+        sshremote._pool["idle"] = idle
+        monkeypatch.setattr(sshremote, "POOL_MAX", 1)
+        sshremote._sweep_pool()
+        # 上限 1：只淘汰空闲的，忙的那条必须留着
+        assert "busy" in sshremote._pool
+        assert "idle" not in sshremote._pool

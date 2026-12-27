@@ -37,6 +37,7 @@ from .. import (
     security,
     store,
     template_visibility,
+    templatebuild,
     vmconfig,
 )
 from ..formatters import pve_flag
@@ -56,6 +57,7 @@ from ..pve import (
 from ..vm_scope import resolve_vm_connection
 from ..schemas import (
     FeaturedTemplatesIn,
+    TemplateAutoBuild,
     TemplateClone,
     TemplateFromImage,
     TemplateFromVm,
@@ -183,6 +185,9 @@ _EMPTY_TEMPLATE_META: Dict[str, Any] = {
     "ostype": "",
     "storages": [],
     "rootfs_gb": None,
+    # 模板自带 cloud-init 用户名（如自动制作模板后的 root）：克隆向导的「默认用户名」
+    # 据此预填，避免无论什么系统都写死 ubuntu。
+    "ciuser": "",
 }
 
 
@@ -220,6 +225,7 @@ async def _template_meta(
         return {
             "ostype": str((cfg or {}).get("ostype") or ""),
             "storages": cloneguard.config_volume_storages(cfg or {}, kind),
+            "ciuser": str((cfg or {}).get("ciuser") or ""),
             # 系统盘容量（GB）：选规格时据此判断「装不装得下」。容器模板是
             # tar 文件、没有系统盘，这里留 None（容器走 min_rootfs_gb）。
             "rootfs_gb": diskspec.root_disk_gb(cfg or {}) if kind == "qemu" else None,
@@ -242,6 +248,7 @@ async def _template_meta(
         "ostype": str(value.get("ostype") or ""),
         "storages": [str(s) for s in storages] if isinstance(storages, list) else [],
         "rootfs_gb": int(rootfs) if isinstance(rootfs, int) and rootfs > 0 else None,
+        "ciuser": str(value.get("ciuser") or ""),
     }
 
 
@@ -335,6 +342,7 @@ async def list_templates(
                 # 这块共享存储吗」，决定要不要放进跨节点克隆的候选。
                 "ostype": "",
                 "storages": [],
+                "ciuser": "",
                 # 系统盘容量（GB）：前端选规格时用它判断装不装得下；
                 # 下面读 config 时补准，读不到就按 maxdisk（字节）兜底。
                 "rootfs_gb": None,
@@ -365,6 +373,7 @@ async def list_templates(
             if not isinstance(value, dict):
                 continue
             row["ostype"] = str(value.get("ostype") or "")
+            row["ciuser"] = str(value.get("ciuser") or "")
             storages = value.get("storages")
             row["storages"] = (
                 [str(s) for s in storages] if isinstance(storages, list) else []
@@ -555,7 +564,7 @@ async def list_ct_system_templates(
     async def _factory() -> List[Dict[str, Any]]:
         # targets 直接传下去：再调一次 all_connection_clients() 会多打一次
         # 同步 DB 读（连接配置），而它本来就是这次请求已经算好的东西。
-        return await _scan_vztmpl(targets)
+        return await _scan_vztmpl(targets, fresh=fresh is True)
 
     cached = await pvecache.cached(
         f"templates:vztmpl:{ids or '-'}", VZTMPL_TTL, _factory, fresh=fresh
@@ -566,7 +575,9 @@ async def list_ct_system_templates(
     return await _apply_visibility(rows, user, include_hidden, quick_templates.KIND_LXC)
 
 
-async def _scan_vztmpl(targets: List[Any]) -> List[Dict[str, Any]]:
+async def _scan_vztmpl(
+    targets: List[Any], *, fresh: bool = False
+) -> List[Dict[str, Any]]:
     """真正扫描 ``vztmpl`` 的那一段（进缓存的是它的返回值）。
 
     并发结构（原先是「连接 → 节点 → 存储」三层串行，1–5 秒很常见）：
@@ -633,8 +644,14 @@ async def _scan_vztmpl(targets: List[Any]) -> List[Dict[str, Any]]:
                 return await _client.storage_content(_node, _name, content="vztmpl")
 
             try:
-                # 逐存储缓存：同一池在 60 秒内只扫一次，且失败不写缓存
-                return (node, await pvecache.cached(key, VZTMPL_TTL, _load))
+                # 逐存储缓存：同一池在 60 秒内只扫一次，且失败不写缓存。
+                # ``fresh`` 必须一路透传到这里：外层缓存作废后，下载/上传任务
+                # 期间的一次普通轮询会把旧的逐存储结果重新写回缓存，
+                # 只跳过外层的话 fresh=1 拿到的仍是旧列表（新模板不显示）。
+                return (
+                    node,
+                    await pvecache.cached(key, VZTMPL_TTL, _load, fresh=fresh),
+                )
             except ProxmoxError:
                 # 读失败换下一个节点（共享存储的备选节点）
                 continue
@@ -784,6 +801,131 @@ async def list_cloud_images(
     return images
 
 
+# -------------------------------------------------- pipeline: auto build job
+@router.post("/templates/auto-build")
+async def start_template_auto_build(
+    payload: TemplateAutoBuild,
+    request: Request,
+    user: Dict[str, Any] = Depends(security.require_permission("template.manage")),
+) -> Dict[str, Any]:
+    """提交自动制作模板作业，立即返回作业（后台执行）。"""
+    if not payload.url.strip() and not payload.image.strip():
+        raise HTTPException(status_code=400, detail="请选择已有镜像文件，或填写镜像下载地址")
+    if payload.url.strip() and not payload.image.strip():
+        security.require_user_permission(user, "storage.manage")
+    await bind_node_connection(payload.node)
+    connection_id = _op_connection()
+    security.ensure_region_allowed(user, connection_id)
+    # 已有镜像卷必须是他有权当源使用的（别人的磁盘卷 / import 镜像不行）
+    if payload.image.strip():
+        await guestguard.require_storage_volume(user, payload.node, payload.image.strip())
+    # 规格与台数额度：模板同样是一台新机器
+    await quota.enforce_for_create(user, request, "vm")
+    await quota.enforce_create(
+        user,
+        request,
+        "vm",
+        spec={"cores": payload.cores, "memory_mb": payload.memory, "disk_gb": payload.disk_size},
+    )
+    try:
+        job = await templatebuild.start_build(
+            owner=str(user.get("username") or ""),
+            connection=connection_id,
+            node=payload.node,
+            name=payload.name,
+            storage=payload.storage,
+            image_storage=payload.image_storage,
+            image_url=payload.url,
+            image=payload.image,
+            vmid=payload.vmid,
+            disk_size=payload.disk_size,
+            cores=payload.cores,
+            memory=payload.memory,
+            ostype=payload.ostype,
+            cpu_type=payload.cpu_type,
+            balloon=payload.balloon,
+            bridge=payload.bridge,
+            ci_user=payload.ci_user,
+            ssh_keys=payload.ssh_keys,
+            tags=payload.tags,
+            description=payload.description,
+            delete_image=payload.delete_image,
+            owner_scope=security.visible_owner(user),
+        )
+    except templatebuild.TemplateBuildError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    await security.audit(
+        request,
+        user,
+        "template.build",
+        target=f"{payload.node}/{payload.name}",
+        detail=(
+            f"已提交后台作业 {job.id}：{payload.image or payload.url} → "
+            f"{payload.storage}（镜像存储 {payload.image_storage or payload.storage}）"
+        ),
+    )
+    return {"job": job.public()}
+
+
+@router.get("/templates/auto-build-jobs")
+async def list_template_auto_build_jobs(
+    user: Dict[str, Any] = Depends(security.require_permission("template.view")),
+) -> Dict[str, Any]:
+    """自动制作模板作业列表：管理员看全部，其他人只看自己提交的。"""
+    is_admin = security.is_admin(user)
+    username = str(user.get("username") or "")
+    return {
+        "jobs": [
+            job.public()
+            for job in templatebuild.list_jobs()
+            if is_admin or job.owner == username
+        ]
+    }
+
+
+@router.get("/templates/auto-build-jobs/{job_id}")
+async def get_template_auto_build_job(
+    job_id: str,
+    user: Dict[str, Any] = Depends(security.require_permission("template.view")),
+) -> Dict[str, Any]:
+    """单个作业详情。"""
+    job = templatebuild.get_job(job_id)
+    if job is None:
+        raise HTTPException(status_code=404, detail="作业不存在或已过期")
+    is_admin = security.is_admin(user)
+    username = str(user.get("username") or "")
+    if not is_admin and job.owner != username:
+        raise HTTPException(status_code=404, detail="作业不存在或已过期")
+    return {"job": job.public()}
+
+
+@router.post("/templates/auto-build-jobs/{job_id}/cancel")
+async def cancel_template_auto_build_job(
+    job_id: str,
+    request: Request,
+    user: Dict[str, Any] = Depends(security.require_permission("template.manage")),
+) -> Dict[str, Any]:
+    """停止正在制作的模板作业，并清理临时虚拟机 / 下载的镜像。"""
+    job = templatebuild.get_job(job_id)
+    if job is None:
+        raise HTTPException(status_code=404, detail="作业不存在或已过期")
+    is_admin = security.is_admin(user)
+    username = str(user.get("username") or "")
+    if not is_admin and job.owner != username:
+        raise HTTPException(status_code=404, detail="作业不存在或已过期")
+    if job.status != "running":
+        raise HTTPException(status_code=409, detail="作业已结束")
+    await templatebuild.cancel_build(job_id)
+    await security.audit(
+        request,
+        user,
+        "template.build.stop",
+        target=f"{job.node}/{job.vmid or job.name}",
+        detail=f"已请求停止模板制作作业 {job.id}",
+    )
+    return {"job": job.public(), "stopping": True}
+
+
 # ------------------------------------------------------ pipeline: from image
 @router.post("/templates/from-image")
 async def build_template_from_image(
@@ -882,7 +1024,7 @@ async def build_template_from_image(
         # cloud-init 盘要带存储前缀（``<存储>:cloudinit``）：它是一块小 qcow2，
         # 只写 ``cloudinit`` 会被 PVE 判为非法卷 ID 而拒绝。落在系统盘同一个存储上。
         "ide2": f"{payload.storage}:cloudinit",
-        "ciuser": payload.ci_user or "ubuntu",
+        "ciuser": payload.ci_user or templatebuild.guess_ci_user(payload.image, payload.name),
         "ipconfig0": "ip=dhcp",
     }
     if payload.ci_password:

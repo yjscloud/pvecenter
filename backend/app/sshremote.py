@@ -1624,14 +1624,20 @@ def _sudo_prefix(row: Dict[str, Any]) -> str:
 #    不池化。
 
 class _PooledConnection:
-    """池里的一条 SSH 连接 + 它自己的串行锁。"""
+    """池里的一条 SSH 连接 + 它在跑的命令数。"""
 
-    __slots__ = ("client", "lock", "last_used")
+    __slots__ = ("client", "lock", "active", "last_used", "retired")
 
     def __init__(self, client: Any) -> None:
         self.client = client
         self.lock = threading.Lock()
+        #: 正在该连接上执行的命令数。清理只能关 0 的连接 —— 长命令（安装
+        #: Guest Agent、cloud-init 等待）动辄几分钟，超过空闲 TTL 并不代表它
+        #: 已经不用了，关掉会把正在跑的命令变成「无输出」失败。
+        self.active = 0
         self.last_used = time.time()
+        #: 已从池里摘掉、等正在跑的命令结束后再关
+        self.retired = False
 
 
 #: 空闲多久就关掉（秒）：太短失去复用意义，太长对端早已断开。
@@ -1654,27 +1660,62 @@ def _close_quietly(client: Any) -> None:
         pass
 
 
+def _retire_entry(entry: _PooledConnection) -> None:
+    """把一条连接标记为「用完即关」。正在跑命令时不立即关 —— 关掉会把那条
+    命令变成无输出的异常失败，还会在远端留下孤儿进程。"""
+    with _pool_guard:
+        entry.retired = True
+        close_now = entry.active <= 0
+    if close_now:
+        _close_quietly(entry.client)
+
+
+def _release_entry(entry: _PooledConnection) -> None:
+    """一条命令结束：归还活跃计数，若是已退役的最后一条命令则顺手关闭。"""
+    with _pool_guard:
+        entry.active = max(0, entry.active - 1)
+        entry.last_used = time.time()
+        close_now = entry.retired and entry.active <= 0
+    if close_now:
+        _close_quietly(entry.client)
+
+
 def _sweep_pool() -> None:
-    """淘汰空闲过久与超上限的连接。惰性调用（借连接时顺手做一次）。"""
+    """淘汰空闲过久与超上限的连接。惰性调用（借连接时顺手做一次）。
+
+    **正在执行命令的连接不参与淘汰**：``last_used`` 只在开始 / 结束时更新，
+    一条跑几分钟的命令（装 Guest Agent、等 cloud-init）很容易超过空闲 TTL，
+    但此刻关掉连接等于把命令拦腰截断（现场表现是「无输出」失败且远端命令
+    变成孤儿继续跑）。
+    """
     now = time.time()
     with _pool_guard:
         for key, entry in list(_pool.items()):
+            if entry.active > 0:
+                continue
             if now - entry.last_used > POOL_IDLE_TTL:
                 _pool.pop(key, None)
                 _close_quietly(entry.client)
         while len(_pool) > POOL_MAX:
-            key, entry = min(_pool.items(), key=lambda kv: kv[1].last_used)
+            idle = [
+                (key, entry)
+                for key, entry in _pool.items()
+                if entry.active <= 0
+            ]
+            if not idle:
+                break
+            key, entry = min(idle, key=lambda kv: kv[1].last_used)
             _pool.pop(key, None)
             _close_quietly(entry.client)
 
 
 def _drop(row: Dict[str, Any]) -> None:
-    """把这台主机的连接从池里摘掉并关闭。"""
+    """把这台主机的连接从池里摘掉；有命令在跑时等它结束再关。"""
     key = _pool_key(row)
     with _pool_guard:
         entry = _pool.pop(key, None)
     if entry is not None:
-        _close_quietly(entry.client)
+        _retire_entry(entry)
 
 
 def forget_connection(host_id: str) -> None:
@@ -1682,7 +1723,7 @@ def forget_connection(host_id: str) -> None:
     with _pool_guard:
         entry = _pool.pop(str(host_id or ""), None)
     if entry is not None:
-        _close_quietly(entry.client)
+        _retire_entry(entry)
 
 
 def close_pool() -> None:
@@ -1839,12 +1880,16 @@ def run_command_sync(
             entry.last_used = time.time()
             channel = _open_channel(entry.client, command, timeout)
 
-    # 命令已发出 —— 之后的失败一律如实抛出，不重试
+    # 命令已发出 —— 之后的失败一律如实抛出，不重试。
+    # 活跃计数在发命令后加、命令结束才减：这期间连接不会被空闲清理 /
+    # 凭据刷新误关（见 _sweep_pool / _retire_entry）。
+    with _pool_guard:
+        entry.active += 1
     _stdin, stdout, stderr = channel
     try:
         return _read_channel(stdout, stderr, on_output)
     finally:
-        entry.last_used = time.time()
+        _release_entry(entry)
 
 
 async def run_command(

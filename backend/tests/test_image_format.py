@@ -127,3 +127,61 @@ class TestDownloadFilename:
         with pytest.raises(HTTPException) as exc:
             storages_router._download_filename("/", "", "import")
         assert exc.value.status_code == 400
+
+
+class TestVztmplFilename:
+    """``content=vztmpl`` 的下载文件名规则：容器模板本身就是 tar 压缩包。"""
+
+    def test_vztmpl_archives_pass_through(self) -> None:
+        for name in (
+            "debian-12-standard_12.7-1_amd64.tar.zst",
+            "ubuntu-22.04-standard_22.04-1_amd64.tar.gz",
+            "alpine-3.23-default_20261105_amd64.tar.xz",
+            "centos-7-default_20190926_amd64.tar.bz2",
+            "old-template.tgz",
+        ):
+            assert (
+                storages_router._download_filename("/x/" + name, "", "vztmpl")
+                == name
+            )
+
+    def test_vztmpl_rejects_non_archive(self) -> None:
+        with pytest.raises(HTTPException) as exc:
+            storages_router._download_filename("/x/foo.qcow2", "", "vztmpl")
+        assert exc.value.status_code == 400
+        assert "vztmpl" in str(exc.value.detail)
+
+    def test_vztmpl_plus_is_normalized(self) -> None:
+        """PVE 的 normalize_content_filename 会把 + 换成 _，返回的 volid 必须一致。"""
+        assert (
+            storages_router._download_filename(
+                "/x/debian+12.tar.xz", "", "vztmpl"
+            )
+            == "debian_12.tar.xz"
+        )
+
+    def test_vztmpl_does_not_trigger_compressed_guard(self) -> None:
+        # 同样的 .tar.gz 放进 import 仍要被拦，放进 vztmpl 放行
+        with pytest.raises(HTTPException):
+            storages_router._download_filename("/x/a.tar.gz", "", "import")
+        assert (
+            storages_router._download_filename("/x/a.tar.gz", "", "vztmpl")
+            == "a.tar.gz"
+        )
+
+
+class TestProbeVztmplFormat:
+    def test_archive_magics(self) -> None:
+        assert storages_router._probe_vztmpl_format(_FakeUpload(b"\x1f\x8b\x08\x00")) == "gzip"
+        assert storages_router._probe_vztmpl_format(_FakeUpload(b"\xfd7zXZ\x00")) == "xz"
+        assert storages_router._probe_vztmpl_format(_FakeUpload(b"\x28\xb5\x2f\xfd")) == "zstd"
+        assert storages_router._probe_vztmpl_format(_FakeUpload(b"BZh9")) == "bzip2"
+
+    def test_plain_file_is_rejected(self) -> None:
+        assert storages_router._probe_vztmpl_format(_FakeUpload(b"hello")) == ""
+
+    def test_stream_rewound(self) -> None:
+        upload = _FakeUpload(b"\x1f\x8b\x08\x00", pad=b"")
+        storages_router._probe_vztmpl_format(upload)
+        assert upload.file.tell() == 0
+        assert upload.file.read() == b"\x1f\x8b\x08\x00"

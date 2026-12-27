@@ -111,6 +111,7 @@ import {
 } from '../utils/status'
 import { useT, type TFunc } from '../i18n';
 import { formatBytes } from '../utils/format';
+import { guessCiUser } from '../utils/cloudImages';
 import type { CreateResultPayload } from '../utils/createResult';
 import type {
   CloudInitConfig,
@@ -356,7 +357,7 @@ const initialState: FormState = {
   iso: '',
 
   ciEnabled: false,
-  ciUser: 'ubuntu',
+  ciUser: 'root',
   ciPassword: '',
   ciSshKeys: '',
   ciManage: false,
@@ -466,6 +467,20 @@ function hasStaticIpOnNics(form: FormState): boolean {
        里面可能还留着切过去之前的旧地址，不能据此认定要下发静态配置。 */
     return n.ipMode === 'static' && (n.ip || '').trim() !== '';
   });
+}
+
+/** 克隆模板时预填 cloud-init 默认用户名：优先用模板自身的 ciuser，否则按
+ *  模板名称 / ostype 推断发行版（Ubuntu → ubuntu、Alpine → alpine、CentOS → …），
+ *  认不出再退回 root；Windows 模板用 Administrator。 */
+function defaultCiUserForTemplate(tpl: TemplateItem): string {
+  const saved = (tpl.ciuser ?? '').trim();
+  if (isWindowsOstype(tpl.ostype ?? '')) {
+    return saved && saved !== 'root' ? saved : 'Administrator';
+  }
+  if (saved) return saved;
+  const guessed = guessCiUser(`${tpl.name} ${tpl.ostype ?? ''}`);
+  if (guessed) return guessed;
+  return 'root';
 }
 
 /** 这次创建实际会不会下发初始化配置 */
@@ -662,6 +677,10 @@ export function VmCreateWizard({
   const sshNavOff = isPathDisabled(SSH_SECURITY_NAV_PATH, navDisabled);
 
   const [form, setForm] = useState<FormState>(initialState);
+  /** 用户是否手动改过 cloud-init 默认用户名；改过后切换模板不再自动覆盖 */
+  const ciUserTouchedRef = useRef(false);
+  /** 上一次自动推断出的默认用户名：未手改时随模板 / 系统变化刷新 */
+  const ciUserAutoRef = useRef('root');
   /* 「去准备模板」带回来的草稿：只在打开那一刻读一次（见下面初始化用的效果）。 */
   const resumeRef = useRef(resume);
   /* 快速部署的快照原样交给 QuickDeployForm：那边知道怎么把每个字段落回自己的
@@ -935,6 +954,8 @@ export function VmCreateWizard({
     const custom = draft?.mode === 'custom' ? readCustomDraft(draft.payload) : null;
     const restored = custom ? formFromDraft(custom.form) : initialState;
     setForm(restored);
+    ciUserTouchedRef.current = false;
+    ciUserAutoRef.current = restored.ciUser;
     setErrors({});
     setTargetConn(custom?.targetConn ?? '');
     if (custom) setRegion(custom.region);
@@ -1359,8 +1380,14 @@ export function VmCreateWizard({
       const next: FormState = { ...f, ostype: value };
       if (wasWindows === nowWindows) return next;
       next.ciEnabled = false;
-      if (nowWindows && f.ciUser.trim() === 'ubuntu') next.ciUser = 'Administrator';
-      if (!nowWindows && f.ciUser.trim() === 'Administrator') next.ciUser = 'ubuntu';
+      if (!ciUserTouchedRef.current || f.ciUser.trim() === ciUserAutoRef.current) {
+        let derived = nowWindows ? 'Administrator' : 'root';
+        if (!nowWindows && f.mode === 'clone' && selectedCloneSource) {
+          derived = defaultCiUserForTemplate(selectedCloneSource);
+        }
+        ciUserAutoRef.current = derived;
+        next.ciUser = derived;
+      }
       if (nowWindows) applyWindowsCompat(next);
       return next;
     });
@@ -1798,7 +1825,10 @@ export function VmCreateWizard({
         // Windows 走的是 Cloudbase-Init，必须客户机内先装好 —— 默认关掉，
         // 用户装好之后自己到第 5 步打开（顺带把默认用户名换成 Administrator）。
         ciEnabled: false,
-        ciUser: f.ciUser.trim() === 'ubuntu' ? 'Administrator' : f.ciUser,
+        ciUser:
+          !ciUserTouchedRef.current || f.ciUser.trim() === ciUserAutoRef.current
+            ? 'Administrator'
+            : f.ciUser,
       };
       // 磁盘换 SATA、网卡换 E1000：Windows 安装介质里没有 virtio 驱动
       applyWindowsCompat(next);
@@ -2397,6 +2427,30 @@ export function VmCreateWizard({
                     preferredNode={form.node}
                     onChange={(next) => {
                       update('cloneFrom', next);
+                      /* 默认用户名跟随所选模板：模板自身的 ciuser 优先，否则按模板
+                         名称 / ostype 推断发行版。用户手动改过之后不再自动覆盖。 */
+                      const tpl = (() => {
+                        if (!next) return undefined;
+                        const picked = clonePickItems.find(
+                          (item) => item.value === next,
+                        );
+                        if (!picked) return undefined;
+                        const [node, vmidStr] = picked.raw.split(':');
+                        const vmid = Number(vmidStr);
+                        return cloneSources.find(
+                          (v) => v.node === node && v.vmid === vmid,
+                        );
+                      })();
+                      if (tpl) {
+                        const derived = defaultCiUserForTemplate(tpl);
+                        if (
+                          !ciUserTouchedRef.current ||
+                          form.ciUser.trim() === ciUserAutoRef.current
+                        ) {
+                          ciUserAutoRef.current = derived;
+                          update('ciUser', derived);
+                        }
+                      }
                       /* 换模板后原来的「小于模板系统盘」可能已不成立：清掉旧错误，
                          统一在提交时按新模板容量重新校验 */
                       setErrors((e) => {
@@ -3392,11 +3446,16 @@ export function VmCreateWizard({
                     label={t('vmCreate.ciUser')}
                     required
                     value={form.ciUser}
-                    onChange={(e) => update('ciUser', e.target.value)}
-                    placeholder={windowsGuest ? 'Administrator' : 'ubuntu'}
+                    onChange={(e) => {
+                      ciUserTouchedRef.current = true;
+                      update('ciUser', e.target.value);
+                    }}
+                    placeholder={windowsGuest ? 'Administrator' : 'root'}
                     error={errors.ciUser}
                     hint={
-                      windowsGuest ? t('vmCreate.ciUserWinHint') : undefined
+                      windowsGuest
+                        ? t('vmCreate.ciUserWinHint')
+                        : t('vmCreate.ciUserHint')
                     }
                   />
                   <Input

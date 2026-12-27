@@ -137,10 +137,12 @@ def _agent_interfaces(payload: Any) -> List[Dict[str, Any]]:
     return payload if isinstance(payload, list) else []
 
 
-def pick_agent_ip(interfaces: Any) -> str:
+def pick_agent_ip(interfaces: Any, *, prefer: str = "") -> str:
     """从 Guest Agent 的网卡列表里挑一个可用的业务地址（优先 IPv4）。
 
     既接受已解包的数组，也接受 PVE 原样返回的 ``{"result": [...]}``。
+    ``prefer`` 是期望的地址（如 PVE cloud-init 下发的静态地址）：它出现在客户机
+    网卡上时直接返回，避免多网卡（docker0 等）时先挑到别的地址。
     """
     candidates: List[str] = []
     for item in _agent_interfaces(interfaces):
@@ -154,6 +156,8 @@ def pick_agent_ip(interfaces: Any) -> str:
             value = str(addr.get("ip-address") or "").strip()
             if _usable(value):
                 candidates.append(value)
+    if prefer and prefer in candidates:
+        return prefer
     return _prefer_ipv4(candidates)
 
 

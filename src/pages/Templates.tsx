@@ -16,6 +16,7 @@ import {
   vmsApi,
 } from '../api/endpoints';
 import { errorMessage } from '../api/client';
+import { guestsApi } from '../api/guests';
 import { getGlobalScope } from '../api/scope';
 import { PageShell } from '../components/Layout';
 import { Card } from '../components/ui/Card';
@@ -28,14 +29,13 @@ import {
   Input,
   SegmentedControl,
   Select,
-  Switch,
   Textarea,
 } from '../components/ui/Input';
 import { Modal } from '../components/ui/Modal';
 import { ConfirmDialog } from '../components/ui/ConfirmDialog';
-import { CardSkeleton } from '../components/ui/Spinner';
+import { CardSkeleton, Spinner } from '../components/ui/Spinner';
 import { ProgressBar } from '../components/ui/ProgressBar';
-import { CollapsibleCard, EmptyState, Notice } from '../components/ui/EmptyState';
+import { EmptyState, Notice } from '../components/ui/EmptyState';
 import { PveQueryError } from '../components/SetupRequired';
 import { usePveReady } from '../hooks/usePveStatus';
 import { useUiPrefs } from '../hooks/useUiPrefs';
@@ -57,15 +57,43 @@ import {
   IconStar,
   IconEyeOff,
   IconExpand,
+  IconCheck,
+  IconClose,
+  IconClock,
+  IconAlert,
+  IconSparkle,
+  IconEdit,
+  IconStop,
+  IconUpload,
+  IconChevronLeft,
+  IconGlobe,
+  IconTasks,
+  IconStorage,
+  IconSearch,
+  IconLink,
+  IconInfo,
 } from '../components/Icons';
 import { OsLogo } from '../components/OsLogo';
-import { formatBytes, formatUptime, parseTags } from '../utils/format';
+import { CloudGuideModal } from '../components/CloudGuideModal';
+import {
+  CLOUD_IMAGES,
+  guessCiUser,
+  pickSource,
+  readChannelPref,
+  type CloudChannelPref,
+  type CloudImageEntry,
+  type CloudImageSource,
+} from '../utils/cloudImages';
+import '../styles/cloud-images.css';
+import '../styles/template-build.css';
+import { formatBytes, formatDateTime, formatUptime, parseTags } from '../utils/format';
 import {
   featuredTemplateIdentity,
   vmTemplateDiskText,
 } from '../utils/templatePick';
 import { isCreatePath, resumePath } from '../utils/createDraft';
-import { isTaskSuccess, ostypeLabel } from '../utils/status'
+import { classifyTaskExit, ostypeLabel } from '../utils/status';
+import { isValidGuestName, suggestGuestName } from '../utils/guestName';
 import {
   groupTagged,
   osFamilyLabel,
@@ -75,17 +103,20 @@ import {
   type OsFamily,
   type OsFamilyKey,
 } from '../utils/osFamily';
-import { useT } from '../i18n';
+import { useT, type MessageKey, type TFunc } from '../i18n';
 import { ostypeOptions, cpuTypeOptions } from '../utils/status';
-import { useTaskRunner } from '../hooks/useTaskRunner';
+import { TaskWaitError, useTaskRunner, waitForTask } from '../hooks/useTaskRunner';
 import { useRefreshInterval } from '../hooks/useRefreshInterval';
 import { useToast } from '../hooks/useToast';
 import { useAuth } from '../hooks/useAuth';
 import { useNodeStorages } from '../hooks/useNodeStorages';
 import type {
+  AplInfoItem,
+  CtCatalogItem,
   CtSystemTemplate,
   FeaturedTemplate,
-  StorageDownloadResult,
+  TemplateBuildJob,
+  TemplateBuildPlanStep,
   TemplateItem,
   TemplateVisibilityEntry,
   VmSummary,
@@ -101,6 +132,94 @@ function featuredIdentity(entry: FeaturedTemplate): string {
 
 function ctFeaturedIdentity(tpl: CtSystemTemplate): string {
   return featuredTemplateIdentity(tpl);
+}
+
+/** 容器模板（vztmpl）允许的扩展名；与后端 _VZTMPL_SUFFIX 保持一致 */
+const VZTMPL_ACCEPT = '.tar.gz,.tar.xz,.tar.zst,.tar.bz2,.tgz';
+const VZTMPL_NAME_RE = /\.(tar\.gz|tar\.xz|tar\.zst|tar\.bz2|tgz)$/i;
+
+/** PVE 的 normalize_content_filename 会把 + 换成 _，前端先做同样的归一化 */
+function normalizeVztmplName(name: string): string {
+  return name.trim().replace(/\+/g, '_');
+}
+
+/** 从下载链接推断文件名（取路径最后一段并解码） */
+function inferUrlFilename(raw: string): string {
+  try {
+    const pathname = new URL(raw).pathname;
+    return decodeURIComponent(pathname.split('/').pop() || '');
+  } catch {
+    return '';
+  }
+}
+
+/** 按校验值长度猜算法（用户没显式选时用） */
+function inferChecksumAlgorithm(checksum: string): string {
+  const len = checksum.trim().length;
+  if (len === 32) return 'md5';
+  if (len === 40) return 'sha1';
+  if (len === 56) return 'sha224';
+  if (len === 64) return 'sha256';
+  if (len === 96) return 'sha384';
+  if (len === 128) return 'sha512';
+  return '';
+}
+
+/** 读文件头判断是不是 tar 压缩包（gzip / xz / zstd / bzip2） */
+async function hasArchiveMagic(file: File): Promise<boolean> {
+  try {
+    const buf = new Uint8Array(await file.slice(0, 8).arrayBuffer());
+    if (buf.length >= 2 && buf[0] === 0x1f && buf[1] === 0x8b) return true;
+    if (
+      buf.length >= 6 &&
+      buf[0] === 0xfd &&
+      buf[1] === 0x37 &&
+      buf[2] === 0x7a &&
+      buf[3] === 0x58 &&
+      buf[4] === 0x5a &&
+      buf[5] === 0x00
+    )
+      return true;
+    if (
+      buf.length >= 4 &&
+      buf[0] === 0x28 &&
+      buf[1] === 0xb5 &&
+      buf[2] === 0x2f &&
+      buf[3] === 0xfd
+    )
+      return true;
+    if (buf.length >= 3 && buf[0] === 0x42 && buf[1] === 0x5a && buf[2] === 0x68)
+      return true;
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+/** 导入成功后的结果：用来高亮新模板、带着它回创建页 / 立即新建容器 */
+interface CtImportResult {
+  name: string;
+  volid: string;
+  node: string;
+  storage: string;
+  connection_id: string;
+  osName?: string;
+}
+
+/** 导入来源的展示元数据：卡片式来源选择器用（图标 / 标题 / 一句说明） */
+const CT_IMPORT_SOURCES: Array<{
+  value: 'distro' | 'catalog' | 'url' | 'upload';
+  icon: typeof IconGlobe;
+}> = [
+  { value: 'distro', icon: IconGlobe },
+  { value: 'catalog', icon: IconTemplate },
+  { value: 'url', icon: IconLink },
+  { value: 'upload', icon: IconUpload },
+];
+
+/** 各系统官方模板目录里 os 字段（Ubuntu / Almalinux / Rockylinux …）→ 模板家族 */
+function distroCatalogFamily(osName: string): OsFamily | null {
+  return templateFamily({ name: osName });
 }
 
 /** 模板类型标签页：虚拟机模板与容器模板分开看，混在一屏里不好区分 */
@@ -130,6 +249,8 @@ export function Templates() {
      原先统一用 canWrite（按角色名粗判），自定义角色即使勾了也点不动。 */
   const canClone = hasPermission('template.clone');
   const canManage = hasPermission('template.manage');
+  /* 从最佳实践卡片「填入下载」会打开向导的下载区，需要往存储写文件（storage.manage） */
+  const canManageStorage = hasPermission('storage.manage');
   /* 用系统模板新建容器走的是 /lxc 那条创建链，要的是 ct.create —— 与「克隆模板」
      是两把不同的钥匙，不能拿 canClone 顶替 */
   const canCreateCt = hasPermission('ct.create');
@@ -149,9 +270,42 @@ export function Templates() {
   };
 
   const [search, setSearch] = useState('');
+  /* 最佳实践与官方镜像地址弹窗：内容较多，不再常驻页面占用纵向空间 */
+  const [guideOpen, setGuideOpen] = useState(false);
   const [wizardOpen, setWizardOpen] = useState(false);
+  /* 从最佳实践卡片「填入下载」带进向导的镜像；open 时消费一次即清空，
+     避免关掉重开后还带着上一次的选择。 */
+  const [wizardPreset, setWizardPreset] = useState<{
+    entry: CloudImageEntry;
+    source: CloudImageSource;
+  } | null>(null);
+  const openWizardWithPreset = (
+    entry: CloudImageEntry,
+    source: CloudImageSource,
+  ) => {
+    setWizardPreset({ entry, source });
+    setWizardOpen(true);
+  };
+  /* 稳定引用：向导的 preset effect 依赖它，内联箭头函数会让 effect 每次重跑 */
+  const consumeWizardPreset = useCallback(() => setWizardPreset(null), []);
+  /* 自动制作模板作业：进度面板直接常驻在模板页顶部，不依赖弹窗或任务队列 */
+  const [buildJobId, setBuildJobId] = useState('');
+  const [buildJob, setBuildJob] = useState<TemplateBuildJob | null>(null);
+  const [buildDismissed, setBuildDismissed] = useState<Set<string>>(() => new Set());
+  /* 已经做过「作业收尾 → 刷新模板列表」的作业 id：轮询会在多个 effect 里
+     反复拿到同一个终态对象，不记一下的话每次重渲染都会再触发一轮刷新。 */
+  const buildSettledRef = useRef<Set<string>>(new Set());
+  /* 制作记录（含已完成 / 失败 / 已停止的历史作业）：统一收进一个「制作记录」弹窗 */
+  const [buildHistoryOpen, setBuildHistoryOpen] = useState(false);
+  const [buildStopBusy, setBuildStopBusy] = useState(false);
+  const [buildStopTarget, setBuildStopTarget] = useState<TemplateBuildJob | null>(null);
   const [cloneTarget, setCloneTarget] = useState<TemplateItem | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<TemplateItem | null>(null);
+  /* 卡片上就地改名：模板名就是 guest 的 name（虚拟机）/ hostname（容器）。
+     只提交这一个字段，走 /vms 或 /lxc 的 config 接口。 */
+  const [renameTarget, setRenameTarget] = useState<TemplateItem | null>(null);
+  const [renameDraft, setRenameDraft] = useState('');
+  const [renameBusy, setRenameBusy] = useState(false);
   /* 待确认下线的模板。下线会让普通用户在列表和创建入口都看不到它，属于
      「影响面看得见、但可随时撤回」的动作：弹一次确认，别让它和「查看详情」
      这种纯跳转混在一起被误点。 */
@@ -160,6 +314,62 @@ export function Templates() {
     | { kind: 'ct'; template: CtSystemTemplate }
     | null
   >(null);
+  /* 容器模板导入弹窗（vztmpl 文件） */
+  const [ctImportOpen, setCtImportOpen] = useState(false);
+  /* 刚导入成功的容器模板：卡片/列表里高亮一下，方便确认它确实进来了 */
+  const [recentCtKey, setRecentCtKey] = useState('');
+  const [ctDeleteTarget, setCtDeleteTarget] = useState<CtSystemTemplate | null>(
+    null,
+  );
+  const [ctDeleteBusy, setCtDeleteBusy] = useState(false);
+  const ctKeyOf = (tpl: CtSystemTemplate) =>
+    `${tpl.connection_id ?? ''}/${tpl.node}/${tpl.volid}`;
+  useEffect(() => {
+    if (!recentCtKey) return;
+    const timer = window.setTimeout(() => setRecentCtKey(''), 12_000);
+    return () => window.clearTimeout(timer);
+  }, [recentCtKey]);
+  const fromCreateTarget = useMemo(() => {
+    if (!fromCreate) return { node: '', connection: '' };
+    const q = fromCreate.split('?')[1] ?? '';
+    const p = new URLSearchParams(q);
+    return {
+      node: p.get('node') ?? '',
+      connection: p.get('connection') ?? '',
+    };
+  }, [fromCreate]);
+  const returnToCreateWith = (result: CtImportResult) => {
+    if (!fromCreate) return;
+    void queryClient.invalidateQueries({ queryKey: ['templates'] });
+    void queryClient.invalidateQueries({ queryKey: ['lxc', 'templates'] });
+    void queryClient.invalidateQueries({ queryKey: ['lxc-templates'] });
+    navigate(
+      resumePath(fromCreate, {
+        template: result.volid,
+        node: result.node,
+        connection: result.connection_id,
+      }),
+    );
+  };
+  const confirmDeleteCt = async () => {
+    const tpl = ctDeleteTarget;
+    if (!tpl) return;
+    setCtDeleteBusy(true);
+    try {
+      await storagesApi.deleteContent(
+        { node: tpl.node, storage: tpl.storage, volid: tpl.volid },
+        tpl.connection_id,
+      );
+      toast.success(t('templates.ctDeleteDone'), tpl.name);
+      if (recentCtKey === ctKeyOf(tpl)) setRecentCtKey('');
+      setCtDeleteTarget(null);
+      void refreshCtTemplates();
+    } catch (err) {
+      toast.error(t('common.opFailed'), errorMessage(err));
+    } finally {
+      setCtDeleteBusy(false);
+    }
+  };
   const [convertOpen, setConvertOpen] = useState(false);
   /* 用系统模板新建容器：带着「模板 + 节点 + 连接」跳到容器创建页（/lxc/new）。
      模板是节点级资源，三个值必须一起给 —— 少了连接或节点，选中的 volid 不在
@@ -203,6 +413,20 @@ export function Templates() {
 
      必须提到两个 query **之前**：下面的 vztmpl 查询要靠它决定要不要发。 */
   const ctNavOff = isPathDisabled(LXC_NAV_PATH, useUiPrefs().nav_disabled);
+
+  /* 各系统官方模板目录（Linux Containers 镜像索引，约 1.2MB）：以前只在打开
+     导入弹窗时才发起请求，每次都要现场等上游索引下载。这里进模板页（且账号
+     能打开容器模板导入、导航未关闭容器入口）就提前预取进 react-query 缓存，
+     弹窗打开时通常直接有数据；后端也会在启动时预热并把索引落盘。 */
+  const ctCatalogReady = canManageStorage && !ctNavOff;
+  useEffect(() => {
+    if (!pveReady || !ctCatalogReady) return;
+    void queryClient.prefetchQuery({
+      queryKey: ['storages', 'ct-catalog'],
+      queryFn: () => storagesApi.ctCatalog(),
+      staleTime: 10 * 60_000,
+    });
+  }, [pveReady, ctCatalogReady, queryClient]);
 
   const templatesQuery = useQuery({
     // 管理员需要看到已下线模板并做上下线；普通用户只拿可见项。query key 带上
@@ -248,6 +472,269 @@ export function Templates() {
     enabled: pveReady && !ctNavOff,
     refetchInterval: pveReady && !ctNavOff ? refresh : false,
   });
+
+  /* ---- 导入 / 删除容器模板后的立即刷新 ----
+     后端 /templates/vztmpl 有 60 秒缓存（外层 + 逐存储两层），下载任务提交时
+     作废过一次，但任务期间的一次普通轮询会把旧列表重新写回缓存。这里显式带
+     fresh=1 重新扫描并把结果直接写回查询缓存。
+
+     「立即」还有一层：fresh 扫描要逐个节点 / 存储问 PVE，节点多时可能要几秒，
+     而 PVE 列出刚下载完的文件也可能有极短的延迟。所以导入成功时先用结果做
+     **乐观插入**（卡片立刻出现），再带 ``ensure`` 轮询几次 fresh 扫描，直到
+     新模板确实出现在存储清单里（或缺席时兜底保留那一条）。 */
+  const refreshCtTemplates = useCallback(
+    async (ensure?: CtImportResult) => {
+      const key = ['templates', 'vztmpl', canManage ? 'withHidden' : 'visible'];
+      let fresh: CtSystemTemplate[] | null = null;
+      try {
+        for (let attempt = 0; attempt < 4; attempt += 1) {
+          fresh = await templatesApi.vztmpl({
+            includeHidden: canManage,
+            fresh: true,
+          });
+          if (!ensure) break;
+          const hit = fresh.some(
+            (item) =>
+              item.volid === ensure.volid &&
+              item.node === ensure.node &&
+              (item.connection_id ?? '') === (ensure.connection_id ?? ''),
+          );
+          if (hit) break;
+          await new Promise((resolve) => window.setTimeout(resolve, 1200));
+        }
+      } catch {
+        fresh = null;
+      }
+      if (fresh) {
+        let next = fresh;
+        if (ensure) {
+          const hit = fresh.some(
+            (item) =>
+              item.volid === ensure.volid &&
+              item.node === ensure.node &&
+              (item.connection_id ?? '') === (ensure.connection_id ?? ''),
+          );
+          if (!hit) {
+            /* 存储清单还没列出它（或扫描某个节点慢）：保留乐观插入的那条 */
+            const fallback: CtSystemTemplate = {
+              node: ensure.node,
+              storage: ensure.storage,
+              volid: ensure.volid,
+              name: ensure.name,
+              shared: false,
+              connection_id: ensure.connection_id,
+              hidden: false,
+            };
+            next = [fallback, ...fresh];
+          }
+        }
+        queryClient.setQueryData<CtSystemTemplate[]>(key, (prev) => {
+          if (!ensure || !prev) return next;
+          /* 与当前缓存做并集：只补上「新导入的那一条」，不复活已删除的旧项 */
+          const ids = new Set(next.map((i) => `${i.connection_id}/${i.node}/${i.volid}`));
+          const extra = prev.filter(
+            (i) => i.volid === ensure.volid && !ids.has(`${i.connection_id}/${i.node}/${i.volid}`),
+          );
+          return extra.length ? [...extra, ...next] : next;
+        });
+      } else if (ensure) {
+        /* 扫描失败也把新模板先放进列表，用户能立刻看到 */
+        queryClient.setQueryData<CtSystemTemplate[]>(key, (prev) => {
+          const list = prev ?? [];
+          if (
+            list.some(
+              (item) =>
+                item.volid === ensure.volid &&
+                item.node === ensure.node &&
+                (item.connection_id ?? '') === (ensure.connection_id ?? ''),
+            )
+          ) {
+            return list;
+          }
+          return [
+            {
+              node: ensure.node,
+              storage: ensure.storage,
+              volid: ensure.volid,
+              name: ensure.name,
+              shared: false,
+              connection_id: ensure.connection_id,
+              hidden: false,
+            },
+            ...list,
+          ];
+        });
+      }
+      /* 不再立刻 invalidate ['templates','vztmpl']：那会马上发一次不带 fresh 的
+         普通查询，若后端缓存还没更新就会把刚才写好的结果盖回旧列表 ——
+         这正是「导入后要等很久才显示」的最后一环。fresh 结果已经 setQueryData，
+         下一次定时轮询自然会以它为准。 */
+      void queryClient.invalidateQueries({ queryKey: ['lxc-templates'] });
+      /* 只作废「模板机」列表（['templates','all']），不能写 ['templates'] ——
+         前缀匹配会连带作废 vztmpl 并立刻发普通查询，又把旧列表盖回来 */
+      void queryClient.invalidateQueries({ queryKey: ['templates', 'all'] });
+      void queryClient.invalidateQueries({ queryKey: ['lxc'] });
+      void queryClient.invalidateQueries({ queryKey: ['cluster'] });
+      void queryClient.invalidateQueries({ queryKey: ['vms'] });
+    },
+    [canManage, queryClient],
+  );
+
+  /* 自动制作模板作业列表：用来提示进度与完成/失败，也用于在页头重新打开进度 */
+  const buildJobsQuery = useQuery({
+    queryKey: ['templates', 'auto-build-jobs'],
+    queryFn: () => templatesApi.autoBuildJobs(),
+    enabled: pveReady && canManage,
+    refetchInterval: (q) => {
+      const jobs = q.state.data?.jobs ?? [];
+      return jobs.some((j) => j.status === 'running') ? 3000 : false;
+    },
+    refetchIntervalInBackground: false,
+    retry: false,
+  });
+
+  const buildJobs = buildJobsQuery.data?.jobs ?? [];
+  const buildRunningCount = useMemo(
+    () => buildJobs.filter((j) => j.status === 'running').length,
+    [buildJobs],
+  );
+
+  /* ---- 自动制作作业成功后的「立即显示」----
+     PVE 的 /cluster/resources 有延迟：转模板任务结束、config 已写入 template=1
+     之后，列表接口仍可能几秒内看不到这张新模板。作业完成时只做一次普通失效，
+     很容易刷到旧列表，用户只好手动再点刷新。
+
+     所以成功时按「导入容器模板」同一套思路：先用作业里的 node / vmid / name /
+     ostype 把新模板**乐观插入**列表缓存（卡片当场出现），再持续短轮询 /templates
+     直到服务端列表里确实包含它（或重试次数耗尽，乐观项保留，交给下一次轮询）。
+     失败 / 停止不插入任何东西，只做一次定向刷新。
+
+     每次轮询都重新读 queryClient 持有的缓存：用户中途切走连接作用域 / 权限
+     变化后 queryKey 会变，固定用触发那一刻的 key 会把数据写进过期的那一份。 */
+  const refreshAfterBuild = useCallback(
+    async (job: TemplateBuildJob, succeeded: boolean) => {
+      if (!succeeded) {
+        void queryClient.invalidateQueries({
+          queryKey: ['templates', 'all'],
+        });
+        return;
+      }
+      const identity = (tpl: { connection_id?: string; node: string; vmid: number }) =>
+        `${tpl.connection_id ?? ''}/${tpl.node}/${tpl.vmid}`;
+      /* 乐观插入：先让用户看到新模板（只补齐界面上已有的字段，不伪造统计数） */
+      const optimistic: TemplateItem = {
+        node: job.node,
+        vmid: job.vmid,
+        name: job.name,
+        status: 'stopped',
+        template: true,
+        guest_type: 'qemu',
+        ostype: job.ostype || 'l26',
+        connection_id: job.connection || '',
+        tags: job.tags || '',
+        hidden: false,
+      };
+      const cacheKeys = () =>
+        queryClient
+          .getQueryCache()
+          .findAll({ queryKey: ['templates', 'all'] })
+          .map((q) => q.queryKey);
+      const applyToKeys = (mapper: (prev: TemplateItem[] | undefined) => TemplateItem[]) => {
+        for (const key of cacheKeys()) {
+          queryClient.setQueryData<TemplateItem[]>(key, mapper);
+        }
+      };
+      applyToKeys((prev) => {
+        const list = prev ?? [];
+        if (list.some((item) => identity(item) === identity(optimistic))) {
+          return list;
+        }
+        return [optimistic, ...list];
+      });
+      /* 短轮询直到 PVE 列表里能看到它：最多约 9 秒（3 次 × 3 秒），拿到即停 */
+      for (let attempt = 0; attempt < 3; attempt += 1) {
+        await new Promise((resolve) => window.setTimeout(resolve, 3000));
+        try {
+          const fresh = await templatesApi.list(undefined, undefined, canManage);
+          const hit = fresh.some((item) => identity(item) === identity(optimistic));
+          if (hit) {
+            applyToKeys(() => fresh);
+            break;
+          }
+          if (attempt === 2) {
+            /* 还没出现：保留乐观项，再用一次定向失效让下一次轮询自动纠正 */
+            void queryClient.invalidateQueries({ queryKey: ['templates', 'all'] });
+          }
+        } catch {
+          /* 列表接口暂时读失败：保留乐观项，下次轮询自然会纠正 */
+          break;
+        }
+      }
+      void queryClient.invalidateQueries({ queryKey: ['vms'] });
+      void queryClient.invalidateQueries({ queryKey: ['cluster'] });
+    },
+    [canManage, queryClient],
+  );
+
+  /* 有作业在跑时，3 秒拉一次详情（含步骤与 root 密码），完成后刷新模板列表 */
+  const buildJobQuery = useQuery({
+    queryKey: ['templates', 'auto-build-job', buildJobId],
+    queryFn: async () => {
+      const res = await templatesApi.autoBuildJob(buildJobId);
+      return res.job;
+    },
+    enabled: Boolean(buildJobId),
+    refetchInterval: (q) => {
+      const job = q.state.data;
+      return job && job.status !== 'running' ? false : 3000;
+    },
+    refetchIntervalInBackground: false,
+    retry: false,
+  });
+
+  useEffect(() => {
+    if (!buildJobQuery.data) return;
+    const next = buildJobQuery.data;
+    setBuildJob(next);
+    if (next.status !== 'running' && !buildSettledRef.current.has(next.id)) {
+      buildSettledRef.current.add(next.id);
+      const succeeded = next.status === 'success';
+      void refreshAfterBuild(next, succeeded);
+      if (succeeded) {
+        toast.success(
+          t('templates.autoBuildDone'),
+          t('templates.autoBuildDoneDesc', { name: next.name }),
+        );
+      }
+    }
+  }, [buildJobQuery.data, refreshAfterBuild, t, toast]);
+
+  useEffect(() => {
+    const jobs = buildJobsQuery.data?.jobs ?? [];
+    /* 有作业正在执行就自动显示它（用户刷新页面或切回来也能直接看到进度） */
+    const running = jobs.find(
+      (j) => j.status === 'running' && !buildDismissed.has(j.id),
+    );
+    if (running && buildJobId !== running.id) {
+      setBuildJobId(running.id);
+      setBuildJob((prev) => (prev?.id === running.id ? prev : running));
+      return;
+    }
+    if (!buildJobId) return;
+    const item = jobs.find((j) => j.id === buildJobId);
+    if (item) {
+      if (
+        item.status !== 'running' &&
+        !buildDismissed.has(item.id) &&
+        !buildSettledRef.current.has(item.id)
+      ) {
+        buildSettledRef.current.add(item.id);
+        void refreshAfterBuild(item, item.status === 'success');
+      }
+      /* 制作结束（成功 / 失败 / 已停止）都不自动收起，由用户点「关闭」收起。 */
+      setBuildJob(item);
+    }
+  }, [buildJobsQuery.data, buildJobId, buildDismissed, refreshAfterBuild]);
 
   const templates = useMemo(() => {
     const list = templatesQuery.data ?? [];
@@ -386,6 +873,16 @@ export function Templates() {
      容器视图，也不会让下面那几处 `=== 'lxc'` 各写一遍（见 ctSystemShown）。 */
   const activeTab: TemplateTab = ctNavOff ? 'qemu' : tab;
 
+  /* 从创建页「去准备模板」过来且落在容器页签时，直接把导入弹窗打开 ——
+     用户那一趟的目的就是准备一张模板，少一次点击。只在首次打开一次。 */
+  const ctImportAutoRef = useRef(false);
+  useEffect(() => {
+    if (ctImportAutoRef.current) return;
+    if (!fromCreate || activeTab !== 'lxc' || !canManageStorage) return;
+    ctImportAutoRef.current = true;
+    setCtImportOpen(true);
+  }, [fromCreate, activeTab, canManageStorage]);
+
   /* 已下线清单：管理员用它做「失效记录清理」。列表接口本身已经带 hidden
      标记，这里单独取一份是为了拿到 PVE 里已经删掉、列表里不再出现的条目。 */
   const visibilityQuery = useQuery({
@@ -513,25 +1010,14 @@ export function Templates() {
     staleTime: 30_000,
   });
 
-  /* 容器同样能转模板（PVE 的 pct template），所以候选里也要有容器。
-     容器关掉时不拉：转出来的「已转模板的容器」在这一页已经没有位置了
-     （容器模板页签被隐去），这个列表纯粹是白跑一趟。 */
-  const lxcQuery = useQuery({
-    queryKey: ['lxc', 'all'],
-    queryFn: () => lxcApi.list(),
-    enabled: convertCandidatesNeeded && !ctNavOff,
-    staleTime: 30_000,
-  });
-
-  /* 转换候选 = 非模板的虚拟机 + 非模板的容器（容器关掉时只有前者）。
-     否则「从现有机器转换」的下拉里还留着容器，转出来的模板却无处可看 ——
-     与页签隐去是同一件事的两半。 */
+  /* 转换候选 = 非模板的虚拟机（qemu）。容器不再走这里：容器模板另走
+     「容器模板」页签的导入 / 新建流程，转换弹窗只保留虚拟机。 */
   const nonTemplates = useMemo(
     () =>
-      [...(vmsQuery.data ?? []), ...(ctNavOff ? [] : (lxcQuery.data ?? []))].filter(
-        (v) => !v.template,
+      (vmsQuery.data ?? []).filter(
+        (v) => !v.template && (v.type ?? 'qemu') === 'qemu',
       ),
-    [vmsQuery.data, lxcQuery.data, ctNavOff],
+    [vmsQuery.data],
   );
 
   const invalidate = () => {
@@ -539,6 +1025,97 @@ export function Templates() {
     void queryClient.invalidateQueries({ queryKey: ['lxc'] });
     void queryClient.invalidateQueries({ queryKey: ['templates'] });
     void queryClient.invalidateQueries({ queryKey: ['cluster'] });
+  };
+
+  /* ---- 模板改名 ------------------------------------------------------------
+     模板名就是 guest 的 name（虚拟机）/ hostname（容器），改法与列表页一致：
+     先按 DNS 名称规则在前端挡住并给出可照改的示例，再走 config 接口只提交
+     名字这一个字段（增量语义，不会动其它配置）。虚拟机改名后端还会同步受管
+     主机名，所以得一起作废 SSH 安全 / 端口进程 / 安全基线 / 登录审计查询。 */
+  const openRename = useCallback((tpl: TemplateItem) => {
+    setRenameTarget(tpl);
+    setRenameDraft(tpl.name ?? '');
+  }, []);
+
+  const renameNameError = (value: string): string => {
+    const name = value.trim();
+    if (!name || isValidGuestName(name)) return '';
+    const isLxcTpl = renameTarget?.guest_type === 'lxc';
+    return t('guestList.nameInvalidInline', {
+      name,
+      suggestion: suggestGuestName(
+        name,
+        `${isLxcTpl ? 'ct' : 'vm'}-${renameTarget?.vmid ?? ''}`,
+      ),
+    });
+  };
+
+  const saveRename = async () => {
+    const tpl = renameTarget;
+    if (!tpl) return;
+    const name = renameDraft.trim();
+    const isLxcTpl = tpl.guest_type === 'lxc';
+    const fallback = `${isLxcTpl ? 'ct' : 'vm'}-${tpl.vmid}`;
+    if (!name) {
+      toast.warning(
+        t('guestList.nameRequired'),
+        t('guestList.nameRequiredHint', {
+          code: isLxcTpl ? 'CT' : 'VM',
+          vmid: tpl.vmid,
+        }),
+      );
+      return;
+    }
+    if (name.length > 63) {
+      toast.warning(t('guestList.nameTooLong'), t('guestList.nameTooLongHint'));
+      return;
+    }
+    if (!isValidGuestName(name)) {
+      const suggestion = suggestGuestName(name, fallback);
+      toast.warning(
+        t('guestList.nameInvalid'),
+        t('guestList.nameInvalidHint', { name, suggestion }),
+      );
+      setRenameDraft(suggestion);
+      return;
+    }
+    if (name === (tpl.name ?? '')) {
+      setRenameTarget(null);
+      return;
+    }
+    setRenameBusy(true);
+    try {
+      await runner.run(
+        guestsApi.rename(
+          {
+            node: tpl.node,
+            vmid: tpl.vmid,
+            type: tpl.guest_type,
+            connection_id: tpl.connection_id,
+          },
+          name,
+        ),
+        {
+          title: t('templates.renameTask', { name }),
+          node: tpl.node,
+          invalidate: [
+            ['vms'],
+            ['lxc'],
+            ['templates'],
+            ['cluster'],
+            ...(isLxcTpl
+              ? []
+              : [['ssh'], ['ports'], ['baseline'], ['host-audit']]),
+          ],
+        },
+      );
+      setRenameTarget(null);
+      invalidate();
+    } catch {
+      /* toast 已提示 */
+    } finally {
+      setRenameBusy(false);
+    }
   };
 
   /* ---- 快速部署默认镜像：整份替换 ------------------------------------------
@@ -962,6 +1539,15 @@ export function Templates() {
                 </Button>
               </span>
             ) : null}
+            {canManageStorage ? (
+              <IconButton
+                label={t('templates.ctDeleteAria', { name: tpl.name })}
+                variant="danger"
+                onClick={() => setCtDeleteTarget(tpl)}
+              >
+                <IconTrash size={15} />
+              </IconButton>
+            ) : null}
           </span>
         ),
       },
@@ -969,6 +1555,7 @@ export function Templates() {
     [
       canCreateCt,
       canManage,
+      canManageStorage,
       featuredBusy,
       isCtFeatured,
       t,
@@ -989,6 +1576,17 @@ export function Templates() {
             <span className="fw-600">
               {tpl.name || `${activeTab === 'lxc' ? 'CT' : 'VM'} ${tpl.vmid}`}
             </span>
+            {canManage ? (
+              <IconButton
+                label={t('templates.renameAria', {
+                  name: tpl.name || tpl.vmid,
+                })}
+                className="tpl-rename-inline"
+                onClick={() => openRename(tpl)}
+              >
+                <IconEdit size={13} />
+              </IconButton>
+            ) : null}
             {tpl.hidden ? (
               <Badge
                 variant="warning"
@@ -1179,6 +1777,7 @@ export function Templates() {
       toggleFeatured,
       toggleVmOffline,
       visibilityBusy,
+      openRename,
     ],
   );
 
@@ -1202,32 +1801,73 @@ export function Templates() {
         <>
           <Button
             variant="secondary"
+            icon={<IconCloud size={15} />}
+            onClick={() => setGuideOpen(true)}
+            title={t('templates.guideHint')}
+          >
+            {t('templates.guideOpen')}
+          </Button>
+          <Button
+            variant="secondary"
             icon={<IconRefresh size={15} />}
             onClick={() => void templatesQuery.refetch()}
             loading={templatesQuery.isFetching && !templatesQuery.isLoading}
           >
             {t('templates.refresh')}
           </Button>
+          {/* 制作记录统一收进一个按钮：历史作业不再一个个平铺在页头和面板里。
+              有作业在跑时按钮带数量提示，点开即可查看进度 / 历史。 */}
+          {canManage && buildJobs.length > 0 ? (
+            <Button
+              variant="secondary"
+              icon={<IconClock size={15} />}
+              onClick={() => setBuildHistoryOpen(true)}
+            >
+              {buildRunningCount > 0
+                ? t('templates.autoBuildHistoryRunning', {
+                    count: buildJobs.length,
+                    running: buildRunningCount,
+                  })
+                : t('templates.autoBuildHistory')}
+            </Button>
+          ) : null}
           {canManage ? (
             <>
-              {/* 「从现有机器转换」必须常驻在页头。以前它只出现在列表为空的
-                  空状态里，于是模板库一旦有东西，用户就再也找不到这个入口了。 */}
-              <Button
-                variant="secondary"
-                icon={<IconVm size={15} />}
-                onClick={() => setConvertOpen(true)}
-                title={t('templates.convertDesc')}
-              >
-                {t('templates.convertFromVm')}
-              </Button>
-              <Button
-                variant="primary"
-                icon={<IconPlus size={15} />}
-                onClick={() => setWizardOpen(true)}
-              >
-                {t('templates.create')}
-              </Button>
+              {/* 虚拟机相关入口只在虚拟机模板页签出现：切换到容器模板页签时
+                  只保留「导入容器模板」，避免把虚拟机转换 / 创建混进容器视图。 */}
+              {activeTab === 'qemu' ? (
+                <>
+                  {/* 「从现有机器转换」必须常驻在页头。以前它只出现在列表为空的
+                      空状态里，于是模板库一旦有东西，用户就再也找不到这个入口了。 */}
+                  <Button
+                    variant="secondary"
+                    icon={<IconVm size={15} />}
+                    onClick={() => setConvertOpen(true)}
+                    title={t('templates.convertDesc')}
+                  >
+                    {t('templates.convertFromVm')}
+                  </Button>
+                  <Button
+                    variant="primary"
+                    icon={<IconPlus size={15} />}
+                    onClick={() => setWizardOpen(true)}
+                  >
+                    {t('templates.create')}
+                  </Button>
+                </>
+              ) : null}
             </>
+          ) : null}
+          {/* 容器模板导入：只往存储写 vztmpl 文件，权限按 storage.manage 判 */}
+          {activeTab === 'lxc' && canManageStorage ? (
+            <Button
+              variant="primary"
+              icon={<IconUpload size={15} />}
+              onClick={() => setCtImportOpen(true)}
+              title={t('templates.ctImportHint')}
+            >
+              {t('templates.ctImport')}
+            </Button>
           ) : null}
         </>
       }
@@ -1248,59 +1888,88 @@ export function Templates() {
         </Notice>
       ) : null}
 
-      {/* ---- 最佳实践说明 ---- */}
-      <CollapsibleCard
-        title={t('templates.bestPractice')}
-        icon={<IconCloud size={16} />}
-      >
-        <ul>
-          <li>
-            <strong>{t('templates.bpImage')}</strong>
-            {t('templates.bpColon')}
-            {t('templates.bpImageBody')}
-          </li>
-          <li>
-            <strong>{t('templates.bpBus')}</strong>
-            {t('templates.bpColon')}
-            {t('templates.bpBusBody')}
-          </li>
-          <li>
-            <strong>{t('templates.bpFirmware')}</strong>
-            {t('templates.bpColon')}
-            {t('templates.bpFirmwareBody')}
-          </li>
-          <li>
-            <strong>{t('templates.bpCiDriver')}</strong>
-            {t('templates.bpColon')}
-            {t('templates.bpCiDriverBody')}
-          </li>
-          <li>
-            <strong>{t('templates.bpDefaultUser')}</strong>
-            {t('templates.bpColon')}
-            {t('templates.bpDefaultUserBody')}
-          </li>
-          <li>
-            <strong>{t('templates.bpNetwork')}</strong>
-            {t('templates.bpColon')}
-            {t('templates.bpNetworkBody')}
-          </li>
-          <li>
-            <strong>{t('templates.bpMemory')}</strong>
-            {t('templates.bpColon')}
-            {t('templates.bpMemoryBody')}
-          </li>
-          <li>
-            <strong>{t('templates.bpCleanup')}</strong>
-            {t('templates.bpColon')}
-            {t('templates.bpCleanupBody')}
-          </li>
-          <li>
-            <strong>{t('templates.bpTags')}</strong>
-            {t('templates.bpColon')}
-            {t('templates.bpTagsBody')}
-          </li>
-        </ul>
-      </CollapsibleCard>
+      {/* ---- 自动制作模板进度弹窗（与「导入容器模板」同一套弹窗交互） ---- */}
+      <TemplateBuildDialog
+        job={buildJob}
+        stopBusy={buildStopBusy}
+        onOpenHistory={() => setBuildHistoryOpen(true)}
+        onStop={() => {
+          if (buildJob) setBuildStopTarget(buildJob);
+        }}
+        onClose={() => {
+          setBuildDismissed((prev) => {
+            const next = new Set(prev);
+            if (buildJobId) next.add(buildJobId);
+            return next;
+          });
+          setBuildJobId('');
+          setBuildJob(null);
+        }}
+      />
+
+      {/* ---- 模板制作记录（所有作业统一归档在这里） ---- */}
+      <TemplateBuildHistoryModal
+        open={buildHistoryOpen}
+        jobs={buildJobs}
+        activeJobId={buildJob?.id ?? ''}
+        onClose={() => setBuildHistoryOpen(false)}
+        onSelect={(id) => {
+          const item = buildJobs.find((j) => j.id === id);
+          setBuildDismissed((prev) => {
+            const next = new Set(prev);
+            next.delete(id);
+            return next;
+          });
+          setBuildJobId(id);
+          setBuildJob((prev) => (prev?.id === id ? prev : item ? { ...item } : null));
+          setBuildHistoryOpen(false);
+        }}
+        onStop={(job) => {
+          setBuildHistoryOpen(false);
+          setBuildStopTarget(job);
+        }}
+      />
+
+      {/* ---- 停止制作确认 ---- */}
+      <ConfirmDialog
+        open={Boolean(buildStopTarget)}
+        onCancel={() => {
+          if (!buildStopBusy) setBuildStopTarget(null);
+        }}
+        onConfirm={async () => {
+          if (!buildStopTarget) return;
+          setBuildStopBusy(true);
+          try {
+            await templatesApi.cancelAutoBuild(buildStopTarget.id);
+            toast.success(
+              t('templates.autoBuildStopRequested'),
+              t('templates.autoBuildStopRequestedDesc'),
+            );
+            setBuildStopTarget(null);
+            void queryClient.invalidateQueries({ queryKey: ['templates', 'auto-build-jobs'] });
+            if (buildJobId) {
+              void queryClient.invalidateQueries({
+                queryKey: ['templates', 'auto-build-job', buildJobId],
+              });
+            }
+          } catch (err) {
+            toast.error(t('templates.autoBuildStopFailed'), errorMessage(err));
+          } finally {
+            setBuildStopBusy(false);
+          }
+        }}
+        title={t('templates.autoBuildStopTitle')}
+        confirmVariant="warning"
+        confirmText={t('templates.autoBuildStopConfirm')}
+        loading={buildStopBusy}
+        message={
+          <Notice tone="warning">
+            {t('templates.autoBuildStopBody', {
+              name: buildStopTarget?.name ?? '',
+            })}
+          </Notice>
+        }
+      />
 
       {/* ---- 工具栏：类型页签 + 按系统筛选 + 默认镜像 + 搜索 + 展示方式 ----
           原先「VM / 容器」与「按系统」是两条独立白条，页面顶上并排出现两块
@@ -1554,7 +2223,17 @@ export function Templates() {
             }
             icon={<IconTemplate size={30} />}
             action={
-              canManage && !search ? (
+              !search && activeTab === 'lxc' && canManageStorage ? (
+                <div className="flex gap-8 flex-wrap">
+                  <Button
+                    variant="primary"
+                    icon={<IconUpload size={15} />}
+                    onClick={() => setCtImportOpen(true)}
+                  >
+                    {t('templates.ctImport')}
+                  </Button>
+                </div>
+              ) : canManage && !search ? (
                 <div className="flex gap-8">
                   <Button
                     variant="primary"
@@ -1588,6 +2267,17 @@ export function Templates() {
                 <span className="fs-xs text-muted">
                   {t('templates.ctSystemHint')}
                 </span>
+                {canManageStorage ? (
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    icon={<IconUpload size={14} />}
+                    onClick={() => setCtImportOpen(true)}
+                    title={t('templates.ctImportHint')}
+                  >
+                    {t('templates.ctImport')}
+                  </Button>
+                ) : null}
               </div>
               {view === 'cards' ? (
                 <div className="os-groups">
@@ -1610,6 +2300,9 @@ export function Templates() {
                                 family={group.family}
                                 canCreate={canCreateCt}
                                 onCreate={() => goCreateCt(tpl)}
+                                canDelete={canManageStorage}
+                                onDelete={() => setCtDeleteTarget(tpl)}
+                                highlight={recentCtKey === ctKeyOf(tpl)}
                                 featured={isCtFeatured(tpl)}
                                 featuredBusy={featuredBusy}
                                 onToggleFeatured={
@@ -1644,6 +2337,7 @@ export function Templates() {
                   rows={ctListRows}
                   rowKey={(tpl) => `${tpl.connection_id}/${tpl.node}/${tpl.volid}`}
                   caption={t('templates.ctSystemCaption')}
+                  isRowSelected={(tpl) => recentCtKey === ctKeyOf(tpl)}
                 />
               )}
             </section>
@@ -1689,6 +2383,9 @@ export function Templates() {
                                       ? `/lxc/${tpl.node}/${tpl.vmid}`
                                       : `/vms/${tpl.node}/${tpl.vmid}`,
                                   )
+                                }
+                                onRename={
+                                  canManage ? () => openRename(tpl) : undefined
                                 }
                                 featured={
                                   activeTab === 'qemu' &&
@@ -1747,6 +2444,28 @@ export function Templates() {
         candidates={nonTemplates}
         busy={busy}
         onConvert={convertToTemplate}
+        preset={wizardPreset}
+        onPresetConsumed={consumeWizardPreset}
+        onAutoBuild={(job) => {
+          setBuildDismissed((prev) => {
+            const next = new Set(prev);
+            next.delete(job.id);
+            return next;
+          });
+          setBuildJob(job);
+          setBuildJobId(job.id);
+        }}
+      />
+
+      {/* ---- 最佳实践与官方镜像地址（弹窗） ---- */}
+      <CloudGuideModal
+        open={guideOpen}
+        onClose={() => setGuideOpen(false)}
+        canUseDownload={canManage && canManageStorage}
+        onUseDownload={(entry, source) => {
+          setGuideOpen(false);
+          openWizardWithPreset(entry, source);
+        }}
       />
 
       {/* ---- 从现有 VM 转换 ---- */}
@@ -1770,6 +2489,84 @@ export function Templates() {
           onSubmit={convertToTemplate}
         />
       </Modal>
+
+      {/* ---- 导入容器模板 ---- */}
+      <CtImportDialog
+        open={ctImportOpen}
+        onClose={() => setCtImportOpen(false)}
+        initialConnection={fromCreateTarget.connection}
+        initialNode={fromCreateTarget.node}
+        existing={vztmplQuery.data ?? []}
+        canCreateCt={canCreateCt}
+        onImported={(result) => {
+          setTab('lxc');
+          setRecentCtKey(
+            `${result.connection_id ?? ''}/${result.node}/${result.volid}`,
+          );
+          setSearch('');
+          setFamilyFilter('all');
+          setOfflineOnly(false);
+          /* 乐观插入：卡片在导入成功的一瞬间就出现，不等 fresh 扫描 */
+          const key = [
+            'templates',
+            'vztmpl',
+            canManage ? 'withHidden' : 'visible',
+          ];
+          queryClient.setQueryData<CtSystemTemplate[]>(key, (prev) => {
+            const list = prev ?? [];
+            const exists = list.some(
+              (item) =>
+                item.volid === result.volid &&
+                item.node === result.node &&
+                (item.connection_id ?? '') === (result.connection_id ?? ''),
+            );
+            if (exists) return list;
+            const row: CtSystemTemplate = {
+              node: result.node,
+              storage: result.storage,
+              volid: result.volid,
+              name: result.name,
+              shared: false,
+              connection_id: result.connection_id,
+              hidden: false,
+            };
+            return [row, ...list];
+          });
+          void refreshCtTemplates(result);
+        }}
+        onCreate={(result) => {
+          setCtImportOpen(false);
+          goCreateCt({
+            volid: result.volid,
+            node: result.node,
+            connection_id: result.connection_id,
+          } as CtSystemTemplate);
+        }}
+        onReturnCreate={
+          fromCreate ? (result) => {
+            setCtImportOpen(false);
+            returnToCreateWith(result);
+          } : undefined
+        }
+      />
+
+      {/* ---- 删除容器系统模板（vztmpl 文件） ---- */}
+      <ConfirmDialog
+        open={Boolean(ctDeleteTarget)}
+        onCancel={() => {
+          if (!ctDeleteBusy) setCtDeleteTarget(null);
+        }}
+        onConfirm={confirmDeleteCt}
+        title={t('templates.ctDeleteTitle')}
+        danger
+        confirmText={t('common.delete')}
+        loading={ctDeleteBusy}
+        requireText={ctDeleteTarget?.name}
+        message={t('templates.ctDeleteBody', {
+          name: ctDeleteTarget?.name ?? '',
+          volid: ctDeleteTarget?.volid ?? '',
+        })}
+      />
 
       {/* ---- 克隆 ---- */}
       <CloneTemplateDialog
@@ -1863,6 +2660,72 @@ export function Templates() {
           </>
         }
       />
+
+      {/* ---- 改名 ----
+          和列表页同一套：模板名 = guest 的 name / hostname，按 DNS 名称规则
+          先在前端挡住并给可照改的示例；只提交这一个字段。 */}
+      <Modal
+        open={Boolean(renameTarget)}
+        onClose={() => {
+          if (!renameBusy) setRenameTarget(null);
+        }}
+        title={t('templates.renameTitle')}
+        description={
+          renameTarget
+            ? `${renameTarget.guest_type === 'lxc' ? 'CT' : 'VM'} ${renameTarget.vmid} · ${renameTarget.node}`
+            : undefined
+        }
+        size="sm"
+        closeOnEsc={!renameBusy}
+        closeOnOverlay={!renameBusy}
+        footer={
+          <>
+            <Button
+              variant="secondary"
+              onClick={() => setRenameTarget(null)}
+              disabled={renameBusy}
+            >
+              {t('common.cancel')}
+            </Button>
+            <Button
+              variant="primary"
+              onClick={() => void saveRename()}
+              loading={renameBusy}
+            >
+              {t('common.save')}
+            </Button>
+          </>
+        }
+      >
+        <Input
+          label={
+            renameTarget?.guest_type === 'lxc'
+              ? t('guestList.hostname')
+              : t('guestList.name')
+          }
+          value={renameDraft}
+          onChange={(e) => setRenameDraft(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter' && !renameBusy) void saveRename();
+          }}
+          placeholder={`${renameTarget?.guest_type === 'lxc' ? 'CT' : 'VM'} ${
+            renameTarget?.vmid ?? ''
+          }`}
+          maxLength={63}
+          autoFocus
+          disabled={renameBusy}
+          error={renameNameError(renameDraft)}
+          hint={
+            renameTarget?.guest_type === 'lxc'
+              ? t('guestList.renameCtHint', {
+                  name: renameTarget?.name || t('guestList.unset'),
+                })
+              : t('guestList.renameVmHint', {
+                  name: renameTarget?.name || t('guestList.unset'),
+                })
+          }
+        />
+      </Modal>
     </PageShell>
   );
 }
@@ -1936,6 +2799,9 @@ function CtSystemTemplateCard({
   family,
   canCreate,
   onCreate,
+  canDelete = false,
+  onDelete,
+  highlight = false,
   featured = false,
   featuredBusy = false,
   onToggleFeatured,
@@ -1948,6 +2814,11 @@ function CtSystemTemplateCard({
   family: OsFamily;
   canCreate: boolean;
   onCreate: () => void;
+  /** 删除 vztmpl 文件需要 storage.manage */
+  canDelete?: boolean;
+  onDelete?: () => void;
+  /** 刚导入成功：短暂高亮，便于确认新文件已经出现 */
+  highlight?: boolean;
   /** 是否已勾选为容器快速部署默认镜像 */
   featured?: boolean;
   featuredBusy?: boolean;
@@ -1961,7 +2832,10 @@ function CtSystemTemplateCard({
 }) {
   const t = useT();
   return (
-    <article className="tpl-card" data-os={family.key}>
+    <article
+      className={`tpl-card${highlight ? ' is-recent' : ''}`}
+      data-os={family.key}
+    >
       <div className="tpl-card-head">
         <span className="tpl-os-mark">
           <OsLogo family={family} />
@@ -2039,22 +2913,33 @@ function CtSystemTemplateCard({
             {t('templates.ctCreate')}
           </Button>
         )}
-        {onToggleOffline ? (
+        {onToggleOffline || (canDelete && onDelete) ? (
           <div className="tpl-card-danger">
             {/* 未下线 = 中性灰片（常规动作），已下线 = 琥珀底实心片
                 （异常状态要抢眼，和名称旁的「已下线」徽标同色） */}
-            <IconButton
-              label={
-                offline
-                  ? t('templates.onlineAction')
-                  : t('templates.offlineAction')
-              }
-              variant={offline ? 'warning' : 'secondary'}
-              disabled={offlineBusy}
-              onClick={onToggleOffline}
-            >
-              {offline ? <IconEyeOff size={15} /> : <IconEye size={15} />}
-            </IconButton>
+            {onToggleOffline ? (
+              <IconButton
+                label={
+                  offline
+                    ? t('templates.onlineAction')
+                    : t('templates.offlineAction')
+                }
+                variant={offline ? 'warning' : 'secondary'}
+                disabled={offlineBusy}
+                onClick={onToggleOffline}
+              >
+                {offline ? <IconEyeOff size={15} /> : <IconEye size={15} />}
+              </IconButton>
+            ) : null}
+            {canDelete && onDelete ? (
+              <IconButton
+                label={t('templates.ctDeleteAria', { name: template.name })}
+                variant="danger"
+                onClick={onDelete}
+              >
+                <IconTrash size={15} />
+              </IconButton>
+            ) : null}
           </div>
         ) : null}
       </div>
@@ -2117,6 +3002,7 @@ function TemplateCard({
   offline = false,
   offlineBusy = false,
   onToggleOffline,
+  onRename,
 }: {
   template: TemplateItem;
   /** 分组时算好的家族：卡片头像、家族色条都用它 */
@@ -2126,6 +3012,8 @@ function TemplateCard({
   onClone: () => void;
   onDelete: () => void;
   onOpen: () => void;
+  /** 不传 = 不显示改名按钮（无管理权限） */
+  onRename?: () => void;
   /** 是否已勾选为快速部署默认镜像 */
   featured?: boolean;
   featuredBusy?: boolean;
@@ -2156,9 +3044,24 @@ function TemplateCard({
           <OsLogo family={family} />
         </span>
         <div className="tpl-card-id">
-          <span className="tpl-card-name" title={template.name}>
-            {template.name || `VM ${template.vmid}`}
-          </span>
+          {/* 名称与改名按钮单独包一行：tpl-card-id 是纵向布局，按钮直接放进去
+              会掉到第二行，看起来像在修饰下面的元信息而不是名字。 */}
+          <div className="tpl-card-name-row">
+            <span className="tpl-card-name" title={template.name}>
+              {template.name || `VM ${template.vmid}`}
+            </span>
+            {onRename ? (
+              <IconButton
+                label={t('templates.renameAria', {
+                  name: template.name || template.vmid,
+                })}
+                className="tpl-card-rename"
+                onClick={onRename}
+              >
+                <IconEdit size={13} />
+              </IconButton>
+            ) : null}
+          </div>
           <span className="tpl-card-meta" title={metaText}>
             {metaText}
           </span>
@@ -2267,21 +3170,1661 @@ function TemplateCard({
   );
 }
 
-/* ---------------------------------------------------------------------------
-   从现有虚拟机 / 容器转换表单
-   --------------------------------------------------------------------------- */
+/**
+ * 导入容器模板（vztmpl 文件）弹窗。
+ *
+ * 容器模板跟「创建模板向导」是两个东西：向导做的是虚拟机云镜像（下载 → 建机 →
+ * 装 Guest Agent → 云模板初始化 → 转模板），而这边只是把一个现成的 tar 压缩包
+ * 传进存储的 vztmpl 目录（或让 PVE 从链接 / 官方目录下载），做完即可在新建
+ * 容器时选到。所以它是独立的小弹窗，不复用向导。
+ */
+function CtImportDialog({
+  open,
+  onClose,
+  initialConnection,
+  initialNode,
+  existing,
+  canCreateCt,
+  onImported,
+  onCreate,
+  onReturnCreate,
+}: {
+  open: boolean;
+  onClose: () => void;
+  /** 从创建页带过来的连接 / 节点：弹窗一打开就落在这里 */
+  initialConnection?: string;
+  initialNode?: string;
+  /** 当前已知的 vztmpl 列表：用来判断同名冲突 */
+  existing: CtSystemTemplate[];
+  canCreateCt: boolean;
+  onImported: (result: CtImportResult) => void;
+  onCreate: (result: CtImportResult) => void;
+  /** 从创建页过来时：导入成功后可带着新模板直接回去 */
+  onReturnCreate?: (result: CtImportResult) => void;
+}) {
+  const t = useT();
+  const toast = useToast();
+  const navigate = useNavigate();
+  const queryClient = useQueryClient();
+  /* 手动刷新目录（带 fresh=true 强制后端重拉上游索引）时的本地忙碌标记 */
+  const [distroReloading, setDistroReloading] = useState(false);
+  const [targetConn, setTargetConn] = useState('');
+  const [node, setNode] = useState('');
+  const [storage, setStorage] = useState('');
+  const [source, setSource] = useState<
+    'upload' | 'url' | 'catalog' | 'distro'
+  >('distro');
+  const [file, setFile] = useState<File | null>(null);
+  const [dragover, setDragover] = useState(false);
+  const [fileError, setFileError] = useState('');
+  const [progress, setProgress] = useState(0);
+  const [url, setUrl] = useState('');
+  const [urlName, setUrlName] = useState('');
+  const [checksum, setChecksum] = useState('');
+  const [checksumAlgo, setChecksumAlgo] = useState('');
+  const [urlError, setUrlError] = useState('');
+  const [phase, setPhase] = useState<'idle' | 'working' | 'done' | 'error'>('idle');
+  const [statusText, setStatusText] = useState('');
+  const [error, setError] = useState('');
+  const [errorIsTimeout, setErrorIsTimeout] = useState(false);
+  const [errorHint, setErrorHint] = useState('');
+  const [result, setResult] = useState<CtImportResult | null>(null);
+  const [resultRenamedFrom, setResultRenamedFrom] = useState('');
+  const [resultSize, setResultSize] = useState(0);
+  const [elapsed, setElapsed] = useState(0);
+  const [stage, setStage] = useState<
+    'idle' | 'submit' | 'upload' | 'download' | 'wait' | 'verify' | 'ready' | 'error'
+  >('idle');
+  const [taskLog, setTaskLog] = useState('');
+  const [conflictName, setConflictName] = useState('');
+  const [catalogSearch, setCatalogSearch] = useState('');
+  const [distroSearch, setDistroSearch] = useState('');
+  const [distroOs, setDistroOs] = useState('');
+  const [distroDefaultOnly, setDistroDefaultOnly] = useState(true);
+  /* 目录里的「当前选中项」：点行选中，底部主按钮一次导入 */
+  const [pickedDistro, setPickedDistro] = useState('');
+  const [pickedCatalog, setPickedCatalog] = useState('');
+  const fileRef = useRef<HTMLInputElement>(null);
+  /* 冲突确认后要重放的那次导入（上传 / 链接下载 / 官方目录共用），
+     避免这里再各自拼一套参数（官方目录根本没有 url 输入框） */
+  const overwriteRunRef = useRef<(() => void) | null>(null);
+  /* 失败后「重试导入」用：记录上一次真正发起的那次导入（含覆盖确认后的参数） */
+  const retryActionRef = useRef<(() => void) | null>(null);
+  /* 弹窗每次打开重置一次；关闭时的清理在 onClose 调用方做，这里只处理 open 变 true */
+  const wasOpenRef = useRef(false);
+  useEffect(() => {
+    if (open && !wasOpenRef.current) {
+      setTargetConn(initialConnection ?? '');
+      setNode(initialNode ?? '');
+      setStorage('');
+      setSource('distro');
+      setFile(null);
+      setFileError('');
+      setProgress(0);
+      setUrl('');
+      setUrlName('');
+      setChecksum('');
+      setChecksumAlgo('');
+      setUrlError('');
+      setPhase('idle');
+      setStatusText('');
+      setError('');
+      setErrorIsTimeout(false);
+      setErrorHint('');
+      setResult(null);
+      setResultRenamedFrom('');
+      setResultSize(0);
+      setElapsed(0);
+      setStage('idle');
+      setTaskLog('');
+      setConflictName('');
+      retryActionRef.current = null;
+      setCatalogSearch('');
+      setDistroSearch('');
+      setDistroOs('');
+      setDistroDefaultOnly(true);
+      setPickedDistro('');
+      setPickedCatalog('');
+      overwriteRunRef.current = null;
+    }
+    wasOpenRef.current = open;
+  }, [open, initialConnection, initialNode]);
+
+  /* 计时器：进行中每 4 秒刷新一次「已用时」，让长任务有活着的感觉 */
+  useEffect(() => {
+    if (phase !== 'working') return;
+    const startedAt = Date.now();
+    setElapsed(0);
+    const timer = window.setInterval(() => {
+      setElapsed(Math.floor((Date.now() - startedAt) / 1000));
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [phase]);
+
+  const connectionsQuery = useQuery({
+    queryKey: ['connections'],
+    queryFn: connectionsApi.list,
+    enabled: open,
+    staleTime: 60_000,
+    retry: false,
+  });
+
+  /* 默认落在顶栏作用域 / 生效连接 / 第一条（与创建向导同一套规则） */
+  useEffect(() => {
+    if (!open) return;
+    const list = connectionsQuery.data ?? [];
+    if (!list.length) return;
+    if (targetConn && list.some((c) => c.id === targetConn)) return;
+    const pick =
+      list.find((c) => c.id === getGlobalScope()) ??
+      list.find((c) => c.active) ??
+      list[0];
+    setTargetConn(pick?.id ?? '');
+  }, [open, targetConn, connectionsQuery.data]);
+
+  const nodesQuery = useQuery({
+    queryKey: ['nodes', targetConn],
+    queryFn: () => nodesApi.list(targetConn),
+    enabled: open && Boolean(targetConn),
+    staleTime: 60_000,
+    retry: false,
+  });
+
+  /* 节点列表回来后默认选一个：只有从创建页带过来的节点有效时才保留 */
+  useEffect(() => {
+    if (!open || !targetConn) return;
+    const list = nodesQuery.data ?? [];
+    if (!list.length) return;
+    if (node && list.some((n) => n.node === node)) return;
+    const online = list.find((n) => n.status === 'online') ?? list[0];
+    setNode(online?.node ?? '');
+  }, [open, targetConn, node, nodesQuery.data]);
+
+  const storagesQuery = useNodeStorages(node, targetConn, open && Boolean(node));
+
+  /* 只列内容含 vztmpl 且 active 的存储，并带上剩余空间 */
+  const vzStorages = useMemo(
+    () =>
+      (storagesQuery.data ?? []).filter(
+        (item) =>
+          item.active &&
+          item.content.split(/[,;]/).some((part) => part.trim() === 'vztmpl'),
+      ),
+    [storagesQuery.data],
+  );
+  const storageOptions = useMemo(
+    () => [
+      { label: t('templates.ctImportStoragePick'), value: '' },
+      ...vzStorages.map((item) => ({
+        label: t('templates.ctImportStorageAvail', {
+          storage: item.storage,
+          avail: formatBytes(item.avail, 0),
+        }),
+        value: item.storage,
+      })),
+    ],
+    [vzStorages, t],
+  );
+
+  /* 换节点 / 存储列表变化时若选中的存储不在列表里就重置 */
+  useEffect(() => {
+    if (!open || !node) return;
+    if (storagesQuery.isLoading) return;
+    if (storage && storagesQuery.data.some((s) => s.storage === storage)) {
+      return;
+    }
+    setStorage(vzStorages[0]?.storage ?? '');
+  }, [open, node, storage, storagesQuery.data, storagesQuery.isLoading, vzStorages]);
+
+  const catalogQuery = useQuery({
+    queryKey: ['storages', 'aplinfo', targetConn, node],
+    queryFn: () => storagesApi.aplinfo(node, targetConn),
+    enabled: open && source === 'catalog' && Boolean(node) && Boolean(targetConn),
+    staleTime: 5 * 60_000,
+    retry: false,
+  });
+  const catalogRows = useMemo(() => {
+    const q = catalogSearch.trim().toLowerCase();
+    const list = catalogQuery.data ?? [];
+    if (!q) return list;
+    return list.filter(
+      (item) =>
+        item.template.toLowerCase().includes(q) ||
+        item.os.toLowerCase().includes(q) ||
+        item.version.toLowerCase().includes(q) ||
+        item.section.toLowerCase().includes(q),
+    );
+  }, [catalogQuery.data, catalogSearch]);
+
+  /* 各系统官方模板目录（Linux Containers 官方镜像索引，跨节点共享，不带连接）。
+     与页面级预取共用同一个 query key：进页面时已预热，打开弹窗大多直接命中缓存。
+     点「刷新目录」传 fresh=true 强制后端绕过缓存重拉上游索引。 */
+  const distroQuery = useQuery({
+    queryKey: ['storages', 'ct-catalog'],
+    queryFn: () => storagesApi.ctCatalog(),
+    enabled: open && source === 'distro',
+    staleTime: 10 * 60_000,
+    gcTime: 30 * 60_000,
+    retry: false,
+  });
+  /* 「刷新目录」：强制后端绕过缓存重拉上游索引，并把结果写回共享的查询缓存。
+     普通 refetch 只会拿到后端缓存里的旧结果，用户感受不到「刷新」的意义。 */
+  const reloadDistroCatalog = async () => {
+    if (distroReloading) return;
+    setDistroReloading(true);
+    try {
+      const rows = await storagesApi.ctCatalog(true);
+      queryClient.setQueryData<CtCatalogItem[]>(
+        ['storages', 'ct-catalog'],
+        rows,
+      );
+    } catch (err) {
+      toast.error(t('templates.ctImportFailed'), errorMessage(err));
+    } finally {
+      setDistroReloading(false);
+    }
+  };
+  const distroOsOptions = useMemo(() => {
+    const names = Array.from(
+      new Set((distroQuery.data ?? []).map((item) => item.os).filter(Boolean)),
+    ).sort((a, b) => a.localeCompare(b));
+    return [
+      { label: t('templates.ctImportDistroOsAll'), value: '' },
+      ...names.map((name) => ({ label: name, value: name })),
+    ];
+  }, [distroQuery.data, t]);
+  const distroRows = useMemo(() => {
+    const q = distroSearch.trim().toLowerCase();
+    return (distroQuery.data ?? []).filter((item) => {
+      if (distroDefaultOnly && item.variant !== 'default') return false;
+      if (distroOs && item.os !== distroOs) return false;
+      if (!q) return true;
+      return (
+        item.os.toLowerCase().includes(q) ||
+        item.release.toLowerCase().includes(q) ||
+        item.version_label.toLowerCase().includes(q) ||
+        item.variant.toLowerCase().includes(q) ||
+        item.file.toLowerCase().includes(q)
+      );
+    });
+  }, [distroQuery.data, distroSearch, distroOs, distroDefaultOnly]);
+
+  const targetStorage = storagesQuery.data.find((s) => s.storage === storage);
+  const targetStorageShared = Boolean(targetStorage?.shared);
+
+  /** 现有列表里是否已有同名模板（同连接 + 同存储 + 同节点或共享） */
+  const findConflict = useCallback(
+    (name: string) =>
+      existing.find(
+        (item) =>
+          item.name === name &&
+          item.storage === storage &&
+          ((item.connection_id ?? '') === (targetConn ?? '') ||
+            !item.connection_id) &&
+          (item.shared ||
+            targetStorageShared ||
+            item.node === node),
+      ),
+    [existing, storage, targetConn, node, targetStorageShared],
+  );
+
+  const normalizedUrlName = useMemo(() => {
+    const raw = (urlName || inferUrlFilename(url)).trim();
+    return normalizeVztmplName(raw);
+  }, [url, urlName]);
+
+  const resetErrors = () => {
+    setFileError('');
+    setUrlError('');
+    setError('');
+    setErrorIsTimeout(false);
+    setErrorHint('');
+    setConflictName('');
+  };
+
+  const finishSuccess = (
+    res: CtImportResult,
+    renamedFrom?: string,
+    size?: number,
+  ) => {
+    setResult(res);
+    setResultRenamedFrom(renamedFrom ?? '');
+    setResultSize(size ?? 0);
+    setPhase('done');
+    setStage('ready');
+    setStatusText('');
+    setError('');
+    setErrorIsTimeout(false);
+    setErrorHint('');
+    setConflictName('');
+    onImported(res);
+    toast.success(
+      t('templates.ctImportSuccess'),
+      t('templates.ctImportSuccessDesc', { name: res.name, storage: res.storage }),
+    );
+    if (renamedFrom && renamedFrom !== res.name) {
+      toast.info(
+        t('templates.ctImportRenamed'),
+        t('templates.ctImportRenamedDesc', { name: res.name }),
+      );
+    }
+  };
+
+  /** 任务状态里的最后一条日志（失败时告诉用户 PVE 说了什么） */
+  const lastLogLine = (task: unknown): string => {
+    const log = (task as { log?: Array<{ t?: string }> } | null)?.log;
+    if (!Array.isArray(log) || !log.length) return '';
+    for (let i = log.length - 1; i >= 0; i -= 1) {
+      const text = String(log[i]?.t ?? '').trim();
+      if (text) return text.slice(0, 300);
+    }
+    return '';
+  };
+
+  /** 等 PVE 任务结束；超时/失联与任务失败分开报，界面给不同引导 */
+  const waitTask = async (upid: string) => {
+    try {
+      const task = await waitForTask(upid, node, {
+        connectionId: targetConn || undefined,
+        interval: 1_500,
+        timeout: 20 * 60_000,
+      });
+      const outcome = classifyTaskExit(task.status, task.exitstatus);
+      if (outcome !== 'ok' && outcome !== 'warning') {
+        const logLine = lastLogLine(task);
+        if (logLine) setTaskLog(logLine);
+        const err = new Error(task.exitstatus || logLine || t('task.interrupted'));
+        (err as Error & { kind?: string }).kind = 'task-failed';
+        throw err;
+      }
+      return task;
+    } catch (err) {
+      if (err instanceof TaskWaitError) {
+        const wrapped = new Error(
+          err.message ||
+            (err.kind === 'timeout' ? t('templates.ctImportTimeoutHint') : t('common.opFailed')),
+        );
+        (wrapped as Error & { kind?: string }).kind = err.kind;
+        throw wrapped;
+      }
+      throw err;
+    }
+  };
+
+  const failImport = (err: unknown) => {
+    const msg = errorMessage(err);
+    const kind = (err as { kind?: string } | null)?.kind;
+    const timeout = kind === 'timeout';
+    setError(msg);
+    setErrorIsTimeout(timeout);
+    setErrorHint(
+      timeout
+        ? t('templates.ctImportTimeoutHint')
+        : kind === 'missing'
+          ? t('templates.ctImportTimeoutHint')
+          : '',
+    );
+    setPhase('error');
+    setStage('error');
+    setStatusText('');
+    toast.error(t('templates.ctImportFailed'), msg);
+  };
+
+  const doUpload = async (overwrite: boolean) => {
+    if (!file || !targetConn || !node || !storage) return;
+    const finalName = normalizeVztmplName(file.name);
+    const conflict = findConflict(finalName);
+    if (conflict && !overwrite) {
+      overwriteRunRef.current = () => void doUpload(true);
+      setConflictName(finalName);
+      return;
+    }
+    resetErrors();
+    setTaskLog('');
+    retryActionRef.current = () => void doUpload(overwrite);
+    setPhase('working');
+    setProgress(0);
+    setStage('upload');
+    setStatusText(t('templates.ctImportUploading', { name: finalName }));
+    try {
+      const res = await storagesApi.upload(
+        { node, storage, content: 'vztmpl' },
+        /* 文件名先归一化：PVE 会把 + 换成 _，上传后返回的 filename 必须与列表对得上 */
+        file.name === finalName
+          ? file
+          : new File([file], finalName, { type: file.type || 'application/octet-stream' }),
+        (percent) => {
+          setProgress(percent);
+          if (percent >= 100) {
+            setStage('wait');
+            setStatusText(t('templates.ctImportWaiting'));
+          }
+        },
+        targetConn,
+      );
+      if (res.task) {
+        setStage('wait');
+        setStatusText(t('templates.ctImportWaiting'));
+        await waitTask(res.task);
+      }
+      setStage('verify');
+      const savedName = res.filename || finalName;
+      finishSuccess(
+        {
+          name: savedName,
+          volid: `${storage}:vztmpl/${savedName}`,
+          node,
+          storage,
+          connection_id: targetConn,
+        },
+        file.name,
+        file.size,
+      );
+    } catch (err) {
+      failImport(err);
+    }
+  };
+
+  const doDownload = async (
+    params: {
+      url: string;
+      filename: string;
+      checksum?: string;
+      checksum_algorithm?: string;
+      displayName: string;
+      size?: number;
+    },
+    overwrite: boolean,
+  ) => {
+    const finalName = normalizeVztmplName(params.filename);
+    if (!targetConn || !node || !storage) return;
+    const conflict = findConflict(finalName);
+    if (conflict && !overwrite) {
+      overwriteRunRef.current = () => void doDownload(params, true);
+      setConflictName(finalName);
+      return;
+    }
+    resetErrors();
+    setTaskLog('');
+    retryActionRef.current = () => void doDownload(params, overwrite);
+    setPhase('working');
+    setProgress(0);
+    setStage('submit');
+    setStatusText(t('templates.ctImportSubmitting'));
+    try {
+      const res = await storagesApi.downloadUrl(
+        {
+          node,
+          storage,
+          content: 'vztmpl',
+          url: params.url,
+          filename: finalName,
+          checksum: params.checksum || undefined,
+          checksum_algorithm: params.checksum_algorithm || undefined,
+        },
+        targetConn,
+      );
+      if (res.task) {
+        setStage('download');
+        setStatusText(t('templates.ctImportDownloading', { name: finalName }));
+        await waitTask(res.task);
+      }
+      setStage('verify');
+      const savedName = res.filename || finalName;
+      finishSuccess(
+        {
+          name: savedName,
+          volid: res.volid || `${storage}:vztmpl/${savedName}`,
+          node,
+          storage,
+          connection_id: targetConn,
+        },
+        params.displayName,
+        params.size,
+      );
+    } catch (err) {
+      failImport(err);
+    }
+  };
+
+  const pickFile = async (f: File | null | undefined) => {
+    if (!f) return;
+    resetErrors();
+    if (f.size === 0) {
+      setFileError(t('templates.ctImportFileEmpty'));
+      return;
+    }
+    if (!VZTMPL_NAME_RE.test(f.name)) {
+      setFileError(
+        t('templates.ctImportExtRejectedBody', {
+          name: f.name,
+          accept: VZTMPL_ACCEPT,
+        }),
+      );
+      return;
+    }
+    const ok = await hasArchiveMagic(f);
+    if (!ok) {
+      setFileError(t('templates.ctImportNotTarz'));
+      return;
+    }
+    setFile(f);
+    setProgress(0);
+    setConflictName('');
+    setError('');
+  };
+
+  const submit = () => {
+    resetErrors();
+    if (!targetConn || !node || !storage) {
+      setError(t('templates.ctImportRequired'));
+      return;
+    }
+    if (source === 'upload') {
+      if (!file) {
+        setFileError(t('templates.ctImportRequired'));
+        return;
+      }
+      void doUpload(false);
+      return;
+    }
+    if (source === 'url') {
+      const text = url.trim();
+      if (!text) {
+        setUrlError(t('templates.ctImportUrlRequired'));
+        return;
+      }
+      let parsed: URL;
+      try {
+        parsed = new URL(text);
+      } catch {
+        setUrlError(t('templates.ctImportUrlInvalid'));
+        return;
+      }
+      if (!/^https?:$/i.test(parsed.protocol) || !parsed.hostname) {
+        setUrlError(t('templates.ctImportUrlInvalid'));
+        return;
+      }
+      const name = normalizedUrlName;
+      if (!name) {
+        setUrlError(t('templates.ctImportUrlInvalid'));
+        return;
+      }
+      if (!VZTMPL_NAME_RE.test(name)) {
+        setUrlError(t('templates.ctImportUrlExt', { accept: VZTMPL_ACCEPT }));
+        return;
+      }
+      const cs = checksum.trim();
+      const algo = checksumAlgo || (cs ? inferChecksumAlgorithm(cs) : '');
+      void doDownload(
+        {
+          url: text,
+          filename: name,
+          checksum: cs,
+          checksum_algorithm: cs ? algo : undefined,
+          displayName: name,
+        },
+        false,
+      );
+      return;
+    }
+    if (source === 'catalog') {
+      if (!pickedCatalogItem) {
+        setError(t('templates.ctImportPickOne'));
+        return;
+      }
+      importCatalogItem(pickedCatalogItem);
+      return;
+    }
+    if (source === 'distro') {
+      if (!pickedDistroItem) {
+        setError(t('templates.ctImportPickOne'));
+        return;
+      }
+      importDistroItem(pickedDistroItem);
+      return;
+    }
+  };
+
+  const importCatalogItem = (item: AplInfoItem) => {
+    if (!targetConn || !node || !storage) {
+      setError(t('templates.ctImportRequired'));
+      return;
+    }
+    const name = normalizeVztmplName(item.template);
+    if (!name || !VZTMPL_NAME_RE.test(name)) {
+      setFileError(t('templates.ctImportUrlExt', { accept: VZTMPL_ACCEPT }));
+      return;
+    }
+    void doDownload(
+      {
+        url: item.location,
+        filename: name,
+        checksum: item.sha512sum || item.md5sum || undefined,
+        checksum_algorithm: item.sha512sum
+          ? 'sha512'
+          : item.md5sum
+            ? 'md5'
+            : undefined,
+        displayName: name,
+      },
+      false,
+    );
+  };
+
+  const importDistroItem = (item: CtCatalogItem) => {
+    if (!targetConn || !node || !storage) {
+      setError(t('templates.ctImportRequired'));
+      return;
+    }
+    const name = normalizeVztmplName(item.file);
+    if (!name || !VZTMPL_NAME_RE.test(name)) {
+      setFileError(t('templates.ctImportUrlExt', { accept: VZTMPL_ACCEPT }));
+      return;
+    }
+    void doDownload(
+      {
+        url: item.url,
+        filename: name,
+        checksum: item.sha256 || undefined,
+        checksum_algorithm: item.sha256 ? 'sha256' : undefined,
+        displayName: name,
+        size: item.size || 0,
+      },
+      false,
+    );
+  };
+
+  const pickedDistroItem = useMemo(
+    () => (distroQuery.data ?? []).find((item) => item.id === pickedDistro),
+    [distroQuery.data, pickedDistro],
+  );
+  const pickedCatalogItem = useMemo(
+    () => (catalogQuery.data ?? []).find((item) => item.template === pickedCatalog),
+    [catalogQuery.data, pickedCatalog],
+  );
+
+  const working = phase === 'working';
+  const done = phase === 'done' && result !== null;
+  const conflictVisible = Boolean(conflictName) && !working;
+  const handleClose = () => {
+    if (working) return;
+    onClose();
+  };
+
+  const connOptions = useMemo(
+    () =>
+      (connectionsQuery.data ?? []).map((c) => ({
+        label: `${c.name || c.host}${c.active ? t('vmCreate.connCurrentTag') : ''}`,
+        value: c.id,
+      })),
+    [connectionsQuery.data, t],
+  );
+  const nodeOptions = useMemo(
+    () => [
+      { label: t('templates.nodePlaceholder'), value: '' },
+      ...(nodesQuery.data ?? []).map((n) => ({
+        label: `${n.node}${n.status !== 'online' ? t('templates.nodeOffline') : ''}`,
+        value: n.node,
+      })),
+    ],
+    [nodesQuery.data, t],
+  );
+
+  const connLabel =
+    (connectionsQuery.data ?? []).find((c) => c.id === targetConn)?.name ||
+    (connectionsQuery.data ?? []).find((c) => c.id === targetConn)?.host ||
+    '';
+  const targetReady = Boolean(targetConn && node && storage);
+
+  const sourceOptions: Array<{
+    value: 'distro' | 'catalog' | 'url' | 'upload';
+    label: string;
+    desc: string;
+  }> = [
+    {
+      value: 'distro',
+      label: t('templates.ctImportSourceDistro'),
+      desc: t('templates.ctImportSourceDistroDesc'),
+    },
+    {
+      value: 'catalog',
+      label: t('templates.ctImportSourceCatalog'),
+      desc: t('templates.ctImportSourceCatalogDesc'),
+    },
+    {
+      value: 'url',
+      label: t('templates.ctImportSourceUrl'),
+      desc: t('templates.ctImportSourceUrlDesc'),
+    },
+    {
+      value: 'upload',
+      label: t('templates.ctImportSourceUpload'),
+      desc: t('templates.ctImportSourceUploadDesc'),
+    },
+  ];
+
+  const elapsedText = useMemo(() => {
+    const total = Math.max(0, elapsed);
+    const mm = String(Math.floor(total / 60)).padStart(2, '0');
+    const ss = String(total % 60).padStart(2, '0');
+    return `${mm}:${ss}`;
+  }, [elapsed]);
+
+  const workingStageList = useMemo(() => {
+    const isUpload = source === 'upload';
+    const order = isUpload
+      ? (['upload', 'wait', 'verify'] as const)
+      : (['submit', 'download', 'wait', 'verify'] as const);
+    const labels: Record<string, string> = {
+      submit: t('templates.ctImportStageSubmit'),
+      upload: t('templates.ctImportStageUpload'),
+      download: t('templates.ctImportStageDownload'),
+      wait: t('templates.ctImportStageWait'),
+      verify: t('templates.ctImportStageVerify'),
+      ready: t('templates.ctImportStageReady'),
+    };
+    const currentIndex = order.indexOf(stage as never);
+    return order.map((key, idx) => ({
+      key,
+      label: labels[key],
+      state:
+        currentIndex < 0
+          ? stage === 'ready'
+            ? 'done'
+            : 'pending'
+          : idx < currentIndex
+            ? 'done'
+            : idx === currentIndex
+              ? 'active'
+              : 'pending',
+    }));
+  }, [source, stage, t]);
+
+  const resetForAnother = () => {
+    setPhase('idle');
+    setStage('idle');
+    setProgress(0);
+    setStatusText('');
+    setError('');
+    setErrorIsTimeout(false);
+    setErrorHint('');
+    setTaskLog('');
+    setElapsed(0);
+    setResult(null);
+    setResultRenamedFrom('');
+    setResultSize(0);
+    setPickedDistro('');
+    setPickedCatalog('');
+    setFile(null);
+    setUrl('');
+    setUrlName('');
+    setChecksum('');
+    setChecksumAlgo('');
+    setFileError('');
+    setUrlError('');
+    setConflictName('');
+    retryActionRef.current = null;
+  };
+
+  const renderDistroRows = () => (
+    <ul className="ct-imp-list" role="listbox" aria-label={t('templates.ctImportDistroAria')}>
+      {distroRows.map((item) => {
+        const family = distroCatalogFamily(item.os);
+        const selected = pickedDistro === item.id;
+        return (
+          <li key={item.id}>
+            <button
+              type="button"
+              role="option"
+              aria-selected={selected}
+              className={`ct-imp-row${selected ? ' is-selected' : ''}`}
+              disabled={working}
+              onClick={() => {
+                setPickedDistro(item.id);
+                setError('');
+              }}
+              onDoubleClick={() => {
+                if (!working && targetReady) {
+                  setPickedDistro(item.id);
+                  importDistroItem(item);
+                }
+              }}
+              title={item.file}
+            >
+              <span className="ct-imp-row-mark" aria-hidden="true">
+                {family ? <OsLogo family={family} size="table" /> : <IconGlobe size={16} />}
+              </span>
+              <span className="ct-imp-row-main">
+                <span className="ct-imp-row-title">
+                  {item.os}
+                  <span className="ct-imp-row-ver">
+                    {item.version_label || item.release}
+                  </span>
+                  {item.variant !== 'default' ? (
+                    <span className="ct-imp-row-tag">{item.variant}</span>
+                  ) : null}
+                </span>
+                <span className="ct-imp-row-sub mono">{item.file}</span>
+              </span>
+              <span className="ct-imp-row-side">
+                <span className="ct-imp-row-size mono">
+                  {item.size ? formatBytes(item.size, 0) : '—'}
+                </span>
+                <span className={`ct-imp-row-radio${selected ? ' is-on' : ''}`} aria-hidden="true">
+                  {selected ? <IconCheck size={11} /> : null}
+                </span>
+              </span>
+            </button>
+          </li>
+        );
+      })}
+    </ul>
+  );
+
+  const renderCatalogRows = () => (
+    <ul className="ct-imp-list" role="listbox" aria-label={t('templates.ctImportCatalogAria')}>
+      {catalogRows.map((item) => {
+        const selected = pickedCatalog === item.template;
+        const family = distroCatalogFamily(item.os || item.template);
+        return (
+          <li key={item.template}>
+            <button
+              type="button"
+              role="option"
+              aria-selected={selected}
+              className={`ct-imp-row${selected ? ' is-selected' : ''}`}
+              disabled={working}
+              onClick={() => {
+                setPickedCatalog(item.template);
+                setError('');
+              }}
+              onDoubleClick={() => {
+                if (!working && targetReady) {
+                  setPickedCatalog(item.template);
+                  importCatalogItem(item);
+                }
+              }}
+              title={item.template}
+            >
+              <span className="ct-imp-row-mark" aria-hidden="true">
+                {family ? <OsLogo family={family} size="table" /> : <IconTemplate size={16} />}
+              </span>
+              <span className="ct-imp-row-main">
+                <span className="ct-imp-row-title">
+                  {item.os || item.template}
+                  <span className="ct-imp-row-ver">{item.version || '—'}</span>
+                  {item.section ? (
+                    <span className="ct-imp-row-tag">{item.section}</span>
+                  ) : null}
+                </span>
+                <span className="ct-imp-row-sub mono">{item.template}</span>
+              </span>
+              <span className="ct-imp-row-side">
+                <span className="ct-imp-row-size">sha512</span>
+                <span className={`ct-imp-row-radio${selected ? ' is-on' : ''}`} aria-hidden="true">
+                  {selected ? <IconCheck size={11} /> : null}
+                </span>
+              </span>
+            </button>
+          </li>
+        );
+      })}
+    </ul>
+  );
+
+  return (
+    <Modal
+      open={open}
+      onClose={handleClose}
+      title={
+        <span className="ct-imp-title">
+          <span className="ct-imp-title-icon" aria-hidden="true">
+            <IconUpload size={17} />
+          </span>
+          {t('templates.ctImportTitle')}
+        </span>
+      }
+      description={t('templates.ctImportDesc')}
+      size="lg"
+      className="ct-imp-modal"
+      closeOnOverlay={!working}
+      closeOnEsc={!working}
+      hideClose={working}
+      footer={
+        done ? (
+          <div className="ct-imp-footer">
+            <div className="ct-imp-footer-info">
+              <span className="ct-imp-footer-dot is-done" aria-hidden="true" />
+              <span className="ct-imp-footer-text">
+                {t('templates.ctImportResultReady')} · {result?.name}
+              </span>
+            </div>
+            <div className="ct-imp-done-actions">
+              <Button
+                variant="secondary"
+                icon={<IconRefresh size={14} />}
+                onClick={resetForAnother}
+              >
+                {t('templates.ctImportDoneAgain')}
+              </Button>
+              {onReturnCreate ? (
+                <Button
+                  variant="primary"
+                  icon={<IconChevronLeft size={14} />}
+                  onClick={() => onReturnCreate(result)}
+                >
+                  {t('templates.ctImportReturnCreate')}
+                </Button>
+              ) : null}
+              {canCreateCt ? (
+                <Button
+                  variant={onReturnCreate ? 'secondary' : 'primary'}
+                  icon={<IconPlus size={14} />}
+                  onClick={() => onCreate(result)}
+                >
+                  {t('templates.ctImportGoCreate')}
+                </Button>
+              ) : null}
+              <Button variant="secondary" onClick={onClose}>
+                {t('templates.ctImportClose')}
+              </Button>
+            </div>
+          </div>
+        ) : error ? (
+          <div className="ct-imp-footer">
+            <div className="ct-imp-footer-info">
+              <span className="ct-imp-footer-dot is-error" aria-hidden="true" />
+              <span className="ct-imp-footer-text">
+                {t('templates.ctImportFailedTitle')}
+              </span>
+            </div>
+            <div className="ct-imp-footer-actions">
+              <Button variant="secondary" onClick={handleClose}>
+                {t('templates.ctImportClose')}
+              </Button>
+              <Button
+                variant="primary"
+                icon={<IconRefresh size={14} />}
+                onClick={() => {
+                  const retry = retryActionRef.current;
+                  if (retry) retry();
+                }}
+                disabled={working || !retryActionRef.current}
+              >
+                {t('templates.ctImportRetry')}
+              </Button>
+            </div>
+          </div>
+        ) : (
+          <div className="ct-imp-footer">
+            <div className="ct-imp-footer-info">
+              <span
+                className={`ct-imp-footer-dot${targetReady ? ' is-ok' : ''}`}
+                aria-hidden="true"
+              />
+              <span className="ct-imp-footer-text">
+                {targetReady
+                  ? t('templates.ctImportTargetSummary', {
+                      node,
+                      storage,
+                    })
+                  : t('templates.ctImportTargetMissing')}
+              </span>
+            </div>
+            <div className="ct-imp-footer-actions">
+              <Button variant="secondary" onClick={handleClose} disabled={working}>
+                {t('common.cancel')}
+              </Button>
+              <Button
+                variant="primary"
+                icon={<IconUpload size={14} />}
+                onClick={submit}
+                loading={working}
+                disabled={
+                  working ||
+                  !targetConn ||
+                  !node ||
+                  !storage ||
+                  (source === 'distro' && !pickedDistro) ||
+                  (source === 'catalog' && !pickedCatalog) ||
+                  (source === 'upload' && !file) ||
+                  (source === 'url' && !url.trim())
+                }
+              >
+                {working
+                  ? t('templates.ctImportBusy')
+                  : source === 'distro' || source === 'catalog'
+                    ? t('templates.ctImportImportSelected')
+                    : t('templates.ctImportStart')}
+              </Button>
+            </div>
+          </div>
+        )
+      }
+    >
+      <div className="ct-imp-body">
+        {/* 顶部几步提示：让第一次用的人知道「先选存储 → 选来源 → 导入」 */}
+        {!done ? (
+          <ol className="ct-imp-steps">
+            <li className={`ct-imp-step${targetReady ? ' is-done' : ' is-current'}`}>
+              <span className="ct-imp-step-num" aria-hidden="true">
+                {targetReady ? <IconCheck size={11} /> : 1}
+              </span>
+              <span className="ct-imp-step-text">
+                {targetReady
+                  ? t('templates.ctImportTargetReady', {
+                      conn: connLabel || targetConn,
+                      node,
+                      storage,
+                    })
+                  : t('templates.ctImportStepTarget')}
+              </span>
+            </li>
+            <li
+              className={`ct-imp-step${
+                working ? ' is-current' : targetReady ? ' is-current' : ''
+              }`}
+            >
+              <span className="ct-imp-step-num" aria-hidden="true">
+                {working ? <IconCheck size={11} /> : 2}
+              </span>
+              <span className="ct-imp-step-text">
+                {working
+                  ? stage === 'upload'
+                    ? t('templates.ctImportStageUpload')
+                    : t('templates.ctImportStageDownload')
+                  : t('templates.ctImportStepSource')}
+              </span>
+            </li>
+          </ol>
+        ) : null}
+
+        {done && result ? (
+          <div className="ct-imp-success" role="status" aria-live="polite">
+            <div className="ct-imp-success-head">
+              <span className="ct-imp-success-mark" aria-hidden="true">
+                <IconCheck size={22} />
+              </span>
+              <div className="ct-imp-success-text">
+                <div className="ct-imp-success-title">
+                  {t('templates.ctImportDoneTitle', { name: result.name })}
+                </div>
+                <div className="ct-imp-success-sub">
+                  {t('templates.ctImportDoneTag')}
+                </div>
+              </div>
+              <Badge variant="success" size="sm">
+                {t('templates.ctImportDoneBadge')}
+              </Badge>
+            </div>
+            <dl className="ct-imp-success-meta">
+              <div>
+                <dt>{t('templates.ctImportTarget')}</dt>
+                <dd className="mono">
+                  {resultSize
+                    ? t('templates.ctImportDoneMeta', {
+                        node: result.node,
+                        storage: result.storage,
+                        size: formatBytes(resultSize, 0),
+                      })
+                    : t('templates.ctImportTargetSummary', {
+                        node: result.node,
+                        storage: result.storage,
+                      })}
+                </dd>
+              </div>
+              <div>
+                <dt>{t('templates.ctImportStorage')}</dt>
+                <dd className="mono" title={result.volid}>
+                  {result.volid}
+                </dd>
+              </div>
+            </dl>
+            {resultRenamedFrom && resultRenamedFrom !== result.name ? (
+              <Notice tone="info" title={t('templates.ctImportRenamed')}>
+                {t('templates.ctImportRenamedDesc', { name: result.name })}
+              </Notice>
+            ) : null}
+            <div className="ct-imp-success-foot">
+              <IconInfo size={12} aria-hidden="true" />
+              <span>{t('templates.ctImportDoneView')}</span>
+            </div>
+          </div>
+        ) : null}
+
+        {error && !done ? (
+          <section className="ct-imp-error-panel" role="alert">
+            <Notice tone="danger" title={t('templates.ctImportFailedTitle')}>
+              <div className="ct-imp-error-body">
+                <div className="fw-600">{error}</div>
+                {taskLog && taskLog !== error ? (
+                  <div className="ct-imp-error-log mono">{taskLog}</div>
+                ) : null}
+                {errorIsTimeout ? (
+                  <div className="ct-imp-error-timeout">
+                    {t('templates.ctImportTimeoutHint')}
+                  </div>
+                ) : errorHint ? (
+                  <div className="ct-imp-error-hint">{errorHint}</div>
+                ) : null}
+              </div>
+              <div className="ct-imp-error-actions">
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  icon={<IconTasks size={13} />}
+                  onClick={() => {
+                    onClose();
+                    navigate('/tasks');
+                  }}
+                >
+                  {t('templates.ctImportOpenTasks')}
+                </Button>
+              </div>
+            </Notice>
+          </section>
+        ) : null}
+
+        {conflictVisible ? (
+          <Notice
+            tone="warning"
+            title={t('templates.ctImportOverwriteTitle')}
+            action={
+              <Button
+                size="sm"
+                variant="warning"
+                onClick={() => {
+                  const retry = overwriteRunRef.current;
+                  overwriteRunRef.current = null;
+                  setConflictName('');
+                  retry?.();
+                }}
+              >
+                {t('templates.ctImportOverwriteConfirm')}
+              </Button>
+            }
+          >
+            {t('templates.ctImportOverwriteBody', {
+              storage,
+              name: conflictName,
+            })}
+          </Notice>
+        ) : null}
+
+        {working ? (
+          <section className="ct-imp-progress-panel" aria-live="polite">
+            <div className="ct-imp-progress">
+              <div className="ct-imp-progress-head">
+                <span className="ct-imp-progress-label">
+                  {statusText || t('templates.ctImportBusy')}
+                </span>
+                <span className="ct-imp-progress-elapsed mono">
+                  {t('templates.ctImportElapsed', { time: elapsedText })}
+                </span>
+              </div>
+              <ProgressBar
+                value={progress}
+                showValue={source === 'upload'}
+                indeterminate={source !== 'upload' || progress >= 100}
+                height={7}
+                color={progress >= 100 ? 'var(--success)' : 'var(--accent)'}
+              />
+              <ol className="ct-imp-stage-list">
+                {workingStageList.map((item) => (
+                  <li key={item.key} className={`ct-imp-stage is-${item.state}`}>
+                    <span className="ct-imp-stage-dot" aria-hidden="true">
+                      {item.state === 'done' ? (
+                        <IconCheck size={10} />
+                      ) : item.state === 'active' ? (
+                        <span className="ct-imp-stage-spin" />
+                      ) : null}
+                    </span>
+                    <span className="ct-imp-stage-text">{item.label}</span>
+                    <span className="ct-imp-stage-status">
+                      {item.state === 'done'
+                        ? t('templates.ctImportStepStatusDone')
+                        : item.state === 'active'
+                          ? t('templates.ctImportStepStatusActive')
+                          : t('templates.ctImportStepStatusPending')}
+                    </span>
+                  </li>
+                ))}
+              </ol>
+              <div className="ct-imp-hint">
+                <IconInfo size={12} aria-hidden="true" />
+                <span>{t('templates.ctImportSlowHint')}</span>
+              </div>
+            </div>
+            <div className="ct-imp-working-target">
+              <IconStorage size={13} aria-hidden="true" />
+              <span>
+                {t('templates.ctImportTargetSummary', { node, storage })}
+              </span>
+            </div>
+          </section>
+        ) : null}
+
+        {!done && !working ? (
+          <>
+        {/* ---- 01 目标位置：一行三格，紧凑不占地方 ---- */}
+        <section className="ct-imp-sec">
+          <div className="ct-imp-sec-head">
+            <span className="ct-imp-sec-title">{t('templates.ctImportTarget')}</span>
+            <span className="ct-imp-sec-hint">
+              {t('templates.ctImportStorageHint')}
+            </span>
+          </div>
+          <div className="ct-imp-grid">
+            <Select
+              id="ct-imp-conn"
+              label={t('templates.ctImportConn')}
+              value={targetConn}
+              disabled={working}
+              onChange={(e) => {
+                setTargetConn(e.target.value);
+                setNode('');
+                setStorage('');
+                setConflictName('');
+              }}
+              options={
+                connOptions.length
+                  ? connOptions
+                  : [{ label: t('templates.ctImportNoConn'), value: '' }]
+              }
+            />
+            <Select
+              id="ct-imp-node"
+              label={t('templates.ctImportNode')}
+              value={node}
+              disabled={working || !targetConn || nodesQuery.isLoading}
+              onChange={(e) => {
+                setNode(e.target.value);
+                setStorage('');
+                setConflictName('');
+              }}
+              options={nodeOptions}
+            />
+            <Select
+              id="ct-imp-storage"
+              label={t('templates.ctImportStorage')}
+              required
+              value={storage}
+              disabled={working || !node || storagesQuery.isLoading}
+              onChange={(e) => {
+                setStorage(e.target.value);
+                setConflictName('');
+              }}
+              options={storageOptions}
+              hint={
+                storagesQuery.isLoading
+                  ? t('templates.ctImportStorageLoading')
+                  : vzStorages.length === 0
+                    ? t('templates.ctImportStorageNone')
+                    : undefined
+              }
+            />
+          </div>
+        </section>
+
+        {/* ---- 02 来源：四张卡片一次说明白（步骤条已写明，这里不再重复标题） ---- */}
+        <section className="ct-imp-sec">
+          <div
+            className="ct-imp-sources"
+            role="tablist"
+            aria-label={t('templates.ctImportSourceAria')}
+          >
+            {sourceOptions.map((opt) => {
+              const iconInfo = CT_IMPORT_SOURCES.find((s) => s.value === opt.value);
+              const Icon = iconInfo?.icon ?? IconUpload;
+              const active = source === opt.value;
+              return (
+                <button
+                  key={opt.value}
+                  type="button"
+                  role="tab"
+                  aria-selected={active}
+                  disabled={working}
+                  className={`ct-imp-source-card${active ? ' is-active' : ''}`}
+                  onClick={() => {
+                    setSource(opt.value);
+                    resetErrors();
+                  }}
+                >
+                  <span className="ct-imp-source-card-icon" aria-hidden="true">
+                    <Icon size={16} />
+                  </span>
+                  <span className="ct-imp-source-card-text">
+                    <span className="ct-imp-source-card-title">{opt.label}</span>
+                    <span className="ct-imp-source-card-desc">{opt.desc}</span>
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+
+          {source === 'distro' ? (
+            <div className="ct-imp-source">
+              <div className="ct-imp-catalog-bar">
+                <div className="ct-imp-search">
+                  <IconSearch size={14} aria-hidden="true" />
+                  <input
+                    value={distroSearch}
+                    onChange={(e) => setDistroSearch(e.target.value)}
+                    placeholder={t('templates.ctImportDistroSearch')}
+                    aria-label={t('templates.ctImportDistroSearch')}
+                    disabled={working}
+                  />
+                </div>
+                <Select
+                  value={distroOs}
+                  onChange={(e) => setDistroOs(e.target.value)}
+                  options={distroOsOptions}
+                  aria-label={t('templates.ctImportDistroOsAll')}
+                  disabled={working}
+                  style={{ maxWidth: 150 }}
+                />
+                <Button
+                  variant="secondary"
+                  icon={<IconRefresh size={14} />}
+                  onClick={() => void reloadDistroCatalog()}
+                  loading={
+                    distroReloading ||
+                    (distroQuery.isFetching && !distroQuery.isLoading)
+                  }
+                  disabled={working}
+                  title={t('templates.ctImportDistroReloadHint')}
+                >
+                  {t('templates.ctImportDistroReload')}
+                </Button>
+              </div>
+              <div className="ct-imp-distro-bar">
+                <Checkbox
+                  checked={distroDefaultOnly}
+                  onChange={(e) => setDistroDefaultOnly(e.target.checked)}
+                  label={t('templates.ctImportDistroDefaultOnly')}
+                  disabled={working}
+                />
+                <span className="fs-xs text-muted">
+                  {t('templates.ctImportDistroCount', { count: distroRows.length })}
+                </span>
+              </div>
+              <div className="ct-imp-hint">
+                <IconInfo size={13} aria-hidden="true" />
+                <span>{t('templates.ctImportDistroHint')}</span>
+              </div>
+              {distroQuery.isError ? (
+                <Notice tone="danger" title={t('templates.ctImportFailed')}>
+                  {errorMessage(distroQuery.error)}
+                </Notice>
+              ) : distroQuery.isLoading ? (
+                <div
+                  className="ct-imp-catalog-loading"
+                  role="status"
+                  aria-live="polite"
+                >
+                  <span className="ct-imp-catalog-spinner" aria-hidden="true">
+                    <Spinner size={18} />
+                  </span>
+                  <div className="ct-imp-catalog-loading-text">
+                    <div className="ct-imp-catalog-loading-title">
+                      {t('templates.ctImportDistroLoading')}
+                    </div>
+                    <div className="ct-imp-catalog-loading-hint">
+                      {t('templates.ctImportDistroLoadingHint')}
+                    </div>
+                  </div>
+                  <ul className="ct-imp-catalog-skeleton" aria-hidden="true">
+                    {[0, 1, 2, 3, 4].map((row) => (
+                      <li key={row} className="ct-imp-catalog-skeleton-row">
+                        <span className="ct-imp-catalog-skeleton-mark" />
+                        <span className="ct-imp-catalog-skeleton-lines">
+                          <span className="ct-imp-catalog-skeleton-line is-title" />
+                          <span className="ct-imp-catalog-skeleton-line" />
+                        </span>
+                        <span className="ct-imp-catalog-skeleton-size" />
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              ) : distroRows.length === 0 ? (
+                <div className="ct-imp-catalog-empty">
+                  <div>{t('templates.ctImportDistroEmpty')}</div>
+                  <div className="fs-xs text-muted mt-8">
+                    {t('templates.ctImportDistroEmptyHint')}
+                  </div>
+                </div>
+              ) : (
+                <div className="ct-imp-list-wrap">
+                  {renderDistroRows()}
+                  <div className="ct-imp-list-foot">
+                    <IconInfo size={12} aria-hidden="true" />
+                    <span>{t('templates.ctImportPickHint')}</span>
+                  </div>
+                </div>
+              )}
+            </div>
+          ) : null}
+
+          {source === 'catalog' ? (
+            <div className="ct-imp-source">
+              <div className="ct-imp-catalog-bar">
+                <div className="ct-imp-search">
+                  <IconSearch size={14} aria-hidden="true" />
+                  <input
+                    value={catalogSearch}
+                    onChange={(e) => setCatalogSearch(e.target.value)}
+                    placeholder={t('templates.ctImportCatalogSearch')}
+                    aria-label={t('templates.ctImportCatalogSearch')}
+                    disabled={working}
+                  />
+                </div>
+                <Button
+                  variant="secondary"
+                  icon={<IconRefresh size={14} />}
+                  onClick={() => void catalogQuery.refetch()}
+                  loading={catalogQuery.isFetching && !catalogQuery.isLoading}
+                  disabled={!node || working}
+                >
+                  {t('templates.ctImportCatalogLoad')}
+                </Button>
+              </div>
+              <div className="ct-imp-hint">
+                <IconInfo size={13} aria-hidden="true" />
+                <span>{t('templates.ctImportCatalogHint')}</span>
+              </div>
+              {catalogQuery.isError ? (
+                <Notice tone="danger" title={t('templates.ctImportFailed')}>
+                  {errorMessage(catalogQuery.error)}
+                </Notice>
+              ) : catalogQuery.isLoading ? (
+                <div className="ct-imp-catalog-empty">
+                  {t('templates.ctImportCatalogLoading')}
+                </div>
+              ) : catalogRows.length === 0 ? (
+                <div className="ct-imp-catalog-empty">
+                  <div>{t('templates.ctImportCatalogEmpty')}</div>
+                  <div className="fs-xs text-muted mt-8">
+                    {t('templates.ctImportCatalogEmptyHint')}
+                  </div>
+                </div>
+              ) : (
+                <div className="ct-imp-list-wrap">
+                  {renderCatalogRows()}
+                  <div className="ct-imp-list-foot">
+                    <IconInfo size={12} aria-hidden="true" />
+                    <span>{t('templates.ctImportPickHint')}</span>
+                  </div>
+                </div>
+              )}
+            </div>
+          ) : null}
+
+          {source === 'url' ? (
+            <div className="ct-imp-source">
+              <Input
+                id="ct-imp-url"
+                label={t('templates.ctImportUrl')}
+                required
+                value={url}
+                disabled={working}
+                onChange={(e) => {
+                  setUrl(e.target.value);
+                  setUrlName('');
+                  setUrlError('');
+                }}
+                placeholder={t('templates.ctImportUrlPlaceholder')}
+                hint={t('templates.ctImportUrlHint')}
+                error={urlError || undefined}
+              />
+              <div className="ct-imp-grid is-2">
+                <Input
+                  id="ct-imp-filename"
+                  label={t('templates.ctImportFilename')}
+                  value={urlName}
+                  disabled={working}
+                  onChange={(e) => setUrlName(e.target.value)}
+                  placeholder={
+                    normalizedUrlName || t('templates.ctImportFilenamePlaceholder')
+                  }
+                  hint={t('templates.ctImportFilenameHint')}
+                />
+                <div className="ct-imp-checksum">
+                  <Input
+                    id="ct-imp-checksum"
+                    label={t('templates.ctImportChecksum')}
+                    value={checksum}
+                    disabled={working}
+                    mono
+                    onChange={(e) => setChecksum(e.target.value)}
+                  />
+                  <Select
+                    id="ct-imp-checksum-algo"
+                    label={t('templates.ctImportChecksumAlgorithm')}
+                    value={checksumAlgo}
+                    disabled={working || !checksum.trim()}
+                    onChange={(e) => setChecksumAlgo(e.target.value)}
+                    options={[
+                      { label: t('templates.ctImportChecksumAlgoAuto'), value: '' },
+                      { label: 'md5', value: 'md5' },
+                      { label: 'sha1', value: 'sha1' },
+                      { label: 'sha256', value: 'sha256' },
+                      { label: 'sha512', value: 'sha512' },
+                    ]}
+                  />
+                </div>
+              </div>
+            </div>
+          ) : null}
+
+          {source === 'upload' ? (
+            <div className="ct-imp-source">
+              <div
+                className={`ct-imp-drop${dragover ? ' is-dragover' : ''}${working ? ' is-disabled' : ''}${file ? ' has-file' : ''}`}
+                onClick={() => {
+                  if (!working) fileRef.current?.click();
+                }}
+                onDragOver={(e) => {
+                  e.preventDefault();
+                  if (!working) setDragover(true);
+                }}
+                onDragLeave={() => setDragover(false)}
+                onDrop={(e) => {
+                  e.preventDefault();
+                  setDragover(false);
+                  if (!working) void pickFile(e.dataTransfer.files?.[0]);
+                }}
+                role="button"
+                tabIndex={0}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' || e.key === ' ') {
+                    e.preventDefault();
+                    if (!working) fileRef.current?.click();
+                  }
+                }}
+                aria-label={t('templates.ctImportPickFileAria')}
+              >
+                <span className="ct-imp-drop-icon" aria-hidden="true">
+                  {file ? <IconCheck size={22} /> : <IconUpload size={22} />}
+                </span>
+                <div className="ct-imp-drop-text">
+                  {file ? (
+                    <>
+                      <div className="ct-imp-drop-name">{file.name}</div>
+                      <div className="ct-imp-drop-meta">
+                        {formatBytes(file.size)} ·{' '}
+                        {t('templates.ctImportDrop')}
+                      </div>
+                    </>
+                  ) : (
+                    <>
+                      <div className="ct-imp-drop-title">
+                        {t('templates.ctImportDrop')}
+                      </div>
+                      <div className="ct-imp-drop-meta">
+                        {t('templates.ctImportFormats', {
+                          formats: VZTMPL_ACCEPT,
+                        })}
+                      </div>
+                    </>
+                  )}
+                </div>
+                <span className="ct-imp-drop-action">
+                  {t('templates.ctImportPickFileAria')}
+                </span>
+                <input
+                  ref={fileRef}
+                  type="file"
+                  hidden
+                  accept={VZTMPL_ACCEPT}
+                  disabled={working}
+                  onChange={(e) => void pickFile(e.target.files?.[0])}
+                />
+              </div>
+              {fileError ? (
+                <div className="field-message field-message-error" role="alert">
+                  {fileError}
+                </div>
+              ) : null}
+              {file && file.size > 4 * 1024 ** 3 ? (
+                <Notice tone="warning">
+                  {t('templates.ctImportFileTooBig', {
+                    size: formatBytes(file.size),
+                  })}
+                </Notice>
+              ) : null}
+            </div>
+          ) : null}
+
+        </section>
+          </>
+        ) : null}
+      </div>
+    </Modal>
+  );
+}
 
 function ConvertForm({
   vms,
   busy,
   onSubmit,
+  selected: controlledSelected,
+  onSelect,
+  showSubmit = true,
 }: {
   vms: VmSummary[];
   busy: boolean;
   onSubmit: (vm: VmSummary) => void | Promise<void>;
+  /** 受控选中值（形如 node:vmid:type）。不传则由表单自己维护 */
+  selected?: string;
+  onSelect?: (value: string) => void;
+  /** 是否在表单内渲染提交按钮（向导里提交放到弹窗底部操作区） */
+  showSubmit?: boolean;
 }) {
   const t = useT();
-  const [selected, setSelected] = useState('');
+  const [innerSelected, setInnerSelected] = useState('');
+  const selected = controlledSelected ?? innerSelected;
+  const setSelected = onSelect ?? setInnerSelected;
 
   const options = [
     { label: t('templates.convertPick'), value: '' },
@@ -2310,6 +4853,11 @@ function ConvertForm({
         value={selected}
         onChange={(e) => setSelected(e.target.value)}
         options={options}
+        error={
+          !target && selected && vms.length > 0
+            ? t('templates.convertTargetGone')
+            : undefined
+        }
         hint={
           vms.length === 0
             ? t('templates.convertNone')
@@ -2321,18 +4869,21 @@ function ConvertForm({
         {t('templates.convertNoticeBody')}
       </Notice>
 
-      <Button
-        variant="danger"
-        onClick={() => target && void onSubmit(target)}
-        disabled={!target || busy}
-        loading={busy}
-        block
-      >
-        {t('templates.convertSubmit')}
-      </Button>
+      {showSubmit ? (
+        <Button
+          variant="danger"
+          onClick={() => target && void onSubmit(target)}
+          disabled={!target || busy}
+          loading={busy}
+          block
+        >
+          {t('templates.convertSubmit')}
+        </Button>
+      ) : null}
     </div>
   );
 }
+
 
 /* ---------------------------------------------------------------------------
    模板克隆对话框
@@ -2621,10 +5172,407 @@ function CloneTemplateDialog({
 }
 
 /* ---------------------------------------------------------------------------
+   自动制作模板：步骤进度面板（常驻模板页顶部）
+   --------------------------------------------------------------------------- */
+
+const BUILD_STEP_LABEL: Record<string, MessageKey> = {
+  image: 'templates.buildStep.image',
+  download: 'templates.buildStep.download',
+  create: 'templates.buildStep.create',
+  resize: 'templates.buildStep.resize',
+  start: 'templates.buildStep.start',
+  ready: 'templates.buildStep.ready',
+  agent: 'templates.buildStep.agent',
+  init: 'templates.buildStep.init',
+  verify: 'templates.buildStep.verify',
+  cleanup: 'templates.buildStep.cleanup',
+  template: 'templates.buildStep.template',
+  delete_image: 'templates.buildStep.delete_image',
+};
+
+function buildStepLabel(t: TFunc, item: TemplateBuildPlanStep): string {
+  const key = BUILD_STEP_LABEL[item.key];
+  return key ? t(key) : item.step;
+}
+
+function buildStatusLabel(t: TFunc, job: TemplateBuildJob): string {
+  if (job.status === 'success') return t('templates.autoBuildSuccess');
+  if (job.status === 'failed') return t('templates.autoBuildFailed');
+  if (job.status === 'cancelled') return t('templates.autoBuildCancelled');
+  if (job.cancel_requested) return t('templates.autoBuildStopping');
+  const running = (job.plan ?? []).find((item) => item.status === 'running');
+  return (
+    (running && buildStepLabel(t, running)) ||
+    job.stage ||
+    t('templates.autoBuildRunning')
+  );
+}
+
+function TemplateBuildDialog({
+  job,
+  stopBusy,
+  onOpenHistory,
+  onStop,
+  onClose,
+}: {
+  job: TemplateBuildJob | null;
+  stopBusy: boolean;
+  onOpenHistory: () => void;
+  onStop: () => void;
+  onClose: () => void;
+}) {
+  const t = useT();
+  const [now, setNow] = useState(() => Date.now() / 1000);
+  useEffect(() => {
+    if (!job || job.status !== 'running') return undefined;
+    const timer = window.setInterval(() => setNow(Date.now() / 1000), 1000);
+    return () => window.clearInterval(timer);
+  }, [job?.id, job?.status]);
+  if (!job) return null;
+  const elapsed = Math.max(
+    0,
+    (job.finished || now) - (job.started_at || job.created),
+  );
+  const plan: TemplateBuildPlanStep[] = job.plan ?? [];
+  const total = plan.length;
+  const settled = plan.filter((item) =>
+    ['done', 'warn', 'failed', 'skipped', 'cancelled'].includes(item.status),
+  ).length;
+  const pct = total ? Math.round((settled / total) * 100) : 0;
+  const failed = plan.find((item) => item.status === 'failed');
+  const statusText = buildStatusLabel(t, job);
+  return (
+    <Modal
+      open={Boolean(job)}
+      onClose={onClose}
+      title={
+        <span className="ct-imp-title">
+          <span className="ct-imp-title-icon" aria-hidden="true">
+            <IconTemplate size={17} />
+          </span>
+          {t('templates.autoBuildProgress')}
+        </span>
+      }
+      description={t('templates.autoBuildDialogDesc', {
+        name: job.name,
+        vmid: String(job.vmid || '—'),
+        node: job.node,
+        storage: job.storage,
+      })}
+      size="lg"
+      className="ct-imp-modal tpl-build-modal"
+      footer={
+        <div className="ct-imp-footer">
+          <div className="ct-imp-footer-info">
+            <span
+              className={`ct-imp-footer-dot${
+                job.status === 'success'
+                  ? ' is-done'
+                  : job.status === 'failed' || job.status === 'cancelled'
+                    ? ' is-error'
+                    : ''
+              }`}
+              aria-hidden="true"
+            />
+            <span className="ct-imp-footer-text">
+              {statusText} · {t('templates.autoBuildElapsed', { time: formatUptime(elapsed) })}
+            </span>
+          </div>
+          <div className="ct-imp-footer-actions">
+            <Button
+              variant="secondary"
+              icon={<IconClock size={14} />}
+              onClick={onOpenHistory}
+            >
+              {t('templates.autoBuildHistory')}
+            </Button>
+            {job.status === 'running' ? (
+              <Button
+                variant="danger"
+                icon={<IconStop size={14} />}
+                onClick={onStop}
+                loading={stopBusy || Boolean(job.cancel_requested)}
+                disabled={stopBusy || Boolean(job.cancel_requested)}
+              >
+                {job.cancel_requested
+                  ? t('templates.autoBuildStopping')
+                  : t('templates.autoBuildStop')}
+              </Button>
+            ) : null}
+            <Button variant="secondary" onClick={onClose}>
+              {t('templates.autoBuildDismiss')}
+            </Button>
+          </div>
+        </div>
+      }
+    >
+      <div className="tpl-build-modal-body">
+        <section
+          className={`tpl-build${job.status === 'failed' ? ' is-failed' : ''}${
+            job.status === 'cancelled' ? ' is-cancelled' : ''
+          }`}
+        >
+          <div className="tpl-build-sub">
+            <span className={`tpl-build-status is-${job.status}`}>
+              {statusText}
+            </span>
+            {job.status === 'running'
+              ? t('templates.autoBuildJobDesc', { done: settled, total })
+              : t('templates.autoBuildJob', { name: job.name })}
+            <span className="tpl-build-elapsed">
+              <IconClock size={12} aria-hidden="true" />
+              {t('templates.autoBuildElapsed', { time: formatUptime(elapsed) })}
+            </span>
+          </div>
+
+          {/* 进度条只读作业状态：成功=绿、失败=红、进行中=主题色（不用使用率取色，
+              否则 100% 反而会被渲染成红色） */}
+          <ProgressBar
+            value={job.status === 'success' ? 100 : pct}
+            height={6}
+            color={
+              job.status === 'failed'
+                ? 'var(--danger)'
+                : job.status === 'success'
+                  ? 'var(--success)'
+                  : job.status === 'cancelled'
+                    ? 'var(--text-muted)'
+                    : 'var(--accent)'
+            }
+            showValue={job.status !== 'failed' && job.status !== 'cancelled'}
+            label={
+              job.status === 'failed'
+                ? failed
+                  ? `${buildStepLabel(t, failed)} · ${t('templates.autoBuildStepFailed')}`
+                  : t('templates.autoBuildFailed')
+                : job.status === 'cancelled'
+                  ? t('templates.autoBuildCancelled')
+                  : undefined
+            }
+          />
+
+          {job.status === 'failed' && job.detail ? (
+            <Notice tone="danger" title={t('templates.autoBuildFailed')}>
+              {job.detail}
+            </Notice>
+          ) : null}
+
+          <ol className="tpl-build-steps">
+            {plan.map((item) => {
+              const label = buildStepLabel(t, item);
+              const statusLabel =
+                item.status === 'running'
+                  ? t('templates.autoBuildStepRunning')
+                  : item.status === 'done'
+                    ? t('templates.autoBuildStepDone')
+                    : item.status === 'failed'
+                      ? t('templates.autoBuildStepFailed')
+                      : item.status === 'cancelled'
+                        ? t('templates.autoBuildStepCancelled')
+                        : item.status === 'skipped'
+                          ? t('templates.autoBuildStepSkipped')
+                          : item.status === 'warn'
+                            ? t('templates.autoBuildStepWarn')
+                            : t('templates.autoBuildStepPending');
+              return (
+                <li
+                  key={item.key}
+                  className={`tpl-build-step is-${item.status}`}
+                  aria-current={item.status === 'running' ? 'step' : undefined}
+                >
+                  <span className="tpl-build-step-icon" aria-hidden="true">
+                    {item.status === 'done' ? (
+                      <IconCheck size={13} />
+                    ) : item.status === 'failed' ? (
+                      <IconClose size={13} />
+                    ) : item.status === 'cancelled' ? (
+                      <IconStop size={11} />
+                    ) : item.status === 'running' ? (
+                      <span className="tpl-build-spin" />
+                    ) : item.status === 'warn' ? (
+                      <IconAlert size={13} />
+                    ) : (
+                      <span className="tpl-build-dot" />
+                    )}
+                  </span>
+                  <span className="tpl-build-step-name">{label}</span>
+                  <span className="tpl-build-step-status">{statusLabel}</span>
+                  <span className="tpl-build-step-detail" title={item.detail || ''}>
+                    {item.detail || ''}
+                  </span>
+                </li>
+              );
+            })}
+          </ol>
+
+          {!plan.length ? (
+            <div className="fs-xs text-muted">{t('templates.autoBuildNoSteps')}</div>
+          ) : null}
+        </section>
+      </div>
+    </Modal>
+  );
+}
+
+/* 模板制作记录弹窗：所有作业统一收在这里（运行中 / 已完成 / 失败 / 已停止） */
+function TemplateBuildHistoryModal({
+  open,
+  jobs,
+  activeJobId,
+  onClose,
+  onSelect,
+  onStop,
+}: {
+  open: boolean;
+  jobs: TemplateBuildJob[];
+  activeJobId: string;
+  onClose: () => void;
+  onSelect: (id: string) => void;
+  onStop: (job: TemplateBuildJob) => void;
+}) {
+  const t = useT();
+  const [filter, setFilter] = useState<'all' | 'running' | 'finished'>('all');
+  const rows = useMemo(() => {
+    if (filter === 'running') return jobs.filter((j) => j.status === 'running');
+    if (filter === 'finished') return jobs.filter((j) => j.status !== 'running');
+    return jobs;
+  }, [jobs, filter]);
+  const runningCount = jobs.filter((j) => j.status === 'running').length;
+  return (
+    <Modal
+      open={open}
+      onClose={onClose}
+      title={t('templates.autoBuildHistoryTitle')}
+      description={t('templates.autoBuildHistoryDesc', { count: jobs.length })}
+      size="lg"
+      className="tpl-history-modal"
+      footer={
+        <Button variant="secondary" onClick={onClose}>
+          {t('templates.close')}
+        </Button>
+      }
+    >
+      <div className="tpl-history-toolbar">
+        <SegmentedControl<'all' | 'running' | 'finished'>
+          value={filter}
+          onChange={setFilter}
+          ariaLabel={t('templates.autoBuildHistoryFilterAria')}
+          options={[
+            {
+              label: t('templates.autoBuildHistoryAll', { count: jobs.length }),
+              value: 'all',
+            },
+            {
+              label: t('templates.autoBuildHistoryRunningTab', {
+                count: runningCount,
+              }),
+              value: 'running',
+            },
+            {
+              label: t('templates.autoBuildHistoryFinishedTab', {
+                count: jobs.length - runningCount,
+              }),
+              value: 'finished',
+            },
+          ]}
+        />
+      </div>
+      {rows.length === 0 ? (
+        <EmptyState
+          icon={<IconClock size={22} />}
+          title={t('templates.autoBuildHistoryEmpty')}
+          description={t('templates.autoBuildHistoryEmptyDesc')}
+        />
+      ) : (
+        <ul className="tpl-history-list">
+          {rows.map((item) => {
+            const plan = item.plan ?? [];
+            const done = plan.filter((p) =>
+              ['done', 'warn'].includes(p.status),
+            ).length;
+            const started = item.started_at || item.created;
+            const duration = Math.max(
+              0,
+              (item.finished || Date.now() / 1000) - started,
+            );
+            const isRunning = item.status === 'running';
+            return (
+              <li
+                key={item.id}
+                className={`tpl-history-item is-${item.status}${
+                  item.id === activeJobId ? ' is-active' : ''
+                }`}
+              >
+                <div className="tpl-history-main">
+                  <div className="tpl-history-title">
+                    <span className="tpl-history-name">{item.name}</span>
+                    <span className={`tpl-build-status is-${item.status}`}>
+                      {buildStatusLabel(t, item)}
+                    </span>
+                  </div>
+                  <div className="tpl-history-meta">
+                    <span>VMID {item.vmid || '—'}</span>
+                    <span>
+                      {item.node}/{item.storage}
+                    </span>
+                    <span>
+                      {t('templates.autoBuildJobDesc', {
+                        done,
+                        total: plan.length,
+                      })}
+                    </span>
+                    <span>
+                      {formatDateTime(started)}
+                    </span>
+                    <span>
+                      {t('templates.autoBuildElapsed', {
+                        time: formatUptime(duration),
+                      })}
+                    </span>
+                  </div>
+                  {item.detail ? (
+                    <div className="tpl-history-detail">{item.detail}</div>
+                  ) : null}
+                </div>
+                <div className="tpl-history-actions">
+                  {isRunning ? (
+                    <Button
+                      size="sm"
+                      variant="danger"
+                      icon={<IconStop size={13} />}
+                      onClick={() => onStop(item)}
+                    >
+                      {t('templates.autoBuildStop')}
+                    </Button>
+                  ) : null}
+                  <Button
+                    size="sm"
+                    variant={item.id === activeJobId ? 'primary' : 'secondary'}
+                    onClick={() => onSelect(item.id)}
+                  >
+                    {t('templates.autoBuildHistoryView')}
+                  </Button>
+                </div>
+              </li>
+            );
+          })}
+        </ul>
+      )}
+    </Modal>
+  );
+}
+
+/* ---------------------------------------------------------------------------
    创建模板向导（模式 A / 模式 B）
+
+   弹窗结构固定为三段：标题区（Modal 头部）→ 表单内容区（可滚动）→ 操作区
+   （底部粘性页脚）。内容区按「模式 → 基础信息 → 镜像来源 → 规格 →
+   Cloud-Init」分区，每区带序号与标题；字段统一走两列 / 三列网格，窄屏收起
+   为单列。
    --------------------------------------------------------------------------- */
 
 type CreateMode = 'image' | 'convert';
+type ImageSource = 'existing' | 'download';
 
 function TemplateCreateWizard({
   open,
@@ -2633,6 +5581,9 @@ function TemplateCreateWizard({
   candidates,
   busy,
   onConvert,
+  preset,
+  onPresetConsumed,
+  onAutoBuild,
 }: {
   open: boolean;
   onClose: () => void;
@@ -2641,10 +5592,14 @@ function TemplateCreateWizard({
   candidates: VmSummary[];
   busy: boolean;
   onConvert: (vm: VmSummary) => void | Promise<void>;
+  /** 从最佳实践卡片带进来的镜像与通道：打开时填进下载地址并建议名称 / 默认用户 */
+  preset?: { entry: CloudImageEntry; source: CloudImageSource } | null;
+  onPresetConsumed?: () => void;
+  /** 自动制作模板作业已提交：交给父级展示进度 */
+  onAutoBuild?: (job: TemplateBuildJob) => void;
 }) {
   const t = useT();
   const toast = useToast();
-  const runner = useTaskRunner();
   const { hasPermission } = useAuth();
   /* 新建 / 导入模板属于模板管理 */
   const canManage = hasPermission('template.manage');
@@ -2652,6 +5607,10 @@ function TemplateCreateWizard({
   const canManageStorage = hasPermission('storage.manage');
 
   const [mode, setMode] = useState<CreateMode>('image');
+  /* 默认「从链接下载镜像」；没有 storage.manage 权限的账号看不到这个页签，回落到已有镜像 */
+  const [source, setSource] = useState<ImageSource>(
+    canManageStorage ? 'download' : 'existing',
+  );
 
   /* 关掉时回到默认页签。向导的主线是「从镜像生成」，转换另有页头那个入口；
      不复位的话，上次从「从现有 VM 转换」页签离开，下次打开就会停在那儿。 */
@@ -2668,26 +5627,51 @@ function TemplateCreateWizard({
   const [name, setName] = useState('');
   const [ostype, setOstype] = useState('l26');
   const [cpuType, setCpuType] = useState('host');
-  const [cores, setCores] = useState(2);
+  const [cores, setCores] = useState(1);
   const [memory, setMemory] = useState(2048);
   /** 内存气球的最低保留量（MB）。空 = 不下发（PVE 默认按整份内存，不回收） */
   const [balloon, setBalloon] = useState('');
   const [diskStorage, setDiskStorage] = useState('');
   const [diskSize, setDiskSize] = useState(20);
   const [bridge, setBridge] = useState('vmbr0');
-  const [ciUser, setCiUser] = useState('ubuntu');
+  const [ciUser, setCiUser] = useState('');
+  /** 用户手动改过默认用户名后，不再按所选镜像自动覆盖 */
+  const [ciUserEdited, setCiUserEdited] = useState(false);
   const [sshKey, setSshKey] = useState('');
   const [imageVolId, setImageVolId] = useState('');
-  /** 从链接下载镜像：链接、落点存储（只列 import 内容的池）、下载中 */
+  /** 从链接下载镜像：链接、落点存储（只列 import 内容的池） */
   const [dlUrl, setDlUrl] = useState('');
+  /** 「常用官方镜像」当前选中的条目 id；手改地址后回到空（不再是原样预设） */
+  const [presetId, setPresetId] = useState('');
   const [dlStorage, setDlStorage] = useState('');
-  const [dlBusy, setDlBusy] = useState(false);
-  /** 下载开始的时刻与已用秒数：拿不到百分比时，这是唯一诚实的「还在动」证据 */
-  const [dlStarted, setDlStarted] = useState<number | null>(null);
-  const [dlElapsed, setDlElapsed] = useState(0);
-  const [ciEnabled, setCiEnabled] = useState(true);
+  const [deleteImage, setDeleteImage] = useState(false);
+  const [autoBuilding, setAutoBuilding] = useState(false);
   const [tags, setTags] = useState('template');
-  const [submitting, setSubmitting] = useState(false);
+  /** 转换页签的选中项 */
+  const [convertSel, setConvertSel] = useState('');
+  /** 点过提交后展开全部校验；字段失焦后只露出该字段的错误 */
+  const [attempted, setAttempted] = useState(false);
+  const [touched, setTouched] = useState<Record<string, boolean>>({});
+  const [submitError, setSubmitError] = useState('');
+
+  /* 向导里的预设下拉同样按全局通道偏好取链接（与「最佳实践」弹窗一致） */
+  const [channelPref] = useState<CloudChannelPref>(() => readChannelPref());
+  const [presetSourceLabel, setPresetSourceLabel] = useState('');
+
+  const applyCloudPreset = (id: string) => {
+    setPresetId(id);
+    const entry = CLOUD_IMAGES.find((item) => item.id === id);
+    if (!entry) return;
+    const source = pickSource(entry, channelPref);
+    setPresetSourceLabel(source.label);
+    setDlUrl(source.url);
+    setName((current) => current.trim() || `tmpl-${entry.id}`);
+    if (!ciUserEdited) setCiUser(entry.ciUser);
+    setDeleteImage(true);
+  };
+
+  const touch = (key: string) =>
+    setTouched((prev) => (prev[key] ? prev : { ...prev, [key]: true }));
 
   /* 可选的 PVE 集群（「目标 PVE 集群」下拉） */
   const connectionsQuery = useQuery({
@@ -2763,7 +5747,7 @@ function TemplateCreateWizard({
   const imagesQuery = useQuery({
     queryKey: ['templates', 'images', targetConn, node],
     queryFn: () => templatesApi.images(node, targetConn),
-    enabled: open && Boolean(node),
+    enabled: open && Boolean(node) && source === 'existing',
     retry: false,
   });
 
@@ -2784,34 +5768,67 @@ function TemplateCreateWizard({
     staleTime: 60_000,
   });
 
-  /* 初始化默认值 */
+  /* 初始化默认值：每次打开都是一张干净的表单，不残留上次填写的内容 */
   useEffect(() => {
     if (!open) return;
     setMode('image');
-    setSubmitting(false);
+    setSource(canManageStorage ? 'download' : 'existing');
     setNode('');
     setVmid('');
     setName('');
+    setOstype('l26');
+    setCpuType('host');
+    setCores(1);
+    setMemory(2048);
+    setBalloon('');
     setDiskStorage('');
+    setDiskSize(20);
+    setBridge('vmbr0');
     setImageVolId('');
     setSshKey('');
     setDlUrl('');
+    setPresetId('');
     setDlStorage('');
-    setDlBusy(false);
-    setDlStarted(null);
-    setDlElapsed(0);
+    setDeleteImage(false);
+    setTags('template');
+    setCiUser('');
+    setCiUserEdited(false);
+    setConvertSel('');
+    setAttempted(false);
+    setTouched({});
+    setSubmitError('');
+    setAutoBuilding(false);
   }, [open]);
 
-  /* 下载计时：PVE 的 download-url 是 wget 在跑，进度只写在 wget 自己的 stderr 里，
-     任务状态与任务日志都拿不到百分比（见 ProgressBar 的 indeterminate 注释）。
-     所以这里只数已用时间，界面不编造完成度。 */
+  /* 应用预置的官方镜像：只在向导打开且带了 preset 时执行一次。
+     名称 / 默认用户只在用户还没改过（等于默认值或空）时填入，避免覆盖手填内容。 */
   useEffect(() => {
-    if (!dlStarted) return undefined;
-    const timer = window.setInterval(() => {
-      setDlElapsed(Math.floor((Date.now() - dlStarted) / 1000));
-    }, 1_000);
-    return () => window.clearInterval(timer);
-  }, [dlStarted]);
+    if (!open || !preset) return;
+    setMode('image');
+    setSource('download');
+    setDlUrl(preset.source.url);
+    setPresetSourceLabel(preset.source.label);
+    setPresetId(preset.entry.id);
+    setName((current) => current.trim() || `tmpl-${preset.entry.id}`);
+    if (!ciUserEdited) setCiUser(preset.entry.ciUser);
+    setDeleteImage(true);
+    onPresetConsumed?.();
+  }, [open, preset, onPresetConsumed]);
+
+  /* 选已有镜像或手贴下载地址时，按镜像名推断默认用户名；官方预设下拉有更准确
+     的 ciUser 字段，由 applyCloudPreset 直接写入。用户手动改过之后不再自动覆盖。 */
+  useEffect(() => {
+    if (!open || ciUserEdited) return;
+    const candidate =
+      source === 'existing'
+        ? imageVolId
+        : presetId
+          ? (CLOUD_IMAGES.find((item) => item.id === presetId)?.ciUser ?? '')
+          : dlUrl;
+    if (!candidate) return;
+    const guessed = guessCiUser(candidate);
+    if (guessed) setCiUser(guessed);
+  }, [open, source, imageVolId, dlUrl, presetId, ciUserEdited]);
 
   useEffect(() => {
     if (!open) return;
@@ -2865,6 +5882,28 @@ function TemplateCreateWizard({
     [storagesQuery.data, t],
   );
 
+  /* 选定节点后帮用户预选第一块可用存储（只做一次，用户手动清空后不再抢回来） */
+  const autoStorageFor = useRef('');
+  useEffect(() => {
+    if (!open || !node) return;
+    const key = `${targetConn}/${node}`;
+    if (autoStorageFor.current === key) return;
+    const hasDisk = diskStorageOptions.length > 1;
+    const hasImport = importStorageOptions.length > 1;
+    if (!hasDisk && !hasImport) return;
+    if (hasDisk && !diskStorage) setDiskStorage(diskStorageOptions[1].value);
+    if (hasImport && !dlStorage) setDlStorage(importStorageOptions[1].value);
+    autoStorageFor.current = key;
+  }, [
+    open,
+    node,
+    targetConn,
+    diskStorage,
+    dlStorage,
+    diskStorageOptions,
+    importStorageOptions,
+  ]);
+
   const bridgeOptions = useMemo(() => {
     const ifaces = bridgesQuery.data ?? [];
     const bridges = ifaces.filter(
@@ -2877,497 +5916,792 @@ function TemplateCreateWizard({
     ];
   }, [bridgesQuery.data, t]);
 
+  /* ---- 校验：一个字段一个错误文案，失焦 / 提交后再展示，不在打开时就满屏红字 ---- */
+  const trimmedName = name.trim();
   const idNum = Number(vmid);
-  const idError =
-    vmid && (!Number.isInteger(idNum) || idNum < 100 || idNum > 999999999)
+  const vmidError = !vmid
+    ? t('templates.wizVmidRequired')
+    : !Number.isInteger(idNum) || idNum < 100 || idNum > 999999999
       ? t('templates.vmidRule')
       : undefined;
+  const nameError = !trimmedName
+    ? t('templates.wizNameRequired')
+    : !isValidGuestName(trimmedName)
+      ? t('templates.wizNameInvalid', {
+          name: trimmedName,
+          suggestion: suggestGuestName(trimmedName, `tmpl-${idNum || 100}`),
+        })
+      : undefined;
+  const coresError =
+    !Number.isInteger(cores) || cores < 1 || cores > 128
+      ? t('templates.wizCoresRule')
+      : undefined;
+  const memoryError =
+    !Number.isInteger(memory) || memory < 512
+      ? t('templates.wizMemoryRule')
+      : undefined;
+  const balloonNum = Number(balloon);
+  const balloonError = balloon.trim()
+    ? !Number.isInteger(balloonNum) ||
+      balloonNum < 128 ||
+      balloonNum >= memory
+      ? t('templates.wizBalloonRule')
+      : undefined
+    : undefined;
+  const diskSizeError =
+    !Number.isInteger(diskSize) || diskSize < 1 || diskSize > 4096
+      ? t('templates.wizDiskSizeRule')
+      : undefined;
+  const ciUserError =
+    !ciUser.trim() || !/^[a-z_][a-z0-9_-]{0,31}$/.test(ciUser.trim())
+      ? t('templates.wizCiUserRule')
+      : undefined;
 
-  const canSubmit =
-    canManage &&
-    Boolean(node) &&
-    Boolean(name.trim()) &&
-    !idError &&
-    Boolean(vmid) &&
-    Boolean(diskStorage) &&
-    memory >= 512 &&
-    cores >= 1 &&
-    /* 内存气球：留空 = 不回收；填了就必须低于内存上限 */
-    (!balloon.trim() || (Number(balloon) >= 128 && Number(balloon) < memory));
-
-  /* ---- 从链接下载镜像 ----
-     让 PVE 自己去拉（download-url），面板只等 UPID：几十 GB 的镜像走面板转发
-     既占内存又容易在反向代理那层超时。下完直接把 volid 选进「镜像来源」，
-     省掉「传完再回来找一遍」这一步。 */
-  const downloadImage = async () => {
-    const url = dlUrl.trim();
-    if (!node || !dlStorage || !url || dlBusy) return;
-    setDlBusy(true);
-    setDlStarted(Date.now());
-    setDlElapsed(0);
-    /* runner 只回报任务，拿不到接口返回值 —— 用一个 holder 把响应带出来 */
-    const holder: { res: StorageDownloadResult | null } = { res: null };
-    try {
-      const task = await runner.run(
-        storagesApi
-          /* 带上「目标 PVE 集群」选中的那套：下载任务由 PVE 发起，节点名在那台机器上
-         才有效。不带就会落到「面板当前连接」，PVE 把别人的节点名当主机名
-         去解析，回一句 hostname lookup 'node02' failed */
-          .downloadUrl({ node, storage: dlStorage, url, content: 'import' }, targetConn)
-          .then((res) => {
-            holder.res = res;
-            return res;
-          }),
-        {
-          title: t('templates.dlTask', {
-            name: url.split('/').pop() || url,
-          }),
-          node,
-          /* 云镜像几百 MB 起，慢链路上十几分钟很正常 */
-          timeout: 1_800_000,
-          invalidate: [
-            /* 新文件要立刻出现在「镜像来源」下拉里 */
-            ['templates', 'images', targetConn, node],
-            ['storages', targetConn || '', node],
-          ],
-        },
-      );
-      /* WARNINGS 也代表下载任务已完成（例如存储回执里有告警），不能拦下后续
-         的 volid 回填 —— 那是「任务成功但带告警」而不是失败 */
-      if (task && isTaskSuccess(task) && holder.res) {
-        const done = holder.res;
-        setImageVolId(done.volid);
-        setDlUrl('');
-        if (done.renamed_to) {
-          toast.info(
-            t('templates.dlRenamed'),
-            t('templates.dlRenamedDetail', { name: done.renamed_to }),
-          );
-        }
+  const urlText = dlUrl.trim();
+  let urlError: string | undefined;
+  if (source === 'download') {
+    if (!urlText) {
+      urlError = t('templates.wizUrlRequired');
+    } else if (!/^https?:\/\//i.test(urlText)) {
+      urlError = t('templates.wizUrlInvalid');
+    } else {
+      let file = '';
+      try {
+        file = decodeURIComponent(
+          new URL(urlText).pathname.split('/').pop() || '',
+        ).toLowerCase();
+      } catch {
+        file = '';
       }
-    } finally {
-      setDlBusy(false);
-      setDlStarted(null);
+      if (!file) {
+        urlError = t('templates.wizUrlInvalid');
+      } else if (/\.(gz|xz|bz2|zip|zst|7z|tar)$/.test(file)) {
+        urlError = t('templates.wizUrlArchive');
+      } else if (
+        !/\.(qcow2|qed|raw|vmdk|vdi|vpc|img|ova)$/.test(file)
+      ) {
+        urlError = t('templates.wizUrlExt');
+      }
     }
+  }
+
+  const errors = {
+    conn: targetConn ? undefined : t('templates.wizConnRequired'),
+    node: node ? undefined : t('templates.wizNodeRequired'),
+    name: nameError,
+    vmid: vmidError,
+    image:
+      source === 'existing' && !imageVolId
+        ? t('templates.wizImageRequired')
+        : undefined,
+    dlStorage:
+      source === 'download' && !dlStorage
+        ? t('templates.wizDlStorageRequired')
+        : undefined,
+    dlUrl: source === 'download' ? urlError : undefined,
+    cores: coresError,
+    memory: memoryError,
+    balloon: balloonError,
+    diskStorage: diskStorage ? undefined : t('templates.wizDiskStorageRequired'),
+    diskSize: diskSizeError,
+    bridge: bridge ? undefined : t('templates.wizBridgeRequired'),
+    ciUser: ciUserError,
+  };
+  const errorOrder: Array<keyof typeof errors> = [
+    'conn',
+    'node',
+    'name',
+    'vmid',
+    'image',
+    'dlUrl',
+    'dlStorage',
+    'cores',
+    'memory',
+    'balloon',
+    'diskStorage',
+    'diskSize',
+    'bridge',
+    'ciUser',
+  ];
+  const firstError = errorOrder.find((key) => errors[key]);
+  const errorCount = errorOrder.filter((key) => errors[key]).length;
+  /* 某个字段此刻是否展示它的错误：失焦过 / 点过提交 */
+  const showFieldError = (key: keyof typeof errors): string | undefined =>
+    attempted || touched[key] ? errors[key] : undefined;
+
+  /* 转换页签的目标与校验 */
+  const convertTarget = useMemo(() => {
+    if (!convertSel) return undefined;
+    const [nodeName, idText, type] = convertSel.split(':');
+    const id = Number(idText);
+    return candidates.find(
+      (v) => v.node === nodeName && v.vmid === id && (v.type ?? 'qemu') === type,
+    );
+  }, [convertSel, candidates]);
+
+  /* 提交期间禁止关闭（避免用户以为已经取消，后台作业却仍在执行） */
+  const submitting = autoBuilding || busy;
+  const handleClose = () => {
+    if (submitting) return;
+    onClose();
   };
 
-  /* ---- 提交（模式 A） ---- */
-  const submitImage = async () => {
-    if (!canSubmit) {
+  /* ---- 自动制作：一条后台作业走完全流程，进度面板在模板页顶部 ---- */
+  const submitAutoBuild = async () => {
+    if (submitting) return;
+    setAttempted(true);
+    setSubmitError('');
+    if (firstError) {
       toast.warning(
         t('templates.wizIncomplete'),
-        t('templates.wizIncompleteHint'),
+        t('templates.wizFixErrors', { count: errorCount }),
       );
+      window.requestAnimationFrame(() => {
+        const el = document.getElementById(`tpl-wiz-${firstError}`);
+        if (el) {
+          el.scrollIntoView({ block: 'center', behavior: 'smooth' });
+          (el as HTMLElement).focus({ preventScroll: true });
+        }
+      });
       return;
     }
-    setSubmitting(true);
+    setAutoBuilding(true);
     try {
-      /* 创建请求同样带着「目标 PVE 集群」选中的那套：节点名只在那台 PVE 上有效，
-         不带会落到面板当前连接，报 hostname lookup 失败 */
-      const res = await vmsApi.create(
-        {
-          node,
-          vmid: idNum,
-          name: name.trim(),
-          memory,
-          cores,
-          sockets: 1,
-          /* 模板上的气球会被每个克隆继承 —— 想让克隆机能被宿主机回收内存就设它 */
-          balloon: balloon.trim() ? Number(balloon) : undefined,
-          cpu_type: cpuType,
-          ostype,
-          disks: [
-            { storage: diskStorage, size: diskSize, interface: 'scsi0', format: 'qcow2' },
-          ],
-          networks: [
-            { bridge, model: 'virtio', firewall: true },
-          ],
-          scsi_hw: 'virtio-scsi-single',
-          bios: 'seabios',
-          machine: 'pc',
-          start_on_boot: false,
-          tags: tags || undefined,
-          description: t('templates.wizDesc'),
-          source_image: imageVolId || undefined,
-          target_storage: diskStorage,
-          templateMode: true,
-          cloudinit: ciEnabled
-            ? {
-                enabled: true,
-                user: ciUser || undefined,
-                ssh_keys: sshKey || undefined,
-                ip_configs: [{ ip: 'dhcp', gateway: '' }],
-              }
-            : undefined,
-        },
-        targetConn || undefined,
-      );
-
-      toast.success(
-        t('templates.wizSubmitted'),
-        t('templates.wizSubmittedDesc', { vmid: res.vmid ?? vmid }),
-      );
-      /* 后端在「任务成功但结果注定不可用」时回一条警告（目前只有镜像格式
-         与扩展名对不上这一种）。此时模板已经建出来了，再不让用户看到，
-         就只能等开机停在 not a bootable disk 时回来猜。 */
-      if (res.warnings?.length) {
-        toast.warning(t('templates.wizImageRisk'), res.warnings[0]);
-      }
+      const res = await templatesApi.autoBuild({
+        node,
+        vmid: idNum,
+        name: trimmedName,
+        storage: diskStorage,
+        image_storage: source === 'download' ? dlStorage : undefined,
+        image: source === 'existing' ? imageVolId : undefined,
+        url: source === 'download' ? urlText : undefined,
+        disk_size: diskSize,
+        cores,
+        memory,
+        ostype,
+        cpu_type: cpuType,
+        balloon: balloon.trim() ? balloonNum : undefined,
+        bridge,
+        ci_user: ciUser.trim(),
+        ssh_keys: sshKey.trim() || undefined,
+        tags: tags.trim() || undefined,
+        description: t('templates.wizDesc'),
+        deleteImage: source === 'download' ? deleteImage : false,
+      });
+      onAutoBuild?.(res.job);
       onCreated();
       onClose();
+      toast.success(
+        t('templates.autoBuildStarted'),
+        t('templates.autoBuildStartedDesc'),
+      );
     } catch (err) {
-      toast.error(t('templates.wizFailed'), errorMessage(err));
+      const msg = errorMessage(err);
+      setSubmitError(msg);
+      toast.error(t('templates.autoBuildFailed'), msg);
     } finally {
-      setSubmitting(false);
+      setAutoBuilding(false);
     }
   };
+
+  const submitConvert = async () => {
+    if (submitting || !convertTarget) return;
+    await onConvert(convertTarget);
+  };
+
+  const submitDisabled = submitting || !canManage;
+
+  const summary = (
+    <div className="tpl-wiz-summary" aria-live="polite">
+      {mode === 'image' ? (
+        <>
+          <span className="tpl-wiz-summary-chip">
+            <IconCloud size={12} aria-hidden="true" />
+            {node || t('templates.wizSummaryNoNode')}
+          </span>
+          <span className="tpl-wiz-summary-chip">
+            VMID {vmid || '—'}
+          </span>
+          <span className="tpl-wiz-summary-chip">
+            {trimmedName || t('templates.wizSummaryNoName')}
+          </span>
+          {source === 'download' ? (
+            <span className="tpl-wiz-summary-chip is-accent">
+              <IconDownload size={12} aria-hidden="true" />
+              {t('templates.wizSourceDownload')}
+            </span>
+          ) : null}
+        </>
+      ) : (
+        <span className="tpl-wiz-summary-chip">
+          <IconVm size={12} aria-hidden="true" />
+          {convertTarget
+            ? `${convertTarget.name || convertTarget.vmid} · ${convertTarget.vmid} @ ${convertTarget.node}`
+            : t('templates.convertPick')}
+        </span>
+      )}
+    </div>
+  );
 
   return (
     <Modal
       open={open}
-      onClose={onClose}
-      title={t('templates.createTitle')}
+      onClose={handleClose}
+      className="tpl-wiz-modal"
+      closeOnEsc={!submitting}
+      closeOnOverlay={!submitting}
+      title={
+        <span className="tpl-wiz-title">
+          <span className="tpl-wiz-title-icon" aria-hidden="true">
+            <IconTemplate size={18} />
+          </span>
+          {t('templates.createTitle')}
+        </span>
+      }
       description={t('templates.createDesc')}
-      size="lg"
+      size="xl"
       footer={
-        mode === 'image' ? (
-          <>
-            <Button variant="secondary" onClick={onClose} disabled={submitting}>
+        <div className="tpl-wiz-footer">
+          {summary}
+          <div className="tpl-wiz-actions">
+            <Button
+              variant="secondary"
+              onClick={handleClose}
+              disabled={submitting}
+            >
               {t('common.cancel')}
             </Button>
-            <Button
-              variant="primary"
-              onClick={submitImage}
-              loading={submitting}
-              disabled={!canSubmit}
-            >
-              {t('templates.create')}
-            </Button>
-          </>
-        ) : (
-          <Button variant="secondary" onClick={onClose}>
-            {t('templates.close')}
-          </Button>
-        )
+            {mode === 'image' ? (
+              <Button
+                variant="primary"
+                icon={<IconSparkle size={15} />}
+                onClick={() => void submitAutoBuild()}
+                loading={autoBuilding}
+                disabled={submitDisabled}
+                title={t('templates.autoBuildHint')}
+              >
+                {autoBuilding
+                  ? t('templates.wizSubmitting')
+                  : t('templates.autoBuildStart')}
+              </Button>
+            ) : (
+              <Button
+                variant="danger"
+                onClick={() => void submitConvert()}
+                loading={busy}
+                disabled={!convertTarget || busy}
+                title={t('templates.convertHint')}
+              >
+                {t('templates.convertSubmit')}
+              </Button>
+            )}
+          </div>
+        </div>
       }
     >
-      {/* 模式切换 */}
-      <div className="mb-24">
-        <SegmentedControl<CreateMode>
-          value={mode}
-          onChange={setMode}
-          ariaLabel={t('templates.modeAria')}
-          options={[
-            {
-              label: (
-                <span className="flex items-center gap-6">
-                  <IconCloud size={14} />
-                  {t('templates.modeFromImage')}
-                </span>
-              ),
-              value: 'image',
-            },
-            {
-              label: (
-                <span className="flex items-center gap-6">
-                  <IconVm size={14} />
-                  {t('templates.modeFromVm')}
-                </span>
-              ),
-              value: 'convert',
-            },
-          ]}
-        />
-      </div>
-
-      {mode === 'image' ? (
-        <div className="wizard-section">
-          <Notice tone="info" title={t('templates.pipelineTitle')}>
-            {t('templates.pipelineBody')}
-          </Notice>
-
-          <div className="form-grid">
-            {/* 先选目标 PVE 集群，再选节点：节点列表按它收窄，取号与创建也都落在这一套
-                连接上 —— 否则会在别的集群的同名节点上建模板。 */}
-            <Select
-              label={t('templates.fieldConnection')}
-              required
-              value={targetConn}
-              onChange={(e) => setTargetConn(e.target.value)}
-              options={
-                connectionOptions.length
-                  ? connectionOptions
-                  : [{ label: t('templates.fieldConnectionEmpty'), value: '' }]
-              }
-              hint={
-                nodesQuery.isError
-                  ? errorMessage(nodesQuery.error)
-                  : t('templates.fieldConnectionHint')
-              }
-            />
-            <Select
-              label={t('common.node')}
-              required
-              value={node}
-              onChange={(e) => setNode(e.target.value)}
-              options={[
-                { label: t('templates.nodePlaceholder'), value: '' },
-                ...(nodesQuery.data ?? []).map((n) => ({
-                  label: `${n.node}${
-                    n.status !== 'online' ? t('templates.nodeOffline') : ''
-                  }`,
-                  value: n.node,
-                })),
-              ]}
-              hint={!targetConn ? t('templates.fieldNodePickConn') : undefined}
-            />
-            <Input
-              label={t('common.name')}
-              required
-              value={name}
-              onChange={(e) => setName(e.target.value)}
-              placeholder={t('templates.fieldNamePlaceholder')}
-            />
-            <Input
-              label="VMID"
-              required
-              value={vmid}
-              onChange={(e) => setVmid(e.target.value.replace(/\D/g, ''))}
-              error={idError}
-              hint={
-                nextIdQuery.data
-                  ? t('templates.cloneSuggested', { vmid: nextIdQuery.data.vmid })
-                  : undefined
-              }
-            />
-            <Input
-              label={t('templates.colTags')}
-              value={tags}
-              onChange={(e) => setTags(e.target.value)}
-              placeholder="template;os:ubuntu"
-            />
+      <div className="tpl-wiz-body">
+        {!canManage ? (
+          <div className="tpl-wiz-strip">
+            <Notice tone="warning" title={t('templates.wizNoPermTitle')}>
+              {t('templates.wizNoPermBody')}
+            </Notice>
           </div>
+        ) : null}
 
-          <div className="wizard-section-title">{t('templates.secSourceImage')}</div>
-          <Select
-            label={t('templates.fieldImage')}
-            value={imageVolId}
-            onChange={(e) => setImageVolId(e.target.value)}
-            options={[
-              { label: t('templates.fieldImageNone'), value: '' },
-              ...(imagesQuery.data ?? []).map((img) => ({
-                label: `${img.volid}（${formatBytes(img.size)}, ${img.storage}）`,
-                value: img.volid,
-              })),
-              /* 刚下载完、镜像列表还没刷新回来时，先把选中的那一卷补进选项 ——
-                 受控 Select 的 value 不在 options 里会显示成空白，看起来像
-                 「下载了却没被自动选上」。列表刷新后这条自动消失。 */
-              ...(imageVolId &&
-              !(imagesQuery.data ?? []).some((img) => img.volid === imageVolId)
-                ? [{ label: imageVolId, value: imageVolId }]
-                : []),
-            ]}
-            hint={
-              pickedImage?.import_risk
-                ? t('templates.fieldImageRisk')
-                : !node
-                  ? t('templates.fieldImagePickNode')
-                  : imagesQuery.isLoading
-                    ? t('templates.fieldImageScanning')
-                    : (imagesQuery.data ?? []).length === 0
-                      ? t('templates.fieldImageNoneFound')
-                      : t('templates.fieldImageHint')
-            }
-          />
+        {/* 模式切换：两张卡片，各自带一句说明 */}
+        <div
+          className="tpl-wiz-modes"
+          role="tablist"
+          aria-label={t('templates.modeAria')}
+        >
+          <button
+            type="button"
+            role="tab"
+            aria-selected={mode === 'image'}
+            className={`tpl-wiz-mode${mode === 'image' ? ' is-active' : ''}`}
+            onClick={() => setMode('image')}
+          >
+            <span className="tpl-wiz-mode-icon" aria-hidden="true">
+              <IconCloud size={16} />
+            </span>
+            <span className="tpl-wiz-mode-text">
+              <span className="tpl-wiz-mode-title">
+                {t('templates.modeFromImage')}
+              </span>
+              <span className="tpl-wiz-mode-desc">
+                {t('templates.wizModeImageDesc')}
+              </span>
+            </span>
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={mode === 'convert'}
+            className={`tpl-wiz-mode${mode === 'convert' ? ' is-active' : ''}`}
+            onClick={() => setMode('convert')}
+          >
+            <span className="tpl-wiz-mode-icon" aria-hidden="true">
+              <IconVm size={16} />
+            </span>
+            <span className="tpl-wiz-mode-text">
+              <span className="tpl-wiz-mode-title">
+                {t('templates.modeFromVm')}
+              </span>
+              <span className="tpl-wiz-mode-desc">
+                {t('templates.wizModeConvertDesc')}
+              </span>
+            </span>
+          </button>
+        </div>
 
-          {/* 直接从这个节点的存储里「拉」一个镜像：PVE 下载，面板只等任务。
-              下完自动选进上面的「镜像来源」，不用再回列表里翻。
-              下载接口要 storage.manage（等价于「往这台存储写文件」），没这权限
-              就别把按钮摆出来 —— 点了也是 403。 */}
-          {canManageStorage ? (
-            <>
-              <div className="form-grid mt-12">
-                <Input
-                  label={t('templates.fieldDlUrl')}
-                  value={dlUrl}
-                  onChange={(e) => setDlUrl(e.target.value)}
-                  placeholder="https://cloud-images.ubuntu.com/minimal/releases/noble/release/ubuntu-24.04-minimal-cloudimg-amd64.img"
-                  hint={t('templates.fieldDlUrlHint')}
-                />
+        {mode === 'image' ? (
+          <>
+            {submitError ? (
+              <div className="tpl-wiz-strip">
+                <Notice tone="danger" title={t('templates.autoBuildFailed')}>
+                  {submitError}
+                </Notice>
+              </div>
+            ) : null}
+
+            <div className="tpl-wiz-strip">
+              <Notice tone="info" title={t('templates.pipelineTitle')}>
+                {t('templates.pipelineBody')}
+              </Notice>
+            </div>
+
+            {/* ---- 01 基础信息 ---- */}
+            <section className="tpl-wiz-sec" aria-labelledby="tpl-wiz-sec-basic">
+              <div className="tpl-wiz-sec-head">
+                <span className="tpl-wiz-sec-index">01</span>
+                <h3 className="tpl-wiz-sec-title" id="tpl-wiz-sec-basic">
+                  {t('templates.wizSecBasic')}
+                </h3>
+                <span className="tpl-wiz-sec-desc">
+                  {t('templates.wizSecBasicDesc')}
+                </span>
+              </div>
+              <div className="tpl-wiz-grid is-3">
                 <Select
-                  label={t('templates.fieldDlStorage')}
-                  value={dlStorage}
-                  onChange={(e) => setDlStorage(e.target.value)}
-                  options={importStorageOptions}
+                  id="tpl-wiz-conn"
+                  label={t('templates.fieldConnection')}
+                  required
+                  value={targetConn}
+                  onChange={(e) => setTargetConn(e.target.value)}
+                  onBlur={() => touch('conn')}
+                  error={showFieldError('conn')}
+                  options={
+                    connectionOptions.length
+                      ? connectionOptions
+                      : [{ label: t('templates.fieldConnectionEmpty'), value: '' }]
+                  }
                   hint={
-                    importStorageOptions.length <= 1
-                      ? t('templates.dlNoImportStorage')
-                      : t('templates.fieldDlStorageHint')
+                    nodesQuery.isError
+                      ? errorMessage(nodesQuery.error)
+                      : t('templates.fieldConnectionHint')
                   }
                 />
+                <Select
+                  id="tpl-wiz-node"
+                  label={t('common.node')}
+                  required
+                  value={node}
+                  onChange={(e) => setNode(e.target.value)}
+                  onBlur={() => touch('node')}
+                  error={showFieldError('node')}
+                  disabled={!targetConn || nodesQuery.isLoading}
+                  options={[
+                    { label: t('templates.nodePlaceholder'), value: '' },
+                    ...(nodesQuery.data ?? []).map((n) => ({
+                      label: `${n.node}${
+                        n.status !== 'online' ? t('templates.nodeOffline') : ''
+                      }`,
+                      value: n.node,
+                    })),
+                  ]}
+                  hint={
+                    nodesQuery.isLoading
+                      ? t('templates.wizNodesLoading')
+                      : !targetConn
+                        ? t('templates.fieldNodePickConn')
+                        : undefined
+                  }
+                />
+                <Input
+                  id="tpl-wiz-name"
+                  label={t('common.name')}
+                  required
+                  value={name}
+                  onChange={(e) => setName(e.target.value)}
+                  onBlur={() => touch('name')}
+                  error={showFieldError('name')}
+                  placeholder={t('templates.fieldNamePlaceholder')}
+                  maxLength={63}
+                  hint={t('templates.wizNameHint')}
+                />
+                <Input
+                  id="tpl-wiz-vmid"
+                  label="VMID"
+                  required
+                  value={vmid}
+                  onChange={(e) => setVmid(e.target.value.replace(/\D/g, ''))}
+                  onBlur={() => touch('vmid')}
+                  error={showFieldError('vmid')}
+                  inputMode="numeric"
+                  hint={
+                    nextIdQuery.data
+                      ? t('templates.cloneSuggested', { vmid: nextIdQuery.data.vmid })
+                      : t('templates.wizVmidHint')
+                  }
+                />
+                <Input
+                  id="tpl-wiz-tags"
+                  label={t('templates.colTags')}
+                  value={tags}
+                  onChange={(e) => setTags(e.target.value)}
+                  placeholder="template;os:ubuntu"
+                  hint={t('templates.wizTagsHint')}
+                />
               </div>
-              <div className="flex gap-8 mt-8">
-                <Button
-                  variant="secondary"
-                  icon={<IconDownload size={15} />}
-                  loading={dlBusy}
-                  disabled={!node || !dlStorage || !dlUrl.trim() || dlBusy}
-                  onClick={() => void downloadImage()}
-                >
-                  {t('templates.dlStart')}
-                </Button>
-              </div>
+            </section>
 
-              {/* 进度条：PVE 的 download-url 不回报百分比，所以画的是不确定态
-                  + 已用时间。别改成按时间猜的百分比 —— 200M 和 3G 的镜像速度
-                  完全两回事，猜出来的数字只会在「卡住了」和「快完了」之间说谎。 */}
-              {dlBusy ? (
-                <div className="mt-8">
-                  <ProgressBar
-                    value={0}
-                    indeterminate
-                    height={6}
-                    label={t('templates.dlRunning', {
-                      time: formatUptime(dlElapsed),
-                    })}
-                  />
-                  <div
-                    className="text-muted mt-8"
-                    style={{ fontSize: 'var(--font-size-sm)' }}
+            {/* ---- 02 镜像来源 ---- */}
+            <section className="tpl-wiz-sec" aria-labelledby="tpl-wiz-sec-source">
+              <div className="tpl-wiz-sec-head">
+                <span className="tpl-wiz-sec-index">02</span>
+                <h3 className="tpl-wiz-sec-title" id="tpl-wiz-sec-source">
+                  {t('templates.secSourceImage')}
+                </h3>
+                <span className="tpl-wiz-sec-desc">
+                  {t('templates.wizSecSourceDesc')}
+                </span>
+              </div>
+              <div className="tpl-wiz-source-tabs" role="tablist" aria-label={t('templates.secSourceImage')}>
+                {canManageStorage ? (
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={source === 'download'}
+                    className={`tpl-wiz-source-tab${source === 'download' ? ' is-active' : ''}`}
+                    onClick={() => setSource('download')}
                   >
-                    {t('templates.dlNoPercent')}
-                  </div>
-                </div>
-              ) : null}
-            </>
-          ) : null}
+                    <IconDownload size={13} aria-hidden="true" />
+                    {t('templates.wizSourceDownload')}
+                  </button>
+                ) : null}
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={source === 'existing'}
+                  className={`tpl-wiz-source-tab${source === 'existing' ? ' is-active' : ''}`}
+                  onClick={() => setSource('existing')}
+                >
+                  <IconDisk size={13} aria-hidden="true" />
+                  {t('templates.wizSourceExisting')}
+                </button>
+              </div>
 
-          <div className="wizard-section-title">{t('templates.secSpecs')}</div>
-          <div className="form-grid">
-            <Select
-              label={t('templates.fieldOstype')}
-              value={ostype}
-              onChange={(e) => setOstype(e.target.value)}
-              options={ostypeOptions(t).map((o) => ({
-                label: o.label,
-                value: o.value,
-              }))}
-            />
-            <Select
-              label={t('vmDetail.hwCpuType')}
-              value={cpuType}
-              onChange={(e) => setCpuType(e.target.value)}
-              options={cpuTypeOptions(t).map((o) => ({
-                label: o.label,
-                value: o.value,
-              }))}
-            />
-            <Input
-              label={t('vmDetail.cfgCores')}
-              type="number"
-              min={1}
-              max={128}
-              value={cores}
-              onChange={(e) => setCores(Number(e.target.value) || 0)}
-            />
-            <Input
-              label={t('vmDetail.cfgMemory')}
-              type="number"
-              min={512}
-              step={512}
-              value={memory}
-              onChange={(e) => setMemory(Number(e.target.value) || 0)}
-              hint={t('vmCreate.approxSize', {
-                size: formatBytes(memory * 1024 ** 2),
-              })}
-            />
-            {/* 模板的气球值会被每个克隆继承；不设则等于「整份内存不回收」 */}
-            <Input
-              label={t('templates.fieldBalloon')}
-              type="number"
-              min={0}
-              step={256}
-              value={balloon}
-              onChange={(e) => setBalloon(e.target.value)}
-              error={
-                balloon.trim() && Number(balloon) >= memory
-                  ? t('templates.balloonTooLarge')
-                  : undefined
-              }
-              hint={t('templates.fieldBalloonHint')}
-            />
-            <Select
-              label={t('templates.fieldDiskStorage')}
-              required
-              value={diskStorage}
-              onChange={(e) => setDiskStorage(e.target.value)}
-              options={diskStorageOptions}
-            />
-            <Input
-              label={t('templates.fieldDiskSize')}
-              type="number"
-              min={1}
-              value={diskSize}
-              onChange={(e) => setDiskSize(Number(e.target.value) || 0)}
-            />
-            <Select
-              label={t('templates.fieldBridge')}
-              required
-              value={bridge}
-              onChange={(e) => setBridge(e.target.value)}
-              options={bridgeOptions.length > 1 ? bridgeOptions : [{ label: 'vmbr0', value: 'vmbr0' }, ...bridgeOptions.filter((o) => o.value !== 'vmbr0')]}
-              hint={
-                bridgesQuery.isError
-                  ? t('templates.bridgeLoadFailed')
-                  : undefined
-              }
+              {source === 'existing' ? (
+                <>
+                  <Select
+                    id="tpl-wiz-image"
+                    label={t('templates.fieldImage')}
+                    required
+                    searchable
+                    value={imageVolId}
+                    onChange={(e) => setImageVolId(e.target.value)}
+                    onBlur={() => touch('image')}
+                    error={showFieldError('image')}
+                    disabled={!node}
+                    options={[
+                      ...(imagesQuery.data ?? []).map((img) => ({
+                        label: `${img.volid}（${formatBytes(img.size)}, ${img.storage}）`,
+                        value: img.volid,
+                      })),
+                      /* 镜像列表还没刷新回来时，先把选中的那一卷补进选项：
+                         受控 Select 的 value 不在 options 里会显示成空白 */
+                      ...(imageVolId &&
+                      !(imagesQuery.data ?? []).some((img) => img.volid === imageVolId)
+                        ? [{ label: imageVolId, value: imageVolId }]
+                        : []),
+                    ]}
+                    placeholder={
+                      imagesQuery.isLoading
+                        ? t('templates.fieldImageScanning')
+                        : t('templates.wizImagePlaceholder')
+                    }
+                    hint={
+                      !node
+                        ? t('templates.fieldImagePickNode')
+                        : imagesQuery.isLoading
+                          ? t('templates.fieldImageScanning')
+                          : (imagesQuery.data ?? []).length === 0
+                            ? t('templates.fieldImageNoneFound')
+                            : t('templates.fieldImageHint')
+                    }
+                  />
+                  {pickedImage?.import_risk ? (
+                    <Notice tone="warning" title={t('templates.wizImageRisk')}>
+                      {t('templates.fieldImageRisk')}
+                    </Notice>
+                  ) : null}
+                </>
+              ) : (
+                <>
+                  <div className="tpl-wiz-grid is-3">
+                    <Select
+                      id="tpl-wiz-preset"
+                      label={t('templates.dlPreset')}
+                      value={presetId}
+                      onChange={(e) => applyCloudPreset(e.target.value)}
+                      options={[
+                        { label: t('templates.dlPresetPlaceholder'), value: '' },
+                        ...CLOUD_IMAGES.map((entry) => {
+                          const source = pickSource(entry, channelPref);
+                          return {
+                            label: t('templates.ciPresetSource', {
+                              distro: entry.distro,
+                              release: entry.release,
+                              arch: entry.arch,
+                              source: source.label,
+                            }),
+                            value: entry.id,
+                          };
+                        }),
+                      ]}
+                      hint={
+                        presetSourceLabel
+                          ? `${t('templates.dlPresetHint')} · ${presetSourceLabel}`
+                          : t('templates.dlPresetHint')
+                      }
+                    />
+                    <Select
+                      id="tpl-wiz-dlStorage"
+                      label={t('templates.fieldDlStorage')}
+                      required
+                      value={dlStorage}
+                      onChange={(e) => setDlStorage(e.target.value)}
+                      onBlur={() => touch('dlStorage')}
+                      error={showFieldError('dlStorage')}
+                      disabled={!node || storagesQuery.isLoading}
+                      options={importStorageOptions}
+                      hint={
+                        storagesQuery.isLoading
+                          ? t('templates.wizStorageLoading')
+                          : importStorageOptions.length <= 1
+                            ? t('templates.dlNoImportStorage')
+                            : t('templates.fieldDlStorageHint')
+                      }
+                    />
+                    <div className="tpl-wiz-span-all">
+                      <Input
+                        id="tpl-wiz-dlUrl"
+                        label={t('templates.fieldDlUrl')}
+                        required
+                        value={dlUrl}
+                        onChange={(e) => {
+                          setDlUrl(e.target.value);
+                          setPresetId('');
+                        }}
+                        onBlur={() => touch('dlUrl')}
+                        error={showFieldError('dlUrl')}
+                        placeholder="https://cloud-images.ubuntu.com/noble/current/noble-server-cloudimg-amd64.img"
+                        hint={t('templates.fieldDlUrlHint')}
+                      />
+                    </div>
+                  </div>
+                  <Checkbox
+                    checked={deleteImage}
+                    onChange={(e) => setDeleteImage(e.target.checked)}
+                    label={t('templates.autoBuildDeleteImage')}
+                  />
+                </>
+              )}
+            </section>
+
+            {/* ---- 03 硬件规格 ---- */}
+            <section className="tpl-wiz-sec" aria-labelledby="tpl-wiz-sec-spec">
+              <div className="tpl-wiz-sec-head">
+                <span className="tpl-wiz-sec-index">03</span>
+                <h3 className="tpl-wiz-sec-title" id="tpl-wiz-sec-spec">
+                  {t('templates.secSpecs')}
+                </h3>
+                <span className="tpl-wiz-sec-desc">
+                  {t('templates.wizSecSpecsDesc')}
+                </span>
+              </div>
+              <div className="tpl-wiz-grid is-3">
+                <Select
+                  id="tpl-wiz-ostype"
+                  label={t('templates.fieldOstype')}
+                  value={ostype}
+                  onChange={(e) => setOstype(e.target.value)}
+                  options={ostypeOptions(t).map((o) => ({
+                    label: o.label,
+                    value: o.value,
+                  }))}
+                />
+                <Select
+                  id="tpl-wiz-cpuType"
+                  label={t('vmDetail.hwCpuType')}
+                  value={cpuType}
+                  onChange={(e) => setCpuType(e.target.value)}
+                  options={cpuTypeOptions(t).map((o) => ({
+                    label: o.label,
+                    value: o.value,
+                  }))}
+                />
+                <Input
+                  id="tpl-wiz-bridge"
+                  label={t('templates.fieldBridge')}
+                  required
+                  value={bridge}
+                  onChange={(e) => setBridge(e.target.value)}
+                  onBlur={() => touch('bridge')}
+                  error={showFieldError('bridge')}
+                  hint={bridgesQuery.isError ? t('templates.bridgeLoadFailed') : undefined}
+                  list="tpl-wiz-bridge-list"
+                />
+                <datalist id="tpl-wiz-bridge-list">
+                  {bridgeOptions
+                    .filter((o) => o.value)
+                    .map((o) => (
+                      <option key={o.value} value={o.value} />
+                    ))}
+                </datalist>
+                <Input
+                  id="tpl-wiz-cores"
+                  label={t('vmDetail.cfgCores')}
+                  type="number"
+                  min={1}
+                  max={128}
+                  value={cores}
+                  onChange={(e) => setCores(Number(e.target.value) || 0)}
+                  onBlur={() => touch('cores')}
+                  error={showFieldError('cores')}
+                  suffix="vCPU"
+                />
+                <Input
+                  id="tpl-wiz-memory"
+                  label={t('vmDetail.cfgMemory')}
+                  required
+                  type="number"
+                  min={512}
+                  step={512}
+                  value={memory}
+                  onChange={(e) => setMemory(Number(e.target.value) || 0)}
+                  onBlur={() => touch('memory')}
+                  error={showFieldError('memory')}
+                  hint={t('vmCreate.approxSize', {
+                    size: formatBytes(memory * 1024 ** 2),
+                  })}
+                />
+                {/* 模板的气球值会被每个克隆继承；不设则等于「整份内存不回收」 */}
+                <Input
+                  id="tpl-wiz-balloon"
+                  label={t('templates.fieldBalloon')}
+                  type="number"
+                  min={0}
+                  step={256}
+                  value={balloon}
+                  onChange={(e) => setBalloon(e.target.value)}
+                  onBlur={() => touch('balloon')}
+                  error={showFieldError('balloon')}
+                  hint={t('templates.fieldBalloonHint')}
+                />
+                <Select
+                  id="tpl-wiz-diskStorage"
+                  label={t('templates.fieldDiskStorage')}
+                  required
+                  value={diskStorage}
+                  onChange={(e) => setDiskStorage(e.target.value)}
+                  onBlur={() => touch('diskStorage')}
+                  error={showFieldError('diskStorage')}
+                  disabled={!node || storagesQuery.isLoading}
+                  options={diskStorageOptions}
+                  hint={
+                    storagesQuery.isLoading
+                      ? t('templates.wizStorageLoading')
+                      : undefined
+                  }
+                />
+                <Input
+                  id="tpl-wiz-diskSize"
+                  label={t('templates.fieldDiskSize')}
+                  required
+                  type="number"
+                  min={1}
+                  max={4096}
+                  value={diskSize}
+                  onChange={(e) => setDiskSize(Number(e.target.value) || 0)}
+                  onBlur={() => touch('diskSize')}
+                  error={showFieldError('diskSize')}
+                />
+              </div>
+            </section>
+
+            {/* ---- 04 Cloud-Init ---- */}
+            <section className="tpl-wiz-sec" aria-labelledby="tpl-wiz-sec-ci">
+              <div className="tpl-wiz-sec-head">
+                <span className="tpl-wiz-sec-index">04</span>
+                <h3 className="tpl-wiz-sec-title" id="tpl-wiz-sec-ci">
+                  {t('templates.secCiDefaults')}
+                </h3>
+                <span className="tpl-wiz-sec-desc">
+                  {t('templates.wizSecCiDesc')}
+                </span>
+              </div>
+              <Notice tone="info">{t('templates.wizCiFixed')}</Notice>
+              <div className="tpl-wiz-grid">
+                <Input
+                  id="tpl-wiz-ciUser"
+                  label={t('vmCreate.ciUser')}
+                  required
+                  value={ciUser}
+                  onChange={(e) => {
+                    setCiUser(e.target.value);
+                    setCiUserEdited(true);
+                  }}
+                  onBlur={() => touch('ciUser')}
+                  error={showFieldError('ciUser')}
+                  placeholder={t('templates.ciUserPlaceholder')}
+                  hint={t('templates.fieldCiEnableHint')}
+                />
+                <Input
+                  label={t('templates.fieldNetwork')}
+                  value="dhcp"
+                  disabled
+                  hint={t('templates.fieldNetworkHint')}
+                />
+                <div className="tpl-wiz-span-all">
+                  <Textarea
+                    label={t('vmCreate.ciSshKeys')}
+                    mono
+                    rows={3}
+                    value={sshKey}
+                    onChange={(e) => setSshKey(e.target.value)}
+                    placeholder="ssh-ed25519 AAAA... user@host"
+                    hint={t('templates.fieldSshKeysHint')}
+                  />
+                </div>
+              </div>
+            </section>
+          </>
+        ) : (
+          <div className="tpl-wiz-sec">
+            {/* 转换就是「选一台机器 → 关机 → 转模板」，没有别的参数，所以直接
+                复用同一个表单 —— 它自带「会先强制关机、转完无法再启动」的警告。 */}
+            <ConvertForm
+              vms={candidates}
+              busy={busy}
+              onSubmit={onConvert}
+              selected={convertSel}
+              onSelect={setConvertSel}
+              showSubmit={false}
             />
           </div>
-
-          <div className="wizard-section-title">{t('templates.secCiDefaults')}</div>
-          <Switch
-            checked={ciEnabled}
-            onChange={setCiEnabled}
-            label={t('templates.fieldCiEnable')}
-            hint={t('templates.fieldCiEnableHint')}
-          />
-          {ciEnabled ? (
-            <div className="form-grid-2">
-              <Input
-                label={t('vmCreate.ciUser')}
-                value={ciUser}
-                onChange={(e) => setCiUser(e.target.value)}
-                placeholder="ubuntu"
-              />
-              <Input
-                label={t('templates.fieldNetwork')}
-                value="dhcp"
-                disabled
-                hint={t('templates.fieldNetworkHint')}
-              />
-            </div>
-          ) : null}
-          {ciEnabled ? (
-            <Textarea
-              label={t('vmCreate.ciSshKeys')}
-              mono
-              rows={3}
-              value={sshKey}
-              onChange={(e) => setSshKey(e.target.value)}
-              placeholder="ssh-ed25519 AAAA... user@host"
-              hint={t('templates.fieldSshKeysHint')}
-            />
-          ) : null}
-        </div>
-      ) : (
-        <div className="wizard-section">
-          {/* 转换就是「选一台机器 → 关机 → 转模板」，没有别的参数，所以直接
-              复用同一个表单 —— 它自带「会先强制关机、转完无法再启动」的警告。
-              这里以前传的是空数组加一个不做事的 onSubmit，用户能看到的只有
-              一个选不出东西的下拉。 */}
-          <ConvertForm vms={candidates} busy={busy} onSubmit={onConvert} />
-        </div>
-      )}
+        )}
+      </div>
     </Modal>
   );
 }

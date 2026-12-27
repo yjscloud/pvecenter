@@ -293,11 +293,14 @@ ROOT_SSH_DROPIN_BODY = (
     "PermitRootLogin yes\n"
     "PasswordAuthentication yes\n"
 )
+#: 主配置兜底块只写两个开关，**不能**带 ``Include /etc/ssh/sshd_config.d/*.conf``：
+#: CentOS 7 自带 OpenSSH 7.4 不支持 Include 指令（sshd 会报
+#: ``Bad configuration option: Include`` 并拒绝启动）。这两个键 drop-in 里本来也
+#: 有，主配置兜底时直接写进主配置即可，不依赖 Include。
 ROOT_SSH_MAIN_BLOCK = (
     "# pvecenter: enable root password SSH login\n"
     "PermitRootLogin yes\n"
     "PasswordAuthentication yes\n"
-    "Include /etc/ssh/sshd_config.d/*.conf\n"
 )
 #: 生成口令的字符集：去掉 I/l/1/O/0 这类肉眼容易混淆的字符，方便用户抄写。
 _ROOT_PASSWORD_ALPHABET = (
@@ -1278,6 +1281,26 @@ async def _choose_guest_channel(lease: Dict[str, Any]) -> str:
     if probe == "ok":
         return ""
 
+    # 自动模板构建流程的临时 SSH 通道：构建阶段用 cloud-init 注入的面板公钥
+    # 登录，凭据不落受管主机表；只在本次租约内有效，由调用方清理连接池。
+    temp_row = lease.get("_temp_ssh_host_row")
+    if temp_row:
+        if not is_ops(lease):
+            raise ToolDenied(
+                i18n.pick(
+                    "客户机的 QGA 写不了 /etc，需要改用 SSH 通道；这要求本次是"
+                    "「运维授权」（整机 shell）。",
+                    "QGA cannot write to /etc in this guest, so the SSH channel is "
+                    "needed; that requires an ops grant.",
+                )
+            )
+        lease["_ssh_host_row"] = temp_row
+        return i18n.pick(
+            "QGA 写入不可用，已改用构建阶段的临时 root/云用户 SSH 通道执行",
+            "Guest Agent writes are unavailable; using the temporary build-time SSH "
+            "channel instead",
+        )
+
     row = await _managed_root_host_for_vm(lease)
     if row is None:
         if blocked_detail:
@@ -1373,10 +1396,22 @@ async def _ssh_agent_exec(
 
     row = lease.get("_ssh_host_row") or {}
     command = shlex.join([str(part) for part in argv])
-    ok, output = await sshremote.run_command(row, command, timeout=timeout)
-    if ok:
-        return {"exitcode": 0, "out": output, "err": ""}
-    return {"exitcode": 1, "out": "", "err": output}
+    # 通道若不是 root 账号（云模板初始化阶段的临时云用户通道），提权再执行。
+    # sudo 与 doas（Alpine 默认只有 doas）依次尝试，最后按普通用户兜底。
+    attempts: List[tuple] = []
+    if row.get("use_sudo") and str(row.get("username") or "") != "root":
+        attempts = [("sudo", "sudo -n " + command), ("doas", "doas -n " + command)]
+    attempts.append(("", command))
+    last = ""
+    for index, (tool, cmd) in enumerate(attempts):
+        ok, output = await sshremote.run_command(row, cmd, timeout=timeout)
+        if ok:
+            return {"exitcode": 0, "out": output, "err": ""}
+        last = output
+        if index < len(attempts) - 1 and _escalation_unavailable(tool, output):
+            continue
+        break
+    return {"exitcode": 1, "out": "", "err": last}
 
 
 async def _agent_exec_inner(
@@ -2363,6 +2398,47 @@ def _root_ssh_ready(permit: str, passauth: str) -> bool:
     return permit == "yes" and passauth == "yes"
 
 
+#: sshd 活跃状态探测：systemd 与传统 sysv / OpenRC（Alpine）都兼容。
+SSHD_STATUS_CMD = (
+    "out=''; "
+    "for c in 'systemctl is-active sshd' 'systemctl is-active ssh'; do "
+    "v=$($c 2>/dev/null || true); [ \"$v\" = active ] && out=active; done; "
+    "if [ -n \"$out\" ]; then echo active; else "
+    "{ rc-service sshd status 2>/dev/null; service sshd status 2>/dev/null; } "
+    "| head -1; fi"
+)
+#: 重载 sshd：systemd / sysv / OpenRC 依次尝试。
+SSHD_RELOAD_CMD = (
+    "systemctl reload sshd 2>/dev/null || systemctl reload ssh 2>/dev/null "
+    "|| systemctl restart sshd 2>/dev/null || systemctl restart ssh 2>/dev/null "
+    "|| service sshd reload 2>/dev/null || service ssh reload 2>/dev/null "
+    "|| service sshd restart 2>/dev/null || service ssh restart 2>/dev/null "
+    "|| rc-service sshd reload 2>/dev/null || rc-service sshd restart 2>/dev/null "
+    "|| true"
+)
+
+
+def _sshd_running(text: str) -> bool:
+    """判断 sshd 状态输出是否表示在运行。
+
+    systemd 给 ``active``、sysv 给 ``running``、OpenRC 给 ``started``；
+    ``inactive`` 含子串 ``active``，必须按词判断而不是做子串匹配。
+    """
+    tokens = set(re.findall(r"[a-z]+", str(text or "").lower()))
+    return bool(tokens & {"active", "running", "started", "online"})
+
+
+def _escalation_unavailable(tool: str, output: str) -> bool:
+    """提权工具本身不可用（没装 / 需要口令 / 无权限）时才回退下一种方式。"""
+    text = str(output or "").lower()
+    name = str(tool or "").lower()
+    if not name:
+        return False
+    if f"{name}: not found" in text or f"{name}: command not found" in text:
+        return True
+    return f"{name}:" in text
+
+
 def _root_account_locked(status: str) -> bool:
     """``passwd -S`` 的第二列：L / LK 是锁定，NP 是没设口令。"""
     parts = str(status or "").split()
@@ -2714,22 +2790,10 @@ async def _tool_enable_root_ssh(
             )
             status = await _guest_text(lease, "passwd -S root 2>&1 || true")
 
-        reload_cmd = (
-            "systemctl reload sshd 2>/dev/null || systemctl reload ssh 2>/dev/null "
-            "|| systemctl restart sshd 2>/dev/null || systemctl restart ssh 2>/dev/null "
-            "|| service sshd reload 2>/dev/null || service ssh reload 2>/dev/null "
-            "|| service sshd restart 2>/dev/null || service ssh restart 2>/dev/null "
-            "|| true"
-        )
         await _agent_exec(
-            lease, ["sh", "-c", reload_cmd], timeout=EXEC_TIMEOUT_OPS
+            lease, ["sh", "-c", SSHD_RELOAD_CMD], timeout=EXEC_TIMEOUT_OPS
         )
-        active = await _guest_text(
-            lease,
-            "systemctl is-active sshd 2>/dev/null "
-            "|| systemctl is-active ssh 2>/dev/null "
-            "|| service sshd status 2>/dev/null | head -1 || true",
-        )
+        active = await _guest_text(lease, SSHD_STATUS_CMD)
         effective = await _guest_text(
             lease,
             "sshd -T 2>/dev/null || /usr/sbin/sshd -T 2>/dev/null || true",
@@ -2751,7 +2815,7 @@ async def _tool_enable_root_ssh(
     finally:
         lease.pop("_direct", None)
 
-    running = "active" in active.lower() or "running" in active.lower()
+    running = _sshd_running(active)
     ok = (
         not error
         and password_set

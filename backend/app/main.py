@@ -129,6 +129,7 @@ from . import frpalerts
 from . import invites
 from . import scopedsettings
 from . import ippool
+from . import ctcatalog
 from . import metrics as metrics_history
 from . import notifications
 from . import ownership
@@ -392,6 +393,9 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     # IP 地址池的占用快照预热：第一次打开创建向导 / 批量部署时不必现场扫全集群。
     # 放在后台跑，PVE 暂时不可达也不影响启动。
     ippool.start_warmup()
+    # 说明：各系统官方容器模板目录的预热由调度作业 ct_catalog_warm 负责（启动数秒后
+    # 首次执行、此后每 10 分钟刷新），不在 lifespan 里立刻起任务 —— 既避免进程一启动
+    # 就抢带宽拉索引，也避免测试 / 重启时反复打上游。
     yield
 
     # 停止路径**逐步打点**：这几步里任何一步卡住，systemd 都会在 TimeoutStopSec
@@ -400,6 +404,8 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     # 打点之后，最后一条日志指向的就是卡住的那一步。
     logger.info("正在停止：IP 池后台刷新")
     await ippool.stop()
+    logger.info("正在停止：官方模板目录缓存")
+    await ctcatalog.stop()
     logger.info("正在停止：后台调度器")
     await scheduler.stop()
     # 打开的远程终端各挂着一条 SSH 连接：进程退出前主动收口，
@@ -1864,6 +1870,11 @@ OWNER_RECONCILE_FIRST_DELAY = 300
 # 首次延迟 5 分钟，错开启动时的建表与连接初始化。
 USAGE_REPORT_INTERVAL = 3600
 USAGE_REPORT_FIRST_DELAY = 300
+# 各系统官方容器模板目录（Linux Containers 镜像索引）预热周期：与 ctcatalog 的
+# 内存缓存 TTL 对齐（10 分钟）。后台定期把索引拉进缓存并落盘，打开「导入容器
+# 模板」弹窗时就能立刻命中，不必等上游 1.2MB 索引下载。
+CT_CATALOG_WARM_INTERVAL = 600
+CT_CATALOG_WARM_FIRST_DELAY = 5
 
 
 def _job(
@@ -1912,6 +1923,13 @@ def _count(label: str) -> Callable[[Any], str]:
         return f"{label} {size} 项" if size else "无变化"
 
     return render
+
+
+def _catalog_summary(result: Any) -> str:
+    """目录预热作业的摘要：只报「就绪 / 空」，数字由前端「共 N 条」自己展示。"""
+    if isinstance(result, list):
+        return "目录已就绪" if result else "目录为空"
+    return str(result)[:120]
 
 
 def _warm_summary(result: Any) -> str:
@@ -2582,6 +2600,21 @@ scheduler.register(
         USAGE_REPORT_INTERVAL,
         summarize=_usage_report_summary,
         first_delay=USAGE_REPORT_FIRST_DELAY,
+    )
+)
+# 各系统官方容器模板目录预热：让「导入容器模板」里的官方模板列表始终有热缓存，
+# 打开弹窗不再现场等上游索引（失败不告警，只记日志，下次周期或人工刷新重试）。
+# 放在「数据清理」组：它不生产数据也不巡检，属于纯后台缓存维护。
+scheduler.register(
+    _job(
+        "ct_catalog_warm",
+        "官方容器模板目录预热",
+        "数据清理",
+        "后台拉取并缓存各发行版官方容器模板索引，打开「导入容器模板」时无需等待",
+        ctcatalog.warm_once,
+        CT_CATALOG_WARM_INTERVAL,
+        summarize=_catalog_summary,
+        first_delay=CT_CATALOG_WARM_FIRST_DELAY,
     )
 )
 
