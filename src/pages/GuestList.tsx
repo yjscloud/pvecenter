@@ -4000,6 +4000,7 @@ function CloneDialog({
   const meta = KIND_META[kind];
   const L = useKindLabels(kind);
   const runner = useTaskRunner();
+  const toast = useToast();
   const [name, setName] = useState('');
   const [full, setFull] = useState(true);
   const [targetStorage, setTargetStorage] = useState('');
@@ -4009,7 +4010,16 @@ function CloneDialog({
 
   useEffect(() => {
     if (vm) {
-      setName(`${vm.name || (container ? `ct-${vm.vmid}` : `vm-${vm.vmid}`)}-clone`);
+      const base = vm.name || (container ? `ct-${vm.vmid}` : `vm-${vm.vmid}`);
+      const candidate = `${base}-clone`;
+      setName(
+        isValidGuestName(candidate)
+          ? candidate
+          : suggestGuestName(
+              candidate,
+              `${container ? 'ct' : 'vm'}-${vm.vmid}`,
+            ),
+      );
       /* 克隆模板默认链接克隆（秒级、省空间）；克隆普通虚拟机仍用完整克隆，
          因为链接克隆要求源磁盘处于可链接状态，普通虚机常不满足 */
       setFull(!vm.template);
@@ -4050,17 +4060,32 @@ function CloneDialog({
 
   const submit = async () => {
     if (!vm || running) return;
+    const cloneName = name.trim();
+    /* 名称留空 = 沿用来源机器名；填了就先按 PVE 的 DNS 名称规则校验，
+       别等 PVE 回一句看不懂的 invalid format */
+    if (cloneName && !isValidGuestName(cloneName)) {
+      const suggestion = suggestGuestName(
+        cloneName,
+        `${container ? 'ct' : 'vm'}-${vm.vmid}`,
+      );
+      toast.warning(
+        t('guestList.nameInvalid'),
+        t('guestList.nameInvalidHint', { name: cloneName, suggestion }),
+      );
+      setName(suggestion);
+      return;
+    }
     setBusy(true);
     try {
       await runner.run(
         container
           ? lxcApi.clone(vm.node, vm.vmid, {
-              hostname: name || undefined,
+              hostname: cloneName || undefined,
               target_storage: targetStorage || undefined,
               confirm: true,
             })
           : vmsApi.clone(vm.node, vm.vmid, {
-              name: name || undefined,
+              name: cloneName || undefined,
               full,
               target_storage: targetStorage || undefined,
               confirm: true,
@@ -4114,6 +4139,17 @@ function CloneDialog({
           value={name}
           onChange={(e) => setName(e.target.value)}
           placeholder={L.cloneName}
+          error={
+            name.trim() && !isValidGuestName(name)
+              ? t('guestList.nameInvalidInline', {
+                  name: name.trim(),
+                  suggestion: suggestGuestName(
+                    name,
+                    `${container ? 'ct' : 'vm'}-${vm?.vmid ?? 100}`,
+                  ),
+                })
+              : undefined
+          }
         />
         <Select
           label={t('guestList.cloneTarget')}

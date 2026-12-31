@@ -783,6 +783,19 @@ async def get_container_rrddata(
 
 
 # ============================================================== create path
+def _require_ct_name(raw: Any, vmid: Optional[int] = None) -> str:
+    """建容器 / 克隆前按 PVE 的 DNS 名称规则挡住非法主机名。"""
+    try:
+        return guestname.validate_ct(str(raw or ""), vmid)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+def _ct_name_error(raw: Any, vmid: Optional[int] = None) -> str:
+    """本地放行但 PVE 仍因名称拒绝时的兜底文案。"""
+    return guestname.ct_name_error(str(raw or ""), vmid)
+
+
 @router.get("/lxc/quota")
 async def get_lxc_quota(
     user: Dict[str, Any] = Depends(security.get_current_user),
@@ -801,6 +814,7 @@ async def create_container(
     user: Dict[str, Any] = Depends(security.require_permission("ct.create")),
 ) -> Dict[str, Any]:
     client = get_client()
+    payload.hostname = _require_ct_name(payload.hostname, payload.vmid)
 
     # 范围校验：与创建虚拟机同一口径（区域 + 节点可见性），否则换个节点名
     # 就能把容器建到特殊项目节点上
@@ -894,6 +908,8 @@ async def _create_lxc_core(
     client: Any,
 ) -> Dict[str, Any]:
     """单台容器创建主体（不含范围 / 额度预检），供单台与批量入口共用。"""
+    # 单台入口已在最前面校验过；批量入口逐台走到这里也要过同一道闸。
+    payload.hostname = _require_ct_name(payload.hostname, payload.vmid)
     # 已下线模板：普通用户直接调接口也不能用；管理员不受限制。
     if payload.ostemplate and not template_visibility.can_bypass(user):
         if await template_visibility.is_hidden(
@@ -946,6 +962,10 @@ async def _create_lxc_core(
             request, user, "ct.create", target=f"{payload.node}/{vmid}",
             result="failed", detail=exc.message,
         )
+        if pve_errors.is_invalid_name(exc.message, str(exc)):
+            raise HTTPException(
+                status_code=400, detail=_ct_name_error(payload.hostname, vmid)
+            ) from exc
         _raise(exc)
 
     upid = result if isinstance(result, str) else (result or {}).get("task", "")
@@ -2051,6 +2071,13 @@ async def clone_container(
     # VMID 由系统分配：克隆不需要用户填号（显式传了仍以传入的为准）
     newid = int(payload.newid or await client.nextid())
 
+    # 克隆时留空 hostname = 沿用来源容器名；填了就先按 DNS 名称规则校验。
+    if payload.hostname is not None:
+        raw_hostname = str(payload.hostname).strip()
+        payload.hostname = (
+            _require_ct_name(raw_hostname, newid) if raw_hostname else None
+        )
+
     # 克隆会实实在在多出一台机器，配额必须跟着算（算在容器额度上）
     await quota.enforce_for_create(user, request, "lxc")
     # 资源额度：克隆体照抄来源容器，规格从读数里取
@@ -2067,6 +2094,7 @@ async def clone_container(
             description=payload.description,
         )
     except ProxmoxError as exc:
+        raw_message = exc.message
         # 状态可能在上面的预检之后刚变成 running（有人刚点了开机）：按同一句话
         # 翻译，别把 PVE 的英文原文丢给用户。
         if "running container" in exc.message.lower():
@@ -2077,6 +2105,10 @@ async def clone_container(
             target=f"{node}/{vmid} -> {payload.target_node or node}/{newid}",
             result="failed", detail=exc.message,
         )
+        if pve_errors.is_invalid_name(raw_message, exc.message):
+            raise HTTPException(
+                status_code=400, detail=_ct_name_error(payload.hostname, newid)
+            ) from exc
         _raise(exc)
 
     task = result if isinstance(result, str) else (result or {}).get("task", "")

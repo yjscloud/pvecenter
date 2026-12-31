@@ -28,6 +28,7 @@ import {
 import { errorMessage } from '../api/client';
 import { getGlobalScope } from '../api/scope';
 import { checkGuestSpec, remainingSummary } from '../utils/quotaSpec';
+import { isValidGuestName, suggestGuestName } from '../utils/guestName';
 import {
   CreateFlowTrail,
   CreateKindTabs,
@@ -173,6 +174,12 @@ function validate(step: StepIndex, f: FormState, t: TFunc): Errors {
     if (!f.node) e.node = t('lxcWizard.errNode');
     if (!f.name.trim()) e.name = t('lxcWizard.errName');
     else if (f.name.length > 63) e.name = t('lxcWizard.errNameLength');
+    else if (!isValidGuestName(f.name)) {
+      e.name = t('lxcWizard.errNameInvalid', {
+        name: f.name.trim(),
+        suggestion: suggestGuestName(f.name, `ct-${f.vmid || 100}`),
+      });
+    }
     if (f.vmid && !/^\d+$/.test(f.vmid)) e.vmid = t('lxcWizard.errVmid');
     if (!f.ostemplate) e.ostemplate = t('lxcWizard.errTemplate');
   }

@@ -18,6 +18,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { ipPoolsApi, nodesApi, storagesApi, vmTransferApi } from '../api/endpoints';
 import { errorMessage } from '../api/client';
+import { isValidGuestName, suggestGuestName } from '../utils/guestName';
 import { useTaskRunner } from '../hooks/useTaskRunner';
 import { useToast } from '../hooks/useToast';
 import { useT, type MessageKey } from '../i18n';
@@ -427,7 +428,14 @@ export function VmImportWizard({ open, onClose, onCreated }: VmImportWizardProps
         setBus(declared && /^scsi/.test(declared) ? 'ide' : '');
       }
       setBare(isBare);
-      setName(String(args.name ?? '').trim() || fromFile);
+      /* OVF 的 Name / 文件名常带空格、下划线或中文，PVE 按 DNS 名称校验会拒绝；
+         预填时先收拾成合法名称，用户仍可继续改 */
+      const rawName = String(args.name ?? '').trim() || fromFile;
+      setName(
+        isValidGuestName(rawName)
+          ? rawName
+          : suggestGuestName(rawName, `vm-${vmid.trim() || 100}`),
+      );
       setMemory(String(args.memory ?? (isBare ? 2048 : '')));
       setCores(String(args.cores ?? (isBare ? 2 : '')));
       setStep(1);
@@ -457,7 +465,22 @@ export function VmImportWizard({ open, onClose, onCreated }: VmImportWizardProps
     }
   };
 
+  const nameError =
+    name.trim() && !isValidGuestName(name)
+      ? t('vmCreate.vNameInvalid', {
+          name: name.trim(),
+          suggestion: suggestGuestName(name, `vm-${vmid.trim() || 100}`),
+        })
+      : undefined;
+
   const submit = async () => {
+    const rawName = name.trim();
+    if (rawName && !isValidGuestName(rawName)) {
+      const suggestion = suggestGuestName(rawName, `vm-${vmid.trim() || 100}`);
+      toast.warning(t('vmCreate.vNameInvalid', { name: rawName, suggestion }));
+      setName(suggestion);
+      return;
+    }
     setBusy(true);
     try {
       /* runner 只把 TaskInfo 交出来（里面没有 vmid），所以在请求时就把它
@@ -734,7 +757,11 @@ export function VmImportWizard({ open, onClose, onCreated }: VmImportWizardProps
 
           <div className="field-row">
             <Field label={t('common.name')}>
-              <Input value={name} onChange={(e) => setName(e.target.value)} />
+              <Input
+                value={name}
+                onChange={(e) => setName(e.target.value)}
+                error={nameError}
+              />
             </Field>
             <Field label={t('vmImport.vmid')} hint={t('vmImport.vmidHint')}>
               <Input

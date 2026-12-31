@@ -904,6 +904,62 @@ class TestWriteRoutes:
         assert body["node"] == "pve1"
         assert body["task"].startswith("UPID:pve1:")
 
+    def test_create_vm_rejects_invalid_dns_name(self, api) -> None:
+        """建机名称先按 DNS 名称规则拦住，不能把 PVE 的原文甩给用户。"""
+        payload = {
+            "node": "pve1",
+            "name": "codebuddy cli",
+            "memory": 2048,
+            "cores": 2,
+            "disks": [
+                {"storage": "local-lvm", "size": 20, "interface": "scsi0"}
+            ],
+            "networks": [{"bridge": "vmbr0", "model": "virtio"}],
+        }
+        resp = api.post("/api/vms", json=payload, headers=auth_headers(api))
+        assert resp.status_code == 400
+        detail = resp.json()["detail"]
+        assert "codebuddy-cli" in detail
+        assert "valid DNS name" not in detail
+
+    def test_create_vm_clone_rejects_invalid_name(self, api) -> None:
+        payload = {
+            "node": "pve1",
+            "name": "中文虚拟机",
+            "clone_from": {"node": "pve1", "vmid": 9000, "full": False},
+            "networks": [{"bridge": "vmbr0", "model": "virtio"}],
+        }
+        resp = api.post("/api/vms", json=payload, headers=auth_headers(api))
+        assert resp.status_code == 400
+        assert "valid DNS name" not in resp.json()["detail"]
+
+    def test_clone_route_rejects_invalid_name(self, api) -> None:
+        resp = api.post(
+            "/api/vms/pve1/9000/clone",
+            json={"confirm": True, "name": "bad_name"},
+            headers=auth_headers(api),
+        )
+        assert resp.status_code == 400
+        detail = resp.json()["detail"]
+        assert "bad-name" in detail
+        assert "valid DNS name" not in detail
+
+    def test_create_container_rejects_invalid_name(self, api) -> None:
+        payload = {
+            "node": "pve1",
+            "ostemplate": "local:vztmpl/debian-12-standard_12.7-1_amd64.tar.zst",
+            "storage": "local-lvm",
+            "rootfs": 8,
+            "memory": 512,
+            "cores": 1,
+            "hostname": "my_ct",
+        }
+        resp = api.post("/api/lxc", json=payload, headers=auth_headers(api))
+        assert resp.status_code == 400
+        detail = resp.json()["detail"]
+        assert "my-ct" in detail
+        assert "valid DNS name" not in detail
+
     def test_clone_create_clears_stale_ip_cache(self, api, monkeypatch) -> None:
         """克隆建机（快速部署走这条）必须清掉新 VMID 的旧 IP 记录。
 

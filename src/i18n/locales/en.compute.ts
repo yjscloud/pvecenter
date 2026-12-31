@@ -1070,6 +1070,8 @@ export const enCompute: Partial<Record<MessageKey, string>> = {
   /* ---- validation ---- */
   'vmCreate.vNameRequired': 'Enter a VM name',
   'vmCreate.vNameTooLong': 'The name cannot exceed 63 characters',
+  'vmCreate.vNameInvalid':
+    '"{name}" is not a valid name: use only letters, digits, hyphens (-) and dots (.), each label must start and end with a letter or digit, max 63 characters. Try "{suggestion}".',
   'vmCreate.vVmidRequired': 'Enter a VMID',
   'vmCreate.vVmidRange': 'VMID must be an integer between 100 and 999999999',
   'vmCreate.vVmidTaken': 'VMID {vmid} is already taken on the target cluster — pick another',
@@ -2412,6 +2414,8 @@ export const enCompute: Partial<Record<MessageKey, string>> = {
   'lxcWizard.errNode': 'Please select a node',
   'lxcWizard.errName': 'Please enter a container name',
   'lxcWizard.errNameLength': 'The name cannot exceed 63 characters',
+  'lxcWizard.errNameInvalid':
+    '"{name}" is not a valid name: use only letters, digits, hyphens (-) and dots (.), each label must start and end with a letter or digit, max 63 characters. Try "{suggestion}".',
   'lxcWizard.errVmid': 'The VMID must be numeric',
   'lxcWizard.errTemplate': 'Please select an OS template',
   'lxcWizard.errStorage': 'Please select a storage pool',
@@ -2512,6 +2516,8 @@ export const enCompute: Partial<Record<MessageKey, string>> = {
   'quickDeploy.missingJump': 'Click to jump to this field',
   'quickDeploy.missingJumpAction': 'Fix',
   'quickDeploy.missName': 'Fill in the instance name under "Instance name" above',
+  'quickDeploy.missNameInvalid':
+    '"{name}" cannot be used as a VM / container name: use only letters, digits, hyphens (-) and dots (.), each label must start and end with a letter or digit, max 63 characters. Try "{suggestion}".',
   'quickDeploy.missNamePattern':
     'The naming pattern expands to an empty name: keep [name] or [i] in the pattern',
   'quickDeploy.missPasswordVm':

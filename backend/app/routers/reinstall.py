@@ -19,6 +19,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 
 from .. import (
     guestguard,
+    guestname,
     ownership,
     reinstall,
     security,
@@ -124,6 +125,13 @@ async def reinstall_vm(
     # 重装会**连卷删掉**旧系统盘，是这批接口里破坏性最强的一个：此前只校验了
     # ``vm.reinstall`` 权限点，把 vmid 换成别人的就能把别人的机器重装掉。
     await guestguard.require_guest_object(user, node, vmid, ownership.KIND_VM)
+    # hostname 会写成虚拟机的 name（PVE 按 DNS 名称校验），先挡住非法值。
+    hostname = str(payload.hostname or "").strip()
+    if hostname:
+        try:
+            hostname = guestname.validate_vm(hostname, vmid)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
     client = get_client()
     try:
         job = await reinstall.start_reinstall(
@@ -140,7 +148,7 @@ async def reinstall_vm(
             # 地址池的可见范围：重装要沿用 / 重新分配池内地址，普通用户只能用
             # 分给自己的池；管理员传 None（不限）。
             owner_scope=security.visible_owner(user),  # 写入语义：归属只能记一个人
-            hostname=payload.hostname or None,
+            hostname=hostname or None,
             ci_user=payload.ci_user or None,
             ci_password=payload.ci_password or None,
             ssh_keys=payload.ssh_keys or None,

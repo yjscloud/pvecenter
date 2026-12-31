@@ -11,6 +11,7 @@ PVE 把虚拟机的 ``name`` 与容器的 ``hostname`` 都按 DNS 名称校验�
 from __future__ import annotations
 
 import re
+from typing import Optional
 
 from . import i18n
 
@@ -74,3 +75,49 @@ def validate(value: str, *, label: str, fallback: str = "vm-100") -> str:
     if is_valid(text):
         return text
     raise ValueError(invalid_message(text, label, fallback))
+
+
+def _fallback(prefix: str, vmid: Optional[int]) -> str:
+    return f"{prefix}-{int(vmid)}" if vmid else f"{prefix}-100"
+
+
+def vm_name_error(value: str, vmid: Optional[int] = None) -> str:
+    """虚拟机名称不合法时的统一提示（执行用户可照着改）。"""
+    return invalid_message(
+        value,
+        i18n.pick("虚拟机名称", "VM name"),
+        fallback=_fallback("vm", vmid),
+    )
+
+
+def validate_vm(value: str, vmid: Optional[int] = None) -> str:
+    """创建 / 克隆 / 导入虚拟机的 ``name`` 校验；不合法抛 ``ValueError``。"""
+    try:
+        return validate(
+            value,
+            label=i18n.pick("虚拟机名称", "VM name"),
+            fallback=_fallback("vm", vmid),
+        )
+    except ValueError:
+        raise ValueError(vm_name_error(value, vmid)) from None
+
+
+def ct_name_error(value: str, vmid: Optional[int] = None) -> str:
+    """容器主机名不合法时的统一提示。"""
+    return invalid_message(
+        value,
+        i18n.pick("容器主机名", "container hostname"),
+        fallback=_fallback("ct", vmid),
+    )
+
+
+def validate_ct(value: str, vmid: Optional[int] = None) -> str:
+    """创建 / 克隆容器的 ``hostname`` 校验；不合法抛 ``ValueError``。"""
+    try:
+        return validate(
+            value,
+            label=i18n.pick("容器主机名", "container hostname"),
+            fallback=_fallback("ct", vmid),
+        )
+    except ValueError:
+        raise ValueError(ct_name_error(value, vmid)) from None

@@ -69,6 +69,7 @@ import { errorMessage } from '../api/client';
 import { invalidateQuota } from '../hooks/quotaCache';
 import { getGlobalScope } from '../api/scope';
 import { checkGuestSpec, remainingSummary, type QuotaViolation } from '../utils/quotaSpec';
+import { isValidGuestName, suggestGuestName } from '../utils/guestName';
 import { Button, IconButton } from './ui/Button';
 import { Field, Input, Select, Switch } from './ui/Input';
 import { Notice } from './ui/EmptyState';
@@ -1632,6 +1633,21 @@ export function QuickDeployForm({
         message: t('quickDeploy.missNamePattern'),
         anchor: QUICK_FIELD_IDS.name,
       });
+    } else {
+      /* PVE 按 DNS 名称校验：空格 / 下划线 / 中文 / 首尾连字符等会被直接拒绝，
+         批量展开后的每一台都要合法（只报第一台有问题的） */
+      const badName = batchNames.find((item) => item && !isValidGuestName(item));
+      if (badName) {
+        items.push({
+          key: 'name',
+          label: t('quickDeploy.labelName'),
+          message: t('quickDeploy.missNameInvalid', {
+            name: badName,
+            suggestion: suggestGuestName(badName, `${isVm ? 'vm' : 'ct'}-100`),
+          }),
+          anchor: QUICK_FIELD_IDS.name,
+        });
+      }
     }
 
     /* 初始密码：不给密码就建出来的机器，用户拿不到任何登录方式 */

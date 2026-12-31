@@ -30,8 +30,11 @@ from .. import (
     guest_created,
     guestostype,
     guestguard,
+    guestname,
+    i18n,
     ownership,
     pvecache,
+    pve_errors,
     quick_templates,
     quota,
     security,
@@ -96,6 +99,14 @@ def _raise(exc: ProxmoxError) -> None:
         status_code=exc.status_code if exc.status_code < 600 else 500,
         detail=exc.message,
     )
+
+
+def _require_template_name(raw: Any, vmid: Optional[int] = None) -> str:
+    """模板建机 / 克隆的虚拟机名也按 PVE 的 DNS 名称规则校验。"""
+    try:
+        return guestname.validate_vm(str(raw or ""), vmid)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 def _check_include_hidden(user: Dict[str, Any], include_hidden: bool) -> bool:
@@ -809,6 +820,7 @@ async def start_template_auto_build(
     user: Dict[str, Any] = Depends(security.require_permission("template.manage")),
 ) -> Dict[str, Any]:
     """提交自动制作模板作业，立即返回作业（后台执行）。"""
+    payload.name = _require_template_name(payload.name, payload.vmid)
     if not payload.url.strip() and not payload.image.strip():
         raise HTTPException(status_code=400, detail="请选择已有镜像文件，或填写镜像下载地址")
     if payload.url.strip() and not payload.image.strip():
@@ -934,6 +946,7 @@ async def build_template_from_image(
     user: Dict[str, Any] = Depends(security.require_permission("template.manage")),
 ) -> Dict[str, Any]:
     """Build a cloud-init template from a cloud image, step by step."""
+    payload.name = _require_template_name(payload.name, payload.vmid)
     # ``node`` 在请求体里，路由级依赖看不到它：不补这一次，请求会固定落到
     # 「当前连接」，在另一套集群的节点上建模板就变成 hostname lookup 失败。
     await bind_node_connection(payload.node)
@@ -1050,13 +1063,21 @@ async def build_template_from_image(
         # 保留这一条：cloud-init 与启动顺序确实配置过了，只是随建机一并下发。
         record("配置 cloud-init", True, "随建机请求一并下发")
     except ProxmoxError as exc:
+        invalid_name = pve_errors.is_invalid_name(exc.message, str(exc))
+        message = (
+            guestname.vm_name_error(payload.name, vmid)
+            if invalid_name
+            else exc.message
+        )
         await security.audit(
             request, user, "template.build", target=f"{payload.node}/{vmid}",
             result="failed", detail=f"create: {exc.message}",
         )
         raise HTTPException(
-            status_code=exc.status_code if exc.status_code < 600 else 500,
-            detail=f"步骤 1/3 创建虚拟机失败：{exc.message}",
+            status_code=400
+            if invalid_name
+            else (exc.status_code if exc.status_code < 600 else 500),
+            detail=f"步骤 1/3 创建虚拟机失败：{message}",
         ) from exc
 
     # --- 2. grow the disk if requested --------------------------------
@@ -1196,6 +1217,7 @@ async def clone_template(
     user: Dict[str, Any] = Depends(security.require_permission("template.clone")),
 ) -> Dict[str, Any]:
     """Deploy a new VM from a template with cloud-init personalisation."""
+    payload.name = _require_template_name(payload.name, payload.newid)
     await _bind_source_connection(user, payload.source_node, payload.source_vmid)
     # 已下线模板：普通用户直接调接口也不能克隆；管理员不受限制。
     if not template_visibility.can_bypass(user) and await template_visibility.is_hidden(
@@ -1260,12 +1282,18 @@ async def clone_template(
         )
     except ProxmoxError as exc:
         # VMID 冲突要单独说明（每台 PVE 的 VMID 独立），其余情况才提链接克隆
+        raw_message = exc.message
         exc.message = explain_clone_error(exc.message, payload.full)
         await security.audit(
             request, user, "template.clone",
             target=f"{payload.source_node}/{payload.source_vmid} -> {newid}",
             result="failed", detail=exc.message,
         )
+        if pve_errors.is_invalid_name(raw_message, exc.message):
+            raise HTTPException(
+                status_code=400,
+                detail=guestname.vm_name_error(payload.name, newid),
+            ) from exc
         _raise(exc)
 
     # Apply per-instance settings after the clone has settled.

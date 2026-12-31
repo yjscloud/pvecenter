@@ -28,6 +28,7 @@ import {
   vmsApi,
 } from '../api/endpoints';
 import { checkGuestSpec, remainingSummary } from '../utils/quotaSpec';
+import { isValidGuestName, suggestGuestName } from '../utils/guestName';
 import { invalidateQuota } from '../hooks/quotaCache';
 import { errorMessage } from '../api/client';
 import { getGlobalScope } from '../api/scope';
@@ -502,6 +503,14 @@ function validateStep(
   if (step === 0) {
     if (!form.name.trim()) e.name = t('vmCreate.vNameRequired');
     else if (form.name.length > 63) e.name = t('vmCreate.vNameTooLong');
+    else if (!isValidGuestName(form.name)) {
+      /* PVE 把名称按 DNS 名称校验：带空格 / 下划线 / 中文 / 首尾连字符等
+         必须在提交前说清规则并给出可照着改的示例 */
+      e.name = t('vmCreate.vNameInvalid', {
+        name: form.name.trim(),
+        suggestion: suggestGuestName(form.name, `vm-${form.vmid || 100}`),
+      });
+    }
 
     if (!form.vmid.trim()) e.vmid = t('vmCreate.vVmidRequired');
     else {

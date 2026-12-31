@@ -30,6 +30,7 @@ import {
 } from '../api/endpoints';
 import { fitsPools } from '../utils/ippool';
 import { errorMessage } from '../api/client';
+import { isValidGuestName, suggestGuestName } from '../utils/guestName';
 import { useToast } from '../hooks/useToast';
 import { useT } from '../i18n';
 import { Button } from './ui/Button';
@@ -435,6 +436,16 @@ export function VmReinstallWizard({ open, vm, onClose, onDone }: VmReinstallWiza
 
   const submit = async () => {
     if (!vm || !selected) return;
+    const rawHostname = cleanText(hostname);
+    /* hostname 会写成虚拟机的 name（PVE 按 DNS 名称校验），留空沿用原名 */
+    if (rawHostname && !isValidGuestName(rawHostname)) {
+      const suggestion = suggestGuestName(rawHostname, `vm-${vm.vmid}`);
+      toast.warning(
+        t('vmCreate.vNameInvalid', { name: rawHostname, suggestion }),
+      );
+      setHostname(suggestion);
+      return;
+    }
     setBusy(true);
     try {
       /* 提交即返回：接口只做「能不能开始」的校验，复制系统盘那几分钟在服务端跑。
@@ -588,6 +599,17 @@ export function VmReinstallWizard({ open, vm, onClose, onDone }: VmReinstallWiza
                 value={hostname}
                 onChange={(e) => setHostname(e.target.value)}
                 mono
+                error={
+                  cleanText(hostname) && !isValidGuestName(cleanText(hostname))
+                    ? t('vmCreate.vNameInvalid', {
+                        name: cleanText(hostname),
+                        suggestion: suggestGuestName(
+                          cleanText(hostname),
+                          `vm-${vm?.vmid ?? 100}`,
+                        ),
+                      })
+                    : undefined
+                }
               />
             </Field>
           </div>

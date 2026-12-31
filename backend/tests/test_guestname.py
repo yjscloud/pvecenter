@@ -82,3 +82,20 @@ class TestValidate:
         assert "codebuddy cli" in message
         assert "codebuddy-cli" in message
         assert "63" in message
+
+
+class TestVmAndCtHelpers:
+    def test_validate_vm_trims_and_accepts(self) -> None:
+        assert guestname.validate_vm(" web-01 ", vmid=105) == "web-01"
+
+    def test_validate_vm_suggests_with_vmid_fallback(self) -> None:
+        with pytest.raises(ValueError) as caught:
+            guestname.validate_vm("###", vmid=105)
+        assert "vm-105" in str(caught.value)
+
+    def test_validate_ct_suggests_with_ct_fallback(self) -> None:
+        with pytest.raises(ValueError) as caught:
+            guestname.validate_ct("###", vmid=110)
+        message = str(caught.value)
+        assert "ct-110" in message
+        assert "valid DNS name" not in message

@@ -25,7 +25,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import httpx
 
-from . import crypto, defaults, store, vmconfig
+from . import crypto, defaults, guestname, store, vmconfig
 from .pve import ProxmoxError, all_connection_clients, client_for_connection, get_client
 
 logger = logging.getLogger(__name__)
@@ -862,6 +862,10 @@ async def op_create(
     name = str(keyword or "").strip()
     if not name:
         return "warn", ["请提供新虚拟机的名称，例如：创建 web-01"]
+    try:
+        name = guestname.validate_vm(name)
+    except ValueError as exc:
+        return "warn", [str(exc)]
     template_id = str(cfg.get("default_template_vmid") or "").strip()
     if not template_id:
         return "warn", ["尚未配置默认模板（模板 VMID），请先在面板里填写。"]

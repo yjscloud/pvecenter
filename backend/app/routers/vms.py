@@ -223,6 +223,23 @@ def _raise(exc: ProxmoxError) -> None:
     )
 
 
+def _require_vm_name(raw: Any, vmid: Optional[int] = None) -> str:
+    """建机 / 克隆 / 导入前按 PVE 的 DNS 名称规则挡住非法名称。
+
+    PVE 的报错（``name: invalid format - value does not look like a valid DNS
+    name``）既看不懂也给不出改法，这里提前换成带规则与示例的中文提示。
+    """
+    try:
+        return guestname.validate_vm(str(raw or ""), vmid)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+def _vm_name_error(raw: Any, vmid: Optional[int] = None) -> str:
+    """本地校验放行、PVE 仍因名称拒绝时的兜底文案（例如两边的规则有出入）。"""
+    return guestname.vm_name_error(str(raw or ""), vmid)
+
+
 #: PVE 对「对象不存在」的典型说法（配置 / 状态接口会返回 500 + 这段正文）
 _MISSING_MARKERS = (
     "does not exist",
@@ -1546,6 +1563,7 @@ async def create_vm(
 ) -> Dict[str, Any]:
     """Create a VM, either blank, from a cloud image, or as a clone."""
     client = get_client()
+    payload.name = _require_vm_name(payload.name, payload.vmid)
 
     # --- 范围校验：节点必须对该用户开放，连接必须在其区域内 ---
     # 这道校验以前完全没有：前端把节点下拉隐藏了，但接口直接收 payload.node，
@@ -1761,6 +1779,9 @@ async def _create_vm_core(
     归属、审计、通知、创建时间、克隆覆盖全部留在这条路径上，避免批量版本成为
     第二套实现而慢慢长歪。
     """
+    # 单台入口已在最前面校验过；批量入口逐台走到这里也要过同一道闸，
+    # 确保批量里的非法名称只让那一台失败并给出能照着改的提示。
+    payload.name = _require_vm_name(payload.name, payload.vmid)
     # 已下线模板：普通用户直接调接口也不能克隆；管理员不受限制。
     if payload.clone_from and not template_visibility.can_bypass(user):
         if await template_visibility.is_hidden(
@@ -1862,6 +1883,10 @@ async def _create_vm_core(
             request, user, "vm.create", target=f"{payload.node}/{vmid}",
             result="failed", detail=exc.message,
         )
+        if pve_errors.is_invalid_name(exc.message, str(exc)):
+            raise HTTPException(
+                status_code=400, detail=_vm_name_error(payload.name, vmid)
+            ) from exc
         _raise(exc)
 
     upid = result if isinstance(result, str) else (result or {}).get("task", "")
@@ -2255,11 +2280,16 @@ async def _create_from_clone(
             target_node=target_node if cross_node else clone.target_node,
         )
     except ProxmoxError as exc:
+        raw_message = exc.message
         exc.message = explain_clone_error(exc.message, clone.full)
         await security.audit(
             request, user, "vm.clone", target=f"{clone.node}/{clone.vmid} -> {vmid}",
             result="failed", detail=exc.message,
         )
+        if pve_errors.is_invalid_name(raw_message, exc.message):
+            raise HTTPException(
+                status_code=400, detail=_vm_name_error(payload.name, vmid)
+            ) from exc
         _raise(exc)
 
     upid = result if isinstance(result, str) else (result or {}).get("task", "")
@@ -3502,6 +3532,11 @@ async def clone_vm(
     # 客户端仍可显式指定（脚本 / 迁移工具），传了就用传的。
     newid = int(payload.newid or await client.nextid())
 
+    # 克隆时的 name 留空 = 沿用来源机器名；填了就先按 DNS 名称规则校验。
+    if payload.name is not None:
+        raw_name = str(payload.name).strip()
+        payload.name = _require_vm_name(raw_name, newid) if raw_name else None
+
     # 节点可见范围：源节点在路径里、落点节点在请求体里，两个都要校验。
     # 少了落点这一条，受限账号可以把机器「克隆到」自己看不见的节点上 ——
     # 资源已落地、界面里却没有，运维很难发现（PVE-AUTHZ-006）。
@@ -3569,11 +3604,16 @@ async def clone_vm(
             description=payload.description,
         )
     except ProxmoxError as exc:
+        raw_message = exc.message
         exc.message = explain_clone_error(exc.message, payload.full)
         await security.audit(
             request, user, "vm.clone", target=f"{node}/{vmid} -> {newid}",
             result="failed", detail=exc.message,
         )
+        if pve_errors.is_invalid_name(raw_message, exc.message):
+            raise HTTPException(
+                status_code=400, detail=_vm_name_error(payload.name, newid)
+            ) from exc
         _raise(exc)
 
     task = result if isinstance(result, str) else (result or {}).get("task", "")

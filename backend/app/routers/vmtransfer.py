@@ -28,7 +28,10 @@ from fastapi.responses import StreamingResponse
 
 from .. import (
     guestguard,
+    guestname,
+    i18n,
     ownership,
+    pve_errors,
     quota,
     security,
     sshremote,
@@ -303,6 +306,8 @@ async def create_imported_vm(
     # 同上：源文件必须是自己上传的，否则等于拿别人的镜像建自己的机器
     await guestguard.require_import_object(user, payload.storage, payload.volume)
     client = get_client()
+    effective_name = str(payload.name or "").strip()
+    vmid = int(payload.vmid or 0)
     try:
         meta = await vmtransfer.import_metadata(
             client, payload.node, payload.storage, payload.volume
@@ -325,9 +330,28 @@ async def create_imported_vm(
                 "disk_gb": quota.bytes_to_gb(disk_bytes) if disk_bytes else None,
             },
         )
-        vmid = payload.vmid
         if not vmid:
             vmid = int(await client.nextid())
+        fallback_name = f"import-{vmid}"
+        if effective_name:
+            try:
+                effective_name = guestname.validate(
+                    effective_name,
+                    label=i18n.pick("虚拟机名称", "VM name"),
+                    fallback=fallback_name,
+                )
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+        else:
+            # 名称留空时回落到 OVF 里的 Name / 文件名 —— 它同样可能带空格、
+            # 下划线或中文，直接交给 PVE 会因 DNS 名称规则被拒。
+            meta_name = str((meta.get("create_args") or {}).get("name") or "").strip()
+            if meta_name and guestname.is_valid(meta_name):
+                effective_name = meta_name
+            elif meta_name:
+                effective_name = guestname.suggest(meta_name, fallback_name)
+            else:
+                effective_name = fallback_name
         config = vmtransfer.build_import_config(
             meta,
             target_storage=payload.target_storage,
@@ -349,7 +373,7 @@ async def create_imported_vm(
             ssh_keys=payload.ssh_keys,
         )
         config["vmid"] = vmid
-        config["name"] = payload.name or (meta.get("create_args") or {}).get("name") or f"import-{vmid}"
+        config["name"] = effective_name
         if payload.ostype:
             config["ostype"] = payload.ostype
         upid = await client.qemu_create(payload.node, config)
@@ -364,6 +388,11 @@ async def create_imported_vm(
             request, user, "vm.import", target=f"{payload.node}/{payload.volume}",
             result="failed", detail=exc.message,
         )
+        if pve_errors.is_invalid_name(exc.message, str(exc)):
+            raise HTTPException(
+                status_code=400,
+                detail=guestname.vm_name_error(effective_name, vmid),
+            ) from exc
         _raise(exc)
 
     if payload.start:

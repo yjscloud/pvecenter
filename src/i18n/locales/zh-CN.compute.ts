@@ -651,6 +651,8 @@ export const zhCompute = {
   /* ---- 校验 ---- */
   'vmCreate.vNameRequired': '请输入虚拟机名称',
   'vmCreate.vNameTooLong': '名称不能超过 63 个字符',
+  'vmCreate.vNameInvalid':
+    '「{name}」格式不正确：只能包含字母、数字、连字符（-）和点号（.），每段不能以连字符开头或结尾，总长不超过 63 个字符。可改为「{suggestion}」。',
   'vmCreate.vVmidRequired': '请输入 VMID',
   'vmCreate.vVmidRange': 'VMID 需为 100 ~ 999999999 之间的整数',
   'vmCreate.vVmidTaken': 'VMID {vmid} 在目标集群上已被占用，请换一个',
@@ -1973,6 +1975,8 @@ export const zhCompute = {
   'lxcWizard.errNode': '请选择节点',
   'lxcWizard.errName': '请输入容器名称',
   'lxcWizard.errNameLength': '名称不能超过 63 个字符',
+  'lxcWizard.errNameInvalid':
+    '「{name}」格式不正确：只能包含字母、数字、连字符（-）和点号（.），每段不能以连字符开头或结尾，总长不超过 63 个字符。可改为「{suggestion}」。',
   'lxcWizard.errVmid': 'VMID 只能是数字',
   'lxcWizard.errTemplate': '请选择系统模板',
   'lxcWizard.errStorage': '请选择存储池',
@@ -2073,6 +2077,8 @@ export const zhCompute = {
   'quickDeploy.missingJump': '点击定位到这一项',
   'quickDeploy.missingJumpAction': '去填写',
   'quickDeploy.missName': '在上方「实例名称」里填写这批机器的名称',
+  'quickDeploy.missNameInvalid':
+    '「{name}」不能作为虚拟机 / 容器名称：只能包含字母、数字、连字符（-）和点号（.），每段不能以连字符开头或结尾，总长不超过 63 个字符。可改为「{suggestion}」。',
   'quickDeploy.missNamePattern': '命名模板展开后有空名称：请确认模板里保留了 [name] 或 [i] 占位符',
   'quickDeploy.missPasswordVm': '设置初始密码，机器起来后才能登录；可点「自动生成」一键生成',
   'quickDeploy.missPasswordCt': '设置 root 密码，容器创建后用它登录；可点「自动生成」一键生成',
