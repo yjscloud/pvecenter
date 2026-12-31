@@ -962,3 +962,1104 @@
     margin-left: 0;
   }
 }
+/* ==========================================================================
+   公网暴露加固（设置 → 公网暴露加固）
+   --------------------------------------------------------------------------
+   整张卡分三幕，从上到下回答「危不危险 → 逐项是否达标 → 要改什么」：
+     1. 风险概览   —— 卡片头右侧的风险徽章 + 一条「5 项状态」摘要带；
+     2. 来源白名单 —— 可在线维护（仅超级管理员），独立内嵌面板；
+     3. 配置明细   —— 只读项（代理边界 / HTTPS / 2FA / 登录告警）。
+   卡片本身沿用 .card；这里只补本区块自己的排版。
+   ========================================================================== */
+
+.pe-title-row {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.pe-risk-sub {
+  display: block;
+  margin-top: 2px;
+  color: var(--text-muted);
+}
+
+.pe-summary {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: 1px;
+  margin-top: 4px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  background: var(--border-muted);
+  overflow: hidden;
+}
+
+.pe-summary-item {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+  padding: 10px 12px;
+  background: var(--bg-surface);
+  background-image: var(--grad-panel);
+  transition: background-color var(--transition-fast);
+}
+
+.pe-summary-item:hover {
+  background-color: var(--bg-hover);
+}
+
+.pe-summary-key {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  font-size: var(--font-size-xs);
+  color: var(--text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.pe-summary-val {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  font-size: var(--font-size-sm);
+  font-weight: var(--font-weight-semibold);
+  color: var(--text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.pe-summary-dot {
+  flex: none;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--text-muted);
+}
+
+.pe-summary-item.is-ok .pe-summary-dot {
+  background: var(--success);
+}
+
+.pe-summary-item.is-warn .pe-summary-dot {
+  background: var(--warning);
+}
+
+.pe-summary-item.is-bad .pe-summary-dot {
+  background: var(--danger);
+}
+
+.pe-summary-item.is-warn .pe-summary-val {
+  color: var(--warning);
+}
+
+.pe-summary-item.is-bad .pe-summary-val {
+  color: var(--danger);
+}
+
+/* ---- 白名单内嵌面板 ---- */
+
+.pe-allow {
+  margin-top: 18px;
+  border: 1px solid var(--border-muted);
+  border-radius: var(--radius-lg);
+  background: var(--bg-surface);
+  padding: 14px 16px;
+}
+
+.pe-allow-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding-bottom: 10px;
+  border-bottom: 1px solid var(--border-muted);
+}
+
+.pe-allow-head-icon {
+  display: inline-flex;
+  flex: none;
+  color: var(--accent);
+}
+
+.pe-allow-head-title {
+  font-size: var(--font-size-base);
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.pe-allow-sub {
+  margin-top: 6px;
+  font-size: var(--font-size-xs);
+  line-height: 1.55;
+  color: var(--text-secondary);
+}
+
+.pe-allow-env {
+  display: block;
+  margin-top: 4px;
+  font-family: var(--font-mono);
+  font-size: var(--font-size-xs);
+  color: var(--text-muted);
+  overflow-wrap: anywhere;
+}
+
+.pe-allow-env.is-warn {
+  color: var(--warning);
+}
+
+.pe-allow-dirty {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: var(--font-size-xs);
+  font-weight: 500;
+  color: var(--warning);
+  white-space: nowrap;
+}
+
+.pe-allow-dirty::before {
+  content: '';
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--warning);
+}
+
+.pe-allow-state {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-left: auto;
+  flex: 0 1 auto;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  min-width: 0;
+}
+
+.pe-allow-ip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 8px;
+  border: 1px solid var(--border-muted);
+  border-radius: var(--radius-pill);
+  background: var(--bg-elevated);
+  font-family: var(--font-mono);
+  font-size: var(--font-size-xs);
+  color: var(--text-secondary);
+}
+
+.pe-allow-ip-dot {
+  flex: none;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--success);
+}
+
+.pe-allow-ip .btn-icon-only {
+  width: 22px;
+  height: 22px;
+  border-radius: var(--radius-pill);
+}
+
+.pe-allow-ip .btn-icon-only:hover:not(:disabled) {
+  background: var(--bg-hover);
+}
+
+/* 当前来源 IP 不在新名单里时整枚标签换警示色（保存按钮仍由后端最终把关） */
+.pe-allow-ip.is-warn {
+  border-color: color-mix(in srgb, var(--warning) 45%, transparent);
+  color: var(--warning);
+}
+
+
+.pe-allow-ip.is-warn .pe-allow-ip-dot {
+  background: var(--warning);
+}
+
+.pe-allow-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-top: 14px;
+  padding-top: 12px;
+  border-top: 1px solid var(--border-muted);
+}
+
+.pe-allow-actions-spacer {
+  flex: 1 1 auto;
+}
+
+/* 折叠的「为什么这些不能直接改」：默认收起，不占版面 */
+
+.pe-env-note {
+  margin-top: 14px;
+}
+
+.pe-env-note > summary {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  cursor: pointer;
+  list-style: none;
+  font-size: var(--font-size-xs);
+  font-weight: 600;
+  color: var(--text-secondary);
+  user-select: none;
+  transition: color var(--transition-fast);
+}
+
+.pe-env-note > summary::-webkit-details-marker {
+  display: none;
+}
+
+.pe-env-note > summary:hover {
+  color: var(--accent);
+}
+
+.pe-env-note > summary:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+  border-radius: var(--radius-sm);
+}
+
+.pe-env-note-chevron {
+  display: inline-flex;
+  transition: transform var(--transition-fast);
+}
+
+.pe-env-note[open] .pe-env-note-chevron {
+  transform: rotate(180deg);
+}
+
+.pe-env-note-body {
+  margin-top: 10px;
+}
+
+/* 配置明细下面的「为什么不能直接改」：与上一段明细拉开一点 */
+.pe-env-note--section {
+  margin-top: 18px;
+}
+
+/* ---- 配置明细 ---- */
+
+.pe-detail-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.pe-detail {
+  border: 1px solid var(--border-muted);
+  border-radius: var(--radius-lg);
+  background: var(--bg-surface);
+  transition:
+    border-color var(--transition-fast),
+    background-color var(--transition-fast);
+}
+
+.pe-detail:hover {
+  border-color: var(--border);
+  background: var(--bg-elevated);
+}
+
+.pe-detail-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 11px 14px;
+}
+
+.pe-detail-icon {
+  display: inline-flex;
+  flex: none;
+  width: 22px;
+  height: 22px;
+  align-items: center;
+  justify-content: center;
+  border-radius: var(--radius-pill);
+}
+
+.pe-detail.is-ok .pe-detail-icon {
+  background: var(--success-dim);
+  color: var(--success);
+}
+
+.pe-detail.is-warn .pe-detail-icon {
+  background: var(--warning-dim);
+  color: var(--warning);
+}
+
+.pe-detail-main {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  flex: 1 1 200px;
+}
+
+.pe-detail-label {
+  font-size: var(--font-size-sm);
+  font-weight: 600;
+  color: var(--text-primary);
+  overflow-wrap: anywhere;
+}
+
+.pe-detail-value {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.pe-detail-note {
+  padding: 0 14px 11px 46px;
+  font-size: var(--font-size-xs);
+  line-height: 1.55;
+  color: var(--text-secondary);
+}
+
+.pe-detail-tag {
+  font-family: var(--font-mono);
+  font-size: var(--font-size-xs);
+  padding: 2px 7px;
+  border: 1px solid var(--border-muted);
+  border-radius: var(--radius-sm);
+  background: var(--bg-elevated);
+  color: var(--text-secondary);
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.pe-section-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-top: 22px;
+  padding-bottom: 10px;
+  border-bottom: 1px solid var(--border-muted);
+}
+
+.pe-section-head-icon {
+  display: inline-flex;
+  flex: none;
+  color: var(--text-muted);
+}
+
+.pe-section-head-title {
+  font-size: var(--font-size-sm);
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+
+.pe-section-head-hint {
+  font-size: var(--font-size-xs);
+  color: var(--text-muted);
+}
+
+.pe-title-row {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.pe-risk-sub {
+  display: block;
+  margin-top: 2px;
+  color: var(--text-muted);
+}
+
+@media (max-width: 900px) {
+  .pe-summary {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+
+  .pe-allow-head {
+    row-gap: 8px;
+  }
+
+  .pe-allow-state {
+    margin-left: 0;
+    flex: 1 1 100%;
+    justify-content: flex-start;
+  }
+}
+
+
+/* ---------------------------------------------------------------------------
+   黑白名单标签输入（可删除条目）
+   ---------------------------------------------------------------------------
+   每份名单一个独立输入框：框里是已添加的条目标签 + 末尾一行输入位，回车/失焦
+   加入，点标签上的 × 移除。白名单用绿色语义，黑名单用警示红，靠颜色 + 左侧
+   色条区分两份名单；标签不折行，整行容器自动换行。 */
+
+.pe-ip-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 14px;
+  align-items: start;
+}
+
+.pe-ip-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.pe-ip-field-label {
+  font-size: var(--font-size-sm);
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.pe-ip-field-hint {
+  font-size: var(--font-size-xs);
+  line-height: 1.5;
+  color: var(--text-muted);
+}
+
+.pe-ip-field-error {
+  font-size: var(--font-size-xs);
+  line-height: 1.5;
+  color: var(--danger);
+}
+
+.pe-ip-box {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  min-height: 44px;
+  padding: 7px 8px;
+  border: 1px solid var(--border-muted);
+  border-radius: var(--radius);
+  background: var(--bg-surface);
+  cursor: text;
+  transition: border-color var(--transition-fast), box-shadow var(--transition-fast);
+}
+
+.pe-ip-box:hover {
+  border-color: color-mix(in srgb, var(--accent) 40%, var(--border-muted));
+}
+
+.pe-ip-box:focus-within {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px var(--focus-ring);
+}
+
+.pe-ip-box.is-invalid {
+  border-color: color-mix(in srgb, var(--danger) 55%, transparent);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--danger-dim) 70%, transparent);
+}
+
+.pe-ip-field.is-disabled .pe-ip-box {
+  opacity: 0.7;
+  cursor: not-allowed;
+}
+
+.pe-ip-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  max-width: 100%;
+  padding: 3px 4px 3px 9px;
+  border: 1px solid transparent;
+  border-radius: var(--radius-pill);
+  font-family: var(--font-mono);
+  font-size: var(--font-size-xs);
+  line-height: 1.4;
+}
+
+.pe-ip-chip.is-allow {
+  border-color: color-mix(in srgb, var(--success) 32%, transparent);
+  background: var(--success-dim);
+  color: var(--success);
+}
+
+.pe-ip-chip.is-deny {
+  border-color: color-mix(in srgb, var(--danger) 32%, transparent);
+  background: var(--danger-dim);
+  color: var(--danger);
+}
+
+.pe-ip-chip-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.pe-ip-chip-x {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: transparent;
+  color: inherit;
+  opacity: 0.65;
+  cursor: pointer;
+  transition: width 0.2s ease, background-color var(--transition-fast), opacity var(--transition-fast);
+}
+
+.pe-ip-chip-x:hover:not(:disabled) {
+  background: color-mix(in srgb, currentColor 18%, transparent);
+  opacity: 1;
+}
+
+.pe-ip-chip-x:focus-visible {
+  outline: 2px solid currentColor;
+  outline-offset: 1px;
+  opacity: 1;
+}
+
+.pe-ip-chip-x:disabled {
+  cursor: not-allowed;
+  opacity: 0.4;
+}
+
+.pe-ip-input {
+  flex: 1 1 120px;
+  min-width: 96px;
+  height: 26px;
+  padding: 0 4px;
+  border: 0;
+  background: transparent;
+  color: var(--text-primary);
+  font-family: var(--font-mono);
+  font-size: var(--font-size-xs);
+  line-height: 26px;
+  outline: none;
+}
+
+.pe-ip-input::placeholder {
+  font-family: inherit;
+  color: var(--text-muted);
+}
+
+
+.pe-ip-field-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.pe-ip-field-count {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 20px;
+  height: 18px;
+  padding: 0 6px;
+  border-radius: var(--radius-pill);
+  background: var(--bg-hover);
+  color: var(--text-muted);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  line-height: 1;
+}
+
+.pe-ip-field-clear {
+  margin-left: auto;
+  padding: 2px 6px;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text-muted);
+  font-size: var(--font-size-xs);
+  cursor: pointer;
+  transition: color var(--transition-fast), background-color var(--transition-fast);
+}
+
+.pe-ip-field-clear:hover:not(:disabled) {
+  background: var(--danger-dim);
+  color: var(--danger);
+}
+
+.pe-ip-field-clear:disabled {
+  cursor: not-allowed;
+  opacity: 0.45;
+}
+
+/* 条目多时的收起态：预览前几条 + 「展开全部」 */
+.pe-ip-collapsed {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 8px 10px;
+  border: 1px dashed var(--border-muted);
+  border-radius: var(--radius);
+  background: var(--bg-elevated);
+}
+
+.pe-ip-collapsed-preview {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  min-width: 0;
+  flex: 1 1 200px;
+}
+
+.pe-ip-collapsed-more {
+  font-size: var(--font-size-xs);
+  color: var(--text-muted);
+}
+
+.pe-ip-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex: none;
+  padding: 4px 8px;
+  border: 1px solid var(--border-muted);
+  border-radius: var(--radius-pill);
+  background: var(--bg-surface);
+  color: var(--text-secondary);
+  font-size: var(--font-size-xs);
+  cursor: pointer;
+  transition: border-color var(--transition-fast), color var(--transition-fast), background-color var(--transition-fast);
+}
+
+.pe-ip-toggle:hover:not(:disabled) {
+  border-color: var(--accent-border);
+  color: var(--accent);
+}
+
+.pe-ip-toggle:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+.pe-ip-toggle:disabled {
+  cursor: not-allowed;
+  opacity: 0.45;
+}
+
+.pe-ip-toggle.is-compact {
+  padding: 3px 7px;
+}
+
+/* 展开后的紧凑列表：带搜索条 + 每行一条，行内可单独删除 */
+.pe-ip-list {
+  display: flex;
+  flex-direction: column;
+  border: 1px solid var(--border-muted);
+  border-radius: var(--radius);
+  background: var(--bg-surface);
+  overflow: hidden;
+}
+
+.pe-ip-list-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 7px 8px;
+  border-bottom: 1px solid var(--border-muted);
+  background: var(--bg-elevated);
+}
+
+.pe-ip-list-search {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex: 1 1 160px;
+  min-width: 0;
+  height: 28px;
+  padding: 0 6px 0 8px;
+  border: 1px solid var(--border-muted);
+  border-radius: var(--radius);
+  background: var(--bg-surface);
+  color: var(--text-muted);
+  transition: border-color var(--transition-fast), box-shadow var(--transition-fast);
+}
+
+.pe-ip-list-search:focus-within {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px var(--focus-ring);
+}
+
+.pe-ip-list-search > input {
+  flex: 1 1 auto;
+  min-width: 0;
+  height: 26px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--text-primary);
+  font-family: var(--font-mono);
+  font-size: var(--font-size-xs);
+  outline: none;
+}
+
+.pe-ip-list-search-clear {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: transparent;
+  color: var(--text-muted);
+  cursor: pointer;
+}
+
+.pe-ip-list-search-clear:hover {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+
+.pe-ip-list-meta {
+  flex: none;
+  font-size: var(--font-size-xs);
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.pe-ip-list-rows {
+  display: flex;
+  flex-direction: column;
+  max-height: 248px;
+  margin: 0;
+  padding: 4px;
+  list-style: none;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-gutter: stable;
+}
+
+.pe-ip-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 32px;
+  padding: 4px 6px 4px 10px;
+  border-radius: var(--radius-sm);
+  border-left: 2px solid transparent;
+  transition: background-color var(--transition-fast);
+}
+
+.pe-ip-row:hover {
+  background: var(--bg-hover);
+}
+
+.pe-ip-row.is-allow {
+  border-left-color: color-mix(in srgb, var(--success) 55%, transparent);
+}
+
+.pe-ip-row.is-deny {
+  border-left-color: color-mix(in srgb, var(--danger) 55%, transparent);
+}
+
+.pe-ip-row-text {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: var(--font-mono);
+  font-size: var(--font-size-xs);
+  color: var(--text-primary);
+}
+
+.pe-ip-row-x {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text-muted);
+  cursor: pointer;
+  transition: background-color var(--transition-fast), color var(--transition-fast);
+}
+
+.pe-ip-row-x:hover:not(:disabled) {
+  background: var(--danger-dim);
+  color: var(--danger);
+}
+
+.pe-ip-row-x:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+.pe-ip-row-x:disabled {
+  cursor: not-allowed;
+  opacity: 0.4;
+}
+
+.pe-ip-row-empty {
+  padding: 14px 8px;
+  text-align: center;
+  font-size: var(--font-size-xs);
+  color: var(--text-muted);
+}
+
+/* 展开态下的追加行：输入框 + 添加按钮，回车也能加 */
+.pe-ip-add-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 8px;
+}
+
+.pe-ip-add-input {
+  flex: 1 1 auto;
+  min-width: 0;
+  height: 32px;
+  padding: 0 10px;
+  border: 1px solid var(--border-muted);
+  border-radius: var(--radius);
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  font-family: var(--font-mono);
+  font-size: var(--font-size-xs);
+  outline: none;
+  transition: border-color var(--transition-fast), box-shadow var(--transition-fast);
+}
+
+.pe-ip-add-input:hover {
+  border-color: color-mix(in srgb, var(--accent) 40%, var(--border-muted));
+}
+
+.pe-ip-add-input:focus {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px var(--focus-ring);
+}
+
+.pe-ip-add-input::placeholder {
+  font-family: inherit;
+  color: var(--text-muted);
+}
+
+
+/* ---------------------------------------------------------------------------
+   「最近被拒绝的来源」：误拦排查 + 一键加入白名单
+   ---------------------------------------------------------------------------
+   默认只占一行（箭头 + 标题 + 条数 + 清空）；点标题展开后是一排紧凑的
+   IP 标签，按行自动换行，每个标签右侧一个「+ 加入白名单 / × 移出黑名单」
+   小按钮，不占纵向空间。 */
+
+.pe-recent {
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px solid var(--border-muted);
+}
+
+.pe-recent-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  min-height: 24px;
+}
+
+.pe-recent-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--text-primary);
+  font: inherit;
+  cursor: pointer;
+}
+
+.pe-recent-toggle:hover .pe-recent-title {
+  color: var(--accent);
+}
+
+.pe-recent-toggle:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+  border-radius: var(--radius-sm);
+}
+
+.pe-recent-chevron {
+  display: inline-flex;
+  color: var(--text-muted);
+}
+
+.pe-recent-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: var(--font-size-sm);
+  font-weight: 600;
+  color: var(--text-primary);
+  transition: color var(--transition-fast);
+}
+
+.pe-recent-hint {
+  flex: 1 1 auto;
+  min-width: 0;
+  font-size: var(--font-size-xs);
+  color: var(--text-muted);
+}
+
+.pe-recent-head .pe-ip-field-clear {
+  margin-left: auto;
+  flex: none;
+}
+
+.pe-recent-tip {
+  margin-top: 8px;
+  font-size: var(--font-size-xs);
+  color: var(--text-muted);
+}
+
+.pe-recent-empty {
+  margin-top: 8px;
+  padding: 8px 12px;
+  border: 1px dashed var(--border-muted);
+  border-radius: var(--radius);
+  font-size: var(--font-size-xs);
+  color: var(--text-muted);
+  text-align: center;
+}
+
+/* 标签流：一行尽量塞多个 IP，换行只增加标签本身的高度 */
+.pe-recent-ips {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-top: 8px;
+  max-height: 164px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+.pe-recent-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  max-width: 100%;
+  padding: 2px 3px 2px 8px;
+  border: 1px solid var(--border-muted);
+  border-radius: var(--radius-pill);
+  background: var(--bg-elevated);
+  font-family: var(--font-mono);
+  font-size: var(--font-size-xs);
+  line-height: 1.5;
+  transition: border-color var(--transition-fast), background-color var(--transition-fast);
+}
+
+.pe-recent-item:hover {
+  background: var(--bg-hover);
+}
+
+.pe-recent-item.is-deny {
+  border-color: color-mix(in srgb, var(--danger) 34%, transparent);
+  background: var(--danger-dim);
+}
+
+.pe-recent-item.is-allow {
+  border-color: color-mix(in srgb, var(--warning) 32%, transparent);
+  background: var(--warning-dim);
+}
+
+.pe-recent-item.is-in {
+  border-color: color-mix(in srgb, var(--success) 34%, transparent);
+  background: var(--success-dim);
+}
+
+.pe-recent-ip {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-primary);
+}
+
+.pe-recent-n {
+  flex: none;
+  font-size: 10.5px;
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.pe-recent-act {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: transparent;
+  color: var(--text-muted);
+  cursor: pointer;
+  transition: background-color var(--transition-fast), color var(--transition-fast);
+}
+
+.pe-recent-act:hover:not(:disabled) {
+  background: color-mix(in srgb, currentColor 16%, transparent);
+  color: var(--text-primary);
+}
+
+.pe-recent-item.is-deny .pe-recent-act:hover:not(:disabled) {
+  color: var(--danger);
+}
+
+.pe-recent-item.is-allow .pe-recent-act:hover:not(:disabled),
+.pe-recent-item.is-in .pe-recent-act:hover:not(:disabled) {
+  color: var(--success);
+}
+
+.pe-recent-act:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+.pe-recent-act:disabled {
+  cursor: not-allowed;
+  opacity: 0.4;
+}
+
+/* 640px 只做密度微调（字号 / 内边距），结构变化一律交给 responsive.css 的 767px 段 */
+@media (max-width: 640px) {
+  .pe-allow {
+    padding: 12px;
+  }
+
+  .pe-detail-note {
+    padding: 0 14px 11px 14px;
+  }
+}

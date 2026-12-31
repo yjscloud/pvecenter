@@ -916,16 +916,24 @@ export interface VmDefaults {
 /**
  * 公网暴露加固现状（只读）。
  *
- * 这些开关来自环境变量而不是数据库：白名单填错的一瞬间就会把人锁在门外，
- * 不宜做成「点一下即时生效」的界面开关。设置页只展示「现在生效的是什么」。
+ * 这些开关来自环境变量（面板准入白名单 / 黑名单除外 —— 超级管理员可在设置页在线维护，
+ * 见 `AllowlistState`）。设置页只展示「现在生效的是什么」。
  */
 export interface SecurityPosture {
-  /** 是否配置了面板准入白名单 */
+  /** 是否启用了面板准入白名单（在线配置优先，未配置时看环境变量） */
   allow_configured: boolean;
-  /** 已解析的合法网段 */
+  /** 已解析的合法条目（单 IP / CIDR / 起止 IP 段） */
   allow_cidrs: string[];
-  /** 配置里是否有写错被忽略的条目 */
+  /** 当前生效配置里是否有写错被忽略的条目 */
   allow_invalid: boolean;
+  /** 生效来源：`db`（管理界面） / `env`（PANEL_ALLOW_CIDRS） / `none` */
+  allow_source: 'db' | 'env' | 'none';
+  /** 是否配置了来源黑名单 */
+  deny_configured: boolean;
+  /** 已解析的合法黑名单条目 */
+  deny_cidrs: string[];
+  /** 黑名单配置里是否有写错被忽略的条目 */
+  deny_invalid: boolean;
   forwarded_allow_ips: string;
   /** 是否信任任意代理（= `*`，来源 IP 可被伪造） */
   trusts_any_proxy: boolean;
@@ -7756,6 +7764,77 @@ export interface MaintenanceState {
    * 所以这里不回填默认值 —— 否则一保存就把某一种语言写死了）。
    */
   message: string;
+}
+
+/**
+ * IP 访问白名单 / 黑名单状态（见后端 app/accesscontrol.py、/api/panel/allowlist）。
+ *
+ * 来源不在名单内的请求在面板最外层被拒：HTTP 直接 444 空响应并断开连接，
+ * WebSocket 握手直接关闭（不返回任何内容）。本机回环始终放行。
+ */
+export interface AllowlistState {
+  /** 当前是否已启用白名单 */
+  enabled: boolean;
+  /** 生效来源：`db`（管理界面） / `env`（PANEL_ALLOW_CIDRS / PANEL_DENY_CIDRS） / `none` */
+  source: 'db' | 'env' | 'none';
+  /** 当前生效的合法白名单条目（单 IP / CIDR / 起止 IP 段） */
+  entries: string[];
+  /** 当前生效配置里被忽略的非法白名单条目 */
+  invalid: string[];
+  /** 是否配置了来源黑名单 */
+  deny_enabled: boolean;
+  /** 当前生效的合法黑名单条目（优先于白名单，回环例外） */
+  deny_entries: string[];
+  /** 当前生效配置里被忽略的非法黑名单条目 */
+  deny_invalid: string[];
+  /** 管理界面是否保存过在线配置（false = 尚未覆盖配置文件） */
+  has_db: boolean;
+  /** 在线配置里的白名单总开关（仅在 has_db 时有意义） */
+  db_enabled: boolean;
+  /** 在线配置里的白名单条目（不区分生效与否，编辑用） */
+  db_entries: string[];
+  /** 在线配置里的黑名单条目 */
+  db_deny_entries: string[];
+  /** 配置文件 PANEL_ALLOW_CIDRS 里的合法条目 */
+  env_entries: string[];
+  /** 配置文件 PANEL_DENY_CIDRS 里的合法条目 */
+  env_deny_entries: string[];
+  /** 配置文件里是否有非法白名单条目 */
+  env_invalid: boolean;
+  /** 配置文件里是否有非法黑名单条目 */
+  env_deny_invalid: boolean;
+  /** 本次请求的来源 IP：保存前用来核对「别把自己锁在门外」 */
+  current_ip: string;
+  /** 条目数量上限 */
+  max_entries: number;
+  /** 最近被拒绝的来源（进程内记录，按最近一次被拒时间倒序） */
+  recent_denied: RecentDeniedSource[];
+}
+
+/** 最近一次被面板拒绝访问的来源（用于排查误拦并一键加入白名单） */
+export interface RecentDeniedSource {
+  /** 来源 IP（已归一化） */
+  ip: string;
+  /** 首次被拒时间（Unix 秒） */
+  first_at: number;
+  /** 最近一次被拒时间（Unix 秒） */
+  last_at: number;
+  /** 累计被拒次数 */
+  count: number;
+  /** 最近一次被拒时的请求路径 */
+  path: string;
+  /** 请求协议：http / websocket */
+  scope: string;
+  /** 拒绝原因：deny = 命中黑名单，allow = 不在白名单 */
+  reason: 'deny' | 'allow';
+}
+
+/** 保存白名单 / 黑名单的请求体；`reset_to_env=true` 表示删除在线配置、回落到配置文件 */
+export interface AllowlistInput {
+  enabled: boolean;
+  entries: string[];
+  deny_entries?: string[];
+  reset_to_env?: boolean;
 }
 
 /* ---------------------------------------------------------------------------

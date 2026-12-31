@@ -119,6 +119,8 @@ import type {
   AlertTemplate,
   AlertTemplateLibraryEntry,
   AlertSeverityRouting,
+  AllowlistInput,
+  AllowlistState,
   MaintenanceState,
   ApiTokenCreated,
   ApiTokenList,
@@ -1765,6 +1767,14 @@ export const panelApi = {
   /** 仅超级管理员 */
   saveMaintenance: (body: MaintenanceState) =>
     put<MaintenanceState>('/panel/maintenance', body),
+  /** IP 访问白名单 / 黑名单状态（仅超级管理员） */
+  allowlist: () => get<AllowlistState>('/panel/allowlist'),
+  /** 保存白名单（仅超级管理员 + 二次确认）；重置到配置文件传 reset_to_env=true */
+  saveAllowlist: (body: AllowlistInput) =>
+    put<AllowlistState>('/panel/allowlist', body),
+  /** 清空「最近被拒绝的来源」记录（仅超级管理员） */
+  clearRecentDenied: () =>
+    post<AllowlistState>('/panel/allowlist/recent-denied/clear', {}),
 };
 
 export const schedulerApi = {

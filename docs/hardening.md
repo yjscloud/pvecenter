@@ -10,7 +10,7 @@
 
 面板是 PVE 的全权管理入口：一个账号失守，等于整个虚拟化平台失守（开关机、删机、改密码、VNC 控制台、宿主机网络与防火墙都在里面）。FAQ 里那句「只有面板自身需要对外」说的是功能设计，不是安全边界，公网暴露时必须额外设防。
 
-**下面这些开关都不在界面里**，改的是配置文件，路径按部署方式区分：
+**除来源白名单外，下面这些开关都不在界面里**（白名单可在「设置 → 公网暴露加固」在线维护，见第 2 条），改的是配置文件，路径按部署方式区分：
 
 | 部署方式 | 要改的文件 | 说明 |
 |---|---|---|
@@ -18,14 +18,15 @@
 | Docker Compose | 与 `docker-compose.yml` 同目录的 `.env` | compose 用 `${变量:-默认值}` 读取，也可以直接改 `docker-compose.yml` 的 `environment:` |
 | 只装了后端（`start-prod.sh` / 自建 systemd） | 启动进程读取的同一份 `backend/.env` | 用 `systemctl cat pvecenter` 看 `EnvironmentFile=` / `WorkingDirectory=` 定位 |
 
-改完必须重启：`systemctl restart pvecenter`，Docker 用 `docker compose up -d`。界面「设置 → 安全姿态」里同名条目的说明也是这个路径。
+改完必须重启：`systemctl restart pvecenter`，Docker 用 `docker compose up -d`。界面「设置 → 公网暴露加固」里同名条目的说明也是这个路径。
 
 1. **首选收敛入口**：把面板放到 VPN / 零信任网关之后，或只允许固定办公网、跳板机访问。frp 场景在 frp 服务端做来源限制，或在反代上启用 mTLS。
-2. **来源白名单（面板自己也会拦）**：配 `PANEL_ALLOW_CIDRS`，非名单来源连登录页和 `/api/openapi.json` 都看不到（HTTP 与 VNC WebSocket 一起拦）。
+2. **来源白名单 / 黑名单（面板自己也会拦）**：超级管理员可在「设置 → 公网暴露加固」在线维护（单 IP / CIDR 网段 / 起止 IP 段，白名单与黑名单各一份，保存后立即生效，可一键恢复到配置文件）；也可以在配置文件里配 `PANEL_ALLOW_CIDRS` / `PANEL_DENY_CIDRS`（在线配置优先，界面里显式关闭后配置文件不再生效）。命中黑名单即拒绝，优先级高于白名单且白名单未启用时也生效。启用白名单后非名单来源的 HTTP 请求返回 **444 空响应并断开连接**（不给扫描器任何可探测的内容），WebSocket 握手直接关闭；本机回环始终放行，`/api/health` 不再例外，回环也不受黑名单限制。
    ```
-   PANEL_ALLOW_CIDRS=203.0.113.0/24,10.8.0.0/24,192.168.1.10
+   PANEL_ALLOW_CIDRS=203.0.113.0/24,10.8.0.0/24,192.168.1.10,10.0.0.10-10.0.0.20
+   PANEL_DENY_CIDRS=198.51.100.66,192.0.2.0/24
    ```
-   反代部署时 `FORWARDED_ALLOW_IPS` 必须填反代的**实际地址**，否则白名单看到的是反代 IP。也可以直接在 Nginx 上做，二选一或叠加：
+   反代部署时 `FORWARDED_ALLOW_IPS` 必须填反代的**实际地址**，否则白名单看到的是反代 IP。被误拦时界面「设置 → 公网暴露加固」里的「最近被拒绝的来源」会列出刚被拦的 IP（命中黑名单还是不在白名单），可一键加入白名单；也可以看日志 `journalctl -u pvecenter | grep 已拒绝`。也可以直接在 Nginx 上做，二选一或叠加：
    ```nginx
    allow 203.0.113.0/24;
    allow 10.8.0.0/24;

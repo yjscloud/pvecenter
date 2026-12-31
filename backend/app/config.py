@@ -107,16 +107,24 @@ class Settings(BaseSettings):
     ssh_forward_haproxy_cfg: str = ""
 
     # --- 公网暴露加固 ------------------------------------------------------
-    # 面板准入白名单（逗号分隔的 IP / CIDR，例如
-    # "203.0.113.0/24,10.8.0.0/24,192.168.1.10"）。留空 = 不限制来源。
+    # 面板准入白名单（逗号分隔的 IP / CIDR / IP 段，例如
+    # "203.0.113.0/24,10.8.0.0/24,192.168.1.10,10.0.0.10-10.0.0.20"）。
+    # 留空 = 不限制来源。超级管理员也可以在「设置 → 公网暴露加固」里维护
+    # 一份在线配置（存 settings 表，优先级高于本项；在那里显式关闭后本项不再生效）。
     #
-    # 配置后，来源不在名单内的 HTTP / WebSocket 请求在最外层被拒（403 /
-    # websocket 1008），面板与 /api/openapi.json 对外都不可见。两个例外：
-    #   * 本机回环（127.0.0.0/8、::1）始终放行 —— 否则反代与健康检查会一起失效；
-    #   * /api/health 始终放行，留给负载均衡 / 监控探活。
+    # 启用后，来源不在名单内的 HTTP / WebSocket 请求在最外层被拒：HTTP 返回
+    # 444 空响应并断开连接（不返回任何内容，避免被探测），WebSocket 握手直接
+    # 关闭。唯一的例外是本机回环（127.0.0.0/8、::1）始终放行 —— 否则反代与
+    # 健康检查会一起失效。
     # 放在 VPN / 零信任网关之后仍建议配置，作为第二道闸；直接暴露公网时
     # 至少要配合 TOTP_REQUIRED_ROLES=admin（见 .env.example）。
     panel_allow_cidrs: str = ""
+    # 面板来源黑名单（逗号分隔的 IP / CIDR / IP 段，写法同 PANEL_ALLOW_CIDRS）。
+    # 命中者一律拒绝，且优先级高于白名单：无论白名单是否启用、是否命中，
+    # 黑名单里的来源都进不来（白名单没开时也能单独用它挡掉扫描器 / 攻击源）。
+    # 本机回环是唯一例外（反代 / 健康检查从回环来，黑名单也拦不住它）。
+    # 同样可以在「设置 → 公网暴露加固」在线维护（存数据库，优先级高于本项）。
+    panel_deny_cidrs: str = ""
     # 漏洞报告渠道，写进 /.well-known/security.txt（RFC 9116）。可填邮箱
     # （自动补 mailto:）或 https 链接，多个用逗号分隔。留空时回落到
     # `mailto:security@<面板域名>`，至少让安全研究员知道该找谁，而不是只能
@@ -484,15 +492,24 @@ class Settings(BaseSettings):
         运维以为配了白名单，不如把矛盾在启动时摆出来。
         """
         allow = (self.panel_allow_cidrs or "").strip()
+        deny = (self.panel_deny_cidrs or "").strip()
         proxies = {
             item.strip()
             for item in (self.forwarded_allow_ips or "").split(",")
             if item.strip()
         }
-        if allow and "*" in proxies:
+        configured = [
+            name
+            for name, value in (
+                ("PANEL_ALLOW_CIDRS", allow),
+                ("PANEL_DENY_CIDRS", deny),
+            )
+            if value
+        ]
+        if configured and "*" in proxies:
             raise ValueError(
-                "PANEL_ALLOW_CIDRS 已启用，但 FORWARDED_ALLOW_IPS 含 '*'："
-                "任何客户端都能伪造 X-Forwarded-For，白名单会被绕过。"
+                f"{' / '.join(configured)} 已启用，但 FORWARDED_ALLOW_IPS 含 '*'："
+                "任何客户端都能伪造 X-Forwarded-For，白名单 / 黑名单都会被绕过。"
                 "请把 FORWARDED_ALLOW_IPS 改成反向代理的实际地址（如 127.0.0.1 "
                 "或 Docker 网关 172.18.0.1），再重启面板。"
             )

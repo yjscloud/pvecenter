@@ -14,6 +14,7 @@ export const enCore: Partial<Record<MessageKey, string>> = {
   'common.save': 'Save',
   'common.saving': 'Saving…',
   'common.delete': 'Delete',
+  'common.remove': 'Remove',
   'common.edit': 'Edit',
   'common.create': 'Create',
   'common.refresh': 'Refresh',

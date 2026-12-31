@@ -1711,3 +1711,128 @@
     margin-top: 4px;
   }
 }
+
+/* ---------------------------------------------------------------------------
+   设置 → 公网暴露加固：窄屏下的结构变化
+   ---------------------------------------------------------------------------
+   按本文件层叠契约，所有「改结构」的规则放这里（767px），其它文件只做密度。
+
+   * 5 格摘要带 → 桌面 5 列 / 平板 3 列 / 手机 2 列（740px 以下），始终填满整行；
+   * 白名单头部：状态徽章 + 当前 IP 折到标题下一行，不和标题抢宽度；
+   * 明细行：固定 22px 图标 + 主标题 + 右侧状态，手机上加宽点击/阅读留白；
+   * 白名单操作条：手机竖排，主按钮在上、恢复按钮在下（与桌面「保存靠右」同序）。
+   --------------------------------------------------------------------------- */
+
+@media (max-width: 767px) {
+  .pe-summary {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .pe-allow-head {
+    row-gap: 8px;
+  }
+
+  .pe-allow-state {
+    flex: 1 1 100%;
+    margin-left: 0;
+    flex-wrap: wrap;
+  }
+
+  .pe-allow-ip {
+    max-width: 100%;
+    overflow: hidden;
+  }
+
+  .pe-allow-ip > span:not(.pe-allow-ip-dot) {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .pe-allow-actions {
+    flex-direction: column-reverse;
+    align-items: stretch;
+  }
+
+  .pe-allow-actions-spacer {
+    display: none;
+  }
+
+  .pe-allow-actions .btn {
+    width: 100%;
+    justify-content: center;
+  }
+
+  .pe-detail-head {
+    padding: 10px 12px;
+    row-gap: 8px;
+  }
+
+  .pe-detail-value {
+    width: 100%;
+    justify-content: space-between;
+  }
+
+  .pe-detail-note {
+    padding: 0 12px 10px 34px;
+  }
+
+  .pe-section-head {
+    margin-top: 18px;
+  }
+
+  .pe-env-note > summary {
+    font-size: var(--font-size-sm);
+  }
+
+  .pe-ip-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .pe-ip-input {
+    flex: 1 1 100%;
+  }
+
+  .pe-ip-list-bar {
+    flex-wrap: wrap;
+  }
+
+  .pe-ip-list-search {
+    flex: 1 1 100%;
+  }
+
+  .pe-ip-list-meta {
+    order: 3;
+  }
+
+  .pe-ip-toggle.is-compact {
+    margin-left: auto;
+  }
+
+  .pe-ip-add-row {
+    flex-direction: column-reverse;
+    align-items: stretch;
+  }
+
+  .pe-ip-add-row .btn {
+    width: 100%;
+    justify-content: center;
+  }
+
+  .pe-ip-collapsed {
+    align-items: flex-start;
+    flex-direction: column;
+  }
+
+  .pe-ip-collapsed .pe-ip-toggle {
+    align-self: flex-start;
+  }
+
+  .pe-recent-ips {
+    max-height: 200px;
+  }
+
+  .pe-recent-head .pe-ip-field-clear {
+    margin-left: auto;
+  }
+}

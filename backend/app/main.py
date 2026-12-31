@@ -317,10 +317,13 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     # 在界面上毫无迹象（代码已是新版、服务照跑、页面照开）。见 app.buildinfo。
     buildinfo.log_at_startup()
     logger.info("Panel listening on %s:%s", settings.host, settings.port)
+    # 准入白名单：启动时把在线配置（settings 表）读进进程缓存，之后请求路径上
+    # 零数据库开销。读不到库时 refresh_cache 会退回到只按环境变量计算。
+    await accesscontrol.refresh_cache()
     # 公网暴露是这套面板最需要被看见的前提：白名单没配就把这件事写进日志，
-    # 配了就打印生效网段，避免「以为配了、其实拼错被忽略」。
+    # 配了就打印生效条目，避免「以为配了、其实拼错被忽略」。
     if accesscontrol.has_invalid_entries():
-        logger.warning("PANEL_ALLOW_CIDRS 含非法条目，见上一条解析告警")
+        logger.warning("面板准入白名单含非法条目，见上一条解析告警")
     if accesscontrol.configured():
         logger.info(accesscontrol.startup_hint())
     else:
@@ -957,15 +960,23 @@ app.add_middleware(SecurityHeadersMiddleware)
 
 
 class PanelAccessControlMiddleware:
-    """按来源 IP / CIDR 拒绝面板访问（``PANEL_ALLOW_CIDRS``）。
+    """按来源 IP / CIDR / IP 段拒绝面板访问（``PANEL_ALLOW_CIDRS`` + 管理界面）。
 
     这是应对「面板直接暴露公网」最有效的一道闸：来源不在白名单内时，
-    连登录页、``/api/openapi.json``、VNC WebSocket 都看不到 / 连不上。
+    连登录页、接口文档、VNC WebSocket 都看不到 / 连不上。
+
+    拒绝时不返回任何内容（需求：非白名单 / 黑名单请求不给探测和攻击留下任何信号）：
+      * HTTP：返回 ``444`` 空响应并带 ``Connection: close``，服务端随即断开连接
+        （nginx 同款「无响应关闭」语义，uvicorn 的 h11 / httptools 都支持；
+        其它 ASGI 服务器会当成未知状态码回空体）；
+      * WebSocket：握手阶段直接 close（uvicorn 回 403 空体，不 accept）。
 
     细节：
-      * 未配置白名单时完全放行（存量部署行为不变）；
+      * 白名单与黑名单都没启用时完全放行（存量部署行为不变）；
+      * 黑名单始终生效（白名单未启用时也拦），优先级高于白名单；
       * 本机回环始终放行（反代 / 健康检查 / 容器 sidecar）；
-      * ``/api/health`` 始终放行，探活不因白名单失败；
+      * 没有例外路径：连 ``/api/health`` 也要过白名单，否则探活本身就是一个
+        对外可探测的存活信号；
       * **WebSocket 也要拦**：只挡 HTTP 的话，VNC 控制台仍能握手；
       * 来源取 :func:`security.client_ip_from_scope`，只信可信反代的 XFF，
         客户端自己伪造的头不会换来放行。
@@ -973,9 +984,6 @@ class PanelAccessControlMiddleware:
     写成原生 ASGI：拒绝路径极短，且 WebSocket 握手也能直接 close。
     """
 
-    # security.txt 是给外部研究员的公开渠道：把它一起挡住，等于「只允许熟人
-    # 报漏洞」。内容只有联系方式，不含任何面板状态。
-    EXEMPT_PATHS = frozenset({"/api/health", "/.well-known/security.txt"})
     # 被拒日志按 IP 做 60 秒去重：爆破时的日志洪水本身也是一种资源消耗
     _last_log: Dict[str, float] = {}
 
@@ -987,50 +995,44 @@ class PanelAccessControlMiddleware:
         if scope_type not in ("http", "websocket"):
             await self.app(scope, receive, send)
             return
-        if not accesscontrol.configured():
-            await self.app(scope, receive, send)
-            return
 
-        path = str(scope.get("path") or "")
-        if scope_type == "http" and path in self.EXEMPT_PATHS:
+        state = await accesscontrol.current_state()
+        if not state.get("enabled") and not state.get("deny_enabled"):
             await self.app(scope, receive, send)
             return
 
         ip = security.client_ip_from_scope(scope)
-        if accesscontrol.is_allowed(ip):
+        if accesscontrol.allowed_in_state(ip, state):
             await self.app(scope, receive, send)
             return
 
-        self._log_blocked(ip, path, scope_type)
+        path = str(scope.get("path") or "")
+        reason = "deny" if accesscontrol.is_denied(ip) else "allow"
+        accesscontrol.record_denied(ip, path, scope_type, reason)
+        self._log_blocked(ip, path, scope_type, reason)
         if scope_type == "websocket":
-            await send(
-                {
-                    "type": "websocket.close",
-                    "code": 1008,
-                    "reason": "Source address not allowed",
-                }
-            )
+            await send({"type": "websocket.close", "code": 1008})
             return
 
-        body = json.dumps(
-            {"detail": "Access denied: source address is not allowed"},
-            ensure_ascii=False,
-        ).encode("utf-8")
+        # 444 空响应 + 断开：不回状态说明、不回任何正文，扫描器拿不到可识别
+        # 的面板指纹。顺序固定：先 start 再 body，且 content-length 明确为 0。
         await send(
             {
                 "type": "http.response.start",
-                "status": 403,
+                "status": 444,
                 "headers": [
-                    (b"content-type", b"application/json; charset=utf-8"),
-                    (b"content-length", str(len(body)).encode()),
+                    (b"connection", b"close"),
+                    (b"content-length", b"0"),
                     (b"cache-control", b"no-store"),
                 ],
             }
         )
-        await send({"type": "http.response.body", "body": body})
+        await send({"type": "http.response.body", "body": b""})
 
     @classmethod
-    def _log_blocked(cls, ip: str, path: str, scope_type: str) -> None:
+    def _log_blocked(
+        cls, ip: str, path: str, scope_type: str, reason: str = "allow"
+    ) -> None:
         now = time.monotonic()
         last = cls._last_log.get(ip)
         if last is not None and now - last < 60:
@@ -1038,9 +1040,12 @@ class PanelAccessControlMiddleware:
         if len(cls._last_log) > 2048:
             cls._last_log.clear()
         cls._last_log[ip] = now
+        verdict = "命中黑名单" if reason == "deny" else "不在白名单"
         logger.warning(
-            "已拒绝非白名单来源访问面板：ip=%s type=%s path=%s"
-            "（如属误拦，请检查 PANEL_ALLOW_CIDRS 与 FORWARDED_ALLOW_IPS）",
+            "已拒绝%s来源访问面板：ip=%s type=%s path=%s"
+            "（如属误拦，请检查「设置 → 公网暴露加固」、PANEL_ALLOW_CIDRS / "
+            "PANEL_DENY_CIDRS 与 FORWARDED_ALLOW_IPS）",
+            verdict,
             ip or "-",
             scope_type,
             path or "-",

@@ -15,6 +15,7 @@ export const zhCore = {
   'common.save': '保存',
   'common.saving': '保存中…',
   'common.delete': '删除',
+  'common.remove': '移除',
   'common.edit': '编辑',
   'common.create': '创建',
   'common.refresh': '刷新',

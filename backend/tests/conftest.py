@@ -486,6 +486,7 @@ def _clear_process_caches() -> None:
       ostype 会被下一个用例命中，「列表按名称兜底」这类断言就测不出来。
     """
     from app import (
+        accesscontrol,
         guestostype,
         guest_ops,
         guest_qmp,
@@ -515,6 +516,13 @@ def _clear_process_caches() -> None:
     # 按作用域覆盖的配置同理：它有自己的 5 秒 TTL 缓存，不清会让上一个用例写的
     # 租户覆盖在下一条用例里继续生效（表现为「换了库还读到旧值」）。
     scopedsettings.clear_scoped_cache()
+    # 面板准入白名单的进程内快照：不清的话上一条用例保存的在线白名单会在
+    # 下一条用例里继续拦人（429 / 444），像是莫名其妙的失败。
+    accesscontrol.reset_cache()
+    # 白名单 / 黑名单的环境变量解析缓存也一起清掉，避免前一条用例改过的
+    # PANEL_ALLOW_CIDRS / PANEL_DENY_CIDRS 串到下一条用例。
+    accesscontrol._compile_env.cache_clear()
+    accesscontrol._compile_env_deny.cache_clear()
     # 全局 PVE 客户端是「按配置指纹缓存」的：``pve.get_client()`` 每隔 3 秒回读一次
     # 库里的连接配置，指纹变了就把 ``_client`` 重建成「按库里配置建的客户端」。
     # 而各用例的 ``api`` 夹具是**直接赋值** ``pve._client = ProxmoxClient(mock)``，

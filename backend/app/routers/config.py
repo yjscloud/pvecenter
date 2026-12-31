@@ -2559,9 +2559,9 @@ async def get_security_posture(
 ) -> Dict[str, Any]:
     """公网暴露加固的当前状态（只读）。
 
-    这些开关都来自环境变量：安全边界不适合做成「点一下就能关掉」的界面开关，
-    而且白名单一旦在界面里填错，保存的那一刻就会把人锁在门外。这里只把
-    「现在到底生效了什么」摊开给管理员看，改配置仍然走 `.env` + 重启。
+    这些开关都来自环境变量（以及超级管理员在「设置 → 公网暴露加固」维护的
+    在线白名单 / 黑名单）：这里只把「现在到底生效了什么」摊开给管理员看，
+    改配置仍然走 `.env` + 重启（黑白名单例外，见 /api/panel/allowlist）。
 
     ``admins_without_totp`` 让管理员一眼看到还有谁没绑 2FA —— 公网面板上
     这等同于一个只靠口令守着的 root 入口。
@@ -2574,10 +2574,16 @@ async def get_security_posture(
             ) == store.STATUS_ACTIVE:
                 admins.append(row)
 
+    allow_state = await accesscontrol.current_state()
+
     return {
-        "allow_configured": accesscontrol.configured(),
-        "allow_cidrs": accesscontrol.allowed_networks(),
-        "allow_invalid": accesscontrol.has_invalid_entries(),
+        "allow_configured": bool(allow_state.get("enabled")),
+        "allow_cidrs": list(allow_state.get("entries") or []),
+        "allow_invalid": bool(allow_state.get("invalid")),
+        "allow_source": str(allow_state.get("source") or "none"),
+        "deny_configured": bool(allow_state.get("deny_enabled")),
+        "deny_cidrs": list(allow_state.get("deny_entries") or []),
+        "deny_invalid": bool(allow_state.get("deny_invalid")),
         "forwarded_allow_ips": settings.forwarded_allow_ips,
         "trusts_any_proxy": (settings.forwarded_allow_ips or "").strip() == "*",
         "force_https": settings.force_https,

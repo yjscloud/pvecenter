@@ -9,6 +9,7 @@ import {
   useMemo,
   useRef,
   useState,
+  type FocusEvent,
   type ReactNode,
 } from 'react';
 import { useSearchParams } from 'react-router';
@@ -73,6 +74,7 @@ import {
   IconVm,
   IconSave,
   IconPlus,
+  IconSearch,
   IconTrash,
   IconChevronUp,
   IconChevronDown,
@@ -84,7 +86,13 @@ import {
   IconKey,
   IconUser,
   IconWrench,
+  IconLock,
+  IconAlert,
+  IconCopy,
+  IconShieldCheck,
+  IconClose,
 } from '../components/Icons';
+import { copyText } from '../utils/clipboard';
 import { useConfirm } from '../components/ui/ConfirmDialog';
 import { formatDateTime } from '../utils/format';
 import { useToast } from '../hooks/useToast';
@@ -104,7 +112,9 @@ import type {
   LoginCaptchaMode,
   MailConfigInput,
   MailTlsMode,
+  AllowlistState,
   MaintenanceState,
+  RecentDeniedSource,
   PanelSettings,
   QuotaLimits,
   RegistrationCode,
@@ -303,7 +313,7 @@ export function Settings() {
       desc: t('settings.secHardeningDesc'),
       icon: <IconShield size={16} />,
       adminOnly: true,
-      render: () => <SecurityPostureSection />,
+      render: () => <PublicExposureSection />,
     },
     /* 第四组：面板对外长什么样。站点名与全局地址是同一封邮件里的两半，
        改完一个通常要改另一个，所以必须相邻；邮件紧跟它们（最依赖 URL 的出口）。 */
@@ -1677,138 +1687,1161 @@ function SidebarNavSection() {
 }
 
 /* ---------------------------------------------------------------------------
-   区块 4.4：公网暴露加固现状（只读）
+   区块 4.4：公网暴露加固（白名单可在线维护 + 环境变量项只读）
 
    面板是 PVE 的全权管理入口，公网暴露时必须能一眼确认「现在到底设防了没有」：
-   来源白名单、代理信任边界、管理员 2FA、新 IP 登录告警。这些开关来自环境变量，
-   不做成可编辑控件 —— 白名单填错的一瞬间就会把管理员自己锁在门外。
+   来源白名单、代理信任边界、管理员 2FA、新 IP 登录告警。
+
+   来源白名单的「能不能改」和「现在生效成什么样」原本分在两张卡片里，管理员要
+   两处对照着看；现在合成一个分区：第一块直接维护白名单（仅超级管理员，保存前
+   校验「不会把当前管理员自己锁在门外」），下面一块把其余来自环境变量的加固项
+   摊开。接口仍各自独立（/api/panel/allowlist 与 /api/config/security-posture）：
+   前者写操作用 require_admin() + 二次确认 + 审计，后者按 settings.manage 只读。
    --------------------------------------------------------------------------- */
 
-function SecurityPostureSection() {
+/* --- 白名单编辑块（内嵌，仅超级管理员可编辑） --- */
+
+const ALLOWLIST_IPV4_RE = /^(\d{1,3}(\.\d{1,3}){3})$/;
+const ALLOWLIST_IPV6_RE = /^[0-9a-fA-F:.]+$/;
+
+/** 本地粗校验一条白名单条目（真正的合法性判定在后端）。 */
+function isValidAllowEntry(raw: string): boolean {
+  const entry = raw.trim();
+  if (!entry) return true;
+  if (entry.length > 64) return false;
+  if (entry.includes('-')) {
+    const [left, right] = entry.split('-').map((x) => x.trim());
+    if (!left || !right) return false;
+    const valid = (v: string) =>
+      ALLOWLIST_IPV4_RE.test(v) || (ALLOWLIST_IPV6_RE.test(v) && v.includes(':'));
+    return valid(left) && valid(right);
+  }
+  if (entry.includes('/')) {
+    const [addr, bits] = entry.split('/');
+    if (!addr || !/^\d{1,3}$/.test(bits)) return false;
+    if (Number(bits) > 128) return false;
+    if (ALLOWLIST_IPV4_RE.test(addr)) {
+      return Number(bits) <= 32 && addr.split('.').every((p) => Number(p) <= 255);
+    }
+    return ALLOWLIST_IPV6_RE.test(addr) && addr.includes(':');
+  }
+  if (ALLOWLIST_IPV4_RE.test(entry)) {
+    return entry.split('.').every((p) => Number(p) <= 255);
+  }
+  return ALLOWLIST_IPV6_RE.test(entry) && entry.includes(':');
+}
+
+/* 一条条目是否命中给定 IP（单 IP / CIDR / 起止 IP 段，IPv4 语义；IPv6 交给后端） */
+function entryMatchesIp(ip: string, entry: string): boolean {
+  if (entry === ip) return true;
+  const v4 = ip.split('.').map((p) => Number(p));
+  if (v4.length !== 4 || v4.some((n) => Number.isNaN(n) || n < 0 || n > 255)) {
+    return false;
+  }
+  const ipNum = ((v4[0] << 24) | (v4[1] << 16) | (v4[2] << 8) | v4[3]) >>> 0;
+  if (entry.includes('/')) {
+    const [base, bitsRaw] = entry.split('/');
+    const bits = Number(bitsRaw);
+    const parts = base.split('.').map((p) => Number(p));
+    if (parts.length !== 4 || Number.isNaN(bits)) return false;
+    const baseNum =
+      ((parts[0] << 24) | (parts[1] << 16) | (parts[2] << 8) | parts[3]) >>> 0;
+    const mask = bits === 0 ? 0 : (~0 << (32 - bits)) >>> 0;
+    return (ipNum & mask) === (baseNum & mask);
+  }
+  if (entry.includes('-')) {
+    const [start, end] = entry.split('-');
+    const toNum = (s: string) => {
+      const p = s.trim().split('.').map((x) => Number(x));
+      if (p.length !== 4 || p.some((n) => Number.isNaN(n))) return NaN;
+      return ((p[0] << 24) | (p[1] << 16) | (p[2] << 8) | p[3]) >>> 0;
+    };
+    const a = toNum(start);
+    const b = toNum(end);
+    return !Number.isNaN(a) && !Number.isNaN(b) && ipNum >= a && ipNum <= b;
+  }
+  return false;
+}
+
+/** 标签式 IP 名单编辑。
+ *
+ * 条目少时就是一块标签输入框；条目一多（>= CHIP_COLLAPSE 条）自动收起成
+ * 带搜索的紧凑列表，支持逐条删除、批量粘贴与一次清空，免得几十个标签把
+ * 整张卡片撑得很高、找一条要翻半天。
+ */
+const IP_CHIP_COLLAPSE = 12;
+
+function IpListEditor({
+  entries,
+  onChange,
+  label,
+  hint,
+  placeholder,
+  disabled,
+  error,
+  tone = 'allow',
+}: {
+  entries: string[];
+  onChange: (next: string[]) => void;
+  label: string;
+  hint?: string;
+  placeholder: string;
+  disabled?: boolean;
+  error?: string;
+  tone?: 'allow' | 'deny';
+}) {
   const t = useT();
+  const [confirmEl, confirm] = useConfirm();
+  const [draft, setDraft] = useState('');
+  const [query, setQuery] = useState('');
+  const [expanded, setExpanded] = useState(false);
+  const inputRef = useRef<HTMLInputElement | null>(null);
+
+  const many = entries.length >= IP_CHIP_COLLAPSE;
+  const openList = many && expanded;
+  const searching = query.trim().length > 0;
+  const keywords = query.trim().toLowerCase().split(/\s+/).filter(Boolean);
+  const visible = keywords.length
+    ? entries.filter((entry) => {
+        const lower = entry.toLowerCase();
+        return keywords.every((word) => lower.includes(word));
+      })
+    : entries;
+
+  const add = () => {
+    const parts = draft
+      .split(/[\s,;]+/)
+      .map((item) => item.trim())
+      .filter(Boolean);
+    if (parts.length === 0) return;
+    const next = [...entries];
+    for (const item of parts) {
+      if (!next.includes(item)) next.push(item);
+    }
+    onChange(next);
+    setDraft('');
+  };
+
+  /* 焦点只是移到框内的「×」上时不急着提交，免得刚打的草稿在移除旧标签时
+     被一并写进去（此时 onClick 闭包里的 entries 还是旧数组） */
+  const commitOnBlur = (e: FocusEvent<HTMLDivElement>) => {
+    const next = e.relatedTarget as Node | null;
+    if (next && e.currentTarget.contains(next)) return;
+    if (draft.trim()) add();
+  };
+
+  const remove = (entry: string) => {
+    onChange(entries.filter((item) => item !== entry));
+  };
+
+  const clearAll = async () => {
+    if (disabled || entries.length === 0) return;
+    const ok = await confirm({
+      title: t('settings.allowlistClearConfirmTitle', { n: entries.length }),
+      message: t('settings.allowlistClearConfirmBody'),
+      confirmText: t('settings.allowlistClearConfirmOk'),
+      danger: true,
+      irreversible: false,
+    });
+    if (!ok) return;
+    onChange([]);
+    setQuery('');
+    setExpanded(false);
+  };
+
+  return (
+    <div className={`pe-ip-field${disabled ? ' is-disabled' : ''}`}>
+      {confirmEl}
+      <div className="pe-ip-field-head">
+        <span className="pe-ip-field-label">{label}</span>
+        <span className="pe-ip-field-count" aria-hidden="true">
+          {entries.length}
+        </span>
+        {entries.length > 0 ? (
+          <button
+            type="button"
+            className="pe-ip-field-clear"
+            disabled={disabled}
+            onClick={() => void clearAll()}
+          >
+            {t('settings.allowlistClearAll')}
+          </button>
+        ) : null}
+      </div>
+      {hint ? <div className="pe-ip-field-hint">{hint}</div> : null}
+      {many && !openList ? (
+        <div className="pe-ip-collapsed">
+          <div className="pe-ip-collapsed-preview">
+            {entries.slice(0, 6).map((entry) => (
+              <span key={entry} className={`pe-ip-chip is-${tone}`}>
+                <span className="pe-ip-chip-text">{entry}</span>
+              </span>
+            ))}
+            {entries.length > 6 ? (
+              <span className="pe-ip-collapsed-more">
+                {t('settings.allowlistCollapsedMore', { n: entries.length - 6 })}
+              </span>
+            ) : null}
+          </div>
+          <button
+            type="button"
+            className="pe-ip-toggle"
+            aria-expanded={false}
+            disabled={disabled}
+            onClick={() => setExpanded(true)}
+          >
+            <IconChevronDown size={13} />
+            {t('settings.allowlistExpand', { n: entries.length })}
+          </button>
+        </div>
+      ) : (
+        <>
+          {openList ? (
+            <div className="pe-ip-list">
+              <div className="pe-ip-list-bar">
+                <span className="pe-ip-list-search">
+                  <IconSearch size={13} />
+                  <input
+                    value={query}
+                    disabled={disabled}
+                    placeholder={t('settings.allowlistSearchPlaceholder')}
+                    aria-label={t('settings.allowlistSearchPlaceholder')}
+                    onChange={(e) => setQuery(e.target.value)}
+                  />
+                  {query ? (
+                    <button
+                      type="button"
+                      className="pe-ip-list-search-clear"
+                      aria-label={t('common.remove')}
+                      title={t('common.remove')}
+                      onClick={() => setQuery('')}
+                    >
+                      <IconClose size={11} />
+                    </button>
+                  ) : null}
+                </span>
+                <span className="pe-ip-list-meta">
+                  {searching
+                    ? t('settings.allowlistSearchCount', {
+                        n: visible.length,
+                        total: entries.length,
+                      })
+                    : t('settings.allowlistCountLabel', { n: entries.length })}
+                </span>
+                <button
+                  type="button"
+                  className="pe-ip-toggle is-compact"
+                  aria-expanded
+                  disabled={disabled}
+                  onClick={() => {
+                    setExpanded(false);
+                    setQuery('');
+                  }}
+                >
+                  <IconChevronUp size={13} />
+                  {t('settings.allowlistCollapse')}
+                </button>
+              </div>
+              <ul className="pe-ip-list-rows">
+                {visible.map((entry) => (
+                  <li key={entry} className={`pe-ip-row is-${tone}`}>
+                    <span className="pe-ip-row-text">{entry}</span>
+                    <button
+                      type="button"
+                      className="pe-ip-row-x"
+                      aria-label={t('settings.allowlistRemoveAria', { entry })}
+                      title={t('common.remove')}
+                      disabled={disabled}
+                      onClick={() => remove(entry)}
+                    >
+                      <IconClose size={12} />
+                    </button>
+                  </li>
+                ))}
+                {visible.length === 0 ? (
+                  <li className="pe-ip-row-empty">
+                    {t('settings.allowlistSearchEmpty')}
+                  </li>
+                ) : null}
+              </ul>
+            </div>
+          ) : (
+            <div
+              className={`pe-ip-box${error ? ' is-invalid' : ''}`}
+              onClick={(e) => {
+                if (disabled) return;
+                const input = e.currentTarget.querySelector('input');
+                if (input && e.target !== input) input.focus();
+              }}
+            >
+              {entries.map((entry) => (
+                <span key={entry} className={`pe-ip-chip is-${tone}`}>
+                  <span className="pe-ip-chip-text">{entry}</span>
+                  <button
+                    type="button"
+                    className="pe-ip-chip-x"
+                    aria-label={t('settings.allowlistRemoveAria', { entry })}
+                    title={t('common.remove')}
+                    disabled={disabled}
+                    onClick={() => remove(entry)}
+                  >
+                    <IconClose size={11} />
+                  </button>
+                </span>
+              ))}
+              <input
+                ref={inputRef}
+                className="pe-ip-input"
+                value={draft}
+                disabled={disabled}
+                placeholder={entries.length === 0 ? placeholder : ''}
+                aria-label={label}
+                onChange={(e) => setDraft(e.target.value)}
+                onBlur={commitOnBlur}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' || e.key === ',' || e.key === ';') {
+                    e.preventDefault();
+                    add();
+                  } else if (e.key === ' ' && draft.trim()) {
+                    e.preventDefault();
+                    add();
+                  } else if (e.key === 'Backspace' && !draft && entries.length > 0) {
+                    onChange(entries.slice(0, -1));
+                  }
+                }}
+              />
+            </div>
+          )}
+          {openList ? (
+            <div className="pe-ip-add-row">
+              <input
+                className="pe-ip-add-input"
+                value={draft}
+                disabled={disabled}
+                placeholder={placeholder}
+                aria-label={label}
+                onChange={(e) => setDraft(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') {
+                    e.preventDefault();
+                    add();
+                  }
+                }}
+              />
+              <Button
+                variant="secondary"
+                size="sm"
+                icon={<IconPlus size={14} />}
+                disabled={disabled || !draft.trim()}
+                onClick={() => add()}
+              >
+                {t('settings.allowlistAddOne')}
+              </Button>
+            </div>
+          ) : null}
+        </>
+      )}
+      {error ? (
+        <div className="pe-ip-field-error" role="alert">
+          {error}
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
+function PanelAllowlistBlock() {
+  const t = useT();
+  const toast = useToast();
+  const queryClient = useQueryClient();
+  const { isAdmin } = useAuth();
+  const [confirmEl, confirm] = useConfirm();
   const query = useQuery({
+    queryKey: ['config', 'panel-allowlist'],
+    queryFn: panelApi.allowlist,
+    staleTime: 15_000,
+    retry: false,
+    enabled: isAdmin,
+  });
+
+  const [enabled, setEnabled] = useState(false);
+  const [allowEntries, setAllowEntries] = useState<string[]>([]);
+  const [denyEntries, setDenyEntries] = useState<string[]>([]);
+  const [busy, setBusy] = useState(false);
+  /* 「最近被拒绝的来源」默认展开；列表本身很紧凑，收起留给需要时手动点 */
+  const [recentOpen, setRecentOpen] = useState(true);
+  /* 首次拿到服务端值时记一份「已保存快照」，之后用来判断有没有未保存的改动 */
+  const savedRef = useRef<{
+    enabled: boolean;
+    allow: string[];
+    deny: string[];
+  } | null>(null);
+  const loadedRef = useRef(false);
+
+  const fillFromServer = (data: AllowlistState) => {
+    /* 老版本后端（尚未重启 / 滚动升级中）可能还没有黑名单字段，这里一律按
+       空数组兜底：缺字段时不能让 undefined 进 state，否则后面的 .join 直接炸页 */
+    const asList = (value: unknown): string[] =>
+      Array.isArray(value) ? value : [];
+    const allow = asList(data.has_db ? data.db_entries : data.env_entries);
+    const deny = asList(
+      data.has_db ? data.db_deny_entries : data.env_deny_entries,
+    );
+    setEnabled(Boolean(data.enabled));
+    setAllowEntries(allow);
+    setDenyEntries(deny);
+    savedRef.current = { enabled: Boolean(data.enabled), allow, deny };
+  };
+
+  useEffect(() => {
+    const data = query.data;
+    if (!data || loadedRef.current) return;
+    loadedRef.current = true;
+    fillFromServer(data);
+  }, [query.data]);
+
+  const data = query.data;
+  const dirty =
+    savedRef.current !== null &&
+    (savedRef.current.enabled !== enabled ||
+      savedRef.current.allow.join('\n') !== allowEntries.join('\n') ||
+      savedRef.current.deny.join('\n') !== denyEntries.join('\n'));
+
+  const badAllow = allowEntries.filter((item) => !isValidAllowEntry(item));
+  const badDeny = denyEntries.filter((item) => !isValidAllowEntry(item));
+  const badEntries = [...badAllow, ...badDeny];
+
+  const envEntries = data?.env_entries ?? [];
+  const envDenyEntries = data?.env_deny_entries ?? [];
+  const envEntriesText = [...envEntries, ...envDenyEntries].join(', ');
+
+  /* 当前来源 IP 是否仍会放行：回环永远放行；黑名单命中即拒绝；白名单启用时
+     还需命中白名单。与后端 allowed_in_state 同义，后端保存时还会再校验一次。 */
+  const currentIpCovered = (() => {
+    const ip = data?.current_ip ?? '';
+    if (!ip || ip === '127.0.0.1' || ip === '::1') return true;
+    if (denyEntries.some((entry) => entryMatchesIp(ip, entry))) return false;
+    if (!enabled) return true;
+    return allowEntries.some((entry) => entryMatchesIp(ip, entry));
+  })();
+
+  const invalidate = () => {
+    void queryClient.invalidateQueries({ queryKey: ['config', 'panel-allowlist'] });
+    void queryClient.invalidateQueries({ queryKey: ['config', 'security-posture'] });
+  };
+
+  const save = async () => {
+    if (busy) return;
+    if (badEntries.length > 0) {
+      toast.error(
+        t('settings.allowlistInvalidLines', { lines: badEntries.join('、') }),
+      );
+      return;
+    }
+    setBusy(true);
+    try {
+      const saved = await panelApi.saveAllowlist({
+        enabled,
+        entries: allowEntries,
+        deny_entries: denyEntries,
+      });
+      fillFromServer(saved);
+      invalidate();
+      toast.success(t('settings.allowlistSaved'));
+    } catch (err) {
+      toast.error(t('common.opFailed'), errorMessage(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const resetToEnv = async () => {
+    if (busy) return;
+    const ok = await confirm({
+      title: t('settings.allowlistResetConfirmTitle'),
+      message: t('settings.allowlistResetConfirmBody'),
+      confirmText: t('settings.allowlistResetConfirmOk'),
+      danger: true,
+    });
+    if (!ok) return;
+    setBusy(true);
+    try {
+      const saved = await panelApi.saveAllowlist({
+        enabled: false,
+        entries: [],
+        deny_entries: [],
+        reset_to_env: true,
+      });
+      fillFromServer(saved);
+      invalidate();
+      toast.success(t('settings.allowlistResetDone'));
+    } catch (err) {
+      toast.error(t('common.opFailed'), errorMessage(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const copyIp = async () => {
+    const ip = data?.current_ip;
+    if (!ip) return;
+    const ok = await copyText(ip);
+    if (ok) {
+      toast.success(t('common.copied'));
+    } else {
+      toast.error(t('common.copyFailed'), t('common.clipboardDenied'));
+    }
+  };
+
+  /* 「最近被拒绝的来源」：换成新后端之前 / 老响应里可能没有这个字段 */
+  const recentDenied: RecentDeniedSource[] = Array.isArray(data?.recent_denied)
+    ? data.recent_denied
+    : [];
+  const deniedInList = (ip: string, entries: string[]) =>
+    entries.includes(ip) || entries.some((entry) => entryMatchesIp(ip, entry));
+
+  /* 一键加白名单：先移出黑名单（否则加了白名单仍会被黑名单拦），再并入白名单；
+     只改本地编辑态，仍需点「保存」才生效，保存前可以反悔 */
+  const quickAllow = (ip: string) => {
+    setDenyEntries((prev) => prev.filter((entry) => !entryMatchesIp(ip, entry)));
+    setAllowEntries((prev) => (prev.includes(ip) ? prev : [...prev, ip]));
+  };
+
+  const clearRecentDenied = async () => {
+    if (busy) return;
+    setBusy(true);
+    try {
+      const saved = await panelApi.clearRecentDenied();
+      fillFromServer(saved);
+      invalidate();
+      toast.success(t('settings.recentDeniedCleared'));
+    } catch (err) {
+      toast.error(t('common.opFailed'), errorMessage(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  if (!isAdmin) {
+    return (
+      <div className="pe-allow">
+        <div className="pe-allow-head">
+          <span className="pe-allow-head-icon">
+            <IconLock size={15} />
+          </span>
+          <span className="pe-allow-head-title">
+            {t('settings.allowlistTitle')}
+          </span>
+        </div>
+        <div className="pe-allow-sub">{t('settings.allowlistSubtitle')}</div>
+        <div className="mt-16">
+          <Notice tone="info" title={t('settings.readonlyTitle')}>
+            {t('settings.allowlistAdminOnly')}
+          </Notice>
+        </div>
+      </div>
+    );
+  }
+
+  const sourceHint =
+    data?.source === 'db'
+      ? t('settings.allowlistSourceDb')
+      : data?.source === 'env'
+        ? t('settings.allowlistSourceEnv')
+        : t('settings.allowlistSourceNone');
+
+  return (
+    <div className="pe-allow">
+      {confirmEl}
+      <div className="pe-allow-head">
+        <span className="pe-allow-head-icon">
+          <IconLock size={15} />
+        </span>
+        <span className="pe-allow-head-title">
+          {t('settings.allowlistTitle')}
+        </span>
+        {dirty ? (
+          <span className="pe-allow-dirty">{t('settings.unsaved')}</span>
+        ) : null}
+        {data ? (
+          <span className="pe-allow-state">
+            <Badge
+              variant={
+                data.source === 'db'
+                  ? 'success'
+                  : data.source === 'env'
+                    ? 'info'
+                    : 'neutral'
+              }
+              size="sm"
+              title={sourceHint}
+              dot
+            >
+              {sourceHint}
+            </Badge>
+            {data.current_ip ? (
+              <span
+                className={`pe-allow-ip${!currentIpCovered ? ' is-warn' : ''}`}
+                title={t('settings.allowlistCurrentIp', {
+                  ip: data.current_ip,
+                })}
+              >
+                <span className="pe-allow-ip-dot" aria-hidden="true" />
+                <span>{data.current_ip}</span>
+                <IconButton label={t('common.copy')} onClick={() => void copyIp()}>
+                  <IconCopy size={13} />
+                </IconButton>
+              </span>
+            ) : null}
+          </span>
+        ) : null}
+      </div>
+      <div className="pe-allow-sub">
+        {t('settings.allowlistSubtitle')}
+        {envEntriesText ? (
+          <span className="pe-allow-env">
+            {t('settings.allowlistEnvEntries', { entries: envEntriesText })}
+          </span>
+        ) : null}
+        {data?.env_invalid || data?.env_deny_invalid ? (
+          <span className="pe-allow-env is-warn">
+            {t('settings.allowlistEnvInvalid')}
+          </span>
+        ) : null}
+      </div>
+
+      {query.isLoading ? (
+        <div className="fs-sm text-muted mt-16">{t('common.loading')}</div>
+      ) : query.isError ? (
+        <div className="mt-16">
+          <ErrorState
+            title={t('settings.allowlistLoadFailed')}
+            message={errorMessage(query.error)}
+            onRetry={() => void query.refetch()}
+          />
+        </div>
+      ) : data ? (
+        <>
+          <div className="mt-16">
+            <Switch
+              checked={enabled}
+              onChange={setEnabled}
+              label={t('settings.allowlistEnable')}
+              hint={t('settings.allowlistEnableHint')}
+              disabled={busy}
+            />
+          </div>
+
+          <div className="pe-ip-grid mt-16">
+            <IpListEditor
+              entries={allowEntries}
+              onChange={setAllowEntries}
+              label={t('settings.allowlistEntriesLabel')}
+              hint={t('settings.allowlistEntriesHint')}
+              placeholder={t('settings.allowlistEntriesPlaceholder')}
+              error={
+                badAllow.length > 0
+                  ? t('settings.allowlistInvalidLines', {
+                      lines: badAllow.join('、'),
+                    })
+                  : undefined
+              }
+              disabled={busy}
+              tone="allow"
+            />
+            <IpListEditor
+              entries={denyEntries}
+              onChange={setDenyEntries}
+              label={t('settings.denyEntriesLabel')}
+              hint={t('settings.denyEntriesHint')}
+              placeholder={t('settings.denyEntriesPlaceholder')}
+              error={
+                badDeny.length > 0
+                  ? t('settings.allowlistInvalidLines', {
+                      lines: badDeny.join('、'),
+                    })
+                  : undefined
+              }
+              disabled={busy}
+              tone="deny"
+            />
+          </div>
+
+          <div className="fs-xs text-muted mt-12">
+            {t('settings.allowlistCount', {
+              n: allowEntries.length,
+              m: denyEntries.length,
+              max: data.max_entries,
+            })}
+          </div>
+
+          {enabled && allowEntries.length === 0 ? (
+            <div className="mt-12">
+              <Notice tone="warning" title={t('settings.allowlistEmptyTitle')}>
+                {t('settings.allowlistEmptyBody')}
+              </Notice>
+            </div>
+          ) : null}
+
+          {data.current_ip && !currentIpCovered ? (
+            <div className="mt-12">
+              <Notice tone="warning" title={t('settings.allowlistSelfLockHint')}>
+                {t('settings.allowlistCurrentIp', { ip: data.current_ip })}
+              </Notice>
+            </div>
+          ) : null}
+
+          <div className="pe-allow-actions">
+            {busy ? (
+              <Badge variant="info" size="sm">
+                {t('settings.navSaving')}
+              </Badge>
+            ) : null}
+            {data.has_db ? (
+              <Button
+                variant="secondary"
+                size="sm"
+                icon={<IconRefresh size={14} />}
+                disabled={busy}
+                onClick={() => void resetToEnv()}
+              >
+                {t('settings.allowlistResetToEnv')}
+              </Button>
+            ) : null}
+            <span className="pe-allow-actions-spacer" />
+            <Button
+              variant="primary"
+              size="sm"
+              icon={<IconSave size={14} />}
+              loading={busy}
+              disabled={busy || !dirty}
+              onClick={() => void save()}
+            >
+              {t('common.save')}
+            </Button>
+          </div>
+
+          <div className={`pe-recent${recentOpen ? ' is-open' : ''}`}>
+            <div className="pe-recent-head">
+              <button
+                type="button"
+                className="pe-recent-toggle"
+                aria-expanded={recentOpen}
+                onClick={() => setRecentOpen((prev) => !prev)}
+              >
+                <span className="pe-recent-chevron" aria-hidden="true">
+                  {recentOpen ? (
+                    <IconChevronUp size={13} />
+                  ) : (
+                    <IconChevronDown size={13} />
+                  )}
+                </span>
+                <span className="pe-recent-title">
+                  {t('settings.recentDeniedTitle')}
+                  <span className="pe-ip-field-count">{recentDenied.length}</span>
+                </span>
+              </button>
+              {recentDenied.length === 0 ? (
+                <span className="pe-recent-hint">
+                  {t('settings.recentDeniedEmptyShort')}
+                </span>
+              ) : null}
+              {recentDenied.length > 0 ? (
+                <button
+                  type="button"
+                  className="pe-ip-field-clear"
+                  disabled={busy}
+                  onClick={() => void clearRecentDenied()}
+                >
+                  {t('settings.recentDeniedClear')}
+                </button>
+              ) : null}
+            </div>
+            {recentOpen ? (
+              <div className="pe-recent-body">
+                <div className="pe-recent-tip">
+                  {t('settings.recentDeniedHint')}
+                </div>
+                {recentDenied.length === 0 ? (
+                  <div className="pe-recent-empty">
+                    {t('settings.recentDeniedEmpty')}
+                  </div>
+                ) : (
+                  <div className="pe-recent-ips" role="list">
+                    {recentDenied.map((item) => {
+                      const inAllow = deniedInList(item.ip, allowEntries);
+                      const inDeny = deniedInList(item.ip, denyEntries);
+                      const tip = [
+                        item.reason === 'deny'
+                          ? t('settings.recentDeniedReasonDeny')
+                          : t('settings.recentDeniedReasonAllow'),
+                        item.count > 1
+                          ? t('settings.recentDeniedCountLabel', { n: item.count })
+                          : '',
+                        `${item.scope === 'websocket' ? 'WS' : 'HTTP'} ${item.path || '-'}`,
+                        formatDateTime(item.last_at),
+                      ]
+                        .filter(Boolean)
+                        .join(' · ');
+                      return (
+                        <span
+                          key={item.ip}
+                          role="listitem"
+                          className={`pe-recent-item is-${item.reason}${inAllow && !inDeny ? ' is-in' : ''}`}
+                          title={tip}
+                        >
+                          <span className="pe-recent-ip">{item.ip}</span>
+                          {item.count > 1 ? (
+                            <span className="pe-recent-n">×{item.count}</span>
+                          ) : null}
+                          <button
+                            type="button"
+                            className="pe-recent-act"
+                            disabled={busy}
+                            aria-label={
+                              inDeny
+                                ? t('settings.recentDeniedRemoveDenyAria', {
+                                    ip: item.ip,
+                                  })
+                                : t('settings.recentDeniedAddAllowAria', {
+                                    ip: item.ip,
+                                  })
+                            }
+                            title={
+                              inDeny
+                                ? t('settings.recentDeniedRemoveDeny')
+                                : t('settings.recentDeniedAddAllow')
+                            }
+                            onClick={() => {
+                              if (inDeny) {
+                                setDenyEntries((prev) =>
+                                  prev.filter(
+                                    (entry) => !entryMatchesIp(item.ip, entry),
+                                  ),
+                                );
+                                if (!inAllow) {
+                                  setAllowEntries((prev) =>
+                                    prev.includes(item.ip)
+                                      ? prev
+                                      : [...prev, item.ip],
+                                  );
+                                }
+                              } else if (!inAllow) {
+                                quickAllow(item.ip);
+                              }
+                            }}
+                          >
+                            {inDeny ? (
+                              <IconTrash size={11} />
+                            ) : inAllow ? (
+                              <IconCheck size={11} />
+                            ) : (
+                              <IconPlus size={11} />
+                            )}
+                          </button>
+                        </span>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            ) : null}
+          </div>
+
+          <details className="pe-env-note">
+            <summary>
+              <span className="pe-env-note-chevron">
+                <IconChevronDown size={14} />
+              </span>
+              {t('settings.allowlistBehaviorTitle')}
+            </summary>
+            <div className="pe-env-note-body">
+              <Notice tone="info">{t('settings.allowlistBehaviorBody')}</Notice>
+            </div>
+          </details>
+        </>
+      ) : null}
+    </div>
+  );
+}
+
+/* ---------------------------------------------------------------------------
+   分区卡片：公网暴露加固（白名单可在线维护 + 环境变量加固项只读）
+   --------------------------------------------------------------------------- */
+
+/* 一项加固检查的呈现规格：与后端 /api/config/security-posture 的字段一一对应。 */
+type PostureCheck = {
+  key: string;
+  label: string;
+  value: string;
+  ok: boolean;
+  note?: string;
+};
+
+function PublicExposureSection() {
+  const t = useT();
+  const { hasPermission } = useAuth();
+  const canViewPosture = hasPermission('settings.manage');
+  const posture = useQuery({
     queryKey: ['config', 'security-posture'],
     queryFn: configApi.getSecurityPosture,
     staleTime: 30_000,
     retry: false,
+    enabled: canViewPosture,
   });
-  const data = query.data;
+  const data = posture.data;
+
+  const checks: PostureCheck[] = data
+    ? [
+        {
+          key: 'proxy',
+          label: t('settings.postureProxy'),
+          value: data.trusts_any_proxy
+            ? t('settings.postureProxyAny')
+            : t('settings.postureProxyTrusted'),
+          ok: !data.trusts_any_proxy,
+          note: data.trusts_any_proxy
+            ? t('settings.postureProxyAnyHint')
+            : data.forwarded_allow_ips || '—',
+        },
+        {
+          key: 'https',
+          label: t('settings.postureHttps'),
+          value: data.force_https
+            ? t('settings.postureHttpsOn')
+            : t('settings.postureHttpsOff'),
+          ok: data.force_https,
+        },
+        {
+          key: 'totp',
+          label: t('settings.postureTotp'),
+          value:
+            data.totp_required_roles.length > 0
+              ? data.totp_required_roles.join(', ')
+              : t('settings.postureTotpOptional'),
+          ok: data.totp_required_roles.length > 0,
+          note:
+            data.admins_without_totp.length > 0
+              ? t('settings.postureTotpMissing', {
+                  names: data.admins_without_totp.join(', '),
+                })
+              : undefined,
+        },
+        {
+          key: 'alert',
+          label: t('settings.postureLoginAlert'),
+          value: data.login_ip_alert
+            ? t('settings.postureOn')
+            : t('settings.postureOff'),
+          ok: data.login_ip_alert,
+        },
+      ]
+    : [];
+
+  const gaps = checks.filter((item) => !item.ok).length;
+  const allowOn = Boolean(data?.allow_configured);
+  const denyOn = Boolean(data?.deny_configured);
+  /* 风险等级只由「白名单是否启用、代理边界是否过宽、还有几项未达标」三件事决定：
+     先看最外层的来源收敛，再看其余加固项，最后落到具体缺口数量。 */
+  const risk = !data
+    ? 'ok'
+    : !allowOn
+      ? data.trusts_any_proxy
+        ? 'critical'
+        : 'none'
+      : gaps > 0
+        ? 'warn'
+        : 'ok';
+  const riskVariant: 'success' | 'warning' | 'danger' =
+    risk === 'ok' ? 'success' : risk === 'warn' ? 'warning' : 'danger';
+  const riskLabel =
+    risk === 'critical'
+      ? t('settings.postureRiskCritical')
+      : risk === 'none'
+        ? t('settings.postureRiskNone')
+        : risk === 'warn'
+          ? t('settings.postureRiskWarn')
+          : t('settings.postureRiskOk');
+  const riskHint =
+    risk === 'critical'
+      ? t('settings.postureRiskCriticalHint')
+      : risk === 'none'
+        ? t('settings.postureRiskNoneHint')
+        : risk === 'warn'
+          ? t('settings.postureRiskWarnHint', { n: gaps })
+          : t('settings.postureRiskOkHint');
+
+  const summary = data
+    ? [
+        {
+          key: 'allow',
+          label: t('settings.postureSummaryAllow'),
+          value: allowOn
+            ? denyOn
+              ? t('settings.postureSummaryAllowAndDeny')
+              : t('settings.postureSummaryAllowOn')
+            : denyOn
+              ? t('settings.postureSummaryDenyOnly')
+              : t('settings.postureSummaryAllowOff'),
+          state: allowOn ? 'ok' : denyOn ? 'warn' : 'bad',
+        },
+        {
+          key: 'proxy',
+          label: t('settings.postureSummaryProxy'),
+          value: data.trusts_any_proxy
+            ? t('settings.postureSummaryProxyNo')
+            : t('settings.postureSummaryProxyOk'),
+          state: data.trusts_any_proxy ? 'bad' : 'ok',
+        },
+        {
+          key: 'tls',
+          label: t('settings.postureSummaryTls'),
+          value: data.force_https
+            ? t('settings.postureSummaryTlsOk')
+            : t('settings.postureSummaryTlsNo'),
+          state: data.force_https ? 'ok' : 'warn',
+        },
+        {
+          key: 'totp',
+          label: t('settings.postureSummaryTotp'),
+          value:
+            data.totp_required_roles.length > 0
+              ? t('settings.postureSummaryTotpOk')
+              : t('settings.postureSummaryTotpNo'),
+          state: data.totp_required_roles.length > 0 ? 'ok' : 'warn',
+        },
+        {
+          key: 'alert',
+          label: t('settings.postureSummaryAlert'),
+          value: data.login_ip_alert
+            ? t('settings.postureSummaryAlertOk')
+            : t('settings.postureSummaryAlertNo'),
+          state: data.login_ip_alert ? 'ok' : 'warn',
+        },
+      ]
+    : [];
 
   return (
     <Card>
       <CardHeader
-        title={t('settings.postureTitle')}
-        subtitle={t('settings.postureSubtitle')}
-        icon={<IconShield size={17} />}
+        title={
+          <span className="pe-title-row">
+            {t('settings.postureTitle')}
+            {data ? (
+              <Badge variant={riskVariant} size="sm" dot title={riskHint}>
+                {riskLabel}
+              </Badge>
+            ) : null}
+          </span>
+        }
+        subtitle={
+          data ? (
+            <>
+              <span>{riskHint}</span>
+              <span className="pe-risk-sub">{t('settings.postureSubtitle')}</span>
+            </>
+          ) : (
+            t('settings.postureSubtitle')
+          )
+        }
+        icon={<IconShieldCheck size={17} />}
+        actions={
+          canViewPosture ? (
+            <IconButton
+              label={t('settings.postureRefresh')}
+              disabled={posture.isFetching}
+              onClick={() => void posture.refetch()}
+            >
+              <span className={posture.isFetching ? 'spin' : ''}>
+                <IconRefresh size={15} />
+              </span>
+            </IconButton>
+          ) : null
+        }
       />
 
-      {query.isLoading ? (
+      {canViewPosture && posture.isLoading ? (
         <div className="fs-sm text-muted">{t('common.loading')}</div>
-      ) : query.isError ? (
+      ) : canViewPosture && posture.isError ? (
         <Notice tone="danger" title={t('settings.postureLoadFailed')}>
-          {errorMessage(query.error)}
+          {errorMessage(posture.error)}
         </Notice>
       ) : data ? (
+        <div
+          className="pe-summary"
+          role="group"
+          aria-label={t('settings.postureSummaryLabel')}
+        >
+          {summary.map((item) => (
+            <div
+              key={item.key}
+              className={`pe-summary-item is-${item.state}`}
+              title={`${item.label} — ${item.value}`}
+            >
+              <span className="pe-summary-key">{item.label}</span>
+              <span className="pe-summary-val">
+                <span className="pe-summary-dot" aria-hidden="true" />
+                {item.value}
+              </span>
+            </div>
+          ))}
+        </div>
+      ) : null}
+
+      <PanelAllowlistBlock />
+
+      {canViewPosture && data ? (
         <>
-          <div className="desc-list">
-            <div className="desc-item">
-              <div className="desc-label">{t('settings.postureAllow')}</div>
-              <div className="desc-value">
-                <Badge
-                  variant={
-                    data.allow_configured
-                      ? data.allow_invalid
-                        ? 'warning'
-                        : 'success'
-                      : 'danger'
-                  }
-                  size="sm"
-                >
-                  {data.allow_configured
-                    ? t('settings.postureAllowOn')
-                    : t('settings.postureAllowOff')}
-                </Badge>
-                {data.allow_configured && data.allow_cidrs.length > 0 ? (
-                  <div className="mono fs-sm mt-6">{data.allow_cidrs.join(', ')}</div>
-                ) : null}
-                {data.allow_invalid ? (
-                  <div className="fs-xs text-muted mt-6">
-                    {t('settings.postureAllowInvalid')}
-                  </div>
-                ) : null}
-              </div>
-            </div>
-
-            <div className="desc-item">
-              <div className="desc-label">{t('settings.postureProxy')}</div>
-              <div className="desc-value">
-                <span className="mono fs-sm">{data.forwarded_allow_ips || '—'}</span>
-                <Badge
-                  variant={data.trusts_any_proxy ? 'danger' : 'success'}
-                  size="sm"
-                >
-                  {data.trusts_any_proxy
-                    ? t('settings.postureProxyAny')
-                    : t('settings.postureProxyTrusted')}
-                </Badge>
-                {data.trusts_any_proxy ? (
-                  <div className="fs-xs text-muted mt-6">
-                    {t('settings.postureProxyAnyHint')}
-                  </div>
-                ) : null}
-              </div>
-            </div>
-
-            <div className="desc-item">
-              <div className="desc-label">{t('settings.postureHttps')}</div>
-              <div className="desc-value">
-                <Badge variant={data.force_https ? 'success' : 'warning'} size="sm">
-                  {data.force_https
-                    ? t('settings.postureHttpsOn')
-                    : t('settings.postureHttpsOff')}
-                </Badge>
-              </div>
-            </div>
-
-            <div className="desc-item">
-              <div className="desc-label">{t('settings.postureTotp')}</div>
-              <div className="desc-value">
-                <Badge
-                  variant={data.totp_required_roles.length > 0 ? 'success' : 'warning'}
-                  size="sm"
-                >
-                  {data.totp_required_roles.length > 0
-                    ? data.totp_required_roles.join(', ')
-                    : t('settings.postureTotpOptional')}
-                </Badge>
-                {data.admins_without_totp.length > 0 ? (
-                  <div className="fs-xs text-muted mt-6">
-                    {t('settings.postureTotpMissing', {
-                      names: data.admins_without_totp.join(', '),
-                    })}
-                  </div>
-                ) : null}
-              </div>
-            </div>
-
-            <div className="desc-item">
-              <div className="desc-label">{t('settings.postureLoginAlert')}</div>
-              <div className="desc-value">
-                <Badge
-                  variant={data.login_ip_alert ? 'success' : 'warning'}
-                  size="sm"
-                >
-                  {data.login_ip_alert
-                    ? t('settings.postureOn')
-                    : t('settings.postureOff')}
-                </Badge>
-              </div>
-            </div>
+          <div className="pe-section-head">
+            <span className="pe-section-head-icon">
+              <IconShield size={15} />
+            </span>
+            <span className="pe-section-head-title">
+              {t('settings.postureOtherBlock')}
+            </span>
+            <span className="pe-section-head-hint">
+              {t('settings.postureOtherBlockHint')}
+            </span>
           </div>
 
-          <Notice tone="info" title={t('settings.postureEnvTitle')}>
-            {t('settings.postureEnvBody')}
-          </Notice>
+          <div className="pe-detail-list mt-16">
+            {checks.map((item) => (
+              <div
+                key={item.key}
+                className={`pe-detail is-${item.ok ? 'ok' : 'warn'}`}
+              >
+                <div className="pe-detail-head">
+                  <span className="pe-detail-icon" aria-hidden="true">
+                    {item.ok ? <IconCheck size={13} /> : <IconAlert size={13} />}
+                  </span>
+                  <div className="pe-detail-main">
+                    <span className="pe-detail-label">{item.label}</span>
+                  </div>
+                  <span className="pe-detail-value">
+                    <span className="pe-detail-tag" title={item.value}>
+                      {item.value}
+                    </span>
+                    <Badge variant={item.ok ? 'success' : 'warning'} size="sm">
+                      {item.ok ? t('settings.postureOn') : t('settings.postureOff')}
+                    </Badge>
+                  </span>
+                </div>
+                {item.note ? <div className="pe-detail-note">{item.note}</div> : null}
+              </div>
+            ))}
+          </div>
+
+          <details className="pe-env-note pe-env-note--section">
+            <summary>
+              <span className="pe-env-note-chevron">
+                <IconChevronDown size={14} />
+              </span>
+              {t('settings.postureEnvTitle')}
+            </summary>
+            <div className="pe-env-note-body">
+              <Notice tone="info">{t('settings.postureEnvBody')}</Notice>
+            </div>
+          </details>
         </>
       ) : null}
     </Card>

@@ -601,6 +601,21 @@ class PanelUrlIn(BaseModel):
     url: str = ""
 
 
+class PanelAllowlistIn(BaseModel):
+    """面板准入白名单 / 黑名单（超级管理员在「设置 → 公网暴露加固」维护）。
+
+    ``enabled`` 为白名单总开关，``entries`` 为白名单条目；``deny_entries`` 为
+    来源黑名单（始终生效，优先于白名单）。条目都支持单个 IP、CIDR 网段与
+    起止 IP 段。``reset_to_env`` 为真时删除在线配置、回落到配置文件
+    ``PANEL_ALLOW_CIDRS`` / ``PANEL_DENY_CIDRS``。
+    """
+
+    enabled: bool = False
+    entries: List[str] = Field(default_factory=list)
+    deny_entries: List[str] = Field(default_factory=list)
+    reset_to_env: bool = False
+
+
 class SiteInfoIn(BaseModel):
     """站点信息（品牌名 / 副标题 / 版权 / 备案号 / 友情链接）。
 

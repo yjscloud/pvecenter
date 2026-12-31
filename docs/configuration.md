@@ -11,7 +11,8 @@
 | `HOST` / `PORT` | `0.0.0.0` / `8080` | 监听地址。默认所有网卡，装完可直接用 `IP:8080` 访问；前面有反代时建议改回 `127.0.0.1` |
 | `FORCE_HTTPS` | `false` | 明文 HTTP 一律 308 跳 https，HTTPS 响应带 HSTS，仅本机回环豁免 |
 | `FORWARDED_ALLOW_IPS` | `127.0.0.1` | 信任哪些来源的 `X-Forwarded-Proto` / `X-Forwarded-For`，只填反代地址；**不要填 `*`** |
-| `PANEL_ALLOW_CIDRS` | 空 | 面板准入白名单（IP / CIDR，逗号分隔）。配置后非名单来源连登录页和 WebSocket 都访问不到 |
+| `PANEL_ALLOW_CIDRS` | 空 | 面板准入白名单（IP / CIDR / 起止 IP 段，逗号分隔）。启用后非名单来源的 HTTP 请求返回 444 空响应并断开、WebSocket 握手直接关闭；本机回环始终放行。超级管理员也可在「设置 → 公网暴露加固」在线维护（存数据库，优先级高于本项） |
+| `PANEL_DENY_CIDRS` | 空 | 面板来源黑名单（IP / CIDR / 起止 IP 段，逗号分隔）。命中即拒绝，优先级高于白名单，白名单未启用时也生效；本机回环始终放行。超级管理员也可在「设置 → 公网暴露加固」在线维护（存数据库，优先级高于本项） |
 | `LOGIN_IP_ALERT` | `true` | 首次从新 IP 登录时给管理员发站内消息 + 邮件 |
 | `API_DOCS_ENABLED` | `false` | 是否挂载 `/api/docs`、`/api/redoc`、`/api/openapi.json`（需管理员登录）；生产保持关闭 |
 | `LOGIN_MAX_FAILURES` / `LOGIN_LOCKOUT_MINUTES` | `5` / `15` | 登录失败几次就锁定，账号和来源 IP 双计数 |
