@@ -1506,8 +1506,12 @@ else
   # （pip install -r requirements.txt，已满足时秒退）。
   # 注：npm ci 只在 lock 与 package.json 完全一致时可用，且会**清空** node_modules，
   # 所以这里仍用 install（配合 .npmrc 里的国内镜像）。
+  # --no-save：lockfile 由仓库维护，安装时只读不写。npm 9 不认识 lockfile 里的
+  # libc 字段（npm 10 写入），不加这个参数每次都会删掉那几行，让工作区凭空出现
+  # package-lock.json 的改动。不用 --package-lock=false，那会让 npm 连读都不读
+  # lockfile，按 package.json 的版本范围漂移。早于 Node 22.22 的 npm 请升级。
   info "安装前端依赖（已满足时很快）"
-  (cd "$ROOT" && npm install --no-audit --no-fund)
+  (cd "$ROOT" && npm install --no-audit --no-fund --no-save)
   info "构建：npm run build → dist/"
   (cd "$ROOT" && npm run build)
   [ -f "$ROOT/dist/index.html" ] || die "构建结束但 dist/index.html 不存在，请检查上面的构建输出。"
