@@ -2379,6 +2379,9 @@ async def _create_from_clone(
         dns = await defaults.effective_dns(None)
         if dns:
             overrides["nameserver"] = dns
+    # 模板上可能没带 ciupgrade（PVE 缺省是开启）：不显式关掉的话克隆体首启会跑
+    # 全量软件包升级、开机慢几分钟。无论是否启用 cloud-init 覆盖都写上 0。
+    overrides.setdefault("ciupgrade", vmconfig.CLOUDINIT_UPGRADE_OFF)
 
     if overrides:
         try:
@@ -2394,6 +2397,11 @@ async def _create_from_clone(
                 status_code=207,
                 detail=f"虚拟机 {vmid} 已克隆，但应用自定义配置失败：{exc.message}",
             ) from exc
+
+    # 克隆体继承了模板的 cloud-init 盘，但改完 ipconfigN / 口令之后不会自动写进
+    # 盘里：不重新生成的话，开机读到的还是模板留下的旧网络配置（ip=dhcp 等）。
+    if vmconfig.has_cloudinit_drive(current_config):
+        await vmconfig.regen_cloudinit_drive(client, target_node, vmid)
 
     # 按「资源规格」里的磁盘大小扩容系统盘（只增不减）。放在覆盖配置之后：
     # 两者互不影响，而扩容会改 config，放最后能保证最终 config 就是我们要的。
@@ -3093,6 +3101,13 @@ async def update_vm_config(
         _raise(exc)
 
     task = result if isinstance(result, str) else (result or {}).get("task", "")
+    # 改了 cloud-init 相关配置（ipconfigN / 口令 / 公钥 / 主机名）必须重新生成
+    # config drive：PVE 不会因为 PUT config 自动刷新那小块 U 盘，不刷新的话客户机
+    # 重启仍按旧地址 / 旧口令起来（列表里显示的是配置值，机器里却是另一个地址）。
+    if vmconfig.touches_cloudinit(data):
+        await vmconfig.regen_cloudinit_drive(client, node, vmid)
+        if any(str(key).startswith("ipconfig") for key in data):
+            await guestip.forget(_op_connection(), node, vmid, "qemu")
     # 改名同样要落到受管主机上：SSH 安全 / 端口进程 / 安全基线三页展示的都是
     # ``ssh_hosts.name``，不同步的话那边会一直挂着旧名字。失败只记日志，
     # 不影响改名本身（PVE 已经接受了这次配置）。
@@ -3302,6 +3317,9 @@ async def set_ipconfig(
         result = await client.qemu_set_config(node, vmid, data)
     except ProxmoxError as exc:
         _raise(exc)
+
+    # 重新生成 config drive，否则客户机重启后读到的还是旧 ipconfig（地址不生效）。
+    await vmconfig.regen_cloudinit_drive(client, node, vmid)
 
     # 改了地址就把这台机器解析出来的 IP 作废：内存缓存 60 秒、落库 15 分钟，
     # 不清的话列表会继续显示改之前的地址，用户会以为「改了没生效」。

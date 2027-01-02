@@ -8,6 +8,7 @@ cluster, so it is isolated and unit-testable.
 """
 from __future__ import annotations
 
+import logging
 import re
 from typing import Any, Dict, List, Optional
 
@@ -197,6 +198,8 @@ def format_network_spec(spec: NetworkSpec) -> str:
         segments.append(f"macaddr={spec.macaddr.upper()}")
     if spec.rate:
         segments.append(f"rate={spec.rate}")
+    if spec.link_down:
+        segments.append("link_down=1")
     return ",".join(segments)
 
 
@@ -580,6 +583,74 @@ def build_vm_config(
     return config
 
 
+#: 显式关掉 PVE 的「开机后自动升级软件包」（``ciupgrade``）。PVE 的缺省值是 **开启**
+#: 的：配置里不写这个键时，生成的 user-data 带 ``package_upgrade: true``，客户机
+#: 首启跑全量 apt/dnf 升级、开机慢几分钟。所有 cloud-init 配置入口统一写 0。
+CLOUDINIT_UPGRADE_OFF = 0
+
+#: 改动这些 PVE 配置键会让 config drive 内容过期：改完必须重新生成，否则客户机
+#: 仍按旧 IP / 旧口令 / 旧 hostname 启动（PVE 不会因为 PUT config 自动刷新 U 盘）。
+CLOUDINIT_CONFIG_KEYS = frozenset(
+    {
+        "ciuser",
+        "cipassword",
+        "sshkeys",
+        "nameserver",
+        "searchdomain",
+        "ciupgrade",
+        "citype",
+        "cicustom",
+        "name",
+    }
+)
+
+logger = logging.getLogger(__name__)
+
+
+def touches_cloudinit(data: Dict[str, Any]) -> bool:
+    """这批配置改动是否会影响 cloud-init config drive 的内容。"""
+    for key, value in (data or {}).items():
+        name = str(key)
+        if name.startswith("ipconfig") or name in CLOUDINIT_CONFIG_KEYS:
+            return True
+        if name == "delete":
+            deleted = {part.strip() for part in str(value or "").split(",")}
+            if any(
+                part.startswith("ipconfig") or part in CLOUDINIT_CONFIG_KEYS
+                for part in deleted
+            ):
+                return True
+    return False
+
+
+def has_cloudinit_drive(config: Dict[str, Any]) -> bool:
+    """虚拟机配置里是否挂着 cloud-init 盘（``<存储>:cloudinit`` 或解析后的卷）。"""
+    return any(
+        "cloudinit" in str(value).lower() for value in (config or {}).values()
+    )
+
+
+async def regen_cloudinit_drive(client: Any, node: str, vmid: int) -> bool:
+    """重新生成 cloud-init config drive（``PUT /nodes/{node}/qemu/{vmid}/cloudinit``）。
+
+    PVE 对 cloud-init 配置的修改不会自动写进 U 盘：克隆后改 ``ipconfigN`` /
+    口令 / 主机名，如果不重新生成，新机器启动时读到的还是旧内容（例如模板
+    留下的 ``ip=dhcp`` 与 ``package_upgrade: true``）。失败只告警不抛出 ——
+    此时机器已经建好 / 配置已经写入，把它变成整体失败反而更难收拾。
+    """
+    regen = getattr(client, "qemu_cloudinit_regen", None)
+    if regen is None:
+        return False
+    try:
+        await regen(node, vmid)
+        return True
+    except Exception as exc:  # noqa: BLE001
+        logger.warning(
+            "重新生成 %s/%s 的 cloud-init 配置失败：%s", node, vmid, exc
+        )
+        return False
+
+
 def build_cloudinit_config(ci: CloudInitSpec, network_count: int = 1) -> Dict[str, Any]:
     """Cloud-init related config keys (ciuser / sshkeys / ipconfigN / ...)."""
     config: Dict[str, Any] = {}
@@ -596,9 +667,11 @@ def build_cloudinit_config(ci: CloudInitSpec, network_count: int = 1) -> Dict[st
         config["searchdomain"] = ci.searchdomain
 
     # 这里曾经有 ci.upgrade → config["ciupgrade"] = 1（PVE 的「每次开机升级软件包」）。
-    # 实测它默认关闭、界面里从来没有入口、模板里也没有这个键，留着只会让人误开 ——
-    # 一旦打开，每台机器每次开机都会跑一遍 dnf/apt 全量升级，CPU 与内存的尖峰很显眼
-    # （客户机内的升级行为另有其事，见 /etc/cloud/cloud.cfg 的 package_upgrade）。
+    # PVE 的 ``ciupgrade`` 缺省值是 **开启**的：配置里不写这个键时，PVE 生成的
+    # user-data 会带上 ``package_upgrade: true``，客户机首启就跑一遍全量 apt/dnf
+    # 升级（模板克隆出来的机器开机慢几分钟就是这么来的）。这里始终显式下发 0 关掉
+    # 它 —— 客户机内的自动更新另有 99-pvecenter-no-auto-update.cfg 兜底。
+    config["ciupgrade"] = CLOUDINIT_UPGRADE_OFF
 
     count = max(network_count, len(ci.ip_configs), 1)
     for idx in range(count):
@@ -632,6 +705,9 @@ def build_cloudinit_for_clone(
 ) -> Dict[str, Any]:
     """Config applied to a freshly cloned VM from a template."""
     config: Dict[str, Any] = {}
+    # 模板上可能没带 ciupgrade（PVE 缺省是开启）：克隆体首启就会全量升级软件包，
+    # 开机慢几分钟。这里始终显式关掉，覆盖模板继承下来的默认值。
+    config["ciupgrade"] = CLOUDINIT_UPGRADE_OFF
     if ci_user:
         config["ciuser"] = ci_user
     if ci_password:

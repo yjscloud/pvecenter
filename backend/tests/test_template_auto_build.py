@@ -439,6 +439,140 @@ class TestHardwarePassthrough:
         assert cfg.get("cipassword")
 
 
+class TestVmidAllocation:
+    """制作模板时 VMID 撞号的回归用例。"""
+
+    @staticmethod
+    def _job(**kwargs):
+        return templatebuild.TemplateBuildJob(
+            owner="u",
+            connection="c",
+            node="pve1",
+            name="t",
+            storage="local",
+            image="local:import/a.qcow2",
+            **kwargs,
+        )
+
+    class Client:
+        def __init__(self, resources, next_id):
+            self._resources = resources
+            self._next_id = next_id
+
+        async def cluster_resources(self):
+            return self._resources
+
+        async def nextid(self):
+            return self._next_id
+
+    def test_auto_suggestion_skips_occupied_ids(self):
+        job = self._job()
+        job.vmid = 107
+        job.vmid_auto = True
+        vmid = asyncio.run(
+            templatebuild._allocate_vmid(
+                job, self.Client([{"vmid": 107}, {"vmid": 108}], 107)
+            )
+        )
+        assert vmid == 109
+
+    def test_explicit_occupied_vmid_rejected_before_create(self):
+        job = self._job()
+        job.vmid = 107
+        job.vmid_auto = False
+        with pytest.raises(templatebuild.TemplateBuildError, match="已被占用"):
+            asyncio.run(
+                templatebuild._allocate_vmid(job, self.Client([{"vmid": 107}], 108))
+            )
+
+    def test_running_job_vmid_treated_as_occupied(self):
+        other = self._job()
+        other.vmid = 107
+        other.status = "running"
+        templatebuild._JOBS[other.id] = other
+        job = self._job()
+        job.vmid = 107
+        job.vmid_auto = True
+        vmid = asyncio.run(
+            templatebuild._allocate_vmid(job, self.Client([], 107))
+        )
+        assert vmid == 108
+
+    def test_execute_reallocates_when_create_reports_existing_vm(self, monkeypatch):
+        job = self._job()
+        job.vmid = 107
+        job.vmid_auto = True
+        job.disk_size = 0
+        vmids: list = []
+        resource_calls = {"n": 0}
+
+        class Client:
+            async def cluster_resources(self):
+                resource_calls["n"] += 1
+                return [] if resource_calls["n"] == 1 else [{"vmid": 107}]
+
+            async def nextid(self):
+                return 108
+
+            async def qemu_create(self, node, config):
+                vmids.append(int(config["vmid"]))
+                if len(vmids) == 1:
+                    raise ProxmoxError("VM 107 already exists on node 'pve'", 500)
+                return "UPID:pve1:0001:0001:0001:qmcreate:108:root@pam:"
+
+        async def fake_ensure_image(job, client):
+            return job.image
+
+        async def fake_pubkey(*a, **k):
+            return ""
+
+        async def fake_allocate(*a, **k):
+            return []
+
+        async def noop(*a, **k):
+            return None
+
+        async def fake_wait(*a, **k):
+            raise templatebuild.TemplateBuildError("stop here")
+
+        monkeypatch.setattr(templatebuild, "_ensure_image", fake_ensure_image)
+        monkeypatch.setattr(templatebuild, "_wait_task", fake_wait)
+        monkeypatch.setattr(templatebuild.panelkey, "public_key", fake_pubkey)
+        monkeypatch.setattr(templatebuild.ippool, "allocate", fake_allocate)
+        monkeypatch.setattr(templatebuild.ippool, "release_guest", noop)
+        monkeypatch.setattr(templatebuild.guest_ops, "record", noop)
+        monkeypatch.setattr(templatebuild.guest_ops, "clear", noop)
+        monkeypatch.setattr(templatebuild.defaults, "effective_dns", noop)
+
+        with pytest.raises(templatebuild.TemplateBuildError, match="stop here"):
+            asyncio.run(templatebuild._execute(job, Client()))
+        assert vmids == [107, 108]
+        assert job.vmid == 108
+        assert job.vmid_claimed is True
+
+    def test_execute_rejects_explicit_vmid_conflict_up_front(self, monkeypatch):
+        job = self._job()
+        job.vmid = 107
+        job.vmid_auto = False
+
+        class Client:
+            async def cluster_resources(self):
+                return [{"vmid": 107}]
+
+            async def nextid(self):
+                return 108
+
+            async def qemu_create(self, node, config):  # pragma: no cover - 不应走到建机
+                raise AssertionError("conflict must be rejected before create")
+
+        with pytest.raises(templatebuild.TemplateBuildError, match="已被占用"):
+            asyncio.run(templatebuild._execute(job, Client()))
+        assert job.vmid_claimed is False
+        plan = {item["key"]: item for item in job.plan}
+        assert plan["create"]["status"] == "failed"
+        assert "已被占用" in plan["create"]["detail"]
+
+
 class TestRunBuildFailure:
     def test_failure_records_step_and_detail(self, monkeypatch):
         job = templatebuild.TemplateBuildJob(
@@ -800,6 +934,24 @@ class TestAutoBuildApi:
         resp = _submit(api, headers, image="local:import/does-not-exist.qcow2")
         assert resp.status_code in (403, 404)
 
+    def test_vmid_auto_flag_reaches_job(self, api) -> None:
+        """向导预填的建议号要带 vmid_auto，后端才会在号被占用时自动换号。"""
+        admin = auth_headers(api)
+        from app import templatebuild as tb
+        orig = tb._run_build
+
+        async def fake_run(job):
+            job.status = "failed"
+        tb._run_build = fake_run
+        try:
+            resp = _submit(api, admin, vmid=107, vmid_auto=True)
+            assert resp.status_code == 200, resp.text
+            job = tb.get_job(resp.json()["job"]["id"])
+            assert job is not None and job.vmid_auto is True
+        finally:
+            tb._run_build = orig
+            tb._JOBS.clear()
+
     def test_admin_submits_job_and_sees_once_password(self, api) -> None:
         admin = auth_headers(api)
         # 不真的执行流水线：只验证路由提交与作业列表/详情契约
@@ -1007,3 +1159,251 @@ class TestInstallAgentRegression:
         assert "rc-update add qemu-guest-agent default" in cmd
         # 不再因为镜像没写 local 日志而静默 >/dev/null
         assert "package install failed:" in cmd
+
+
+class TestNicRenameWorkaround:
+    """Ubuntu 26.04 (resolute) 云镜像首启网卡改名竞态的规避（LP #2136392）。"""
+
+    def test_detects_resolute_and_2604_images(self):
+        def job_with(**kwargs):
+            return templatebuild.TemplateBuildJob(
+                owner="u", connection="c", node="pve1", name="t", storage="local", **kwargs
+            )
+
+        assert templatebuild._needs_nic_rename_workaround(
+            job_with(
+                image_url="https://cloud-images.ubuntu.com/resolute/current/resolute-server-cloudimg-amd64.img"
+            )
+        )
+        assert templatebuild._needs_nic_rename_workaround(
+            job_with(image="local:import/ubuntu-2604.qcow2")
+        )
+        assert not templatebuild._needs_nic_rename_workaround(
+            job_with(image_url="https://cloud-images.ubuntu.com/noble/current/noble-server-cloudimg-amd64.img")
+        )
+        assert not templatebuild._needs_nic_rename_workaround(
+            job_with(image="local:import/jammy-server-cloudimg-amd64.qcow2")
+        )
+
+    def test_format_network_spec_emits_link_down(self):
+        spec = templatebuild.NetworkSpec(bridge="vmbr0", model="virtio", link_down=True)
+        assert templatebuild.vmconfig.format_network_spec(spec).endswith(",link_down=1")
+        assert "link_down" not in templatebuild.vmconfig.format_network_spec(
+            templatebuild.NetworkSpec(bridge="vmbr0", model="virtio")
+        )
+
+    def test_build_config_sets_link_down_for_resolute(self, monkeypatch):
+        job = templatebuild.TemplateBuildJob(
+            owner="u",
+            connection="",
+            node="pve1",
+            name="t",
+            storage="local",
+            image="local:import/resolute-server-cloudimg-amd64.qcow2",
+        )
+        job.vmid = 123
+        captured = {}
+
+        async def fake_ensure_image(job, client):
+            return job.image
+
+        async def fake_pubkey(*a, **k):
+            return ""
+
+        async def fake_allocate(*a, **k):
+            return []
+
+        async def noop(*a, **k):
+            return None
+
+        class Client:
+            async def qemu_create(self, node, config):
+                captured["config"] = config
+                raise ProxmoxError("stop here", 500)
+
+        monkeypatch.setattr(templatebuild, "_ensure_image", fake_ensure_image)
+        monkeypatch.setattr(templatebuild.panelkey, "public_key", fake_pubkey)
+        monkeypatch.setattr(templatebuild.ippool, "allocate", fake_allocate)
+        monkeypatch.setattr(templatebuild.ippool, "release_guest", noop)
+        monkeypatch.setattr(templatebuild.guest_ops, "record", noop)
+        monkeypatch.setattr(templatebuild.defaults, "effective_dns", noop)
+
+        with pytest.raises(templatebuild.TemplateBuildError, match="创建虚拟机失败"):
+            asyncio.run(templatebuild._execute(job, Client()))
+        cfg = captured["config"]
+        assert "link_down=1" in cfg["net0"]
+        assert "bridge=vmbr0" in cfg["net0"]
+        assert job.nic_rename_guard is True
+
+    def test_build_config_keeps_link_for_other_images(self, monkeypatch):
+        job = templatebuild.TemplateBuildJob(
+            owner="u",
+            connection="",
+            node="pve1",
+            name="t",
+            storage="local",
+            image="local:import/noble-server-cloudimg-amd64.qcow2",
+        )
+        job.vmid = 123
+        captured = {}
+
+        async def fake_ensure_image(job, client):
+            return job.image
+
+        async def noop(*a, **k):
+            return None
+
+        class Client:
+            async def qemu_create(self, node, config):
+                captured["config"] = config
+                raise ProxmoxError("stop here", 500)
+
+        monkeypatch.setattr(templatebuild, "_ensure_image", fake_ensure_image)
+        monkeypatch.setattr(templatebuild.panelkey, "public_key", noop)
+        monkeypatch.setattr(templatebuild.ippool, "allocate", noop)
+        monkeypatch.setattr(templatebuild.ippool, "release_guest", noop)
+        monkeypatch.setattr(templatebuild.guest_ops, "record", noop)
+        monkeypatch.setattr(templatebuild.defaults, "effective_dns", noop)
+
+        with pytest.raises(templatebuild.TemplateBuildError, match="创建虚拟机失败"):
+            asyncio.run(templatebuild._execute(job, Client()))
+        assert "link_down" not in captured["config"]["net0"]
+        assert job.nic_rename_guard is False
+
+    def test_restore_nic_links_clears_only_linked_nics(self, monkeypatch):
+        monkeypatch.setattr(templatebuild, "NIC_RENAME_GUARD_DELAY", 0.0)
+        job = templatebuild.TemplateBuildJob(
+            owner="u", connection="", node="pve1", name="t", storage="local"
+        )
+        job.vmid = 123
+        changes = {}
+
+        class Client:
+            async def qemu_config(self, node, vmid):
+                return {
+                    "net0": "virtio=AA:BB:CC:DD:EE:01,bridge=vmbr0,link_down=1",
+                    "net1": "virtio=AA:BB:CC:DD:EE:02,bridge=vmbr1",
+                }
+
+            async def qemu_set_config(self, node, vmid, config):
+                changes.update(config)
+
+        asyncio.run(templatebuild._restore_nic_links(job, Client()))
+        assert changes == {"net0": "virtio=AA:BB:CC:DD:EE:01,bridge=vmbr0"}
+
+    def test_restore_nic_links_noop_when_already_up(self, monkeypatch):
+        monkeypatch.setattr(templatebuild, "NIC_RENAME_GUARD_DELAY", 0.0)
+        job = templatebuild.TemplateBuildJob(
+            owner="u", connection="", node="pve1", name="t", storage="local"
+        )
+        job.vmid = 123
+        called = []
+
+        class Client:
+            async def qemu_config(self, node, vmid):
+                return {"net0": "virtio=AA:BB:CC:DD:EE:01,bridge=vmbr0"}
+
+            async def qemu_set_config(self, node, vmid, config):  # pragma: no cover
+                called.append(config)
+
+        asyncio.run(templatebuild._restore_nic_links(job, Client()))
+        assert called == []
+
+    def test_wait_ready_releases_link_before_probing(self, monkeypatch):
+        monkeypatch.setattr(templatebuild, "NIC_RENAME_GUARD_DELAY", 0.0)
+        job = templatebuild.TemplateBuildJob(
+            owner="u", connection="", node="pve1", name="t", storage="local"
+        )
+        job.vmid = 123
+        job.ip = "172.16.149.103"
+        job.nic_rename_guard = True
+        lease = {"node": "pve1", "vmid": 123, "guest_type": "qemu", "os_type": "linux"}
+        calls = []
+
+        class Client:
+            async def qemu_config(self, node, vmid):
+                return {
+                    "net0": "virtio=AA:BB:CC:DD:EE:01,bridge=vmbr0,link_down=1"
+                }
+
+            async def qemu_set_config(self, node, vmid, config):
+                calls.append(("set", dict(config)))
+
+            async def qemu_agent_ping(self, node, vmid):
+                calls.append(("ping", None))
+                return {"pong": 1}
+
+            async def qemu_agent_network(self, node, vmid):
+                return [
+                    {"name": "eth0", "ip-addresses": [{"ip-address": "172.16.149.103"}]}
+                ]
+
+        async def fake_guest_text(lease, command, *, timeout=0):
+            return "ok"
+
+        monkeypatch.setattr(templatebuild.aivm, "_guest_text", fake_guest_text)
+        ip = asyncio.run(templatebuild._wait_ready(job, Client(), lease))
+        assert ip == "172.16.149.103"
+        assert calls[0] == (
+            "set",
+            {"net0": "virtio=AA:BB:CC:DD:EE:01,bridge=vmbr0"},
+        )
+        assert calls[1] == ("ping", None)
+
+
+class TestTemplateNicHardening:
+    """模板封存时固化网卡名（net.ifnames=0），克隆体不再做首启断链保护。"""
+
+    def test_detects_ubuntu26_images(self):
+        assert templatebuild.needs_nic_rename_guard("Ubuntu26")
+        assert templatebuild.needs_nic_rename_guard("ubuntu-26.04-template")
+        assert templatebuild.needs_nic_rename_guard("", "resolute cloud image")
+        # 24.04 / 普通名字不误伤
+        assert not templatebuild.needs_nic_rename_guard("ubuntu2404")
+        assert not templatebuild.needs_nic_rename_guard("Ubuntu24", "noble")
+        assert not templatebuild.needs_nic_rename_guard(None, "")
+
+    def test_clone_side_link_guard_removed(self):
+        # 模板封存已写入 GRUB net.ifnames=0，克隆体首启无需再断链
+        assert not hasattr(templatebuild, "arm_nic_link_guard")
+        assert not hasattr(templatebuild, "schedule_nic_link_restore")
+        assert not hasattr(templatebuild, "clear_nic_link_down")
+
+    def test_cleanup_guest_writes_net_ifnames_for_guarded_template(self):
+        executed = []
+
+        async def fake_agent_exec(lease, cmd, timeout=60):
+            executed.append(" ".join(cmd))
+            return {"exitcode": 0, "out": "", "err": ""}
+
+        class Client:
+            async def qemu_set_config(self, node, vmid, data):
+                return None
+
+            async def qemu_cloudinit_regen(self, node, vmid):
+                return None
+
+        async def run(guard):
+            executed.clear()
+            job = templatebuild.TemplateBuildJob(
+                owner="u", connection="", node="pve1", name="t", storage="local"
+            )
+            job.vmid = 123
+            job.nic_rename_guard = guard
+            fake_agent_exec_orig = templatebuild.aivm._agent_exec
+            templatebuild.aivm._agent_exec = fake_agent_exec
+            try:
+                assert await templatebuild._cleanup_guest(
+                    {"node": "pve1", "vmid": 123}, job, Client()
+                )
+            finally:
+                templatebuild.aivm._agent_exec = fake_agent_exec_orig
+            return list(executed)
+
+        guarded = asyncio.run(run(True))
+        assert any("net.ifnames=0" in cmd for cmd in guarded)
+        assert any("systemd-networkd-wait-online.service" in cmd for cmd in guarded)
+        plain = asyncio.run(run(False))
+        assert not any("net.ifnames=0" in cmd for cmd in plain)
+        # 与镜像无关：所有模板都要屏蔽等网络在线服务，否则 DHCP / 网络未就绪时开机卡住
+        assert any("systemd-networkd-wait-online.service" in cmd for cmd in plain)

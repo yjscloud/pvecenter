@@ -37,6 +37,7 @@ from . import (
     guestip,
     guestostype,
     ippool,
+    isolation,
     ownership,
     panelkey,
     pve,
@@ -101,6 +102,37 @@ STEP_PLAN: List[tuple] = [
 ]
 
 
+#: Ubuntu 26.04 (resolute) 云镜像的首启网卡改名竞态（LP #2136392）：cloud-init-local
+#: 看到网卡上已有早期 IPv4LL（169.254/16，scope link）地址就不肯把网卡置 DOWN，内核
+#: 拒绝重命名 ens*→eth0，netplan 的 eth0 配置永不生效，等待网络 120s 后仍拿不到地址，
+#: SSH/QGA 都不通。cloud-init 26.3 已修。规避：建机时先给 net* 加 link_down=1，让网卡
+#: 首启阶段没有载波、拿不到 IPv4LL，等改名阶段过去后再恢复链路；模板封存时再把
+#: ``net.ifnames=0`` 写进 GRUB，让克隆出来的机器从内核起就叫 eth0，不再需要改名。
+#:
+#: 除镜像名 / 下载地址外，也认模板名字（用户给模板起名 Ubuntu26 之类的写法）：
+#: 已有模板做不到逐台读盘里的发行版，只能按模板名 / 描述里的版本号兜底判断。
+_NIC_RENAME_GUARD_RE = re.compile(
+    r"resolute|26[._-]?04|ubuntu[\s._-]*26(?:\D|$)", re.I
+)
+#: 从开机到 cloud-init-local 完成网卡改名通常 10~20 秒：留足余量再恢复链路
+NIC_RENAME_GUARD_DELAY = 45.0
+
+
+def needs_nic_rename_guard(*values: Any) -> bool:
+    """这些标识（镜像卷名 / 下载地址 / 模板名 / 描述）是否指向受改名竞态影响的镜像。"""
+    return any(_NIC_RENAME_GUARD_RE.search(str(part or "")) for part in values)
+
+
+def _needs_nic_rename_workaround(job: "TemplateBuildJob") -> bool:
+    """按镜像标识判断是否需要「首启先断链」规避网卡改名竞态。"""
+    return needs_nic_rename_guard(
+        getattr(job, "image", ""),
+        getattr(job, "image_url", ""),
+        getattr(job, "volume", ""),
+        getattr(job, "download_target", ""),
+    )
+
+
 class TemplateBuildError(RuntimeError):
     """流水线中的可读失败原因（直接展示给用户）。"""
 
@@ -140,6 +172,10 @@ class TemplateBuildJob:
         self.connection = connection
         self.node = node
         self.vmid = 0
+        self.vmid_auto = False           # 这个号只是建议 / 自动分配，被占用时可换号重取
+        self.vmid_claimed = False        # VMID 是否已通过查重归属本作业（未归属时不能拿它做清理）
+        self.ip_reserved = False         # 是否向地址池占过登记（冲突失败时不能误删别人的地址）
+        self.nic_rename_guard = False    # 是否因首启网卡改名竞态先建了 link_down=1、待恢复链路
         self.name = name
         self.storage = storage
         self.image_storage = image_storage or storage
@@ -287,6 +323,8 @@ class TemplateBuildJob:
 
 _JOBS: Dict[str, TemplateBuildJob] = {}
 _MAX_JOBS = 50
+#: 取号与登记 vmid 的临界区：两个作业同时 nextid 会拿到同一个空号
+_VMID_LOCK = asyncio.Lock()
 
 
 def get_job(job_id: str) -> Optional[TemplateBuildJob]:
@@ -355,6 +393,7 @@ async def start_build(
     image_url: str = "",
     image: str = "",
     vmid: Optional[int] = None,
+    vmid_auto: bool = False,
     disk_size: int = 20,
     cores: int = 1,
     memory: int = 2048,
@@ -387,7 +426,7 @@ async def start_build(
         if existing.status != "running":
             continue
         if existing.connection == connection and existing.node == node:
-            if vmid and existing.vmid == vmid:
+            if vmid and existing.vmid == vmid and not vmid_auto:
                 raise TemplateBuildError(
                     f"VMID {vmid} 已有模板制作作业正在进行（作业 {existing.id}）"
                 )
@@ -421,6 +460,8 @@ async def start_build(
     )
     if vmid:
         job.vmid = int(vmid)
+    # 没填 vmid 或只是向导预填的建议号：建机前若已被占用，允许自动换一个空号
+    job.vmid_auto = bool(vmid_auto) or not bool(vmid)
     _JOBS[job.id] = job
     _prune()
     job.task = asyncio.create_task(_run_build(job))
@@ -744,6 +785,45 @@ async def _install_agent_via_ssh(
     return False, last
 
 
+async def _restore_nic_links(job: TemplateBuildJob, client: Any) -> None:
+    """首启改名保护结束：等过改名窗口后去掉建机时写入的 net* ``link_down=1``。"""
+    deadline = time.monotonic() + max(0.0, NIC_RENAME_GUARD_DELAY)
+    while True:
+        _check_cancelled(job)
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        await asyncio.sleep(min(2.0, remaining))
+    last_error = ""
+    for attempt in range(3):
+        _check_cancelled(job)
+        try:
+            cfg = await client.qemu_config(job.node, job.vmid) or {}
+            changes: Dict[str, str] = {}
+            for key in isolation.net_keys(cfg):
+                raw = str(cfg.get(key) or "")
+                if isolation.is_link_down(raw):
+                    changes[key] = isolation.set_link_down(raw, False)
+            if not changes:
+                return
+            await client.qemu_set_config(job.node, job.vmid, changes)
+            logger.info(
+                "模板构建：已恢复 VM %s 虚拟网卡链路（%s）",
+                job.vmid,
+                "、".join(sorted(changes)),
+            )
+            return
+        except TemplateBuildCancelled:
+            raise
+        except ProxmoxError as exc:
+            last_error = exc.message
+        except Exception as exc:  # noqa: BLE001
+            last_error = str(exc)
+        if attempt < 2:
+            await asyncio.sleep(2)
+    raise TemplateBuildError(f"恢复虚拟机网卡链路失败（link_down 未解除）：{last_error}")
+
+
 async def _wait_ready(job: TemplateBuildJob, client: Any, lease: Dict[str, Any]) -> str:
     """等待虚拟机启动完成：返回可用的 IP（可能为空，若 QGA 先就绪）。
 
@@ -752,7 +832,16 @@ async def _wait_ready(job: TemplateBuildJob, client: Any, lease: Dict[str, Any])
     * 有静态地址（地址池分配）→ 尝试用面板公钥 SSH 登录安装 agent。
     """
     deadline = time.monotonic() + 600
+    if job.nic_rename_guard:
+        job.mark(
+            "ready",
+            "running",
+            "等待云镜像首启完成网卡改名（建机时先断开网卡链路规避改名竞态）",
+        )
+        await _restore_nic_links(job, client)
     job.mark("ready", "running", "等待 cloud-init 首次启动完成，并探测 Guest Agent / SSH")
+    started = time.monotonic()
+    last_progress = started
     ip = job.ip
     if not ip:
         try:
@@ -924,6 +1013,23 @@ async def _wait_ready(job: TemplateBuildJob, client: Any, lease: Dict[str, Any])
                 raise TemplateBuildError(
                     f"Guest Agent 安装失败：{install_note[:300]}"
                 )
+        now = time.monotonic()
+        if now - last_progress >= 15:
+            last_progress = now
+            waited = int(now - started)
+            if ip:
+                login = f"{job.ci_user}@{ip}" if job.ci_user else ip
+                job.mark(
+                    "ready",
+                    "running",
+                    f"等待 cloud-init 首启完成：Guest Agent 未响应，{login} 尚不可登录（已等待 {waited}s）",
+                )
+            else:
+                job.mark(
+                    "ready",
+                    "running",
+                    f"等待 cloud-init 首启完成并获取地址（已等待 {waited}s）",
+                )
         await asyncio.sleep(5)
     job.mark(
         "ready",
@@ -1029,7 +1135,35 @@ async def _cleanup_guest(
         "[ -f \"$f\" ] || continue; "
         "grep -Eqs \"config:[[:space:]]*['\\\"]?disabled\" \"$f\" || continue; "
         "cp -a \"$f\" \"$f.pvecenter-bak\" && rm -f \"$f\" || true; done",
+        # 屏蔽「等网络在线」服务：Ubuntu 26.04 云镜像里 systemd-networkd-wait-online
+        # 没有超时（Job ... running no limit），模板 ipconfig0 是 dhcp、克隆体首启
+        # 网络还没就绪（或改名/链路保护窗口内）时会一直卡在这一步，开机要白等
+        # 1~2 分钟甚至更久。屏蔽后 networkd / cloud-init 仍会异步把网络配好，
+        # 只是不再拿「网络在线」卡住整个启动流程；NetworkManager 系镜像同理。
+        "mkdir -p /etc/systemd/system && "
+        "ln -sfn /dev/null /etc/systemd/system/systemd-networkd-wait-online.service && "
+        "ln -sfn /dev/null /etc/systemd/system/NetworkManager-wait-online.service && true",
     ]
+    if job.nic_rename_guard:
+        # 把网卡命名钉成 eth0（关闭 systemd 可预测命名）：模板封存后每个克隆体首启
+        # 都不必再做 ens*→eth0 改名，从内核起来就是 eth0，彻底绕开 26.04 云镜像的
+        # 改名竞态（首启白等 120s + cloud-init 下发的静态地址不生效、回落到外部 DHCP）。
+        commands.append(
+            "if [ -f /etc/default/grub ]; then "
+            "grep -q 'net.ifnames=0' /etc/default/grub || "
+            "sed -i -E 's|^(GRUB_CMDLINE_LINUX=\")([^\"]*)(\".*)$|"
+            "\\1\\2 net.ifnames=0 biosdevname=0\\3|' /etc/default/grub; "
+            "grep -q 'net.ifnames=0' /etc/default/grub || "
+            "printf '%s\\n' 'GRUB_CMDLINE_LINUX=\"$GRUB_CMDLINE_LINUX "
+            "net.ifnames=0 biosdevname=0\"' >> /etc/default/grub; "
+            "fi; "
+            "if command -v update-grub >/dev/null 2>&1; then "
+            "update-grub >/dev/null 2>&1 || true; "
+            "elif [ -e /boot/grub/grub.cfg ] "
+            "&& command -v grub-mkconfig >/dev/null 2>&1; then "
+            "grub-mkconfig -o /boot/grub/grub.cfg >/dev/null 2>&1 || true; "
+            "fi; true"
+        )
     failed_cleanup: List[str] = []
     for command in commands:
         try:
@@ -1113,7 +1247,7 @@ async def _cleanup_cancelled(job: TemplateBuildJob) -> None:
         except Exception:  # noqa: BLE001
             pass
     # 2) 建出的临时虚拟机：尽量销毁（可能仍挂着导入任务，重试几次）
-    if client is not None and job.vmid and (job.create_started or job.vm_created) and not job.template:
+    if client is not None and job.vmid and job.vmid_claimed and (job.create_started or job.vm_created) and not job.template:
         for attempt in range(3):
             try:
                 res = await client.qemu_destroy(job.node, job.vmid, purge=True)
@@ -1157,8 +1291,8 @@ async def _cleanup_cancelled(job: TemplateBuildJob) -> None:
                 )
             except Exception:  # noqa: BLE001
                 logger.debug("停止作业 %s 后删除镜像 %s 失败", job.id, volid, exc_info=True)
-    # 4) 面板侧登记与缓存
-    if job.vmid:
+    # 4) 面板侧登记与缓存（VMID 还没归属本作业时不能拿它去清别人的登记）
+    if job.vmid and job.vmid_claimed:
         try:
             await ippool.release_guest(job.connection, job.node, job.vmid)
         except Exception:  # noqa: BLE001
@@ -1200,12 +1334,9 @@ async def _release_if_unused(job: TemplateBuildJob) -> None:
     建机后失败保留虚拟机由用户决定（重试 / 手动处理），地址登记留着便于排查。
     """
     await _drop_ssh_rows(job)
-    if job.vm_created or not job.vmid:
+    if job.vm_created or not job.vmid or not job.vmid_claimed:
         return
-    try:
-        await ippool.release_guest(job.connection, job.node, job.vmid)
-    except Exception:  # noqa: BLE001
-        logger.debug("模板制作失败后释放地址登记出错", exc_info=True)
+    await _release_ip(job)
 
 
 async def _run_build(job: TemplateBuildJob) -> None:
@@ -1258,7 +1389,7 @@ async def _run_build(job: TemplateBuildJob) -> None:
                 logger.exception("模板制作作业 %s 停止后清理异常", job.id)
         if job.status == "failed":
             await _release_if_unused(job)
-        if job.vmid and not cancelled:
+        if job.vmid and job.vmid_claimed and not cancelled:
             try:
                 await guest_ops.clear(job.connection, job.node, job.vmid)
             except Exception:  # noqa: BLE001
@@ -1283,129 +1414,232 @@ async def _run_build(job: TemplateBuildJob) -> None:
             logger.debug("模板制作审计写入失败", exc_info=True)
 
 
+def _is_vmid_conflict(message: Any) -> bool:
+    """PVE 对 VMID 撞号的原始报错：``VM 107 already exists on node 'pve'``。"""
+    return "already exists on node" in str(message or "").lower()
+
+
+async def _allocate_vmid(job: TemplateBuildJob, client: Any) -> int:
+    """在建机前挑一个确定没被占用的 VMID。
+
+    向导预填的建议号（``vmid_auto``）从取号到用户点提交之间可能已经被别的机器
+    或上一次失败留下的残留占走；显式填写的号也直接交给 PVE 会在下载完镜像后
+    才报一句英文的 ``VM ... already exists on node``。这里统一查一次集群占用表，
+    把同一连接上其他运行中作业的号也当作已占用，避免并发作业各自 ``nextid``
+    拿到同一个空号。
+    """
+    async with _VMID_LOCK:
+        occupied: set = set()
+        try:
+            rows = await client.cluster_resources()
+        except Exception:  # noqa: BLE001 - 读不到占用表时退回 PVE nextid
+            rows = []
+        for row in rows or []:
+            try:
+                occupied.add(int(row.get("vmid")))
+            except (TypeError, ValueError):
+                continue
+        for other in _JOBS.values():
+            if other is job or other.status != "running":
+                continue
+            if other.connection != job.connection or not other.vmid:
+                continue
+            occupied.add(int(other.vmid))
+
+        wanted = int(job.vmid or 0)
+        if wanted and wanted not in occupied:
+            return wanted
+        if wanted and not job.vmid_auto:
+            raise TemplateBuildError(f"VMID {wanted} 已被占用，请更换其他 VMID")
+        try:
+            candidate = int(await client.nextid())
+        except ProxmoxError as exc:
+            raise TemplateBuildError(f"获取 VMID 失败：{exc.message}") from exc
+        except Exception as exc:  # noqa: BLE001
+            raise TemplateBuildError(f"获取 VMID 失败：{exc}") from exc
+        while candidate in occupied:
+            candidate += 1
+        if wanted and wanted != candidate:
+            logger.info(
+                "模板制作作业 %s：建议的 VMID %s 已被占用，自动改用 %s",
+                job.id, wanted, candidate,
+            )
+        return candidate
+
+
+async def _release_ip(job: TemplateBuildJob) -> None:
+    """只释放本作业确实占过的地址登记，避免拿冲突号误删别的机器的登记。"""
+    if not job.ip_reserved or not job.vmid:
+        return
+    job.ip_reserved = False
+    try:
+        await ippool.release_guest(job.connection, job.node, job.vmid)
+    except Exception:  # noqa: BLE001
+        logger.debug("模板制作释放地址登记失败", exc_info=True)
+
+
 async def _execute(job: TemplateBuildJob, client: Any) -> None:
+    # ---- 0. VMID：先查重，号冲突在建机前就说清楚 ----
+    try:
+        job.vmid = await _allocate_vmid(job, client)
+    except TemplateBuildError as exc:
+        job.mark("create", "failed", str(exc))
+        job.fail_step("创建虚拟机并导入镜像", str(exc))
+        raise
+    job.vmid_claimed = True
+
     # ---- 1. 镜像 ----
     volid = await _ensure_image(job, client)
     job.image = volid
+    nic_guard = _needs_nic_rename_workaround(job)
+    job.nic_rename_guard = nic_guard
 
     # ---- 2. 创建并导入 ----
     job.mark("create", "running", "构建配置并创建虚拟机（import-from 导入系统盘）")
-    if not job.vmid:
+    for attempt in range(2):
         try:
-            job.vmid = await client.nextid()
-        except ProxmoxError as exc:
-            raise TemplateBuildError(f"获取 VMID 失败：{exc.message}") from exc
-    try:
-        await guest_ops.record(
-            guest_ops.KIND_CREATING,
-            connection_id=job.connection,
+            await guest_ops.record(
+                guest_ops.KIND_CREATING,
+                connection_id=job.connection,
+                node=job.node,
+                vmid=job.vmid,
+                name=job.name,
+                username=job.owner,
+            )
+        except Exception:  # noqa: BLE001
+            pass
+
+        # cloud-init：注入面板公钥以便首次启动后通过 SSH 安装/检查 Guest Agent
+        try:
+            pubkey = await panelkey.public_key(job.owner)
+        except Exception:  # noqa: BLE001
+            pubkey = ""
+        keys = "\n".join(
+            line for line in (*[s.strip() for s in job.ssh_keys.splitlines() if s.strip()], pubkey) if line
+        )
+        ci_enabled = bool(job.ci_user)
+        ip_entry = IpConfig(ip="dhcp", gateway="")
+        assigned_ip = ""
+        try:
+            allocations = await ippool.allocate(
+                [ippool.PoolScope(bridge=job.bridge)],
+                owner_scope=job.owner_scope,
+                node=job.node,
+                connection_id=job.connection,
+                vmid=job.vmid,
+                guest_type="qemu",
+            )
+            job.ip_reserved = True
+            if allocations and allocations[0] is not None:
+                alloc = allocations[0]
+                ip_entry.ip = alloc.cidr
+                ip_entry.gateway = alloc.gateway
+                assigned_ip = alloc.ip
+        except ippool.PoolExhausted as exc:
+            raise TemplateBuildError(f"地址池已满：{exc}") from exc
+        except Exception as exc:  # noqa: BLE001
+            raise TemplateBuildError(f"地址池分配失败：{exc}") from exc
+        job.ip = assigned_ip
+
+        dns = ""
+        try:
+            dns = await defaults.effective_dns(None)
+        except Exception:  # noqa: BLE001
+            pass
+        # 不少云镜像（例如 Alpine）默认把 cloud-init 创建的用户锁住（shadow 里是 ``!``），
+        # sshd 会以 "account is locked" 拒绝公钥登录。给云用户写一个临时口令让 cloud-init
+        # 解锁账号；后续「云模板初始化」会把 PVE 的 cipassword 改成 root 口令。
+        ci_password = aivm._new_root_password() if ci_enabled else None
+        payload = VmCreateRequest(
             node=job.node,
             vmid=job.vmid,
             name=job.name,
-            username=job.owner,
-        )
-    except Exception:  # noqa: BLE001
-        pass
-
-    # cloud-init：注入面板公钥以便首次启动后通过 SSH 安装/检查 Guest Agent
-    try:
-        pubkey = await panelkey.public_key(job.owner)
-    except Exception:  # noqa: BLE001
-        pubkey = ""
-    keys = "\n".join(
-        line for line in (*[s.strip() for s in job.ssh_keys.splitlines() if s.strip()], pubkey) if line
-    )
-    ci_enabled = bool(job.ci_user)
-    ip_entry = IpConfig(ip="dhcp", gateway="")
-    assigned_ip = ""
-    try:
-        allocations = await ippool.allocate(
-            [ippool.PoolScope(bridge=job.bridge)],
-            owner_scope=job.owner_scope,
-            node=job.node,
-            connection_id=job.connection,
-            vmid=job.vmid,
-            guest_type="qemu",
-        )
-        if allocations and allocations[0] is not None:
-            alloc = allocations[0]
-            ip_entry.ip = alloc.cidr
-            ip_entry.gateway = alloc.gateway
-            assigned_ip = alloc.ip
-    except ippool.PoolExhausted as exc:
-        raise TemplateBuildError(f"地址池已满：{exc}") from exc
-    except Exception as exc:  # noqa: BLE001
-        raise TemplateBuildError(f"地址池分配失败：{exc}") from exc
-    job.ip = assigned_ip
-
-    dns = ""
-    try:
-        dns = await defaults.effective_dns(None)
-    except Exception:  # noqa: BLE001
-        pass
-    # 不少云镜像（例如 Alpine）默认把 cloud-init 创建的用户锁住（shadow 里是 ``!``），
-    # sshd 会以 "account is locked" 拒绝公钥登录。给云用户写一个临时口令让 cloud-init
-    # 解锁账号；后续「云模板初始化」会把 PVE 的 cipassword 改成 root 口令。
-    ci_password = aivm._new_root_password() if ci_enabled else None
-    payload = VmCreateRequest(
-        node=job.node,
-        vmid=job.vmid,
-        name=job.name,
-        memory=job.memory,
-        cores=job.cores,
-        sockets=1,
-        ostype=job.ostype,
-        cpu_type=job.cpu_type,
-        balloon=job.balloon,
-        scsi_hw="virtio-scsi-single",
-        bios="seabios",
-        agent=True,
-        tags=job.tags or None,
-        description=job.description or None,
-        source_image=volid,
-        disks=[
-            DiskSpec(
-                storage=job.storage,
-                size=max(1, job.disk_size or 20),
-                interface="scsi0",
-                format="qcow2",
+            memory=job.memory,
+            cores=job.cores,
+            sockets=1,
+            ostype=job.ostype,
+            cpu_type=job.cpu_type,
+            balloon=job.balloon,
+            scsi_hw="virtio-scsi-single",
+            bios="seabios",
+            agent=True,
+            tags=job.tags or None,
+            description=job.description or None,
+            source_image=volid,
+            disks=[
+                DiskSpec(
+                    storage=job.storage,
+                    size=max(1, job.disk_size or 20),
+                    interface="scsi0",
+                    format="qcow2",
+                )
+            ],
+            networks=[
+                NetworkSpec(bridge=job.bridge, model="virtio", link_down=nic_guard)
+            ],
+            cloudinit=CloudInitSpec(
+                enabled=True,
+                user=job.ci_user,
+                password=ci_password,
+                ssh_keys=keys or None,
+                nameserver=dns or None,
+                ip_configs=[ip_entry],
             )
-        ],
-        networks=[NetworkSpec(bridge=job.bridge, model="virtio")],
-        cloudinit=CloudInitSpec(
-            enabled=True,
-            user=job.ci_user,
-            password=ci_password,
-            ssh_keys=keys or None,
-            nameserver=dns or None,
-            ip_configs=[ip_entry],
+            if ci_enabled
+            else None,
         )
-        if ci_enabled
-        else None,
-    )
-    try:
-        storage_types: Dict[str, str] = {}
-        config = vmconfig.build_vm_config(
-            payload,
-            vmid=job.vmid,
-            storage_types=storage_types,
-            import_disk=True,
-        )
-    except ValueError as exc:
-        raise TemplateBuildError(str(exc)) from exc
-    try:
-        result = await client.qemu_create(job.node, config)
-    except ProxmoxError as exc:
-        # 建机没成功：把刚占住的池地址还回去，别让池白少一个地址
-        await ippool.release_guest(job.connection, job.node, job.vmid)
-        raise TemplateBuildError(f"创建虚拟机失败：{exc.message}") from exc
-    upid = result if isinstance(result, str) else (result or {}).get("task", "")
+        try:
+            storage_types: Dict[str, str] = {}
+            config = vmconfig.build_vm_config(
+                payload,
+                vmid=job.vmid,
+                storage_types=storage_types,
+                import_disk=True,
+            )
+        except ValueError as exc:
+            await _release_ip(job)
+            raise TemplateBuildError(str(exc)) from exc
+        try:
+            result = await client.qemu_create(job.node, config)
+        except ProxmoxError as exc:
+            # 建机没成功：把刚占住的池地址还回去，别让池白少一个地址
+            await _release_ip(job)
+            # 取号到建机之间被别的请求抢先占用：建议号/自动号的作业换一个空号再试一次
+            if attempt == 0 and job.vmid_auto and _is_vmid_conflict(exc.message):
+                old_vmid = job.vmid
+                logger.warning(
+                    "模板制作作业 %s：VMID %s 建机时已被占用，自动换号重试",
+                    job.id, old_vmid,
+                )
+                try:
+                    await guest_ops.clear(job.connection, job.node, old_vmid)
+                except Exception:  # noqa: BLE001
+                    pass
+                job.vmid_claimed = False
+                job.vmid = 0
+                try:
+                    job.vmid = await _allocate_vmid(job, client)
+                except TemplateBuildError as alloc_exc:
+                    raise TemplateBuildError(
+                        f"创建虚拟机失败：{exc.message}（{alloc_exc}）"
+                    ) from exc
+                job.vmid_claimed = True
+                job.ip = ""
+                job.mark(
+                    "create",
+                    "running",
+                    f"VMID {old_vmid} 已被占用，改用 VMID {job.vmid} 重试",
+                )
+                continue
+            raise TemplateBuildError(f"创建虚拟机失败：{exc.message}") from exc
+        upid = result if isinstance(result, str) else (result or {}).get("task", "")
+        break
     job.create_started = True
     job.active_upid = upid if isinstance(upid, str) else ""
     try:
         await _wait_task(job, client, job.node, upid, timeout=3600, label="创建虚拟机并导入镜像")
     except TemplateBuildError:
-        await ippool.release_guest(job.connection, job.node, job.vmid)
+        await _release_ip(job)
         raise
     finally:
         job.active_upid = ""

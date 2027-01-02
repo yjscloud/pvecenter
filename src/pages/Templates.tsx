@@ -5624,6 +5624,8 @@ function TemplateCreateWizard({
   const [targetConn, setTargetConn] = useState('');
   const [node, setNode] = useState('');
   const [vmid, setVmid] = useState('');
+  /** 用户是否手改过 VMID：没改过就只是向导预填的建议号，后端可在占用时自动换号 */
+  const [vmidEdited, setVmidEdited] = useState(false);
   const [name, setName] = useState('');
   const [ostype, setOstype] = useState('l26');
   const [cpuType, setCpuType] = useState('host');
@@ -5730,6 +5732,7 @@ function TemplateCreateWizard({
   useEffect(() => {
     setNode('');
     setVmid('');
+    setVmidEdited(false);
     setDiskStorage('');
     setImageVolId('');
     setDlStorage('');
@@ -5775,6 +5778,7 @@ function TemplateCreateWizard({
     setSource(canManageStorage ? 'download' : 'existing');
     setNode('');
     setVmid('');
+    setVmidEdited(false);
     setName('');
     setOstype('l26');
     setCpuType('host');
@@ -5832,14 +5836,18 @@ function TemplateCreateWizard({
 
   useEffect(() => {
     if (!open) return;
-    setVmid((v) => v || (nextIdQuery.data ? String(nextIdQuery.data.vmid) : ''));
+    /* 建议号只在用户没手改时跟着刷新：nextid 查询缓存里可能还是上一次的号，
+       重开向导时会先回显旧值再拿到新值，不能因为「已经有值」就不更新。 */
+    if (!vmidEdited && nextIdQuery.data) {
+      setVmid(String(nextIdQuery.data.vmid));
+    }
     setNode((n) => {
       if (n) return n;
       const list = nodesQuery.data ?? [];
       const online = list.find((x) => x.status === 'online');
       return online?.node ?? list[0]?.node ?? '';
     });
-  }, [open, nextIdQuery.data, nodesQuery.data]);
+  }, [open, nextIdQuery.data, nodesQuery.data, vmidEdited]);
 
   const diskStorageOptions = useMemo(
     () => [
@@ -6070,6 +6078,7 @@ function TemplateCreateWizard({
       const res = await templatesApi.autoBuild({
         node,
         vmid: idNum,
+        vmid_auto: !vmidEdited,
         name: trimmedName,
         storage: diskStorage,
         image_storage: source === 'download' ? dlStorage : undefined,
@@ -6344,7 +6353,10 @@ function TemplateCreateWizard({
                   label="VMID"
                   required
                   value={vmid}
-                  onChange={(e) => setVmid(e.target.value.replace(/\D/g, ''))}
+                  onChange={(e) => {
+                    setVmid(e.target.value.replace(/\D/g, ''));
+                    setVmidEdited(true);
+                  }}
                   onBlur={() => touch('vmid')}
                   error={showFieldError('vmid')}
                   inputMode="numeric"

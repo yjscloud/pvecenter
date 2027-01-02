@@ -162,12 +162,11 @@ class TestCloudInit:
         assert config["ipconfig1"] == "ip=dhcp"
 
     def test_never_asks_for_a_package_upgrade_on_boot(self) -> None:
-        """绝不下发 ``ciupgrade``。
+        """必须显式把 ``ciupgrade`` 关成 0，绝不能依赖 PVE 默认值。
 
-        那是 PVE 的「每次开机升级软件包」：客户机每次启动都会跑一遍 dnf/apt 全量
-        升级（实测开机头几分钟 CPU 平均 36%、峰值 59%，内存也被 rpm/dnf 顶上去），
-        而面板里从来没有对应的入口 —— 曾经的 ``upgrade`` 字段与这段代码都已删除，
-        这里守住它别被人加回来。
+        PVE 的 ``ciupgrade`` 缺省是**开启**的：配置里不写这个键时，生成的
+        user-data 会带 ``package_upgrade: true``，克隆体首启就跑到全量
+        apt/dnf 升级，开机慢几分钟。这里守住两个 cloud-init 入口都显式写 0。
         """
         ci = CloudInitSpec(
             enabled=True,
@@ -176,8 +175,32 @@ class TestCloudInit:
             ip_configs=[IpConfig(ip="dhcp")],
         )
         config = vmconfig.build_cloudinit_config(ci)
-        assert "ciupgrade" not in config
+        assert config["ciupgrade"] == 0
         assert not hasattr(ci, "upgrade")
+        # 模板克隆入口（不经过 CloudInitSpec）同样要关
+        clone_config = vmconfig.build_cloudinit_for_clone(
+            ci_user="ubuntu", ip_config="ip=dhcp"
+        )
+        assert clone_config["ciupgrade"] == 0
+
+    def test_touches_cloudinit_detects_config_drive_changes(self) -> None:
+        assert vmconfig.touches_cloudinit({"ipconfig0": "ip=dhcp"})
+        assert vmconfig.touches_cloudinit({"ciuser": "root"})
+        assert vmconfig.touches_cloudinit({"nameserver": "1.1.1.1"})
+        assert vmconfig.touches_cloudinit({"delete": "sshkeys, ipconfig1"})
+        assert not vmconfig.touches_cloudinit({"cores": 4, "memory": 2048})
+        assert not vmconfig.touches_cloudinit({"delete": "scsi1"})
+        assert not vmconfig.touches_cloudinit({})
+
+    def test_has_cloudinit_drive(self) -> None:
+        assert vmconfig.has_cloudinit_drive({"ide2": "local-lvm:cloudinit"})
+        assert vmconfig.has_cloudinit_drive(
+            {"ide2": "local-lvm:vm-100-cloudinit.qcow2,media=cdrom"}
+        )
+        assert not vmconfig.has_cloudinit_drive(
+            {"scsi0": "local-lvm:vm-100-disk-0", "net0": "virtio,bridge=vmbr0"}
+        )
+        assert not vmconfig.has_cloudinit_drive({})
 
 
 class TestBuildVmConfig:

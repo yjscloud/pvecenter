@@ -850,6 +850,7 @@ async def start_template_auto_build(
             image_url=payload.url,
             image=payload.image,
             vmid=payload.vmid,
+            vmid_auto=payload.vmid_auto,
             disk_size=payload.disk_size,
             cores=payload.cores,
             memory=payload.memory,
@@ -1337,6 +1338,11 @@ async def clone_template(
                     f"虚拟机 {newid} 已从模板克隆，但应用 cloud-init 配置失败：{exc.message}"
                 ),
             ) from exc
+
+    # 改完 cloud-init 配置要重新生成 config drive，否则克隆体开机读到的仍是模板
+    # 留下的旧 IP / 旧口令（PVE 的 PUT config 不会顺手刷新那块 U 盘）。
+    if vmconfig.has_cloudinit_drive(source_config):
+        await vmconfig.regen_cloudinit_drive(client, target_node, newid)
 
     start_task = ""
     if payload.start:

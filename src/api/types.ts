@@ -3685,6 +3685,8 @@ export interface TemplateAutoBuildRequest {
   node: string;
   name: string;
   vmid?: number;
+  /** vmid 只是向导预填的建议号（用户未手改）；被占用时后端自动换号 */
+  vmid_auto?: boolean;
   storage: string;
   image?: string;
   url?: string;

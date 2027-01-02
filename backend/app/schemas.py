@@ -688,6 +688,8 @@ class NetworkSpec(BaseModel):
     firewall: bool = False
     macaddr: Optional[str] = None
     rate: Optional[float] = None
+    #: 建机时先切断虚拟网卡（必要时开机后再恢复），用于规避部分云镜像首启网卡改名竞态
+    link_down: bool = False
     #: 用户选定的 IP 地址池 id。只用于「DHCP → 地址池」时**从哪个池**分配；
     #: 不写入 PVE 配置（format_network_spec 不读它）。多个池共享同一网桥 / VLAN
     #: 时，不靠它无法区分「业务网还是测试网」——按网桥匹配会永远取配置顺序第一个。
@@ -2277,6 +2279,8 @@ class TemplateAutoBuild(BaseModel):
     node: str
     name: str
     vmid: Optional[int] = None
+    #: ``vmid`` 只是向导预填的建议号（用户没改过）：被占用时后端自动换一个空号
+    vmid_auto: bool = False
     storage: str                    # 系统盘落点（需要 images 内容）
     image: str = ""                 # 已有镜像 volid
     url: str = ""                   # 镜像下载地址
