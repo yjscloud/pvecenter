@@ -3979,6 +3979,15 @@ async def deploy_site(
         if not verified:
             detail += i18n.pick("；线上校验未通过", "; online verification failed")
             site["last_error"] = detail
+        # 部署完成后立刻刷新一次体检：定时探测每 5 分钟才跑一轮，部署前后
+        # 撞上探测窗口时会把旧证书的结论（体检异常 / 错误天数）留在页面上。
+        if str(site.get("monitor_url") or "").strip():
+            try:
+                from . import certmonitor
+
+                await certmonitor.check_site(site)
+            except Exception:  # noqa: BLE001 - 体检失败不影响部署结论
+                logger.info("部署后刷新站点体检失败：%s", site.get("id"), exc_info=True)
 
     # 先逐目标落明细、再落汇总：步骤日志按 id 升序展示时，读到的顺序正好是
     # 「目标 A → 目标 B → 整体结论」，符合排障时的阅读习惯。

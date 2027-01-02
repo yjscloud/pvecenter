@@ -64,6 +64,7 @@ def inspect_tls(host: str, port: int = 443) -> Dict[str, Any]:
     result: Dict[str, Any] = {
         "ok": False,
         "days_left": None,
+        "not_after": 0,
         "protocol": "",
         "issuer": "",
         "subject": "",
@@ -98,6 +99,7 @@ def inspect_tls(host: str, port: int = 443) -> Dict[str, Any]:
         cert = x509.load_der_x509_certificate(der)
         expire = getattr(cert, "not_valid_after_utc", None) or cert.not_valid_after
         result["days_left"] = int((expire.timestamp() - time.time()) // 86400)
+        result["not_after"] = int(expire.timestamp())
         result["issuer"] = cert.issuer.rfc4514_string()
         result["subject"] = cert.subject.rfc4514_string()
         result["serial"] = format(cert.serial_number, "x")
@@ -248,6 +250,25 @@ async def probe(url: str) -> Dict[str, Any]:
     }
 
 
+def _managed_fingerprint(site: Dict[str, Any]) -> str:
+    """站点在管证书的叶证书 DER SHA256（小写），未知时返回空串。
+
+    优先用部署后线上校验记录的期望指纹；ACME / 上传站点还可以直接从站点
+    缓存的 PEM 算出来。返回空串表示无法判定，调用方据此决定是否保守处理。
+    """
+    verify = site.get("tls_verify") or {}
+    expected = str(verify.get("expected") or "").strip().lower()
+    if expected:
+        return expected
+    pem = str(site.get("acme_pem") or "").strip()
+    if pem:
+        try:
+            return certs._leaf_fingerprint({"fullchain": pem}).lower()
+        except Exception:  # noqa: BLE001 - 解析失败只表示无法判定
+            return ""
+    return ""
+
+
 async def check_site(site: Dict[str, Any]) -> Dict[str, Any]:
     """探测一个站点并写回状态；状态翻转时发一次通知。"""
     url = str(site.get("monitor_url") or "").strip()
@@ -260,10 +281,6 @@ async def check_site(site: Dict[str, Any]) -> Dict[str, Any]:
     site["monitor_checked_at"] = int(time.time())
     site["monitor_latency_ms"] = result["latency_ms"]
     site["monitor_error"] = result["error"]
-    if result["cert_days"] is not None:
-        # 对端证书剩余天数直接落到 expire_at：页面上的「到期」与监控一致
-        site["expire_at"] = int(time.time()) + int(result["cert_days"]) * 86400
-        site["last_check_at"] = int(time.time())
 
     # TLS 体检：只在 https（或没写 scheme，按 https 处理）时做。它是两次额外
     # 握手，放在线程里跑，别阻塞每 5 分钟一轮的作业。
@@ -300,6 +317,19 @@ async def check_site(site: Dict[str, Any]) -> Dict[str, Any]:
             site["cert_fingerprint"] = str(health["fingerprint"])
         if health.get("serial"):
             site["cert_serial"] = str(health["serial"])
+
+        # 只有线上证书就是本站在管的证书时才回写到期时间：部署未生效 / 反代
+        # 还挂着旧证书（例如 PVE 自签证书）时，对端有效期与本站无关，拿它覆盖
+        # expire_at 会让剩余天数和续期判断一起跑偏。
+        live_fp = str(health.get("fingerprint") or "").lower()
+        expected_fp = _managed_fingerprint(site)
+        if (
+            live_fp
+            and (not expected_fp or live_fp == expected_fp)
+            and int(health.get("not_after") or 0) > 0
+        ):
+            site["expire_at"] = int(health["not_after"])
+            site["last_check_at"] = int(time.time())
 
         # 只在「刚变坏」时喊一次：每 5 分钟重复发一条没人会看
         if site["health_status"] == "bad" and previous_health != "bad":
